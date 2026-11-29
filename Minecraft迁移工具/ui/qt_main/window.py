@@ -2,6 +2,7 @@
 """Qt主窗口顶层框架:布局组装、配置管理、主题切换(完整版:含三清单页+迁移执行)。"""
 import sys
 import os
+import math
 import threading
 import time
 from pathlib import Path
@@ -22,17 +23,43 @@ from utils.config import load_raw_config, save_raw_config, CONFIG_FILE
 from utils.theme import LIGHT_THEME, DARK_THEME
 from ui.qt_main.pack_warning import palette as palette_warn
 from ui.qt_main import look
-from ui.qt_main.grad_button import GradientButton
+from ui.qt_main import fonts
+from ui.qt_main.grad_button import GradientButton, tk
 from ui.qt_big_view import SmoothTextEdit
 from ui.qt_frame_anim import FrameAnim
 from ui.qt_main.switch_row import SwitchRow
+from ui.qt_main.settings_widgets import SegmentedControl, _c, _mix, _fg_on
 from ui.qt_main.main_tabs import MainTabs, _Bar as _TabBarTypes
 from ui.qt_main.bottom_bar import BottomBar
+from ui.qt_main.list_progress import ListProgress
 from ui.qt_big_view import _SmoothWheel
 from utils import i18n
 from utils import fx
 from ui.qt_win import fit_window
 from utils.i18n import tr, trp
+
+# 迁移前自检弹窗换成自绘卡片(ui/qt_main/precheck.py)。migration.py 不归本文件改，
+# 所以在这里替换模块属性：调用点仍然是 `from ui.qt_main.migration import show_precheck`，
+# 现有测试 mock.patch("ui.qt_main.migration.show_precheck") 照样能拦住。
+from ui.qt_main import migration as _migration_mod          # noqa: E402
+from ui.qt_main import precheck as _precheck_mod            # noqa: E402
+_migration_mod.show_precheck = _precheck_mod.show_precheck
+
+
+def _btn_row_gap():
+    """按钮排的横向间隔:Tk 每颗按钮 pack(padx=5),相邻两颗之间就是 10 个物理像素
+    (WrapRow/_place_row 摆的时候也是 `x += 宽 + 2*padx`)。
+    ⚠ 不能做成模块级常量:`tk()` 取屏幕缩放,导入时 QApplication 可能还没建。
+    ⚠ 必须取整：QLayout.setSpacing 只收 int，150%/175% 下 tk(10)=6.67/5.71 会被
+    直接截断成 6/5，比 Tk 的 10 物理像素窄一截（GradientButton 的 setFixedHeight
+    也是 int(round(...)) 落地的）。
+    """
+    return int(round(tk(10)))
+
+
+# 主题圆形揭示的羽化宽度(像素):固定值,不随半径缩放(见 _play_theme_reveal)。
+_REVEAL_FEATHER = 8.0
+
 
 
 class ListEdit(_SmoothWheel, QtWidgets.QTextEdit):
@@ -224,6 +251,64 @@ class LogEdit(_SmoothWheel, QtWidgets.QTextEdit):
         super().mouseDoubleClickEvent(event)
 
 
+def _log_bg(theme):
+    """日志视口的底色(浮动按钮圆角外露出的那一圈要和它一致,同 Tk 的 backdrop=text)。"""
+    th = theme or {}
+    return th.get("log_bg") or th.get("text_bg") or th.get("bg") or "#ffffff"
+
+
+class LogJumpButton(GradientButton):
+    """执行日志右下角的「↓ 回到底部」浮动按钮(对齐 Tk ui/live_log.LiveLogView.button)。
+
+    Tk 是 place(in_=text, relx=1.0, rely=1.0, x=-10, y=-10, anchor="se"):贴在**视口**
+    右下角、各留 10 物理像素,浮在文字上面、不挤占布局。这里挂在 QTextEdit 的
+    viewport 上(不是 QTextEdit 本身)—— 视口不含它自带的滚动条,位置才和 Tk 对得上。
+
+    配色照抄 Tk create_log_button(primary=True):渐变 #2688d7 → #2466b4、高 32、9 号粗体;
+    宽度也按 Tk create_gradient_button 的规则按文字量(GradientButton 用的同一套)。
+
+    显不显示、显示哪种文案由主窗口决定(见 QtMainWindow._refresh_log_jump),
+    这里只管「怎么画、贴在哪」。
+    """
+
+    GAP = 10                      # Tk: x=-10, y=-10(物理像素)
+
+    def __init__(self, viewport, theme, on_click, on_resize=None):
+        super().__init__(tr("↓ 回到底部"), theme=theme,
+                         colors=("#2688d7", "#2466b4"), height=32, font_pt=9.0,
+                         bold=True, parent=viewport)
+        self._vp = viewport
+        self._on_resize = on_resize
+        # 同 Tk 的 takefocus=True:Tab 走得到、空格/回车能触发;鼠标点不给焦点
+        self.setFocusPolicy(QtCore.Qt.TabFocus)
+        self.set_corner_bg(_log_bg(theme))
+        self.clicked.connect(lambda _checked=False: on_click())
+        viewport.installEventFilter(self)
+        self.hide()
+
+    def set_theme(self, theme):
+        super().set_theme(theme)
+        self.set_corner_bg(_log_bg(theme))
+
+    def place_at_corner(self):
+        """贴住视口右下角(同 Tk 的 relx=1.0 rely=1.0 x=-10 y=-10 anchor=se)。"""
+        gap = int(round(tk(self.GAP)))
+        vp = self._vp
+        self.move(max(0, vp.width() - self.width() - gap),
+                  max(0, vp.height() - self.height() - gap))
+
+    def eventFilter(self, obj, e):
+        if obj is self._vp and e.type() == QtCore.QEvent.Resize:
+            self.place_at_corner()
+            # 视口变高后原来的位置可能已经露全了:让主窗口重判一次「跟不跟尾」
+            if self._on_resize is not None:
+                try:
+                    self._on_resize()
+                except (RuntimeError, AttributeError):     # 主窗口正在销毁
+                    pass
+        return super().eventFilter(obj, e)
+
+
 class EmptyHint(QtWidgets.QLabel):
     """Tk-style in-place hint that disappears as soon as a list has content."""
 
@@ -281,6 +366,120 @@ def _action_kind(key):
     if key in ("log_clear", "fail_locate"):
         return "danger"
     return None
+
+
+class _CapsuleSegmented(SegmentedControl):
+    """主窗口「同名文件」分段选择:整条是一个胶囊,选中段铺满自己那一半。
+
+    settings_widgets.SegmentedControl 是 Tk 版「浮起药丸」的直译(高亮块四周留
+    2px、左侧再缩 2px),在其它文件页看起来像一颗悬空的小胶囊,左边总有一截空档
+    (截图里高亮药丸左侧没填满)。这里保留它的滑动缓动、命中判定和 value API,
+    只换画法:轨道整块实心,选中段从轨道左(右)边一直铺到中线,外侧两角靠轨道
+    裁剪成圆角 —— 就是 Tk 文档里「轨道整块、选中段铺满所属段」的意思。
+    """
+
+    def paintEvent(self, _e):
+        # 带国旗的语言行(设置窗)仍走原画法;那段图标排布只在那里用得上
+        if any(it[2] for it in self._items):
+            return super().paintEvent(_e)
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        th = self._theme
+        w, h = float(self.width()), float(self.height())
+        r = h / 2.0
+        bg = _c(th, "entry_bg", "#ffffff")
+        edge = _mix(bg, _c(th, "muted_fg", "#9e9e9e"), 0.45)
+        capsule = QtGui.QPainterPath()
+        capsule.addRoundedRect(QtCore.QRectF(0.5, 0.5, w - 1, h - 1), r, r)
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(bg)
+        p.drawPath(capsule)
+
+        n = max(1, len(self._items))
+        cur = self._index() if self._items else -1
+        half = w / n
+        # 高亮块是**内缩 2px 的独立药丸**（同 Tk SegmentedControl：块高 = 高-4、
+        # 圆角 = 块高/2、左右各缩 2）。所以它两端都是弧线 —— 外侧贴着轨道弧线，
+        # 内侧也留 2px 再收成半圆，而不是铺到中线变成直角。
+        pad = 2.0
+        pill_h = max(2.0, h - 2 * pad)
+
+        def pill(x0, x1):
+            r2 = pill_h / 2.0
+            rect = QtCore.QRectF(x0 + pad, pad, max(1.0, (x1 - x0) - 2 * pad), pill_h)
+            path = QtGui.QPainterPath()
+            path.addRoundedRect(rect, r2, r2)
+            return path
+
+        accent = self._accent()
+        if 0 <= self._hover < n and self._hover != cur:
+            p.setBrush(_mix(bg, accent, 0.16))
+            p.drawPath(pill(self._hover * half, (self._hover + 1) * half))
+        if cur >= 0:
+            # _t 是滑动进度（0..n-1，指向当前选中的段）
+            t = max(0.0, min(float(n), float(self._t)))
+            p.setBrush(accent)
+            p.drawPath(pill(t * half, (t + 1) * half))
+        # 描边最后画：色块填满到外缘后，胶囊轮廓仍然完整压在它上面
+        p.setPen(QtGui.QPen(edge, 1))
+        p.setBrush(QtCore.Qt.NoBrush)
+        p.drawPath(capsule)
+
+        p.setFont(self._font())
+        on_fg = _fg_on(accent)
+        for i, (label, _v, _icon) in enumerate(self._items):
+            p.setPen(QtGui.QColor(on_fg if i == cur else _c(th, "fg", "#222222")))
+            p.drawText(QtCore.QRectF(i * half, 0.0, half, h),
+                       QtCore.Qt.AlignCenter, label)
+        p.end()
+
+
+# ---------------- 执行日志:行数上限 + 淡入节流(对齐 Tk ui/mw_log.py) ----------------
+# 界面上最多保留的块数(= 5000 行 + 末尾那个空块)。日志行是「行」级别的东西,
+# 这里的数字只决定看得见多远;完整日志一直在磁盘上。
+_LOG_KEEP = 5001
+# 超过 _LOG_KEEP 后一次裁掉的行数。Qt 的 maximumBlockCount 是**每插一行裁一行**,
+# 在 5000 行档案下单次 3.5ms(不裁只要 0.9ms);迁移时每秒几百行,时间全花在裁剪
+# 上,UI 线程会被占满。把硬上限放宽这么多,攒一批再删,摊到每行 0.004ms。
+# 详见 _trim_log_head()。
+_LOG_TRIM_BATCH = 1024
+# 淡入节流:最近 200ms 内超过这么多行就直接显示(同 Tk _fade_log_line)。
+_LOG_FADE_BUDGET = 3
+_LOG_FADE_WINDOW = 0.2
+# 同时最多几个淡入动画;再多就把最早的直接置满 —— 慢机器上不堆积。
+_LOG_FADE_MAX_ANIMS = 8
+
+
+class _完成卡片(_precheck_mod._Card):
+    """迁移结束的自绘结果卡(取代原来的原生 QMessageBox)。
+
+    Tk 版跑完其实**不弹任何窗口**(只写日志 + 收在托盘时发系统通知),Qt 这边保留
+    一个「结果提醒」,但换成和主界面同款的圆角卡片(复用 ui/qt_main/precheck.py 的
+    _Card:同一个头部图标 + 粗标题 + 键值卡 + 渐变药丸),而不是 Windows 原生那个
+    「中文正文配英文按钮」的框。
+
+    precheck 的级别表只有 fail / warn / info 三档,而完成态要 ✅ + 成功色,所以
+    卡片建好后把头部那颗图标单独换掉(头部第一个 QLabel 就是它,见 _Card._build)。
+    """
+
+    def __init__(self, parent, 调色, 行们):
+        # 标题借既有的「✅ 迁移完成」译文(去掉 ✅ —— 头部图标本来就是 ✅):
+        # 这样不用往 i18n 词表里加新条目也能跟着语言切。
+        标题 = tr("✅ 迁移完成").replace("✅", "").strip() or tr("完成")
+        super().__init__(parent, 调色, 标题,
+                         副标题="文件已经复制到目标实例,可以直接启动游戏。",
+                         正文="", 条目=(), 键值行=行们,
+                         按钮=[(tr("📂 打开目标文件夹"), True, True),
+                               (tr("关闭"), False, False)],
+                         宽=560, 图标级别="info")
+        # 关窗 / ✕ / Esc = 不打开文件夹
+        self._last_value = lambda: False
+        成功色 = self.theme.get("ok_fg") or 调色["主"]
+        for 标 in self._head.findChildren(QtWidgets.QLabel):
+            if 标.text() in ("ℹ️", "✅", "⚠️", "❌"):
+                标.setText("✅")
+                标.setStyleSheet("color: %s; background: transparent;" % 成功色)
+                break
 
 
 class QtMainWindow(QtWidgets.QMainWindow):
@@ -358,6 +557,11 @@ class QtMainWindow(QtWidgets.QMainWindow):
 
         # 迁移运行时状态
         self._migration_running = False
+        # 本轮迁移是不是模拟运行 / 什么时候真正开跑(结果卡片要用)。
+        # 默认 True:没真跑过(直接调 _on_migration_finished 的测试/异常路径)一律按
+        # 预览处理 —— 不弹结果卡片。
+        self._mig_dry_run = True
+        self._mig_started_at = None
         self._worker = None
         self._worker_thread = None
         self._progress_dialog = None
@@ -397,6 +601,9 @@ class QtMainWindow(QtWidgets.QMainWindow):
         if hasattr(self, "log_text"):
             self._resize_log_area()
             self._update_log_hint()
+        # 宽高约束随宽度变化，resize 后要重算（合并自后面那份重复定义：
+        # 以前类里定义了两次 resizeEvent，后一份把上面这几行整个盖掉了）
+        self._schedule_constraints_recalc()
 
     def _apply_theme(self):
         """应用主题:全局样式表(look.build_qss)+ 标题栏深浅色。"""
@@ -408,6 +615,12 @@ class QtMainWindow(QtWidgets.QMainWindow):
             self._style_titlebar()
         for sec in self.findChildren(look.SectionFrame):
             sec.set_theme(self.theme)
+        # 自绘渐变按钮的圆角底色/禁用面色都取自创建时的主题,换主题要一起刷新
+        for _gb in self.findChildren(GradientButton):
+            _gb.set_theme(self.theme)
+        # 清单滚动进度条的轨道/渐变取自主题，换主题要一起刷新
+        for _lp in self.findChildren(ListProgress):
+            _lp.set_theme(self.theme)
         if getattr(self, "warning_banner", None) is not None:
             self.warning_banner.set_theme(self.theme)
 
@@ -424,6 +637,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         if not getattr(self, "_titlebar_done", False):
             self._titlebar_done = True          # 第一次显示时 HWND 才稳定;之后切主题再刷
             self._style_titlebar()
+        self._schedule_constraints_recalc()
 
     def _theme_btn_label(self):
         """主题按钮文案:显示“点击会切到哪个主题”。"""
@@ -434,7 +648,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
         """浅/深主题切换:换 theme → 重套样式表 → 刷新手动上色的控件 → 存配置。
 
         同 Tk：切换时有一个 600ms 的圆形揭示（从鼠标点扩散，圆内是新界面）。
-        这里先截下旧画面盖一层，再用圆形遮罩逐步露出下面的新界面；任一步失败就直接切。
+        这里先截下旧画面盖一层，再把圆形区域逐步「擦掉」露出新界面；
+        任一步失败就直接切，功能不受影响。
         """
         old_shot = None
         try:
@@ -457,7 +672,21 @@ class QtMainWindow(QtWidgets.QMainWindow):
                    "ok", key="theme")
 
     def _play_theme_reveal(self, shot):
-        """主题切换的圆形揭示（同 Tk 的 circular_reveal：600ms，从鼠标位置扩散）。"""
+        """主题切换的圆形揭示（同 Tk 的 circular_reveal：600ms，从鼠标位置扩散）。
+
+        不用 setMask：窗口遮罩只有 0/1 两档，圆边会是硬锯齿，和这套自绘控件的圆角
+        观感打架。这里把旧画面画进一个浮层，每帧挖掉圆内的旧像素，边缘带抗锯齿过渡。
+
+        性能（以前掉帧的三处，都已按实测改掉）：
+          · 底图只转一次 ARGB32 副本（旧实现每帧 new 一张整窗 QImage）；
+          · 浮层是**不透明**的：洞里画的是切主题后立刻截的新画面，所以 Qt 不必
+            每帧把底下几十个自绘控件重画一遍（实测那占了大头：每帧 20+ 个控件、
+            800 万像素）；
+          · 圆只会变大，所以每帧只重做一小圈：按本次 paint 的区域恢复底图 + 重新
+            挖洞，再只把这圈贴上去（开销与窗口面积无关，实测单帧绘制 4~5ms → 1ms）；
+          · 节拍沿用 FrameAnim（按刷新率排帧，不是 QVariantAnimation 的 16ms），
+            再加 anim.hold() 让 Windows 别用 15.6ms 的粗粒度把节拍压回 ~40 帧。
+        """
         try:
             scale = float(fx.anim_scale())
         except Exception:
@@ -466,14 +695,94 @@ class QtMainWindow(QtWidgets.QMainWindow):
             return
         try:
             origin = self.mapFromGlobal(QtGui.QCursor.pos())
-            radius_max = ((max(origin.x(), self.width() - origin.x()) ** 2
-                           + max(origin.y(), self.height() - origin.y()) ** 2) ** 0.5) + 8
+            # 末帧半径 = 到最远角的距离 + 羽化宽度(不再像以前那样留 20% 余量)。
+            # 以前羽化带是半径的 10%,半径越大带越宽,只能多跑一截才能把最远角
+            # 擦干净;现在羽化固定 8px,半径走满时内径正好 = far,最远角落在
+            # 渐变实心区里(alpha=1),一定擦得掉。少掉的余量还让圆在 600ms 里
+            # 一直在动 —— 以前跑到 85% 进度整窗就没变化了,后面 15% 白等。
+            far = ((max(origin.x(), self.width() - origin.x()) ** 2
+                    + max(origin.y(), self.height() - origin.y()) ** 2) ** 0.5)
+            feather = _REVEAL_FEATHER
+            radius_max = far + feather
+            # ⚠ grab() 得到的位图通常**没有 alpha 通道**，直接 DestinationOut
+            # 擦出来是黑色；必须先转成 ARGB32_Premultiplied 再挖洞。
+            base = shot.toImage().convertToFormat(QtGui.QImage.Format_ARGB32_Premultiplied)
+            if base.isNull():
+                return
+            # 工作副本：底图 + 已擦出的洞，跨帧复用。先整张拷一份，保证任何
+            # 时刻重绘（比如窗口被遮住后重新露出）都能直接贴出完整画面。
+            work = base.copy()
+            # 上一次揭示还没走完又切了主题：先把旧浮层撤掉。否则下面 grab() 会把
+            # 旧的「半揭示」画面一起截成新画面，新动画收尾时会从那张旧图跳一下。
+            for _old in self.findChildren(QtWidgets.QWidget):
+                if getattr(_old, "_reveal", None) is not None:
+                    try:
+                        _old.hide()
+                        _old.deleteLater()
+                    except RuntimeError:
+                        pass
+            # 新画面也截一张：浮层随即声明为「不透明」，自己负责把洞里的新界面
+            # 画出来。否则 Qt 认为浮层是半透明的，每帧都要把它底下那几十个
+            # 自绘控件重画一遍 —— 实测那才是掉帧的大头（每帧 20+ 个控件、
+            # 800 万像素），按环重绘只能省掉浮层自己那点活。
+            try:
+                new_shot = self.grab()
+            except Exception:
+                new_shot = None
             overlay = QtWidgets.QWidget(self)
             overlay.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
+            if new_shot is not None:
+                overlay.setAttribute(QtCore.Qt.WA_OpaquePaintEvent, True)
+            else:
+                overlay.setAttribute(QtCore.Qt.WA_NoSystemBackground, True)
             overlay.setGeometry(self.rect())
-            lab = QtWidgets.QLabel(overlay)
-            lab.setPixmap(shot)
-            lab.setGeometry(0, 0, self.width(), self.height())
+            overlay._reveal = {"base": base, "work": work, "new": new_shot,
+                               "cx": float(origin.x()), "cy": float(origin.y()),
+                               "r": 0.0}
+
+            def paint(_e, ov=overlay):
+                st = getattr(ov, "_reveal", None)
+                if not st:
+                    return
+                p = QtGui.QPainter(ov)
+                r = st["r"]
+                # 刷新区 = 本次 paint 的区域（step() 给的是当前圆的整个包围盒）。
+                # ⚠ 一定要**整块重画**，不能只画"环"：早期版本按半径只刷新一圈，
+                # 条带近似覆盖不到的窄缝就永远停在旧主题上（表现为满屏横条）。
+                # 每次刷新区都从底图重新恢复 + 重新挖洞，是幂等的。
+                rect = _e.rect().intersected(ov.rect())
+                if rect.isEmpty():
+                    p.end()
+                    return
+                ip = QtGui.QPainter(st["work"])
+                ip.setRenderHint(QtGui.QPainter.Antialiasing, True)
+                ip.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
+                ip.drawImage(rect, st["base"], rect)       # 恢复底图（只这一块）
+                ip.setCompositionMode(QtGui.QPainter.CompositionMode_DestinationOut)
+                grad = QtGui.QRadialGradient(QtCore.QPointF(st["cx"], st["cy"]),
+                                             max(1.0, r))
+                # 羽化宽度固定(不随半径变宽):半径越小羽化越窄,末帧 r 走满时
+                # 整块画面的 alpha 都归零,不会在最远角留旧主题的淡影。
+                fill = min(_REVEAL_FEATHER, max(0.5, r * 0.5))
+                solid = max(0.0, 1.0 - fill / max(1.0, r))
+                grad.setColorAt(0.0, QtGui.QColor(0, 0, 0, 255))
+                grad.setColorAt(solid, QtGui.QColor(0, 0, 0, 255))
+                grad.setColorAt(1.0, QtGui.QColor(0, 0, 0, 0))
+                ip.setPen(QtCore.Qt.NoPen)
+                ip.setBrush(QtGui.QBrush(grad))
+                ip.drawEllipse(QtCore.QPointF(st["cx"], st["cy"]),
+                               max(1.0, r), max(1.0, r))
+                ip.end()
+                # 不透明浮层要先把洞里的新界面铺上（只在本区域，成本随刷新面积）；
+                # 万一没截到新画面就退回半透明浮层，直接叠在实时界面上。
+                if st.get("new") is not None:
+                    p.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
+                    p.drawPixmap(rect, st["new"], rect)
+                    p.setCompositionMode(QtGui.QPainter.CompositionMode_SourceOver)
+                p.drawImage(rect, st["work"], rect)
+                p.end()
+
+            overlay.paintEvent = paint
             overlay.show()
             overlay.raise_()
 
@@ -484,13 +793,48 @@ class QtMainWindow(QtWidgets.QMainWindow):
             anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
 
             def step(value):
-                r = max(1.0, radius_max * float(value))
-                path = QtGui.QPainterPath()
-                path.addEllipse(QtCore.QPointF(QtCore.QPointF(origin)), r, r)
-                overlay.setMask(QtGui.QRegion(path.toFillPolygon().toPolygon()))
+                try:
+                    st = overlay._reveal
+                    new_r = max(1.0, radius_max * float(value))
+                    st["r"] = new_r
+                    # 圆只变大，所以「本帧圆形包围盒」就覆盖了所有需要更新的像素：
+                    # 盒内整块重画（见 paint），盒外沿用上一帧的结果必然正确。
+                    half = int(math.ceil(new_r)) + 2
+                    rect = QtCore.QRect(int(st["cx"]) - half, int(st["cy"]) - half,
+                                        half * 2, half * 2)
+                    overlay.update(rect)
+                except RuntimeError:
+                    pass
 
+            # 揭示期间把 Windows 定时器精度提到 1ms：FrameAnim 已经按刷新率排帧，
+            # 但系统默认 15.6ms 粒度会把 7ms 的节拍压回 ~40 帧（Tk 的 FrameLoop
+            # 也是靠 anim.hold() 吃满刷新率）。走完/浮层先没了都要还回去。
+            holder = {"held": False, "released": False}
+
+            def _hold():
+                if holder["held"]:
+                    return
+                holder["held"] = True
+                try:
+                    from utils import anim as _anim
+                    _anim.hold()
+                except Exception:
+                    pass
+
+            def _release(*_a):
+                if not holder["held"] or holder["released"]:
+                    return
+                holder["released"] = True
+                try:
+                    from utils import anim as _anim
+                    _anim.release()
+                except Exception:
+                    pass
+
+            overlay.destroyed.connect(_release)
             anim.valueChanged.connect(step)
-            anim.finished.connect(overlay.deleteLater)
+            anim.finished.connect(lambda: (overlay.deleteLater(), _release()))
+            _hold()
             anim.start()
         except Exception:
             pass
@@ -513,9 +857,18 @@ class QtMainWindow(QtWidgets.QMainWindow):
         """换主题后:刷新那些按状态手动上色、不走全局 QSS 的控件(都是幂等的)。"""
         # 全局调色板先重铺：对话框/放大查看/原生控件只跟着 app palette 走，
         # 只重设本窗 QSS 的话它们还停在旧主题（"切了主题详情窗还是深色"）
+        # ⚠ ensure_app 是给「放大查看 / 大视图独立进程」写的：那里 Tk 主进程还在，
+        # 所以它无条件 app.setQuitOnLastWindowClosed(False)。主界面复用它会把这个
+        # 设置一起改掉 —— 切一次主题后关窗就退不出程序了。调用前后原样恢复。
         try:
             from ui.qt_big_view import ensure_app
-            ensure_app(self.theme)
+            app = QtWidgets.QApplication.instance()
+            keep_quit = app.quitOnLastWindowClosed() if app is not None else True
+            try:
+                ensure_app(self.theme)
+            finally:
+                if app is not None:
+                    app.setQuitOnLastWindowClosed(keep_quit)
         except Exception:
             pass
         for _v in list((getattr(self, "_big_views", {}) or {}).values()):
@@ -532,6 +885,32 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 _fn(self.theme)
             except Exception:
                 pass
+        # 设置窗还开着时也要跟着换：它的配色是构造时冻结的（页签条 / 分区卡 /
+        # 开关 / 滑杆 /「界面按钮」树都缓存了颜色），只换全局 QSS 它不会跟。
+        dlg = getattr(self, "_settings_dlg", None)
+        if dlg is not None:
+            try:
+                dlg.set_theme(self.theme)
+            except RuntimeError:            # 底层 C++ 对象已经销毁
+                self._settings_dlg = None
+            except Exception:
+                pass
+        # 崩溃诊断窗还开着时也一样：卡片配色是构造时按主题算的，只换全局 QSS 不跟
+        crash = getattr(self, "_crash_win", None)
+        if crash is not None:
+            try:
+                crash.set_theme(self.theme)
+            except RuntimeError:
+                self._crash_win = None
+            except Exception:
+                pass
+        # 源路径卡里那行小链接的颜色也是构造时算的
+        crash_link = getattr(self, "crash_link", None)
+        if crash_link is not None:
+            try:
+                crash_link.set_theme(self.theme)
+            except Exception:
+                pass
         if hasattr(self, "tabs"):
             self.tabs.set_theme(self.theme)
         for hint in getattr(self, "_empty_hints", ()):
@@ -539,8 +918,18 @@ class QtMainWindow(QtWidgets.QMainWindow):
         overview = getattr(self, "log_overview", None)
         if overview is not None:
             overview.set_theme(self.theme)
+        big_overview = getattr(self, "_log_big_overview", None)
+        if big_overview is not None:
+            big_overview.set_theme(self.theme)
+        big_jump = getattr(self, "log_big_jump", None)
+        if big_jump is not None:
+            big_jump.set_theme(self.theme)
         if getattr(self, "bottom_bar", None) is not None:
             self.bottom_bar.set_theme(self.theme)
+            # 底栏那几颗自绘按钮的圆角底色跟着底栏走(不是主题 bg)
+            _pin = getattr(self.bottom_bar, "pin_btn", None)
+            if hasattr(_pin, "set_corner_bg"):
+                _pin.set_corner_bg(self.theme.get("bottom_bg", self.theme.get("bg")))
         for _sw in (getattr(self, "edit_switch", None), getattr(self, "dry_run_check", None),
                     getattr(self, "overwrite_check", None)):
             if _sw is not None:
@@ -602,6 +991,45 @@ class QtMainWindow(QtWidgets.QMainWindow):
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
+
+    def _open_crash_diag(self, instance_dir=None):
+        """打开「🩺 崩溃诊断」窗口。
+
+        非模态、单例（同 `_open_settings`）：已经开着就 raise + activate，不重复开。
+        instance_dir 给了就带进窗口（源路径卡里的小链接走这条），没给就带上当前源路径。
+        """
+        path = instance_dir
+        if path is not None and not isinstance(path, str):
+            path = None                      # 防 clicked(bool) 之类把它当成路径
+        if path is None:
+            path = str(getattr(self, "source_path", "") or "").strip() or None
+        elif not str(path).strip():
+            path = None
+        try:
+            from ui.qt_main import crash_page
+        except Exception as error:
+            QtWidgets.QMessageBox.critical(
+                self, tr("崩溃诊断"), trp("无法打开崩溃诊断：{0}", error))
+            return None
+        try:
+            return crash_page.open_crash_window(self, self.theme, path)
+        except Exception as error:
+            QtWidgets.QMessageBox.critical(
+                self, tr("崩溃诊断"), trp("无法打开崩溃诊断：{0}", error))
+            return None
+
+    def _sync_crash_link(self):
+        """路径卡里的小链接：只有填了源路径才能点（是否有效交给诊断窗口判断）。"""
+        link = getattr(self, "crash_link", None)
+        if link is None:
+            return
+        path = str(getattr(self, "source_path", "") or "").strip()
+        setter = getattr(link, "set_path_available", None)
+        if callable(setter):
+            setter(path)
+        else:                                # 兜底：辅助类换了实现也别把主界面带崩
+            link.setEnabled(bool(path))
+            link.setToolTip("" if path else tr("先选择旧版整合包路径"))
 
     def _apply_settings(self, vals, silent=False):
         """把设置选择落地:更新内存属性/界面/主题/历史份数,再持久化。
@@ -741,6 +1169,13 @@ class QtMainWindow(QtWidgets.QMainWindow):
         topbar.setContentsMargins(0, 0, 0, 0)
         topbar.setSpacing(6)
         topbar.addStretch()
+        # 🩺 崩溃诊断：独立窗口（非模态、单例），挨着 ⚙ / 🌗（用户确认的落点）
+        self.crash_btn = GradientButton(tr("🩺 崩溃诊断"), kind="tool", theme=self.theme,
+                                        height=34)
+        self.crash_btn.setToolTip(tr("分析这个实例的崩溃日志"))
+        # 用 lambda 吞掉 clicked 自带的 checked=False：否则它会被当成 instance_dir 传进去
+        self.crash_btn.clicked.connect(lambda _=False: self._open_crash_diag())
+        topbar.addWidget(self.crash_btn)
         # ⚙:Tk 实测 46×34 物理像素、15 磅**常规**(不传 weight),自绘(见 grad_button)
         self.settings_btn = GradientButton("⚙", kind="tool", theme=self.theme,
                                            height=34, font_pt=15.0, bold=False,
@@ -766,15 +1201,25 @@ class QtMainWindow(QtWidgets.QMainWindow):
         # === 路径区:三张卡片(旧版 / 新版 / 存档名),和 Tk 的三个 LabelFrame 一一对应 ===
         # 源路径
         src_card = look.SectionFrame(tr("📤 旧版整合包（要迁移出去的源）"), self.theme)
-        src_row = QtWidgets.QHBoxLayout(src_card)
+        # 卡片里两行：路径行 + 「诊断这个实例的崩溃 ›」小链接（用户要求的入口，
+        # 不内嵌在卡片下方、也不进药丸页签）。外层放 QVBox，内层照旧是原来那一排。
+        src_box = QtWidgets.QVBoxLayout(src_card)
+        src_box.setContentsMargins(0, 0, 0, 0)
+        src_box.setSpacing(2)
+        src_row = QtWidgets.QHBoxLayout()
         src_row.setContentsMargins(0, 0, 0, 0)
         src_row.setSpacing(8)
+        src_box.addLayout(src_row)
         self.source_edit = QtWidgets.QLineEdit(self.source_path)
         self.source_edit.setObjectName("pathEdit")
         self.source_edit.textChanged.connect(self._on_source_changed)
-        src_row.addWidget(self.source_edit, 1)
-        self.src_browse_btn = GradientButton(tr("📂 浏览..."), kind="neutral",
+        # 宽度不参与 stretch：两行控件数不同（源目录这行多一个「填充路径」），
+        # 各自拉伸就会一长一短、浏览按钮错开；统一由 _sync_path_widths 定宽。
+        src_row.addWidget(self.source_edit)
+        # 纯图标（用户要求）：只有文件夹符号，文案交给悬停提示
+        self.src_browse_btn = GradientButton("📂", kind="neutral",
                                              theme=self.theme)
+        self.src_browse_btn.setToolTip(tr("浏览…（选择旧版整合包目录）"))
         self.src_browse_btn.clicked.connect(self._browse_source)
         copy_btn = GradientButton(tr("← 填充路径"), kind="neutral", theme=self.theme)
         copy_btn.setToolTip(tr("把目标路径复制到源路径"))
@@ -782,14 +1227,23 @@ class QtMainWindow(QtWidgets.QMainWindow):
         # 两颗按钮单独一个子布局:「界面按钮」重排时只动这一排,不会把输入框和状态图标摘掉
         src_btns = QtWidgets.QHBoxLayout()
         src_btns.setContentsMargins(0, 0, 0, 0)
-        src_btns.setSpacing(8)
+        src_btns.setSpacing(_btn_row_gap())
         src_row.addLayout(src_btns)
         self._register_button_row("path", src_btns, [
             ("browse_source", self.src_browse_btn), ("copy_target", copy_btn)])
         self.source_status = self._make_path_status()
+        src_row.addStretch(1)                 # 多余的空间留在状态图标之前（同 Tk）
         src_row.addWidget(self.source_status)
         self._source_row_layout = src_row
+        self._src_card = src_card
+        self._src_btns_layout = src_btns
         self._path_btns = {"browse_source": self.src_browse_btn, "copy_target": copy_btn}
+        # 路径卡里的第二行：小链接，带着当前源路径直接打开诊断窗口；没填路径时置灰
+        from ui.qt_main.crash_page import make_crash_link
+        self.crash_link = make_crash_link(
+            self, self.theme, lambda: self._open_crash_diag(self.source_path))
+        src_box.addWidget(self.crash_link)
+        self._sync_crash_link()
         layout.addWidget(src_card)
 
         # 目标路径
@@ -800,19 +1254,23 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self.target_edit = QtWidgets.QLineEdit(self.target_path)
         self.target_edit.setObjectName("pathEdit")
         self.target_edit.textChanged.connect(self._on_target_changed)
-        tgt_row.addWidget(self.target_edit, 1)
-        self.tgt_browse_btn = GradientButton(tr("📂 浏览..."), kind="neutral",
+        tgt_row.addWidget(self.target_edit)          # 定宽见 _sync_path_widths
+        self.tgt_browse_btn = GradientButton("📂", kind="neutral",
                                              theme=self.theme)
+        self.tgt_browse_btn.setToolTip(tr("浏览…（选择新版整合包目录）"))
         self.tgt_browse_btn.clicked.connect(self._browse_target)
         tgt_btns = QtWidgets.QHBoxLayout()
         tgt_btns.setContentsMargins(0, 0, 0, 0)
-        tgt_btns.setSpacing(8)
+        tgt_btns.setSpacing(_btn_row_gap())
         tgt_row.addLayout(tgt_btns)
         self._register_button_row("path_target", tgt_btns, [
             ("browse_target", self.tgt_browse_btn)])
         self.target_status = self._make_path_status()
+        tgt_row.addStretch(1)
         tgt_row.addWidget(self.target_status)
         self._target_row_layout = tgt_row
+        self._tgt_card = tgt_card
+        self._tgt_btns_layout = tgt_btns
         layout.addWidget(tgt_card)
 
         # 存档名 + 实时"存在/不存在"状态(同 Tk:短输入框 + 例子 + 状态,贴着左边)
@@ -906,6 +1364,9 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self.extra_text.setPlaceholderText(
             tr("每行一个相对路径，如 options.txt（可从整合包复制，或点「添加文件」）"))
         self.extra_text.textChanged.connect(self._refresh_badges)
+        # 三个清单文本框：Tk 是「微软雅黑 Light」10pt，别跟着全局 9pt 走
+        for _box in (self.mod_text, self.config_text, self.extra_text):
+            _box.setFont(fonts.list_font())
         extra_page = self._make_list_page(
             self.extra_text,
             [("add_extra_dir", tr("📁 添加文件夹"), self._add_extra_dir),
@@ -932,15 +1393,27 @@ class QtMainWindow(QtWidgets.QMainWindow):
         layout = _page_layout
         layout.addWidget(self.list_area, stretch=3)
 
-        # 页签行右端的两颗药丸(同 Tk 版 _refresh_tail_buttons):⚠ 更新提醒 + 应用上次记录 / 还原到应用前。
-        # 和 Tk 一样画在页签条上、跟标签同款药丸,**按住 1 秒才触发**(防误点)。
+        # 页签行右端的尾部药丸(同 Tk 版 _refresh_tail_buttons):⚠ 更新提醒 + 还原清单 + 应用上次记录 /
+        # 还原到应用前。和 Tk 一样画在页签条上、跟标签同款药丸,**按住 1 秒才触发**(防误点)。
         self.pack_pill = self.tabs.add_tail("pack", "warn", tr("⚠ 更新提醒"),
-                                            self.pack_warning_bar.open_dialog, visible=False)
+                                            self.pack_warning_bar.open_dialog, visible=False,
+                                            priority=2)
+        # 应用过档案之后才露出来。应用之后清单又被用户改乱时,靠它把**档案里那份**
+        # 再铺回来;那颗「↩ 还原到应用前」退的是应用之前的界面快照(连路径一起退),不是这个。
+        # 平时藏着,应用过档案才露出来。priority=1:窗口窄到放不下三颗时它先被省掉,
+        # 而不是把最右边的「应用上次记录 / 还原到应用前」裁得只剩一半(那样连点都点不到)。
+        self.restore_pill = self.tabs.add_tail("restore", "apply", tr("↩ 还原清单"),
+                                               self._restore_archive_lists,
+                                               visible=False, priority=1)
+        # priority=9:主入口,**永远是最后被省的那颗**——窄窗下宁可压窄它、省略文字,
+        # 也不能不画(否则整颗消失,功能就没入口了)。
         self.apply_pill = self.tabs.add_tail("apply", "apply", tr("🔁 应用上次记录"),
-                                             self._on_apply_pill)
+                                             self._on_apply_pill, priority=9)
         self._apply_undo = None               # 「应用记录」前的界面快照;有值时药丸变成「还原到应用前」
+        self._applied_lists = None            # 档案里的三份清单内容;和 _apply_undo 的界面快照不是一回事
         self._layout_pack_warning()
         self._refresh_apply_pill()
+        self._refresh_restore_pill()
 
         # === 执行日志(结构同 Tk 的 _create_log_widgets:工具栏在上、日志在中、脚注行在下) ===
         log_group = look.SectionFrame(tr("执行日志"), self.theme)
@@ -961,7 +1434,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         # 工具栏:左边 放大查看 + 💡提示 + 定位错误,右边 打开日志文件夹 + 清空日志(同 Tk 的 pack 顺序)
         log_tools = QtWidgets.QHBoxLayout()
         log_tools.setContentsMargins(0, 0, 0, 0)
-        log_tools.setSpacing(8)
+        log_tools.setSpacing(_btn_row_gap())
         self.log_hint_label = QtWidgets.QLabel(tr("💡 双击日志行可定位到清单里的那条"))
         self.log_hint_label.setProperty("_role", "list_hint")
         self.log_hint_label.setStyleSheet(f"color: {self.theme.get('muted_fg', '#888')};")
@@ -981,7 +1454,9 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self.log_text = LogEdit(on_double_click=self._locate_from_log_line)
         self.log_text.setObjectName("logEdit")
         self.log_text.setReadOnly(True)
-        self.log_text.document().setMaximumBlockCount(5001)
+        self.log_text.setFont(fonts.log_font())      # Tk log_font():雅黑 UI 10pt
+        # 硬上限比界面上保留的行数多一批:Qt 的自动裁剪是逐行的,见 _trim_log_head()
+        self.log_text.document().setMaximumBlockCount(_LOG_KEEP + _LOG_TRIM_BATCH)
         log_row = QtWidgets.QWidget()
         log_row_layout = QtWidgets.QHBoxLayout(log_row)
         log_row_layout.setContentsMargins(0, 0, 0, 0)
@@ -991,6 +1466,18 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self.log_overview = LogOverview(self.log_text, self.theme, log_row)
         log_row_layout.addWidget(self.log_overview)
         log_layout.addWidget(log_row, 1)
+
+        # 「↓ 回到底部」浮动按钮(同 Tk ui/live_log.LiveLogView):贴在日志视口右下角,
+        # 只有「没跟到底部」时才出现 —— 往上翻打断跟尾时写「↓ 回到底部」,之后又有新
+        # 日志写进来就变成「↓ 新日志 N 行」;点一下滚回底部并恢复跟尾。它浮在日志控件
+        # 之上(viewport 的子控件),不占布局、不挤文字。
+        self._log_following = True
+        self._log_unread = 0
+        self._log_scroll_guard = False      # 程序自己挪滚动条期间别把「跟尾」判丢
+        self.log_jump = LogJumpButton(self.log_text.viewport(), self.theme,
+                                      self._log_jump_to_bottom,
+                                      on_resize=self._refresh_log_jump)
+        self.log_text.verticalScrollBar().valueChanged.connect(self._on_log_scrolled)
 
         # 脚注行(Tk 的 status_row):平时是空的,完整日志写盘失败时才写红字;右边常驻「打开完整日志」
         foot = QtWidgets.QHBoxLayout()
@@ -1040,12 +1527,16 @@ class QtMainWindow(QtWidgets.QMainWindow):
                                     dry_run=self.dry_run)
         self.start_btn.setMinimumWidth(120)
         self.start_btn.clicked.connect(self._start_migration)
+        # 背面默认文案(「⏳ 迁移中...」/「⏳ 模拟中...」)和模拟运行的正面文案:
+        # 构造时先同步一次,点击翻面就不会闪过空背面
+        self._sync_start_texts()
         # 主操作行同 Tk 的 btn_h=44：全局 QSS 的 min-height:30 会压掉 setMinimumHeight，
         # 所以要挂 tall 属性让 QSS 放行（look.build_qss 里那条规则排在 kind 规则之后）。
         self.start_btn.setProperty("tall", True)
 
         # 两个开关固定在左边;右边这一排可在「界面按钮」里调顺序/隐藏
         action_row = QtWidgets.QHBoxLayout()
+        action_row.setSpacing(_btn_row_gap())
         bottom.addLayout(action_row, 1)
         self._register_button_row("action", action_row,
                                   [("history", self.history_btn), ("start", self.start_btn)],
@@ -1063,9 +1554,27 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self.net_label.setStyleSheet(f"color: {self.theme.get('muted_fg', '#888')};")
         self.bottom_bar.spark.setToolTip(tr("最近几次探测的连接延迟（双击看完整折线图）"))
         self.bottom_bar.spark.doubleClicked.connect(self._open_net_chart)
-        self.bottom_bar.pin_btn.setToolTip(tr("在主窗口内显示延迟浮标（点浮标打开曲线图，可拖动）"))
-        self.bottom_bar.pin_btn.clicked.connect(self._toggle_net_float)
-        look.style_button(self.bottom_bar.pin_btn, "pin")
+        # 📌:Tk 也是渐变按钮(create_gradient_button,灰蓝 #90a4ae→#607d8b、8 号字),
+        # bottom_bar 里建的是普通 QPushButton;这里原位换成自绘控件,手感才和别的按钮一致。
+        # 宽度按 Tk 的规则取 max(30, 量宽) —— 量宽用 15 磅缓存字体,实际是 46 物理像素。
+        old_pin = self.bottom_bar.pin_btn
+        # 不挂 kind="pin":QSS 里那条 30×20 的胶囊规则会把自绘按钮压回 30 宽,
+        # 而 Tk 实际量宽出来是 46×20(同 create_gradient_button 的 max(30, 需要))。
+        pin = GradientButton("📌", theme=self.theme, height=20, font_pt=8.0, bold=False,
+                             colors=look.BTN_PIN)
+        # 全局 QSS 的 min-height:30 会把 20 高的胶囊撑高;控件级样式表把几何钉成自绘的尺寸
+        pin.setStyleSheet(
+            "QPushButton{background:transparent;border:none;padding:0;"
+            "min-height:%dpx;max-height:%dpx;min-width:%dpx;max-width:%dpx;}"
+            % (pin.height(), pin.height(), pin.width(), pin.width()))
+        pin.setToolTip(tr("在主窗口内显示延迟浮标（点浮标打开曲线图，可拖动）"))
+        pin.clicked.connect(self._toggle_net_float)
+        # 底栏底色是 bottom_bg(浅色 #ffffff),和主题 bg 不同 —— 圆角外要铺它(同 Tk 的 set_corner_bg)
+        pin.set_corner_bg(self.theme.get("bottom_bg", self.theme.get("bg")))
+        self.bottom_bar.layout().replaceWidget(old_pin, pin)
+        old_pin.hide()
+        old_pin.deleteLater()
+        self.bottom_bar.pin_btn = pin
         layout.addWidget(self.bottom_bar)
 
         # === 消息中心:铃铛 + 右侧停靠面板(和 Tk 版共用 utils.message_store 的存档) ===
@@ -1134,7 +1643,13 @@ class QtMainWindow(QtWidgets.QMainWindow):
         if top_widget is not None:
             v.addWidget(top_widget)
         v.addWidget(text_edit)
+        # 文本框下面一条液态滚动进度条（同 Tk mw_pages:fill="x", padx=5, pady=(0,4)）。
+        # 绑的是文本框自己的纵向滚动条；不足一屏时照 Tk 整条填满、不流动。
+        prog = ListProgress(self.theme, page)
+        prog.bind(text_edit.verticalScrollBar(), text_edit)
+        v.addWidget(prog)
         row = QtWidgets.QHBoxLayout()
+        row.setSpacing(_btn_row_gap())   # 同 Tk WrapRow:按钮之间 2×5 物理像素
         v.addLayout(row)
         self._register_button_row(group, row, buttons, stretch_end=True)
         if legend:
@@ -1166,23 +1681,10 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 "QLabel{color:%s;background:rgba(%d,%d,%d,40);font-weight:bold;"
                 "padding:1px 4px;border-radius:3px;}" % (c.name(), c.red(), c.green(), c.blue()))
 
-    def _conflict_qss(self):
-        """分段选择的样式:选中那段用主题的高亮色 + 加粗,没选的保持普通按钮外观。
-
-        全局样式表里没有 :checked 的规则,不单独写的话选中和没选中长得一模一样。
-        """
-        hi = self.theme.get("highlight_bg", "#cce5ff")
-        fg = self.theme.get("accent_fg", self.theme.get("fg", "#000"))
-        edge = self.theme.get("accent_fg", "#1976d2")
-        return ("QPushButton:checked{background:%s;color:%s;font-weight:bold;"
-                "border:2px solid %s;}" % (hi, fg, edge))
-
     def _repaint_conflict_row(self):
         seg = getattr(self, "_conflict_seg", None)
         if seg is not None:
             seg.set_theme(self.theme)
-        for b in getattr(self, "_conflict_btns", {}).values():
-            b.setStyleSheet(self._conflict_qss())
 
     def _make_conflict_row(self):
         """「目标已有同名文件时:覆盖(先备份) / 跳过」分段选择(同 Tk 其它文件页)。
@@ -1193,9 +1695,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         h = QtWidgets.QHBoxLayout(box)
         h.setContentsMargins(0, 0, 0, 0)
         h.addWidget(QtWidgets.QLabel(tr("目标已有同名文件时：")))
-        from ui.qt_main.settings_widgets import SegmentedControl
-        self._conflict_btns = {}
-        self._conflict_seg = SegmentedControl(
+        self._conflict_seg = _CapsuleSegmented(
             [(tr("覆盖（先备份）"), "overwrite"), (tr("跳过（目标保持不变）"), "skip")],
             value=self.extra_conflict, theme=self.theme)
         self._conflict_seg.valueChanged.connect(self._set_extra_conflict)
@@ -1221,10 +1721,6 @@ class QtMainWindow(QtWidgets.QMainWindow):
         seg = getattr(self, "_conflict_seg", None)
         if seg is not None:
             seg.setValue(self.extra_conflict)
-        for value, b in getattr(self, "_conflict_btns", {}).items():
-            b.blockSignals(True)
-            b.setChecked(self.extra_conflict == value)
-            b.blockSignals(False)
 
     # ---------------- 可自定义的按钮排(显示/隐藏 + 顺序) ----------------
     def _register_button_row(self, group, row, buttons, stretch_end=False, stretch_start=False,
@@ -1286,6 +1782,40 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self._update_window_constraints()
         self._update_log_hint()
 
+    def _sync_path_widths(self):
+        """两行路径框等长、两个「浏览…」上下平齐（同 Tk 的 _fit_path_entries）。
+
+        两行的控件数不同（源目录那行多一个「填充路径」按钮），各自 stretch 的话
+        输入框就会一长一短、两个浏览按钮也会错开。这里按**更挤的那一行**算同一个
+        宽度，多出来的空间留在状态图标之前（和 Tk 一样）。
+        """
+        try:
+            rows = (self._source_row_layout, self._target_row_layout)
+            btns = (self._src_btns_layout, self._tgt_btns_layout)
+            statuses = (self.source_status, self.target_status)
+        except AttributeError:
+            return
+        inner = min(r.geometry().width() for r in rows)
+        if inner < 320:
+            # 首次显示时布局还没算完（几何是 0/很小），过一会儿再试；
+            # 上限几次，避免窗口隐藏时无限重排。
+            tries = int(getattr(self, "_path_width_tries", 0)) + 1
+            self._path_width_tries = tries
+            if tries <= 5:
+                QtCore.QTimer.singleShot(40, self._sync_path_widths)
+            return
+        self._path_width_tries = 0
+        need = 0
+        for row, btn_row, status in zip(rows, btns, statuses):
+            m = row.contentsMargins()
+            gaps = row.spacing() * 2         # 输入框-按钮、按钮-stretch(可视作0)-状态
+            need = max(need, m.left() + m.right() + gaps
+                       + btn_row.sizeHint().width() + status.sizeHint().width())
+        width = max(160, inner - need)
+        for edit in (self.source_edit, self.target_edit):
+            if edit.minimumWidth() != width:
+                edit.setFixedWidth(width)
+
     def _update_window_constraints(self):
         """Keep the log controls and path rows from collapsing at narrow widths.
 
@@ -1324,6 +1854,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 self.setMinimumHeight(need_h)
         except Exception:
             pass
+        self._sync_path_widths()
 
     def _schedule_constraints_recalc(self):
         """窗口尺寸变了就重算一次最小高度。
@@ -1339,14 +1870,6 @@ class QtMainWindow(QtWidgets.QMainWindow):
             t.timeout.connect(self._update_window_constraints)
             self._constraints_timer = t
         self._constraints_timer.start()
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._schedule_constraints_recalc()
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        self._schedule_constraints_recalc()
 
     def _update_log_hint(self):
         hint = getattr(self, "log_hint_label", None)
@@ -1403,6 +1926,40 @@ class QtMainWindow(QtWidgets.QMainWindow):
         """取清单里的有效行(去空行/注释)。"""
         return [x.strip() for x in text_edit.toPlainText().splitlines()
                 if x.strip() and not x.strip().startswith("#")]
+
+    def _migration_lists(self):
+        """开始迁移时读 config / 其它文件清单（对齐 Tk 的 _start_migration_locked）。
+
+        Tk 会逐行做 _is_safe_path 检查：含 ".." 的 config 路径跳过并弹一句警告，
+        其它文件路径只记日志。Qt 之前直接把清单原样交给迁移，等于少了这道闸。
+        """
+        from core.migrator import _is_safe_path
+        configlist, extralist = [], []
+        for line in self._list_lines(self.config_text):
+            if _is_safe_path(line):
+                configlist.append(line)
+            else:
+                self.log(trp("⚠️ 跳过不安全 config 路径: {0}", line), "WARNING")
+                QtWidgets.QMessageBox.warning(
+                    self, tr("不安全路径"),
+                    trp("Config 清单中的 '{0}' 包含 '..'，已自动跳过。", line))
+        for line in self._list_lines(self.extra_text):
+            line = line.replace("\\", "/").rstrip("/")
+            if not line:
+                continue
+            if _is_safe_path(line):
+                extralist.append(line)
+            else:
+                self.log(trp("⚠️ 跳过不安全的其它文件路径: {0}", line), "WARNING")
+        return configlist, extralist
+
+    def _precheck_pending(self, on):
+        """弹自检 / 确认框期间把「开始迁移」正面文案换成「⏳ 等你确认…」（同 Tk）。"""
+        try:
+            self.start_btn.setText(trp("⏳ 等你确认…") if on else self._start_front_text())
+            self.start_btn.update()
+        except Exception:
+            pass
 
     def _refresh_badges(self):
         """在页签标题上显示每个清单的条数(同 Tk 的 _refresh_list_badges):
@@ -1491,6 +2048,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         lab = QtWidgets.QLabel("")
         lab.setMinimumWidth(28)
         lab.setAlignment(QtCore.Qt.AlignCenter)
+        lab.setFont(fonts.body_font())               # Tk: ("微软雅黑", _FS_BODY) = 10pt
         lab.setProperty("_semantic", "muted")
         return lab
 
@@ -1529,6 +2087,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
     def _on_source_changed(self, text):
         """源路径变化:更新变量并检测环境+存档状态。"""
         self.source_path = text.strip()
+        self._sync_crash_link()
         self._validate_paths()
         self._update_world_status()
         self._mark_config_folders()
@@ -1795,11 +2354,23 @@ class QtMainWindow(QtWidgets.QMainWindow):
             w = widgets.get(key)
             if w is not None:
                 w.setEnabled(not busy)
-        self.tabs.set_locked(busy)                  # 同 Tk:迁移/扫描期间不让切页
-        for name in ("settings_btn", "theme_btn", "apply_pill"):
+        self.tabs.set_locked(busy and not self._migration_running)
+        # ↑ 迁移期间**页签可以切**(用户要求:迁移时想翻到别的清单看)。注意这只是
+        # 「切页」放开了:清单本身仍然只读、操作类按钮仍然禁用,那是下面几段各自在管的
+        # 另一件事,别一起放开。Tk 锁页签的唯一理由是「切到还没建过的页要现建整页
+        # (377 个卡片会卡好几秒)」,而 Qt 这三页启动时就全建好了,没有那条理由;
+        # 快照的冷启动成本在迁移一开始就预热掉了(见 _begin_prepare)。
+        # 扫描 / 历史窗回滚 / 倒计时不在这条豁免里,照旧锁住。
+
+        for name in ("settings_btn", "theme_btn", "apply_pill", "restore_pill", "crash_btn"):
             w = getattr(self, name, None)
             if w is not None:
                 w.setEnabled(not busy)
+        # 路径卡里那条「诊断这个实例的崩溃 ›」是第二个入口，忙态要和顶栏那颗一起灰掉，
+        # 否则两个入口行为不一致（顶栏点不动、链接还能点）。
+        _clink = getattr(self, "crash_link", None)
+        if _clink is not None and hasattr(_clink, "set_path_available"):
+            _clink.set_path_available("" if busy else self.source_path)
         for name in ("source_edit", "target_edit", "world_edit"):
             w = getattr(self, name, None)
             if w is not None:
@@ -1814,8 +2385,6 @@ class QtMainWindow(QtWidgets.QMainWindow):
             w.setEnabled(not busy)
         if getattr(self, "_conflict_seg", None) is not None:
             self._conflict_seg.setEnabled(not busy)   # 同下:迁移中改策略会和正在跑的那次对不上
-        for b in getattr(self, "_conflict_btns", {}).values():
-            b.setEnabled(not busy)
         # 倒计时期间开始按钮要能点(取消),其余忙态由迁移流程管;空闲时一定是可点的
         if getattr(self, "_countdown_timer", None) is not None:
             self.start_btn.setEnabled(True)
@@ -1828,6 +2397,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
         btn = getattr(self, "start_btn", None)
         if btn is not None and hasattr(btn, "set_dry_run"):
             btn.set_dry_run(checked)        # 正面换黄 / 换回绿
+        # 模拟运行的正/背面文案同 Tk:「🚀 模拟运行」/「⏳ 模拟中...」
+        self._sync_start_texts()
         self.toast(tr("🧪 模拟运行已开启:只预览,不改动任何文件") if checked
                    else tr("⚠️ 模拟运行已关闭:下次迁移会真正复制文件"),
                    "info" if checked else "warn", key="dry_run")
@@ -2368,15 +2939,16 @@ class QtMainWindow(QtWidgets.QMainWindow):
         只会让人以为「我明明加了」)。已经在清单里的只提示,不重复加。
         返回实际加了几条(0 或 1)。
         """
-        from core.extra_presets import describe
+        from core.extra_presets import describe, norm_entry
         if not self.source_path:
             self.toast(tr("⚠️ 请先选择源整合包目录，再往清单里加东西"), "warn")
             return 0
         if not (Path(self.source_path) / entry.replace("\\", "/").rstrip("/")).exists():
             self.toast(trp("⚠️ 源目录里没有 {0}，没加进清单", entry), "warn")
             return 0
-        norm = lambda x: x.strip().replace("\\", "/").rstrip("/").lower()       # noqa: E731
-        if norm(entry) in {norm(x) for x in self._list_lines(self.extra_text)}:
+        # ⚠ 去重必须和弹窗上的「✓ 已在清单」用同一个 norm_entry，否则会
+        # 「徽章说已在、点一下又添一行」（大小写 / 反斜杠 / 末尾斜杠的差异)
+        if norm_entry(entry) in {norm_entry(x) for x in self._list_lines(self.extra_text)}:
             self.toast(trp("ℹ️ {0} 已经在清单里了", entry), "info")
             return 0
         added = self._append_lines(self.extra_text, [entry], tr("其它文件"))
@@ -2388,14 +2960,53 @@ class QtMainWindow(QtWidgets.QMainWindow):
         return added
 
     def _open_extra_preset_menu(self):
-        """「＋ 常用目录 ▾」:弹出预设菜单,点一项就写进清单;已在清单里的打上 ✅。"""
+        """「＋ 常用目录 ▾」:自绘分组卡片(同 Tk ui/preset_menu.py),点一项就写进清单。
+
+        卡片自己负责「✓ 已在清单」徽章:点一项后只刷新徽章、卡片不关,可以连着加。
+        再点一次按钮 = 收起。
+        """
+        from ui.qt_main.preset_menu import PresetMenu, show_preset_menu
+        old = self.__dict__.get("_preset_menu")
+        if isinstance(old, PresetMenu):
+            if old.alive():
+                old.close()                     # 再点一次 = 收起
+                return
+            # ⚠ 同 Tk:弹窗抓着鼠标时,按下那一下先关、松手又落到按钮上。
+            # 刚关掉 0.35s 内的这次点击不再重开,否则"点一下开→再点一下"会变成关了又开。
+            if old.just_closed(0.35):
+                return
+            # 守卫已过:旧外壳连同内容一起回收，别让每次开关都多挂一棵控件树
+            try:
+                old.deleteLater()
+            except RuntimeError:
+                pass
+            self._preset_menu = None
+        btn = self.__dict__.get("_btn_widgets", {}).get("add_extra_preset")
+        try:
+            self._preset_menu = show_preset_menu(
+                self, btn, self.theme,
+                lambda entry: self._quick_add_preset(entry),
+                get_existing=lambda: self._list_lines(self.extra_text))
+        except Exception as e:
+            # 同 Tk：自绘卡片建不起来（缺图标库、字体异常…）不能让按钮点了没反应，
+            # 记一笔再退回系统菜单，功能不至于丢。
+            # ⚠ 不能用 utils.helpers.trace_exc：那个模块顶层 import tkinter，
+            # Qt 主界面不能把它拉进来。
+            try:
+                self.log(trp("⚠️ 常用目录卡片打不开({0})，已退回系统菜单", e), "WARNING")
+            except Exception:
+                pass
+            self._open_extra_preset_menu_native(btn)
+
+    def _open_extra_preset_menu_native(self, btn=None):
+        """自绘卡片的兜底：系统 QMenu，一行一项（加进清单的行为不变）。"""
         from core.extra_presets import preset_rows
         menu = QtWidgets.QMenu(self)
+        look.style_menu(menu, self.theme)
         for rel, note, already in preset_rows(self._list_lines(self.extra_text)):
             act = menu.addAction("%s   %s%s" % (rel, note, tr("　✅ 已在清单") if already else ""))
             act.triggered.connect(lambda _checked=False, e=rel: self._quick_add_preset(e))
-        self._preset_menu = menu                      # 留引用:测试里要拿到它,也防被 GC
-        btn = self.__dict__.get("_btn_widgets", {}).get("add_extra_preset")
+        self._preset_menu = menu
         if btn is not None:
             menu.popup(btn.mapToGlobal(QtCore.QPoint(0, btn.height())))
         else:
@@ -2469,7 +3080,9 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self.log(trp("🔁 已应用{0}（模组 {1} / config {2} / 其它 {3}）",
                      source, len(mods), len(configs), len(extras)), "INFO")
         self._apply_undo = snap                     # 药丸随即变成「↩ 还原到应用前」
+        self._applied_lists = {"mods": mods, "configs": configs, "extras": extras}
         self._refresh_apply_pill()
+        self._refresh_restore_pill()
         self.toast(trp("🔁 已回填{0}", source), "ok")
         return True
 
@@ -2519,6 +3132,38 @@ class QtMainWindow(QtWidgets.QMainWindow):
             return
         pill.setText(tr("↩ 还原到应用前") if getattr(self, "_apply_undo", None)
                      else tr("🔁 应用上次记录"))
+
+    def _restore_archive_lists(self):
+        """把「档案里那份」三清单重新铺回主界面,路径一个字都不动。
+
+        和 `_undo_apply_record` 的区别:那个退的是应用**之前**的界面快照(连路径、存档名一起退),
+        这里只按档案内容重铺清单 —— 应用之后用户又把清单改乱了,要的是这一份回来。
+        """
+        lists = getattr(self, "_applied_lists", None)
+        if not lists:
+            self.toast(tr("还没有应用过任何档案"), "warn")
+            return False
+        if self._is_busy():
+            self.toast(tr("迁移进行中，暂不能应用记录"), "warn")
+            return False
+        mods = lists.get("mods") or []
+        configs = lists.get("configs") or []
+        extras = lists.get("extras") or []
+        # 走 _replace_text:保留撤销栈,改乱之后还能 Ctrl+Z 退回去
+        self._replace_text(self.mod_text, "\n".join(mods))
+        self._replace_text(self.config_text, "\n".join(configs))
+        self._replace_text(self.extra_text, "\n".join(extras))
+        self._refresh_badges()
+        self.log(trp("↩ 已按档案还原清单（模组 {0} / config {1} / 其它 {2}）",
+                     len(mods), len(configs), len(extras)), "INFO")
+        self.toast(tr("↩ 清单已还原"), "ok")
+        return True
+
+    def _refresh_restore_pill(self):
+        """没应用过档案就不让这颗药丸占页签行的位置(窄窗下第三颗会被裁)。"""
+        pill = getattr(self, "restore_pill", None)
+        if pill is not None:
+            pill.setVisible(bool(getattr(self, "_applied_lists", None)))
 
     def _load_lists_from_config(self):
         """从配置加载三份清单内容。"""
@@ -2574,11 +3219,193 @@ class QtMainWindow(QtWidgets.QMainWindow):
                      len(to_add),
                      "、".join(to_add) if to_add else trp("都在清单里了")), "INFO")
 
-    def _start_migration(self):
-        """开始迁移(主线程):校验→自检→倒计时→后台准备→确认→执行。
+    # ---------------- 开始迁移按钮:文案 / 锁定 / 进度(对齐 Tk flip_button 契约) ----------------
+    def _start_front_text(self):
+        """正面默认文案(模拟运行时是「🚀 模拟运行」,同 Tk 的 front_dry)。"""
+        return tr("🚀 模拟运行") if self.dry_run else tr("🚀 开始迁移")
 
-        倒计时期间再点一下按钮 = 取消(对齐 Tk 版:误点有后悔窗口)。
+    def _start_back_text(self):
+        """背面默认文案(倒计时取消后恢复的就是它,不是空串,同 Tk set_back_text(None))。"""
+        return tr("⏳ 模拟中...") if self.dry_run else tr("⏳ 迁移中...")
+
+    def _sync_start_texts(self):
+        """把正/背面默认文案同步给翻转按钮(构造时、切换模拟运行时用)。
+
+        Tk 的 FlipButton 自己按 dry_run 选四张面的文案;Qt 组件的 set_dry_run 只管
+        配色,文案在这里按同一组字符串补上。
         """
+        btn = getattr(self, "start_btn", None)
+        if btn is None:
+            return
+        try:
+            btn.setText(self._start_front_text())
+            btn.set_back_text(self._start_back_text())
+        except Exception:
+            pass
+
+    def _set_start_inert(self, flag):
+        """迁移期间锁住开始按钮:不响应点击/hover,但背面特效照常(同 Tk set_inert)。
+
+        set_inert 是翻转组件的新接口;对方还没落地时退回 setEnabled,保证能编译运行。
+        """
+        btn = getattr(self, "start_btn", None)
+        if btn is None:
+            return
+        fn = getattr(btn, "set_inert", None)
+        if callable(fn):
+            try:
+                fn(bool(flag))
+                return
+            except Exception:
+                pass
+        try:
+            btn.setEnabled(not flag)
+        except Exception:
+            pass
+
+    def _flip_start_front(self, done=None):
+        """把开始迁移按钮翻回正面;组件缺席(旧按钮降级)时直接跑收尾回调。"""
+        btn = getattr(self, "start_btn", None)
+        fn = getattr(btn, "flip_to_front", None) if btn is not None else None
+        if callable(fn):
+            try:
+                fn(self._start_front_text(), done)
+                return
+            except Exception:
+                pass
+        if btn is not None:
+            try:
+                btn.setText(self._start_front_text())
+            except Exception:
+                pass
+        if done is not None:
+            try:
+                done()
+            except Exception:
+                pass
+
+    # 缓动追随的时间常数(秒):同 Tk FlipButton._ui_tick 里的 dt / 0.12
+    _PROG_TAU = 0.12
+
+    def _flip_prog_now(self, frac):
+        """立刻设定背面进度条(不缓动):倒计时、开始准备、收尾清空用它。"""
+        self._prog_target = None if frac is None else float(frac)
+        self._prog_shown = None if frac is None else float(frac)
+        self._stop_prog_timer()
+        try:
+            self.start_btn.set_progress(frac)
+        except Exception:
+            pass
+
+    def _flip_prog(self, frac):
+        """设置背面进度条目标值,界面侧逐帧缓动追随(同 Tk 的 _prog_show)。
+
+        worker 的进度是按文件跳着来的,直接 set_progress 会让条一格一格蹦;
+        Tk 版在组件 tick 里向目标逼近,Qt 组件契约只收最终值,缓动放在这里做。
+        """
+        try:
+            target = max(0.0, min(1.0, float(frac)))
+        except (TypeError, ValueError):
+            return
+        self._prog_target = target
+        if getattr(self, "_prog_shown", None) is None:
+            self._prog_shown = target
+        try:
+            self.start_btn.set_progress(self._prog_shown)
+        except Exception:
+            return
+        timer = getattr(self, "_prog_timer", None)
+        if timer is None:
+            timer = QtCore.QTimer(self)
+            timer.setTimerType(QtCore.Qt.PreciseTimer)
+            timer.timeout.connect(self._prog_tick)
+            self._prog_timer = timer
+        if not timer.isActive():
+            self._prog_t_last = time.perf_counter()
+            timer.start(16)
+
+    def _stop_prog_timer(self):
+        timer = getattr(self, "_prog_timer", None)
+        if timer is not None:
+            timer.stop()
+
+    def _prog_tick(self):
+        """背面进度条的缓动步:每帧向目标靠近一点,到齐就停表。"""
+        target = getattr(self, "_prog_target", None)
+        shown = getattr(self, "_prog_shown", None)
+        if target is None or shown is None:
+            self._stop_prog_timer()
+            return
+        now = time.perf_counter()
+        dt = max(0.0, now - getattr(self, "_prog_t_last", now))
+        self._prog_t_last = now
+        diff = target - shown
+        if abs(diff) <= 0.002:
+            shown = target
+        else:
+            shown += diff * min(1.0, dt / self._PROG_TAU)
+        self._prog_shown = shown
+        try:
+            self.start_btn.set_progress(shown)
+        except Exception:
+            pass
+        if shown == target:
+            self._stop_prog_timer()
+
+    def _schedule_finish_flip(self):
+        """迁移结束后等日志刷到底再翻回正面(同 Tk when_log_bottom)。
+
+        Qt 的日志插入是同步的,但视图排版/滚动收尾要等一拍;50ms 后翻面,
+        动画结束后由 done 回调把进度条清掉(同 Tk 结束后 _flip_progress(None))。
+        """
+        timer = getattr(self, "_finish_flip_timer", None)
+        if timer is None:
+            timer = QtCore.QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._finish_flip_after_log)
+            self._finish_flip_timer = timer
+        timer.start(50)
+
+    def _finish_flip_after_log(self):
+        # 这 50ms 里用户可能又重新点了开始(守卫只挡 300ms 内的连点):
+        # 新一轮倒计时/准备已经接管按钮,旧收尾不能再把它翻回正面
+        if getattr(self, "_countdown_timer", None) is not None or self._migration_running:
+            return
+
+        def done():
+            self._flip_prog_now(None)
+        try:
+            self._flip_start_front(done)
+        except RuntimeError:            # 窗口已经销毁(测试里 deleteLater 后定时器才到)
+            pass
+
+    def _prewarm_tab_snapshots(self, delay_ms=180):
+        """迁移结束后,趁界面空下来把三页的快照各拍一遍(结果丢掉)。
+
+        切页只挪一张快照,而第一张快照是现拍的:现做布局 + 字体栅格,实测
+        冷 10~14ms、热 2~3ms。这点时间正好落在「点击 → 药丸第一帧」之间,
+        用户会觉得切页先顿一下再滑。迁移刚结束时没人在操作,放在这时候热最划算;
+        每页分一次事件循环,不会自己变成一次 30ms 的卡顿(见 main_tabs._Pages.prewarm)。
+        """
+        try:
+            self.tabs.prewarm_snapshots(delay_ms)
+        except Exception:
+            pass
+
+    def _start_migration(self):
+        """开始迁移(主线程):点击即翻面→校验→自检→倒计时→后台准备→确认→执行。
+
+        对齐 Tk flip_button._on_click:点下去先把按钮翻到背面,业务侧任何一条
+        提前拦下的路径(校验失败/自检有错/用户取消)都要翻回正面。
+        倒计时期间再点一下 = 取消(对齐 Tk 版:误点有后悔窗口)。
+        """
+        # 300ms 点击守卫(同 Tk _click_guard_ms):连点只认第一下。必须放在
+        # 「取消倒计时」判断之前 —— 否则第二次点击会先取消倒计时,卡片来回翻。
+        now = time.perf_counter()
+        if now - getattr(self, "_start_click_at", 0.0) < 0.3:
+            return
+        self._start_click_at = now
+
         if getattr(self, "_countdown_timer", None) is not None:
             self._cancel_countdown()
             return
@@ -2586,38 +3413,51 @@ class QtMainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.warning(self, tr("提示"),
                                           tr("迁移正在进行中,请勿重复启动"))
             return
+
+        # 点击即翻:先给出「已经开始了」的视觉反馈(同 Tk),拦下时再翻回来
+        try:
+            self.start_btn.flip_to_back(self._start_back_text())
+        except Exception:
+            pass
+
         src, tgt = self.source_path, self.target_path
         world = self.world_name
         if not src or not tgt:
+            self._flip_start_front()
             QtWidgets.QMessageBox.critical(self, tr("错误"),
                                            tr("请选择源和目标实例根目录"))
             return
         if not world:
+            self._flip_start_front()
             QtWidgets.QMessageBox.critical(self, tr("错误"), tr("请输入存档名称"))
             return
         src_path, tgt_path = Path(src), Path(tgt)
         if not src_path.exists():
+            self._flip_start_front()
             QtWidgets.QMessageBox.critical(self, tr("错误"),
                                            trp("源路径不存在: {0}", src))
             return
         if not tgt_path.exists():
+            self._flip_start_front()
             QtWidgets.QMessageBox.critical(self, tr("错误"),
                                            trp("目标路径不存在: {0}", tgt))
             return
         modlist = self._list_lines(self.mod_text)
-        configlist = self._list_lines(self.config_text)
-        extralist = self._list_lines(self.extra_text)
+        configlist, extralist = self._migration_lists()
         if not modlist and not configlist and not extralist:
+            self._flip_start_front()
             QtWidgets.QMessageBox.warning(self, tr("提示"),
                                           tr("三个清单都是空的,没有可迁移的内容"))
             return
 
         if self._scanning:
+            self._flip_start_front()
             QtWidgets.QMessageBox.warning(self, tr("提示"),
                                           tr("扫描模组差异还在进行,等它结束再开始迁移"))
             return
 
-        # ① 迁移前自检(只列目录/stat,便宜,主线程跑)
+        # ① 迁移前自检(只列目录/stat,便宜,主线程跑)。
+        # 顺序同 Tk mw_migration.start_migration:自检 → 倒计时,先拦下再让用户等。
         from ui.qt_main.migration import show_precheck
         self.log(tr("🔎 开始迁移前自检…"), "INFO")
         try:
@@ -2628,13 +3468,42 @@ class QtMainWindow(QtWidgets.QMainWindow):
         except Exception as e:
             self.log(trp("⚠️ 自检没跑完({0}),已跳过自检继续", e), "WARNING")
             result = {"items": []}
-        for c in result.get("items") or []:
+        items = result.get("items") or []
+        for c in items:
             icon = {"fail": "❌ ", "warn": "⚠️ ", "info": "ℹ️ "}.get(c.get("level"), "")
             lvl = {"fail": "ERROR", "warn": "WARNING"}.get(c.get("level"), "INFO")
             self.log(icon + str(c.get("text", "")), lvl)
-        if not show_precheck(self, result):
-            self.log(tr("⛔ 自检没通过或你选择了先不开始,没有动任何文件"), "WARNING")
+        fails = [c.get("text", "") for c in items if c.get("level") == "fail"]
+        warns = [c.get("text", "") for c in items if c.get("level") == "warn"]
+        infos = [c.get("text", "") for c in items if c.get("level") == "info"]
+        if fails:
+            # 同 Tk:错误项直接拦下,日志写清「N 项错误」;弹窗只列前 12 条
+            self.log(trp("⛔ 自检没通过（{0} 项错误），已拦下，没有动任何文件", len(fails)),
+                     "ERROR")
+            self._precheck_pending(True)
+            try:
+                show_precheck(self, result)
+            finally:
+                self._precheck_pending(False)
+            self._flip_start_front()
+            self._refresh_busy_state()
             return
+        if warns:
+            # 同 Tk:只有提醒时问一句,用户点「先不开始」要还按钮、写日志
+            self.log(trp("⚠️ 自检有 {0} 项提醒，等用户确认", len(warns)), "WARNING")
+            self._precheck_pending(True)
+            try:
+                继续 = bool(show_precheck(self, result))
+            finally:
+                self._precheck_pending(False)
+            if not 继续:
+                self.log(tr("ℹ️ 你选择了「先不开始」，这次没有迁移任何文件"), "INFO")
+                self._flip_start_front()
+                self._refresh_busy_state()
+                return
+        else:
+            # 自检结果为空 / 只有提示:不弹窗,直接往下走,但日志要留一句「通过了」
+            self.log(trp("✅ 自检通过（{0} 项提示）", len(infos)), "INFO")
 
         # 搭建 worker 参数
         from utils import history_store
@@ -2678,8 +3547,11 @@ class QtMainWindow(QtWidgets.QMainWindow):
         # 其它控件先灰掉;开始按钮保持可点(点它 = 取消)
         self.dry_run_check.setEnabled(False)
         self.overwrite_check.setEnabled(False)
-        self.start_btn.set_progress(1.0)
-        self.start_btn.flip_to_back()
+        self._flip_prog_now(1.0)
+        try:
+            self.start_btn.flip_to_back(self._start_back_text())
+        except Exception:
+            pass
         self._countdown_timer = QtCore.QTimer(self)
         self._countdown_timer.setTimerType(QtCore.Qt.PreciseTimer)
         self._countdown_timer.timeout.connect(self._countdown_tick)
@@ -2715,7 +3587,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
             self._countdown_text = text
             self.start_btn.set_back_text(text)
         total = max(1.0, self._countdown_total)
-        self.start_btn.set_progress(max(0.0, min(1.0, remaining / total)))
+        self._flip_prog_now(max(0.0, min(1.0, remaining / total)))
 
     def _countdown_tick(self):
         now = time.perf_counter()
@@ -2727,7 +3599,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
             elif now - self._countdown_zero_at >= 0.9:
                 self._stop_countdown_timer()
                 params, self._countdown_params = self._countdown_params, None
-                self.start_btn.set_progress(None if params and params.get("dry_run") else 0.0)
+                self._flip_prog_now(None if params and params.get("dry_run") else 0.0)
                 self._begin_prepare(params)
                 return
         else:
@@ -2744,9 +3616,13 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self._stop_countdown_timer()
         self._countdown_params = None
         self._countdown_text = None
-        self.start_btn.set_back_text(None)
-        self.start_btn.set_progress(None)
-        self.start_btn.flip_to_front()
+        # 背面文案恢复默认「⏳ 迁移中...」/「⏳ 模拟中...」,不是空串(同 Tk set_back_text(None))
+        try:
+            self.start_btn.set_back_text(self._start_back_text())
+        except Exception:
+            pass
+        self._flip_prog_now(None)
+        self._flip_start_front()
         self.dry_run_check.setEnabled(True)
         self.overwrite_check.setEnabled(True)
         self.log(tr("ℹ️ 已取消:倒计时期间又点了一下「开始迁移」,没有动任何文件"), "INFO")
@@ -2756,12 +3632,20 @@ class QtMainWindow(QtWidgets.QMainWindow):
         """后台准备:建计划 + 磁盘空间检查。期间锁住界面,防止重复点击。"""
         self._migration_running = True
         self._refresh_busy_state()
-        self.start_btn.setEnabled(False)
+        # 迁移期间页签可以切(见 _refresh_busy_state):趁日志还没开始刷,先把三页的
+        # 快照各热一遍。不然用户第一次切页要现做布局 + 字体栅格(真窗口冷 10~14ms),
+        # 正好叠在每秒几百行的日志输出上,药丸补间那几帧就会掉。
+        self._prewarm_tab_snapshots()
+        # 迁移期间用 inert 而不是 setEnabled(False):背面悬停提亮 / 光标 / 斜纹都保留(同 Tk)
+        self._set_start_inert(True)
         self.dry_run_check.setEnabled(False)
         self.overwrite_check.setEnabled(False)
-        self.start_btn.setText(tr("🚀 开始迁移"))     # 正面文字复位(倒计时改过它)
-        self.start_btn.set_progress(None)
-        self.start_btn.flip_to_back(tr("⏳ 准备中..."))
+        try:
+            self.start_btn.setText(self._start_front_text())   # 正面文字复位
+            self._flip_prog_now(None)
+            self.start_btn.flip_to_back(self._start_back_text())
+        except Exception:
+            pass
         self._clear_fail_marks()        # 新一轮迁移:清掉上一轮的出错条目
         self.log(tr("📋 正在统计要迁移的文件..."), "INFO")
         from ui.qt_main.migration import PrepareWorker
@@ -2785,10 +3669,12 @@ class QtMainWindow(QtWidgets.QMainWindow):
     def _unlock_after_prepare(self):
         self._migration_running = False
         self._refresh_busy_state()
+        self._set_start_inert(False)
         self.start_btn.setEnabled(True)
         self.dry_run_check.setEnabled(True)
         self.overwrite_check.setEnabled(True)
-        self.start_btn.flip_to_front(tr("🚀 开始迁移"))
+        self._flip_prog_now(None)
+        self._flip_start_front()
 
     def _on_prepared(self, params, res):
         """主线程:准备完成 → 磁盘检查 → 二次确认 → 真正开跑。"""
@@ -2825,12 +3711,13 @@ class QtMainWindow(QtWidgets.QMainWindow):
             return
 
         # ③ 正式迁移前二次确认(设置键 confirm_migrate,默认开;模拟运行不问)
+        # 自绘卡片(ui/qt_main/precheck.ask_migrate_confirm),与 Tk ask_migrate_confirm 同内容
         if not params["dry_run"] and bool(self.config.get("confirm_migrate", True)):
-            from ui.qt_main.migration import ask_confirm
+            from ui.qt_main.precheck import ask_migrate_confirm
             mods_n = sum(1 for it in plan["files"]
                          if it["dst"].parent == plan["target"] / "mods"
                          and it["dst"].suffix.lower() == ".jar")
-            ok = ask_confirm(self, {
+            ok = ask_migrate_confirm(self, self.theme, {
                 "src": str(params["src_path"]), "tgt": str(params["tgt_path"]),
                 "world": params["world"], "mods": mods_n,
                 "configs": len(params["configlist"]), "extras": len(params["extralist"]),
@@ -2863,15 +3750,25 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self._worker.progress_signal.connect(self._on_worker_progress)
         self._worker.finished_signal.connect(self._on_migration_finished)
 
-        # 迁移中:禁用界面(准备阶段已经锁过,这里再确认一次);按钮停在背面红
+        # 迁移中:锁住界面(准备阶段已经锁过,这里再确认一次);按钮停在背面红。
+        # 用 inert 而不是 setEnabled(False):背面悬停提亮 / 光标 / 斜纹都保留(同 Tk)
         self._migration_running = True
         self._refresh_busy_state()
-        self.start_btn.setEnabled(False)
+        self._set_start_inert(True)
         self.dry_run_check.setEnabled(False)
         self.overwrite_check.setEnabled(False)
         self._mig_total_files = max(1, int(total_files))
-        self.start_btn.set_progress(None if params["dry_run"] else 0.0)
-        self.start_btn.flip_to_back(tr("⏳ 模拟中...") if params["dry_run"] else tr("⏳ 迁移中..."))
+        # 结果卡片要显示的「耗时」从这里起算(只算真正开跑的这一段,不含准备/倒计时)
+        self._mig_started_at = time.perf_counter()
+        self._mig_dry_run = bool(params.get("dry_run"))
+        # 进度条按字节算(同 Tk:_poll_progress 用 0.85 * 已复制字节 / 总字节);
+        # 计划里没有大小信息时退回文件数比例
+        self._mig_total_size = max(0.0, float(total_size or 0))
+        self._flip_prog_now(None if params["dry_run"] else 0.0)
+        try:
+            self.start_btn.flip_to_back(self._start_back_text())
+        except Exception:
+            pass
 
         # 进度对话框(模拟运行、后台静默执行都不显示)。总数来自准备阶段的计划,进度条才走得准
         self._silent_run = bool(params.get("silent"))
@@ -2896,11 +3793,23 @@ class QtMainWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot(int, str, float, str)
     def _on_worker_progress(self, index, filename, size, step):
-        """收到worker的进度信号(已在主线程)。"""
+        """收到worker的进度信号(已在主线程)。
+
+        同 Tk _poll_progress:背面条走到 0.85 * 已复制字节 / 总字节,最后 15% 留给
+        收尾(等日志刷到底再补满);计划里没有字节信息时退回文件数比例。
+        """
         if self._progress_dialog:
             self._progress_dialog.update_progress(index, filename, size, step)
+        total_bytes = float(getattr(self, "_mig_total_size", 0) or 0)
+        total_files = float(getattr(self, "_mig_total_files", 0) or 0)
         try:
-            self.start_btn.set_progress(index / float(getattr(self, "_mig_total_files", 1) or 1))
+            if total_bytes > 0 and float(size or 0) > 0:
+                frac = float(size) / total_bytes
+            elif total_files > 0:
+                frac = float(index) / total_files
+            else:
+                return
+            self._flip_prog(0.85 * max(0.0, min(1.0, frac)))
         except Exception:
             pass
 
@@ -2909,11 +3818,19 @@ class QtMainWindow(QtWidgets.QMainWindow):
         """迁移跑完(不论成功/失败/取消)。"""
         self._migration_running = False
         self._refresh_busy_state()
+        # 迁移期间不淡入(见 _fade_log_block),但刚结束时队列里可能还剩几个;
+        # 它们跑在已经滚出屏幕的行上没有任何意义,还可能让最后几行停在半透明。
+        # 这里一次性收尾,后面的新行照常淡入(节流窗口此时是空的)。
+        self._flush_log_fades()
+        self._prewarm_tab_snapshots()
         if self._progress_dialog:
             # 先摘掉取消回调:close() 会触发 closeEvent,否则又 set 一次 cancel_event
             # (迁移已结束,无害,但保持干净)
             dlg, self._progress_dialog = self._progress_dialog, None
             dlg.set_cancel_callback(None)
+            # 进度窗非模态了,closeEvent 会把「迁移还在跑时点 ✕」拦下来(那不算取消);
+            # 这里是收尾关窗,先明确告诉它已经结束,否则下面两句 close 不生效
+            dlg.mark_done()
             if success:
                 # 收尾那一跳(最后一批文件 → 100%)和关窗挨得太近,用户看到的是条走到
                 # 2/3 就消失了。先把条推满,停 150ms 让这一帧真画出来,再关。
@@ -2926,12 +3843,14 @@ class QtMainWindow(QtWidgets.QMainWindow):
             self._worker_thread = None
         self._worker = None
 
-        # 恢复界面:按钮翻回正面
+        # 恢复界面:按钮解锁(视觉特效照常),进度先缓动推到 100%;
+        # 等日志刷到底再翻回正面,动画结束后清掉进度条(同 Tk when_log_bottom + 结束后)
+        self._set_start_inert(False)
         self.start_btn.setEnabled(True)
         self.dry_run_check.setEnabled(True)
         self.overwrite_check.setEnabled(True)
-        self.start_btn.set_progress(1.0)
-        self.start_btn.flip_to_front(tr("🚀 开始迁移"))
+        self._flip_prog(1.0)
+        self._schedule_finish_flip()
 
         # 系统通知:挂在托盘里时发(对齐 Tk 版 notify_task_done);
         # 后台静默执行没有进度窗和结果框,不管窗口在不在托盘都要发,否则用户收不到任何反馈
@@ -2952,9 +3871,21 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 QtWidgets.QMessageBox.critical(self, tr("迁移错误"), error_message)
         elif success:
             self.log(tr("✅ 迁移完成"), "OK")
-            self.toast(tr("✅ 迁移完成"), "ok")
-            if not silent:
-                QtWidgets.QMessageBox.information(self, tr("完成"), tr("迁移已成功完成!"))
+            耗时 = self._migration_elapsed()
+            if self._mig_dry_run or silent:
+                # 模拟运行只是一次预览、静默模式又没有进度窗:两者都不弹任何窗口
+                # (用户要求)。日志照旧写 —— 上面那行 + 下面这句就是全部反馈。
+                if self._mig_dry_run:
+                    self.log(trp("🧪 模拟运行完成:{0} 个文件只是演练,没有改动任何文件",
+                                 int(getattr(self, "_mig_total_files", 0) or 0)), "OK")
+                else:
+                    self.toast(tr("✅ 迁移完成"), "ok")
+            elif getattr(self, "_hidden_in_tray", False):
+                # 收在托盘里时不把卡片甩到用户正在用的窗口上,系统通知已经发过了
+                self.toast(tr("✅ 迁移完成"), "ok")
+            else:
+                self.toast(tr("✅ 迁移完成"), "ok")
+                self._show_migration_done(耗时)
         else:
             # run_migration 返回 False 有两种:有条目复制失败 / 被取消。
             # 有出错条目就说出错,别笼统写"可能被取消"(用户看着像是自己点错了)
@@ -2965,6 +3896,64 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 msg = tr("⚠️ 迁移未完成(被取消或有失败,详见日志)")
             self.log(msg, "WARNING")
             self.toast(msg, "warn")
+
+    def _migration_elapsed(self):
+        """本次迁移真正跑了多久(秒)。没记到起点(测试里直接调 _on_migration_finished)返回 0。"""
+        t0 = getattr(self, "_mig_started_at", None)
+        self._mig_started_at = None
+        if not t0:
+            return 0.0
+        return max(0.0, time.perf_counter() - float(t0))
+
+    def _show_migration_done(self, 耗时):
+        """真实迁移结束:自绘圆角结果卡(迁移文件 / 耗时 / 失败数 / 目标目录 + 两颗按钮)。
+
+        只在「真跑完了、窗口在眼前」时才弹;模拟运行、后台静默、收在托盘里都不弹,
+        由调用点分工(见 _on_migration_finished)。卡片是**非阻塞**的:show() 而不是
+        exec(),不然收尾那几帧翻面/进度条动画会被嵌套事件循环拖住。
+        """
+        try:
+            from ui.qt_main import precheck as _pc
+        except Exception:
+            return
+        失败 = len(getattr(self, "_failed_items", []) or [])
+        行们 = [
+            (tr("迁移文件"), trp("{0} 个", int(getattr(self, "_mig_total_files", 0) or 0))),
+            (tr("耗时"), trp("{0:.1f} 秒", float(耗时))),
+            (tr("失败"), trp("{0} 个", 失败), 失败 > 0),
+            (tr("目标"), _pc._shorten_path(str(getattr(self, "target_path", "") or ""))),
+        ]
+        try:
+            dlg = _完成卡片(self, _pc.配色(self.theme), 行们)
+        except Exception:
+            return
+        self._done_card = dlg            # 留个引用:非阻塞弹窗被回收就自己消失了
+
+        def 收尾(_result=0):
+            if getattr(self, "_done_card", None) is dlg:
+                self._done_card = None
+            if dlg.value():              # 点的是「打开目标文件夹」
+                self._open_target_folder()
+            dlg.deleteLater()
+
+        dlg.finished.connect(收尾)
+        dlg.show()
+        dlg.raise_()
+
+    def _open_target_folder(self):
+        """打开目标实例根目录(结果卡片的主按钮;做法同日志区的「打开日志文件夹」)。"""
+        tgt = str(getattr(self, "target_path", "") or "")
+        try:
+            if not tgt or not Path(tgt).is_dir():
+                self.toast(trp("⚠ 目标目录不存在:{0}", tgt), "warn")
+                return
+            if sys.platform == "win32":
+                os.startfile(tgt)
+            else:
+                import subprocess
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", tgt])
+        except Exception as error:
+            self.toast(trp("⚠ 打不开目标文件夹:{0}", error), "warn")
 
     def _view_history(self):
         """打开历史与回滚窗口。"""
@@ -3032,14 +4021,34 @@ class QtMainWindow(QtWidgets.QMainWindow):
             v.addLayout(toolbar)
             self._log_big_text = SmoothTextEdit()
             self._log_big_text.setReadOnly(True)
-            # 与主日志同一个上限:长迁移每文件一行,不封顶等于把整轮日志留在内存里
-            self._log_big_text.document().setMaximumBlockCount(5001)
-            v.addWidget(self._log_big_text, 1)
+            # 与主日志同一个上限:长迁移每文件一行,不封顶等于把整轮日志留在内存里。
+            # 同样多留一批给 _trim_log_head() 批量裁(它会跟着一起裁)
+            self._log_big_text.document().setMaximumBlockCount(_LOG_KEEP + _LOG_TRIM_BATCH)
+            # 右侧总览列(同 Tk 放大日志窗的缩略图列):编辑器 + 缩略图并排
+            from ui.qt_main.log_overview import row_with_overview
+            self._log_big_row, self._log_big_overview = row_with_overview(
+                self._log_big_text, self.theme)
+            v.addWidget(self._log_big_row, 1)
+            # 「↓ 回到底部」浮动按钮:Tk 的 LiveLogView 两个窗共用同一个控件,主日志有
+            # 的这里也得有 —— 放大窗行数更多,往回翻更容易丢掉跟尾。显示判定和文案
+            # 与主日志共用 _refresh_jump_button,跟尾状态各算各的。
+            self._log_big_following = True
+            self._log_big_unread = 0
+            self._log_big_scroll_guard = False      # 程序自己挪滚动条期间别把跟尾判丢
+            self.log_big_jump = LogJumpButton(self._log_big_text.viewport(), self.theme,
+                                              self._log_big_jump_to_bottom,
+                                              on_resize=self._refresh_big_log_jump)
+            self._log_big_text.verticalScrollBar().valueChanged.connect(
+                self._on_big_log_scrolled)
             self._log_big_view = win
         self._refresh_big_log()
         win.show()
         win.raise_()
         win.activateWindow()
+        # 复用同一个窗口时,上次可能停在「往回翻」的状态:重开后按钮要跟着重判一次。
+        # 排到下一轮事件里做 —— 刚 show() 的窗口还没算过布局,maximum() 这时还是 0,
+        # 立刻钉底部等于钉在 top,窗口一露出来就会浮出一颗没必要的「↓ 回到底部」。
+        QtCore.QTimer.singleShot(0, self._scroll_big_log_to_bottom)
 
     def _refresh_big_log(self):
         """把主日志区整份(连同配色)拷进放大窗口,滚到底。"""
@@ -3049,6 +4058,12 @@ class QtMainWindow(QtWidgets.QMainWindow):
         box.setHtml(self.log_text.document().toHtml())
         box.moveCursor(QtGui.QTextCursor.End)
         box.ensureCursorVisible()
+        # 整份重建后视口就在底部:未读归零、浮动按钮收起
+        self._scroll_big_log_to_bottom()
+        # setHtml 会重建所有块：总览标记按新文档重排一次
+        ov = getattr(self, "_log_big_overview", None)
+        if ov is not None:
+            ov.schedule_rebuild()
         self._update_big_log_count()
 
     def _update_big_log_count(self, immediate=False):
@@ -3109,14 +4124,29 @@ class QtMainWindow(QtWidgets.QMainWindow):
         if win is None or box is None or not win.isVisible():
             return
         bar = box.verticalScrollBar()
-        at_bottom = bar.value() >= bar.maximum() - 4
+        at_bottom = self._editor_at_bottom(box, 4)
+        old_scroll = bar.value()
+        # 跟尾被用户打断时,新追加的行算「未读」(同主日志)
+        self._log_big_following = at_bottom
+        if not at_bottom:
+            self._log_big_unread = int(getattr(self, "_log_big_unread", 0) or 0) + 1
         cur = QtGui.QTextCursor(box.document())
         cur.movePosition(QtGui.QTextCursor.End)
         fmt = QtGui.QTextCharFormat()
         fmt.setForeground(QtGui.QColor(color))
         cur.insertText(message + "\n", fmt)
-        if at_bottom:                     # 用户在往回翻就别把他拽到底
-            bar.setValue(bar.maximum())
+        # 同上:上限到了就批量裁,别让 Qt 逐行裁(迁移时这里是同一个瓶颈)
+        trimmed_px = self._trim_log_head(box)
+        # 程序自己挪滚动条会触发 valueChanged:挡住那次重判,按钮别闪
+        self._log_big_scroll_guard = True
+        try:
+            if at_bottom:                 # 用户在往回翻就别把他拽到底
+                bar.setValue(bar.maximum())
+            elif trimmed_px:
+                bar.setValue(max(0, old_scroll - trimmed_px))
+        finally:
+            self._log_big_scroll_guard = False
+        self._refresh_big_log_jump()
         self._update_big_log_count(immediate=True)
 
     # ---------------- 放大查看(进程内直接用 QtBigView) ----------------
@@ -3406,6 +4436,26 @@ class QtMainWindow(QtWidgets.QMainWindow):
         if result:
             self._open_diff_view(result)
 
+    def _apply_diff_selection(self, selected):
+        """差异窗口点「应用所选」:把选中的模组**替换**进清单。
+
+        ⚠ 是替换不是追加 —— 同 Tk mw_migration 的 apply_callback（先 delete 再 insert）。
+        之前这里把新选的拼到旧清单后面，扫一次差异再点应用，清单就从 377 条涨到两千多条。
+
+        清单为空时不动：用户取消勾选后点应用，不该把整份清单清空。
+        """
+        names = [str(x) for x in (selected or []) if x]
+        if not names:
+            return 0
+        self._replace_text(self.mod_text, "\n".join(names))
+        self.log(trp("✅ 从差异扫描中导入了 {0} 个模组", len(names)), "SUCCESS")
+        try:
+            self.save_config()
+        except Exception:
+            pass
+        self._refresh_badges()
+        return len(names)
+
     def _open_diff_view(self, result):
         """开差异窗口(进程内,不需要子进程/pump)。"""
         try:
@@ -3414,14 +4464,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 raise ImportError("qt_diff_view not available")
 
             def apply_cb(selected):
-                """用户从差异窗口点「应用选中」:checked_data() 返回显示名字符串列表。"""
-                names = [str(x) for x in (selected or []) if x]
-                if names:
-                    existing = self.mod_text.toPlainText().strip()
-                    combined = (existing + "\n" if existing else "") + "\n".join(names)
-                    self._replace_text(self.mod_text, combined)
-                    self.log(trp("已添加 {0} 个模组到清单", len(names)), "INFO")
-                    self._refresh_badges()
+                self._apply_diff_selection(selected)
 
             # 直接在进程内用 apply_callback(Qt主窗口不需要 hooks["defer"]):
             # defer 是给"Qt跑在Tk进程里"用的,这里是纯Qt进程,回调直接在主线程执行即可
@@ -3552,15 +4595,14 @@ class QtMainWindow(QtWidgets.QMainWindow):
         「定位错误」的条目来自三个清单,和日志文字无关 —— 清日志不该把它一起清掉:
         迁移部分失败时界面会提示「点「📍 定位错误」查看」,清一次日志就把这个入口废了。
         """
-        # 先把还在跑的淡入动画停掉:它们的回调会去改已经被 clear() 掉的块
-        for anim in list(getattr(self, "_log_fade_anims", []) or []):
-            try:
-                anim.stop()
-                anim.deleteLater()
-            except Exception:
-                pass
-        self.__dict__["_log_fade_anims"] = []
+        # 先把还在跑的淡入动画停掉:它们的回调会去改已经被 clear() 掉的块。
+        # 顺手把行置满(而不是只 stop)—— stop() 不发 finished,不补这一下,
+        # 万一后面 clear() 出岔子,留下的就是一行看不见的半透明日志
+        self._flush_log_fades()
         self.log_text.clear()
+        # 清空后视口必然在底部:未读归零、浮动按钮收起
+        self._log_following, self._log_unread = True, 0
+        self._refresh_log_jump()
         big = getattr(self, "_log_big_text", None)
         if big is not None:
             big.clear()
@@ -3568,6 +4610,9 @@ class QtMainWindow(QtWidgets.QMainWindow):
             if lbl is not None:
                 lbl.setText(trp("共 {0} 行", 0))
             self._log_big_count_display = 0
+            # 清空后放大窗视口也在底部:未读归零、浮动按钮收起
+            self._log_big_following, self._log_big_unread = True, 0
+            self._refresh_big_log_jump()
         if hasattr(self, "_session_log"):
             try:
                 self._session_log.clear()
@@ -3606,14 +4651,77 @@ class QtMainWindow(QtWidgets.QMainWindow):
         except Exception:
             pass
 
+    def _fade_rate_ok(self):
+        """最近 200ms 内写进来的行数是否还够少(同 Tk _fade_log_line 的滑动窗口)。
+
+        每写一行都要记一次账,不管这一行最后淡不淡 —— 窗口是按**写入节奏**算的,
+        跳过记账会让节流永远认为"很闲"。
+        """
+        now = time.perf_counter()
+        recent = self.__dict__.setdefault("_log_fade_recent", [])
+        recent.append(now)
+        del recent[:-10]
+        return sum(1 for t in recent if now - t <= _LOG_FADE_WINDOW) <= _LOG_FADE_BUDGET
+
+    def _discard_fade(self, anim):
+        """停掉一个淡入动画,并先把它的行置满。
+
+        FrameAnim.stop() 不发 finished,不补这一下,那一行就永远停在半透明上
+        (最坏是 alpha=0,整行看不见)—— "行已写进文档但始终不显示"就是这么来的。
+        """
+        try:
+            block = getattr(anim, "_log_blk", None)
+            if block is not None:
+                self._set_log_block_alpha(block, getattr(anim, "_log_col", None), 255)
+        except Exception:
+            pass
+        try:
+            anim.stop()
+            anim.deleteLater()
+        except Exception:
+            pass
+        animations = getattr(self, "_log_fade_anims", None)
+        if animations is not None:
+            try:
+                animations.remove(anim)
+            except ValueError:
+                pass
+
+    def _flush_log_fades(self):
+        """把还在淡入的行全部置满并停掉动画(迁移结束时调)。
+
+        这时日志已经滚过上千行:残留的动画要么跑在早就滚出屏幕的行上(纯浪费),
+        要么因为事件循环刚忙完还排在队列里 —— 留着它们只会让最后几行继续半透明。
+        """
+        for anim in list(getattr(self, "_log_fade_anims", []) or []):
+            self._discard_fade(anim)
+        self.__dict__["_log_fade_anims"] = []
+
     def _fade_log_block(self, block, color):
-        """Fade one log line in, respecting the global effects setting."""
+        """Fade one log line in, respecting the global effects setting.
+
+        只有**慢速零散输出**才淡入(同 Tk):
+          · 200ms 内已经写了 3 行以上 → 直接显示(迁移 / 批量复制时每秒几百行,
+            每行一个动画会让每一帧都在改文档,UI 线程被自己拖死,新行反而卡在
+            alpha=0 上看不见,整程序一起发卡);
+          · 迁移 / 模拟运行期间 → 一律不淡入,跑完自然恢复(见 _migration_running)。
+        """
         try:
             scale = float(fx.anim_scale())
         except Exception:
             scale = 1.0
         if scale <= 0.0:
+            # 特效关掉:插入时就是正常不透明,不用再动文档
             return
+        rate_ok = self._fade_rate_ok()
+        if not rate_ok or getattr(self, "_migration_running", False):
+            self._set_log_block_alpha(block, color, 255)
+            return
+        animations = self.__dict__.setdefault("_log_fade_anims", [])
+        # 并发上限:慢机器上动画跑不满会越积越多,超过就把最早的直接显示。
+        # 先 pop 再丢弃 —— 保证每轮列表都短一截,不会在 while 里空转
+        while len(animations) >= _LOG_FADE_MAX_ANIMS:
+            self._discard_fade(animations.pop(0))
         self._set_log_block_alpha(block, color, 0)
         anim = FrameAnim(self)
         anim.setStartValue(0)
@@ -3621,7 +4729,9 @@ class QtMainWindow(QtWidgets.QMainWindow):
         anim.setDuration(max(1, round(180 * scale)))
         anim.valueChanged.connect(
             lambda value, b=block, c=color: self._set_log_block_alpha(b, c, value))
-        animations = self.__dict__.setdefault("_log_fade_anims", [])
+        # 记下这一行,被丢弃(_discard_fade)时要靠它把 alpha 补回 255
+        anim._log_blk = block
+        anim._log_col = color
 
         def finish():
             self._set_log_block_alpha(block, color, 255)
@@ -3634,6 +4744,117 @@ class QtMainWindow(QtWidgets.QMainWindow):
         anim.finished.connect(finish)
         animations.append(anim)
         anim.start()
+
+    # ---------------- 执行日志「回到底部」浮动按钮(同 Tk ui/live_log.LiveLogView) ----------------
+    @staticmethod
+    def _editor_at_bottom(editor, tol=2):
+        """滚动条是不是已经停在最后一行(同 Tk LiveLogView.at_bottom,给一点像素容差)。
+
+        主日志和执行日志放大窗共用(两处的编辑器都是 QTextEdit 派生,SmoothTextEdit)。
+        """
+        try:
+            bar = editor.verticalScrollBar()
+            return bar.value() >= bar.maximum() - tol
+        except (AttributeError, RuntimeError):      # 窗口销毁途中被 resize 事件叫到
+            return True
+
+    def _refresh_jump_button(self, btn, editor, unread):
+        """按「还跟不跟尾」显示/收起一颗 LogJumpButton,并换文案(同 Tk LiveLogView._show_button)。
+
+        跟到底部 → 清未读、收起;没跟到底部 → 浮出来:有未读写「↓ 新日志 N 行」,
+        没有就写「↓ 回到底部」。主日志和放大日志共用一个实现,免得两套判定慢慢跑偏。
+        返回 (是否仍在跟尾, 未读数) —— 调用方据此更新自己的状态。
+        """
+        if btn is None:
+            return True, 0
+        following = self._editor_at_bottom(editor)
+        if following:
+            unread = 0
+        try:
+            if following:
+                btn.hide()
+                return True, 0
+            caption = (trp("↓ 新日志 {0} 行", unread) if unread
+                       else tr("↓ 回到底部"))
+            if btn.text() != caption:
+                btn.setText(caption)        # 宽度按文字量:改完要再贴一次角
+            btn.place_at_corner()
+            if btn.isHidden():              # isHidden 只认「自己是否被 hide」,不看父窗口
+                # 只在首次浮出来时抬一次层级:迁移时这函数每写一行都要进一次,
+                # 每条 raise_ 都要重排窗口的 Z 序,白白吃掉日志刷新的预算
+                btn.show()
+                btn.raise_()
+        except RuntimeError:                # 窗口销毁途中(定时器/信号还没断干净)
+            pass
+        return following, unread
+
+    def _log_at_bottom(self):
+        """视口是不是已经停在最后一行(同 Tk LiveLogView.at_bottom)。"""
+        return self._editor_at_bottom(self.log_text)
+
+    def _on_log_scrolled(self, _value=None):
+        """滚动条一动就重判一次(滚轮、拖滑块、键盘、总览条跳转都会走到这里)。"""
+        if getattr(self, "_log_scroll_guard", False):
+            return
+        self._refresh_log_jump()
+
+    def _refresh_log_jump(self):
+        """按「还跟不跟尾」显示/收起主日志的浮动按钮,并换文案。"""
+        btn = getattr(self, "log_jump", None)
+        if btn is None:
+            return
+        self._log_following, self._log_unread = self._refresh_jump_button(
+            btn, self.log_text, int(getattr(self, "_log_unread", 0) or 0))
+
+    # ---- 放大日志窗的那一颗(同一套判定,状态独立) ----
+    def _on_big_log_scrolled(self, _value=None):
+        if getattr(self, "_log_big_scroll_guard", False):
+            return
+        self._refresh_big_log_jump()
+
+    def _refresh_big_log_jump(self):
+        """按「还跟不跟尾」显示/收起放大日志窗的浮动按钮。"""
+        btn = getattr(self, "log_big_jump", None)
+        box = getattr(self, "_log_big_text", None)
+        if btn is None or box is None:
+            return
+        self._log_big_following, self._log_big_unread = self._refresh_jump_button(
+            btn, box, int(getattr(self, "_log_big_unread", 0) or 0))
+
+    def _scroll_big_log_to_bottom(self):
+        """放大窗整份重建 / 刚打开:把视口钉到底部并恢复跟尾。
+
+        刚 show() 的窗口还没算布局,滚动条 maximum() 是 0;这种时候调用方要么等
+        下一轮事件循环再调,要么就当「暂时还在底部」处理 —— 这里两者都兜住。
+        """
+        box = getattr(self, "_log_big_text", None)
+        if box is None:
+            return
+        bar = box.verticalScrollBar()
+        self._log_big_scroll_guard = True
+        try:
+            bar.setValue(bar.maximum())
+        finally:
+            self._log_big_scroll_guard = False
+        self._log_big_following, self._log_big_unread = True, 0
+        self._refresh_big_log_jump()
+
+    def _log_big_jump_to_bottom(self):
+        """放大日志窗:滚到最后一行并恢复跟尾(同 Tk LiveLogView.jump_to_bottom)。"""
+        self._scroll_big_log_to_bottom()
+
+    def _log_jump_to_bottom(self):
+        """滚到最后一行并恢复跟尾(同 Tk LiveLogView.jump_to_bottom)。"""
+        bar = self.log_text.verticalScrollBar()
+        # 这一句 setValue 会触发 valueChanged:挡住那次重判,否则「跟尾」会先被
+        # 判成丢失、再被翻转回来,按钮闪一下
+        self._log_scroll_guard = True
+        try:
+            bar.setValue(bar.maximum())
+        finally:
+            self._log_scroll_guard = False
+        self._log_following, self._log_unread = True, 0
+        self._refresh_log_jump()
 
     @QtCore.Slot(str, str)
     def log(self, message, level="INFO"):
@@ -3683,6 +4904,10 @@ class QtMainWindow(QtWidgets.QMainWindow):
         bar = self.log_text.verticalScrollBar()
         follow_tail = bar.value() >= bar.maximum() - 4
         old_scroll = bar.value()
+        # 跟尾被用户打断时,新写进来的一行算「未读」(同 Tk:unread = 序号差)
+        self._log_following = follow_tail
+        if not follow_tail:
+            self._log_unread = int(getattr(self, "_log_unread", 0)) + 1
         cursor = self.log_text.textCursor()
         cursor.movePosition(QtGui.QTextCursor.End)
 
@@ -3710,14 +4935,57 @@ class QtMainWindow(QtWidgets.QMainWindow):
             cur2.setBlockFormat(bf)
         except Exception:
             pass
+        # 超上限时**批量**裁旧行(别让 Qt 逐行裁,见 _trim_log_head)
+        trimmed_px = self._trim_log_head(self.log_text)
         if level == "ERROR":
             self._mark_failed_from_log(str(message))
 
-        # 自动滚到底部
-        self.log_text.setTextCursor(cursor)
-        bar.setValue(bar.maximum() if follow_tail else old_scroll)
+        # 自动滚到底部。用户正往回翻时,删掉的开头几行会把内容整体上移,
+        # 滚动位置减去同样的高度,看着才是"内容没动"(滚动值是像素)
+        # 这两句会触发滚动条的 valueChanged:程序自己挪的时候别让「跟尾」被误判
+        self._log_scroll_guard = True
+        try:
+            self.log_text.setTextCursor(cursor)
+            bar.setValue(bar.maximum() if follow_tail else max(0, old_scroll - trimmed_px))
+        finally:
+            self._log_scroll_guard = False
+        self._refresh_log_jump()
         self._fade_log_block(blk, color)
         self._append_big_log(str(message), color)
+
+    def _trim_log_head(self, box):
+        """超出行数上限时,一次从开头裁掉一批,返回裁掉的高度(像素)。
+
+        为什么不用 document.setMaximumBlockCount 直接兜住:它是"每插一行裁一行",
+        每裁一次都要把整篇文档的块号往前挪 —— 5000 行档案下单次 3.5ms,而完全不裁
+        只要 0.9ms。迁移时每秒几百行,时间全挤在裁剪上,UI 线程被占满:总览条还在
+        动,日志文字却刷不出来,整个程序发卡。这里把硬上限放宽 _LOG_TRIM_BATCH 行,
+        攒够一批再删:同样 ~3.5ms 摊到 1024 行,每行 0.004ms。
+
+        返回值给调用方补滚动位置用(QTextEdit 的滚动值是**像素**,不是行号):
+        用户正往回翻时,删掉的开头几行会让内容整体上移,把滚动值减去同样的高度,
+        看着才是"内容没动"。日志行是逐块钉死的固定行高,乘一下就是准的。
+        """
+        doc = box.document()
+        # 攒够一批才动手:文档先长到硬上限,再一次性删回 _LOG_KEEP。
+        # 分批太小就等于退化成逐行裁,正是要避免的那种。
+        if doc.blockCount() < _LOG_KEEP + _LOG_TRIM_BATCH:
+            return 0
+        n = min(_LOG_TRIM_BATCH, doc.blockCount() - _LOG_KEEP)
+        try:
+            line_h = float(doc.firstBlock().blockFormat().lineHeight())
+        except Exception:
+            line_h = 0.0
+        try:
+            cur = QtGui.QTextCursor(doc)
+            cur.setPosition(0)
+            cur.movePosition(QtGui.QTextCursor.NextBlock,
+                             QtGui.QTextCursor.KeepAnchor, n)
+            cur.removeSelectedText()
+        except Exception:
+            return 0
+        return int(round(max(0.0, line_h) * n))
+
     def save_config(self):
         """保存配置(继承Tk版的键名,无缝切换)。"""
         try:
@@ -3740,9 +5008,35 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 "sfx_press": str(self.config.get("sfx_press") or ""),
             })
             save_raw_config(config)
-            self.log(tr("配置已保存"), "OK")
+            self._log_saved_soon()
         except Exception as e:
             self.log(trp("保存配置失败: {0}", str(e)), "ERROR")
+
+    def _log_saved_soon(self):
+        """「配置已保存」这句推迟一拍(~220ms)再写进日志区。
+
+        保存配置几乎都是刚点下的某个控件触发的,而那个控件这时多半正在播
+        130~170ms 的滑动动画(药丸 / 分段选择)。这句日志要往日志框里插一行 ——
+        迁移后日志满 5000 行,插入本身 3~4ms,还会让右侧总览条在 80ms 后
+        重建一次(5000 行实测 10ms),正好压在药丸动画中间:用户看到的就是
+        "药丸移动时顿一下"。推迟到滑动结束再写,用户照样看得到,动画不被打断。
+
+        连点几下只会写一行:计时器重启,合并成一次。
+        """
+        timer = getattr(self, "_log_saved_timer", None)
+        if timer is None:
+            timer = QtCore.QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._log_saved_now)
+            self._log_saved_timer = timer
+        timer.start(220)
+
+    def _log_saved_now(self):
+        """计时到了才写。窗口正好在这一拍被销毁时静默收手,不让异常冒进 Qt 的事件循环。"""
+        try:
+            self.log(tr("配置已保存"), "OK")
+        except RuntimeError:
+            pass
 
     # ---------------- 托盘 / 关闭行为(对齐 Tk 版 app.py 的 on_closing) ----------------
     def attach_tray(self, tray, notify_cb=None):
@@ -3777,6 +5071,11 @@ class QtMainWindow(QtWidgets.QMainWindow):
         rb = getattr(self, "_rollback_busy", None)
         if callable(rb) and rb():
             return tr("回滚")
+        # 崩溃诊断的后台分析也算：它的 QThread 不挂在窗口下面，进程直接退出会
+        # fail-fast（实测 0xC0000409）。算进忙态，关窗就会走「等它结束」那条路。
+        cw = getattr(self, "_crash_win", None)
+        if cw is not None and getattr(cw, "is_analysing", lambda: False)():
+            return tr("崩溃诊断")
         return None
 
     def show_from_tray(self):

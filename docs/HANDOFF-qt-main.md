@@ -1,0 +1,475 @@
+# Qt 主界面分册（Hand-off · Qt）
+
+> 总入口是 `docs/HANDOFF.md`；本册只写 Qt 主界面（`Minecraft迁移工具/ui/qt_main/`）。
+> 基线：分支 `feature/qt-update-fixes`，HEAD `d4d8035`（2026-11-28 读取）。
+> **行号取自写册时的工作区**——当时工作区有未提交改动（以 `git status` 为准）。结构性事实与
+> HEAD 一致，但具体行号请以当前代码为准，别把本册当补丁坐标。
+> 约定：文中**裸文件名**（如 `window.py:892`、`look.py:169`）一律指 `ui/qt_main/` 下的同名文件；
+> `app.py`、`utils/anim.py`、`ui/qt_host.py`、`tools/run_all.py` 这类会带目录。
+>
+> `docs/QT_MAIN_STATUS.md` 是第一阶段开发日志，**只作历史存档**，不要当现状读。
+
+---
+
+## 0. 一句话架构
+
+产品有两套主界面，共用同一份 `core/` 与 `utils/`，也共用同一份配置 JSON：
+
+| 后端 | 谁的进程 | 谁不加载 | 起法 |
+|---|---|---|---|
+| `tk`（配置缺省） | 主进程 = Tk 主窗口 | 主进程绝不 import Qt | `app.py` 正常路径 |
+| `qt` | 主进程 = Qt 主窗口（`app_qt.run`） | 不加载 Tk | `app.py:320-324` |
+
+- **一个进程里绝不同时活着 Tk 和 Qt**（共享主线程 → `PyEval_RestoreThread ... GIL is released`
+  致命崩溃，`ui/qt_host.py:10-11` 记着原文）。所以 `tk` 后端要用 Qt 时只能起
+  `python app.py --qt-host` 子进程；`qt` 后端本来就没有 Tk。
+- `qt` 后端里 Qt 是**主进程内的完整应用**（QApplication + 托盘 + 事件循环），不是子进程。
+  `ui/qt_host.py` 那条「Qt 在子进程里」的说法只描述 `tk` 后端。
+
+---
+
+## 1. 启动：从 `app.py` 到窗口出现
+
+### 1.1 后端分流
+
+- `_想用Qt主界面()`（`Minecraft迁移工具/app.py:221-235`）：
+  - `MCTOOL_MAIN=tk|qt` 环境变量**直接覆盖**配置（`app.py:226-228`），排查时最省事。
+  - 否则看 `qt_enabled`（缺省 True，`app.py:233`）。
+  - 再看 `main_window_backend`，**缺省是 `"tk"`**（`app.py:235`）——即老用户升级后仍是 Tk 界面，
+    要主动切 Qt。
+- Qt 分支（`app.py:320-333`）：`from ui.qt_main.app_qt import run as _run_qt, qt_available as _qt_ok`，
+  `if _qt_ok(): sys.exit(_run_qt(icon_path=get_icon_path()))`。**必须在 `Tk()` 之前分流**，
+  否则两库共享主线程（`app.py:316-319` 的注释）。
+- 回落（`app.py:238-261`）：万一 PySide6 已经进了 `sys.modules` 却又要用 Tk，就地建 `Tk()` 会崩，
+  所以 `_重启为纯Tk进程()`：放锁 → `MCTOOL_MAIN=tk` → `os._exit(1)`。
+
+### 1.2 导入期就发生的三件事（改 `app.py` 前必读）
+
+1. `_准备干净临时目录()`（`app.py:110-166`）**在导入期执行**（`app.py:171`）。
+   理由（`app.py:9-11`）：任何模块在 import 期调 `tempfile.mkdtemp` 会把结果缓存住，之后再改就晚了。
+   否决逻辑在 `app.py:136-144`：`gettempdir()` 在 `%TEMP%` 不可写时会**返回当前目录**，
+   于是 cwd 与 `sys.argv[0]` 目录被列为禁区；探针通过后同时改 `tempfile.tempdir` + `TMP` + `TEMP`（`app.py:152-164`）。
+2. `--splash-child`：只跑 `ui.splash_qt.run_child`（`app.py:26-31`）。
+3. `--qt-host`：只跑 `ui.qt_host.run_host`（`app.py:36-41`）。
+
+### 1.3 `ui/qt_main/app_qt.py` 的 `run()`（按执行顺序）
+
+1. `QApplication.instance() or QApplication(sys.argv[:1])`（`:107`）。
+2. `fonts.install(app)`（`:108-109`）→ 应用图标（`:110-111`）。
+3. **先挂单实例服务端** `InstanceServer()`（`:114-115`）：`tendo` 锁保证只有第一个实例能走到这，
+   见 `:113` 的注释。
+4. 首次启动问语言（判据 = 配置里**没有** `language` 键，`:118`）：`_ask_language_qt`（`:80-98`，
+   QDialog + 中文/English 两个按钮 + `dlg.exec()`）；成功后 `i18n.set_language_qt` +
+   `save_raw_config({"language": lang})`（`:124-125`）；失败退 `"zh"`（`:121-122`）。
+5. `i18n.install_qt()`（`:128`）。**不要换成 `i18n.set_language` / `i18n.install`**：
+   那两个会往进程里装 Tk 控件钩子（`app_qt.py:6-7` 原文警告；`utils/i18n.py:2704-2712` 的
+   `set_language` 会 uninstall + install + 重翻全部，`:2912-2927` 的 `install` 逐个包
+   `tk.Label/Button/LabelFrame/Wm.title`）。Qt 走 `set_language_qt`（`utils/i18n.py:3034-3044`，只改内存）
+   + `install_qt`（`:3047-3056`，只激活翻译并包 Qt 控件）。
+6. `fx.from_config` + `fx.bootstrap`（`:130-134`）→ `_SmoothWheel.set_speed(cfg.get("scroll_speed", 3))`（`:135-139`）。
+7. 闪屏：`cfg["splash"]` 为真才 `splash_qt.launch()`（`:144-147`）并**立刻** `wait_ready`（`:148`，
+   失败就把 `splash` 置 None，不挡启动 `:149-150`）；建完窗后 `sleep` 补足 `SPLASH_MIN_SEC = 1.5`（`:27`、`:175-178`），
+   再 `splash.close()`（`:180`）。
+8. `QtMainWindow()`（`:152-153`）+ `win.restart_app = restart_app`（`:156`，设置页按名字找这个属性）。
+9. 托盘：`QtTray.available()` 为真才建，并 `attach_tray(notify_cb=lambda t, m: _send_toast(t, m) or tray.notify(t, m))`
+   （`:159-166`）；有托盘 `setQuitOnLastWindowClosed(False)`，没有则 True（`:167-170`）。
+10. `server.show_requested.connect(win.show_from_tray)`（`:172`）→ `show/raise_/activateWindow`（`:183-185`）
+    → `app.exec()`（`:188`）→ `finally` 里 `server.close()` + `tray.hide()`（`:189-192`）。
+
+### 1.4 单实例与「再点一次图标」
+
+- `SERVER_NAME = "MinecraftMigrationTool-QtMain"`（`ui/qt_main/tray.py:24`）。
+- 新实例：`app.py:285-304` 撞到 singletons 错误 → `AllowSetForegroundWindow(-1)`（`:291`）→
+  若 `_想用Qt主界面()` 则 `from ui.qt_main.tray import request_show_existing`，成功即 `sys.exit(0)`（`:295-300`）；
+  失败回落 `ui.tray.request_show_existing()`，最后按标题 `FindWindowW` + `force_foreground`（`:305-314`）。
+- `request_show_existing`（`tray.py:27-37`）：`connectToServer` + 写 `b"show"` + 回车。
+- `InstanceServer`（`tray.py:40-69`）：监听前先 `removeServer` 清掉上次异常退出的同名管道（`:50`）——
+  不这么做，崩过一次之后新实例永远连不上；读到 `b"show"` 就 `show_requested.emit`（`:60-63`）。
+- `tray.py` **顶层就 `from PySide6 import ...`**（`:19`），所以 `app.py` 必须先判 `_想用Qt主界面()` 再 import（`:297` 注释）。
+
+### 1.5 `restart_app` / 托盘通知 / 闪屏细节
+
+- `restart_app`（`app_qt.py:50-77`）：把 `__main__._LOCK_HOLDER` 置 None + `gc.collect()` 触发析构放锁（`:60-65`）
+  → `subprocess.Popen` 重起自身并过滤 `--qt-host`（`:68-74`）→ `os._exit(0)`（`:77`）。
+  **不放锁就重起，新进程会被单实例锁挡住**。
+- `_send_toast`（`app_qt.py:39-47`）：`winotify`，`app_id="迁移工坊"`、`duration="short"`、`audio.Default`；
+  返回 True 表示已弹，好让 `attach_tray` 的 `or` 短路掉托盘气泡。
+- 闪屏（`ui/splash_qt.py`）：冻结态 `sys.executable --splash-child`、源码态 `python app.py --splash-child`，
+  stdin/stdout 走管道（`:339-358`）；协议 `READY` / `FPS xx.x` / `CLOSED`，父进程发 `close`；
+  **1.2s 没等到 `READY` 就 kill 并回落进程内 Tk 闪屏**（`:10-13`、`:37`、`:361-377`）。
+  `close()` 只往子进程 stdin 写一行 `close`，不阻塞（`:295-304`）；子进程播完收起动画自己 `app.quit()`（`:228-234`）。
+
+### 1.6 预览入口 `python -m ui.qt_main`
+
+定位：「不碰 Tk 版启动流程、不开托盘/闪屏/单实例锁，纯粹把 Qt 主窗口画出来验证布局与 core 调用」
+（`ui/qt_main/__main__.py:7-9`）。相同：插 `_qt` 路径（`:19-22`）、`QApplication.instance() or ...`、
+`fonts.install`、`QtMainWindow` + `show` + `exec`（`:35-43`）。不同：无 `InstanceServer`、无语言安装、
+无 `fx.bootstrap`、无 `_SmoothWheel.set_speed`、无闪屏、无托盘、`setQuitOnLastWindowClosed(True)`（`:36`）、
+不挂 `restart_app`、不设 `app.setWindowIcon`。PySide6 缺失时打印安装提示返回 1（`:27-31`）；
+正式入口则是**静默回落 Tk**——两者行为不同，别拿预览当验收。
+
+---
+
+## 2. 模块地图（`ui/qt_main/`，29 个 py）
+
+| 文件 | 行 | 职责（文件头自述） | Tk 对应物 |
+|---|---|---|---|
+| `window.py` | 4146 | Qt 主窗口顶层框架：布局组装、配置管理、主题切换（含三清单页 + 迁移执行） | `ui/main_window.py` + 一堆 `mw_*` mixin |
+| `app_qt.py` | 185 | Qt 版应用入口：QApplication、单实例、语言、闪屏、托盘、`restart_app` | `app.py` 的 Tk 分支 |
+| `__main__.py` | 47 | 纯预览：只画窗口 | 无 |
+| `migration.py` | 267 | 迁移/准备两个 worker + `log_signal`/`progress_signal`/`finished_signal` | Tk 的 `after` 队列泵 |
+| `main_tabs.py` | 699 | 清单页签（自绘药丸 + 位图滑动切页） | `ui/rounded_tabs.RoundedTabs` |
+| `bottom_bar.py` | 166 | 底栏：网络延迟、火花线、置顶、铃铛、免责声明 | `ui/mw_pages` 里日志之后那一条 |
+| `history.py` | 1149 | 历史与回滚窗（`HistoryDialog` + `RollbackWorker` + `PartPickerDialog`） | `ui/mw_migration.action_rollback` |
+| `settings.py` | 1292 | 设置窗（五页、改完即生效、没有确定/取消） | `ui/mw_settings.py` |
+| `settings_widgets.py` | 651 | 设置页自绘控件（分段/滑条/步进/选项卡 + 分区卡） | `utils/helpers.py` 那套 |
+| `messages.py` | 730 | 消息中心悬浮抽屉（`MessageDock`） | `ui/message_center.py` |
+| `precheck.py` | 457 | 迁移前自检 + 二次确认（`show_precheck`/`ask_errors`/`ask_warnings`/`ask_migrate_confirm`） | `ui/precheck_dialog.py` + `ui/dialogs.ask_migrate_confirm` |
+| `folder_picker.py` | 170 | 可多选文件夹（树形勾选，返回相对 base 的路径） | Tk「原生多选失败后的自绘树形多选」 |
+| `pack_warning.py` | 240 | 整合包更新提醒（只能收起不能关） | `ui/pack_warning.py` |
+| `log_overview.py` | 359 | 日志总览：14px 色条 / 宽时变缩略图列 | `ui/log_overview.py` + `ui/log_minimap.py` |
+| `flip_button.py` | 548 | 「开始迁移」3D 翻转按钮 | `ui/flip_button.py` |
+| `grad_button.py` | 429 | 渐变按钮（逐条复刻 Tk 自绘） | `utils/helpers.create_gradient_button` |
+| `look.py` | 705 | 外观层：色值 + 整份 QSS + 3D 立体边 | 无一对一文件，数值取自 Tk 实测 |
+| `fonts.py` | 75 | 字体分层：`role_font`/`hint_font`/`body_font`/`label_font`/`icon_font`/`list_font`/`log_font`/`install` | Tk「逐控件显式写字号」 |
+| `switch_row.py` | 230 | 一行「开关 + 标题 + 说明」 | `utils/helpers.SwitchRow` |
+| `smooth.py` | 81 | 滚轮缓动控件族（组合 `qt_big_view` 的混入） | `SmoothScroller` |
+| `net_float.py` | 734 | 网络浮标 + 延迟曲线窗（`NetFloat`/`NetChartDialog`） | `ui/net_float.py` |
+| `toast.py` | 425 | 右下角吐司卡片（`ToastHost`） | `ui/toast.py` |
+| `tray.py` | 150 | 托盘图标 + 单实例服务端 | `ui/tray.py` |
+| `winstyle.py` | 64 | 原生标题栏（DWM）+ 图标路径 | `utils/helpers.get_icon_path`（但不能 import 它） |
+| `buttons.py` | 201 | 按钮显隐/顺序（键 `buttons_hidden`/`button_order`） | `ui/mw_common` |
+| `dialog_style.py` | 53 | 弹窗统一样式 | `ui/dialog_style` 那套 |
+| `star_slider.py` | 833 | 星空滑块/渐变文字/卡片（照参考图做的可复用控件） | 无；**主界面未 import** |
+| `pulse_demo.py` | 379 | 逐字波浪文字 `PulseText`（可 `python -m` 预览） | 无；仅 `flip_button.py:84` 注明「同一套曲线」 |
+| `__init__.py` | 21 | 说明两套界面平行；**其列出的 `paths.py`/`lists.py`/`log.py` 已不存在**（docstring 过期） | — |
+
+---
+
+## 3. 主窗口结构（`_build_ui`，`window.py:892`）
+
+`central = QWidget` + 顶层 `QVBoxLayout`（margins 10、spacing 8，`:895-899`）。以下按 `add` 顺序 = 视觉自上而下：
+
+1. **顶栏工具条**（`HBoxLayout`，右对齐，`:903-922`）：⚙ `settings_btn = GradientButton(kind="tool", height=34, font_pt=15.0)`（`:908`）、主题 `theme_btn`（`:915`）。
+2. **红色免费声明条** `warning_banner = look.WarningBanner`（`:925`；类在 `look.py:675`）。
+3. **源路径卡** `SectionFrame("📤 旧版整合包（要迁移出去的源）")`（`:931`）+ `source_edit`（`:935`）+ 浏览（`:939`）+「←填充路径」`copy_btn`（`:942`）+ `source_status`（`:952`）。
+4. **目标路径卡** `SectionFrame("⬇ 新版整合包")`（`:959`）+ `target_edit`（`:963`）+ 浏览（`:967`）+ `target_status`（`:976`）。
+5. **存档名卡** `SectionFrame("存档文件夹名称")`（`:982`）+ `world_edit`（宽 230，`:986`）+ 示例（`:991`）+ `world_status`（`:992`）。
+6. **清单卡** `SectionFrame("清单（三个页共用一个区，点标签切换）")`（`:1000`）：`edit_switch = SwitchRow("主界面编辑")`（`:1009`）→ `pack_warning_bar`（`:1018`）→ `tabs = MainTabs`（`:1026`）→ 三页（`:1045`/`:1064`/`:1088`）→ 页签行尾部药丸 `pack_pill`（`:1103`）/`apply_pill`（`:1105`）。
+7. **操作行** `bottom = HBoxLayout`（`:1180`）：`dry_run_check`（`:1184`）、`overwrite_check`（`:1191`）、右侧 `action_row`（`:1215`）里的 `history_btn`（`:1198`，高 44）与 `start_btn = FlipButton`（`:1205`）。
+8. **日志卡** `SectionFrame("执行日志")`（`:1112`）：工具栏（`:1128`：`big_log_btn:1117`、`fail_btn:1122`、`log_hint_label:1131`、`open_folder_btn:1119`、`clear_log:1125`）→ `log_text = LogEdit`（`:1147`）+ `log_overview = LogOverview`（`:1158`）→ 脚注（`:1163`：`log_status_label:1165` + `log_full_btn:1172`）。
+9. **底栏** `self.bottom_bar = BottomBar(theme, 免费声明)`（`:1228`，挂载 `:1255`）；原 `QPushButton` 置顶键换成 `GradientButton(colors=look.BTN_PIN)`（`:1240-1254`）；铃铛别名 `self.msg_bell = self.bottom_bar.bell`（`:1264`）。
+
+- **顺序要点**：`layout.addLayout(bottom)`（`:1222`）在 `layout.addWidget(log_group)`（`:1224`）**之前**，
+  所以视觉上「开始迁移」那一排在日志卡**上面**（`:1223` 注释也这么写）。改布局别凭印象。
+- `BottomBar` 五件（`bottom_bar.py:97` 起）：`net_label:110`、`spark = SparkLine:119`（类 `:26`）、`pin_btn:124`、
+  `bell = QToolButton:131`、`decl`（绝对居中，`:136`）；整条高 22（`:19`）。
+- **消息中心不是布局成员**，是 `QMainWindow` 右侧 dock：`addDockWidget(QtCore.Qt.RightDockWidgetArea, dock)`（`:2090`），
+  快捷键 Ctrl+M（`:1267`）。
+
+---
+
+## 4. 清单页签 `MainTabs`
+
+- `class MainTabs(QWidget)`（`main_tabs.py:591`），docstring（`:2-17`）自述是「Tk 的 `ui/rounded_tabs.RoundedTabs`
+  在 Qt 里的对应物」，并模仿 QTabWidget 的一个子集。
+- 内部三件：`_Bar`（`:58`，自绘药丸条 + 长按尾部药丸）、`_Pages`（`:377`）、`_SnapSlide`（`:341`，动画用位图）。
+  常量 `BAR_H=44 / PILL_H=34 / RADIUS=12 / SLIDE_MS=170 / PAGE_MS=150 / LONG_PRESS_S=1.0`（`:25-34`）。
+- 公开 API：`addTab:613`、`setTabText:637`、`setCurrentIndex:654`、`set_locked:668`、`add_tail:677`、信号 `currentChanged:592`。
+- `window._make_list_page`（`window.py:1291`）**只造单页控件**（提示 QLabel → 红色警告 → 可选 `top_widget` →
+  文本框 → 按钮排 → 可选图例），它本身不认识页签；`MainTabs.addTab(page, label)` 把页收进去（`:1045`/`:1064`/`:1088`）。
+- 页序与索引：模组 `0`（`:1045`）、config `1`（`:1064`）、其它 `2`（`:1088`），与 `_list_pages()`（`:3690-3693`）一致。
+- 每页按钮排由 `_register_button_row`（`window.py:1398`）登记，key 供「界面按钮」显隐/排序复用。
+- 「其它文件」页多一个 `top_widget=self._make_conflict_row()`（`:1087`，工厂 `:1361`）——同名文件「覆盖/跳过」行；
+  config 页多一行图例（`legend=True`，`:1063`，构建 `:1327-1339`）。
+- **切页动画**：`setCurrentIndex:654` → `_Pages.show_page:430`：先 `_snapshot(page)`（`:472`）藏页拍位图，
+  `_SnapSlide` 从 `y=+10` 滑到 0，`PAGE_MS=150`（`:457`）OutCubic，动画结束才显示真页；选中块另有 `_Bar.slide_to:118` 的 170ms 滑动。
+  时长乘 `fx.anim_scale()`（`main_tabs.py:39`），特效关闭时直接到位。
+- `window._on_tab_changed`（`window.py:1628`）**只做一件事**：`self.config["list_tab"] = index`；动画全在 `MainTabs` 内。
+
+---
+
+## 5. 日志卡
+
+- `LogEdit`（`window.py:195`，`_SmoothWheel + QTextEdit`）；双击判定 `_dispatch_double_click:208` → 回调
+  `_locate_from_log_line:3741`。挂载 `:1147`，`setMaximumBlockCount(5001)`（`:1151`）。
+- `LogOverview`（`log_overview.py:40`）挂 `:1158`，右侧 14px 细色条；docstring（`:3-6`）说明宽度 ≥48px 时变缩略图列
+  （`_MINIMAP_W = 48`，`:27`），封装 `row_with_overview:355`。
+- `log()`（`window.py:3869`，`@QtCore.Slot(str, str)`，`:3868`）：`secrets.redact` → `session_log.append(save=True)`（`:3883`）
+  → 级别配色（`:3888-3897`）→ INFO 子类色走 `ui/log_kinds.classify`（`:3905`）→ `cursor.insertText`（`:3927`）
+  → 块 `setUserState(级别码)`（`:3931`，码表 `:3687-3688`）→ ERROR 记失败项（`:3944`）→ 滚底（`:3948`）
+  → `_fade_log_block`（`:3949`）→ `_append_big_log`（`:3950`）。
+- 行淡入 `_fade_log_block`（`:3839`）：`FrameAnim` alpha 0→255，时长 `180 * fx.anim_scale()`（`:3851`）；
+  写 alpha 的是 `_set_log_block_alpha`（`:3824`，`LineUnderCursor` + `mergeCharFormat`）。
+- **放大日志窗不另立文件**：`_open_big_log_view`（`:3233`）就地建 `QDialog(self)`（`:3238`，`fit_window(660,420,1000,700)` `:3240`），
+  内含 `SmoothTextEdit`（`:3255`）+ `row_with_overview`（`:3260-3262`）；单例 `self._log_big_view`，关掉只是 hide、再点复用
+  （`:3236`）；刷新 `_refresh_big_log:3270`，计数动画 `_update_big_log_count:3284`。
+- 配套入口：`_open_full_log:3201`（开会话日志文件）、`_open_log_folder:3217`、`_clear_log:3779`、`_refresh_log_status:3807`。
+- 容量：内存 `deque(maxlen=5000)`（`utils/session_log.py:21`，`ui/mw_log.py:417`、`window.py:464` 传 5000）与
+  `setMaximumBlockCount(5001)` 基本对齐 —— 5000 个文件的迁移会把阶段标题/自警顶出去，**这不是"吵"，是信息丢失**。
+  降噪方案写在 `docs/PLAN-qt-smart-log.md`（**未批准，别当成已实现**）。
+
+---
+
+## 6. 子窗与对话框
+
+| 功能 | 类 / 入口 | 要点 |
+|---|---|---|
+| 设置 | `SettingsDialog`（`settings.py:350`），入口 `window.py:739 _open_settings` | 五个页签、改完即生效、只有「✕ 关闭」；单例非模态（`:745-767`） |
+| 历史与回滚 | `HistoryDialog`（`history.py:474`），入口 `window.py:3191 _view_history` | 左列档案、右详情、底部回滚/删除；回滚在 `RollbackWorker`（`:40`）后台跑 `core.migrator.do_restore`；先经 `PartPickerDialog`（`:68`）选类别；`:3199` 用 `exec()` 模态 |
+| 消息中心 | `MessageDock`（`messages.py:356`），入口 `window.py:2079 toggle_message_center` | 是 QDockWidget，但 show 时改成浮动无边框 Tool 窗贴右下；`addDockWidget` 在 `:2090` |
+| 按钮显隐排序 | 实际入口在**设置窗第 4 页**（`settings.py:805-872`，表 `_BtnTree:116`） | `window.py:1546 _open_button_prefs` 与 `buttons.py:113 ButtonPrefsDialog` 还在，但**全仓无调用点** |
+| 自检 / 二次确认 | `precheck.py`：`show_precheck:415`、`ask_errors:391`、`ask_warnings:403`、`ask_migrate_confirm:445` | 被 `window.py:44` 替换进 `migration` 模块属性；调用点 `:2839`（有错误，纯展示）、`:2849`（有提醒，返回 bool）、`:3051-3055`（正式迁移二次确认） |
+| 文件夹多选 | `pick_folders`（`folder_picker.py:165`）→ `FolderPickerDialog:43` | 树形勾选，返回**相对 base** 的路径并去掉被祖先覆盖的项；入口 `window.py:2508 _pick_folders_into`（`:2520-2523`），供 `_add_config_dir:2528`/`_add_extra_dir:2537` |
+| 整合包更新警告 | `PackWarningBar`（`pack_warning.py:96`，弹窗 `open_dialog:191`） | 只能收起不能关；挂载 `window.py:1018`，收起后入口是页签行 ⚠ 药丸（`:1103`） |
+| 网络浮标 / 曲线 | `NetFloat`（`net_float.py:57`）/ `NetChartDialog:715` | 入口 `window.py:2123 _sync_net_float`、`:2166 _toggle_net_float`、`:2187 _open_net_chart` |
+| 吐司 | `ToastHost`（`toast.py:253`） | 入口 `window.py:2035 toast()` |
+
+---
+
+## 7. 大视图与差异视图（Qt 与 Tk 用的是同一套类）
+
+- 大视图：`_open_big_view`（`window.py:3353`）→ `from ui.qt_big_view import QtBigView`（`:3370`，类在
+  `ui/qt_big_view.py:3607`），构造 `:3386`；同清单单例（`:3355-3364`），打开期间 `_lock_edit("bigview")`（`:3405`）。
+- 差异：`_open_diff_view`（`window.py:3639`）→ `from ui import qt_diff_view`（`:3642`）+ `available()` 守卫
+  （`:3643`，函数在 `ui/qt_diff_view.py:1175`），类 `QtDiffView:302`，构造 `window.py:3669`。
+- **同一套，不是两套**：Qt 主界面与 Tk 主进程用同样这两个类。Tk 侧装窗在 `ui/qt_host.py:176/189`（bigview）、
+  `:199/204`（diff），调用方 `ui/mw_qt.py:204/231`。
+- **进程差异**：Qt 主界面**进程内直建**（`window.py:3640` docstring 明写「进程内，不需要子进程/pump」）；
+  Tk 主进程走 `ui/qt_host.py` **子进程**（`qt_host.py:2-18` 解释：避免 Tk/Qt 共享主线程触发
+  `PyEval_RestoreThread` 致命崩溃）。两侧共用 `_make_hooks`（`qt_host.py:59`），Qt 侧在 `window.py:3377`/`:3662` 取用。
+- `QtDiffView` 与 `QtBigView` 共享组件（`qt_diff_view.py:20-21` 从 `qt_big_view` 借 `AnimButton/CardDelegate/CardModel/DetailDialog`）。
+
+### 7.1 `--qt-host` 子进程（Tk 后端才用）
+
+- 请求 JSON：`kind=diff|bigview` + `theme` + `result`/`command` 路径（`qt_host.py:20-34`）。
+- 结果 JSONL 行：`apply` / `write_back` / `theme_ok` / `close`（`:36-42`），写前过 `utils.secrets.scrub_obj`（`:110-120`、`:139-147`）。
+- 子进程内用 QTimer **伪造主进程的** `hooks.after`/`after_cancel`（`:59-92`）。
+- **必须** `setQuitOnLastWindowClosed(True)`（`:219-231`）：主进程靠"这个进程还在不在"判断窗口是否开着。
+- 父进程看门狗 1.5s 一次，用 `GetExitCodeProcess == 259` + 父进程创建时间防 pid 复用（`:233-295`）；
+  命令轮询 300ms 处理 `raise`/`entries`/`language`/`theme`（`:305-374`）。
+- 拉起方 `ui/mw_qt.py:320-328`（冻结态 `sys.executable --qt-host`、源码态 `python app.py --qt-host`、
+  `CREATE_NO_WINDOW`、stdout 落 `.log`）；退出 `stop_qt_host()`（`:461`，被 `app.py:659`/`:708`/`:858` 调用）；
+  临时目录 `tempfile.gettempdir()/mctool_qt_<pid>` + `atexit` 清理（`:278-300`）。
+- ⚠ 遗留：`ui/mw_qt.py:118-179` 的 `_pump_qt`/`_flush_qt_deletes` 是「Tk 内 processEvents 驱动 Qt」时代产物，
+  `_flush_qt_deletes` 会在主进程 import PySide6（`:173`）；全仓 `_qt_views` 只有过滤/赋值（`:130/143/155`、
+  `ui/mw_theme.py:203-210`）**没有任何 append**，所以这段是空转（静态结论，未运行验证）。
+
+---
+
+## 8. 外观层（`theme` / `look` / `fonts` / `winstyle`）
+
+- **主题色唯一来源**：`from utils.theme import LIGHT_THEME, DARK_THEME`（`window.py:22`），
+  `self.theme = DARK_THEME if theme_name == "dark" else LIGHT_THEME`（`:423`）。`look`/`fonts` 都不自带调色板。
+- `_apply_theme`（`window.py:491`）是**唯一总开关**：`setStyleSheet(look.build_qss(self.theme))`（`:494`）
+  → 标题栏 `_style_titlebar:507`（`:498`）→ 逐 `look.SectionFrame.set_theme`（`:499`）→ 重建 `GradientButton` 圆角/禁用面色（`:502`）。
+- `look.build_qss`（`look.py:169`）是**纯函数**：theme dict → 整份 QSS。辅助 `button_rules:134`、`menu_qss:453`、
+  `entry_border:119`、`three_d_shades:104`（docstring `:2-14` 声明数值取自 Tk 自绘控件实测）。
+- `fonts.py` 只管字号字族：`role_font:38`、`hint_font:45`、`body_font:50`、`label_font:55`、`icon_font:60`、
+  `list_font:65`、`log_font:70`、`install(app):75`；基准雅黑 9pt（`:17`、`:21-24`）。
+- `_toggle_theme`（`window.py:527`）：换 theme → `_apply_theme` → `_after_theme_change:659` → 600ms 圆形揭示
+  `_play_theme_reveal:554` → `save_raw_config({"theme": ...})`（`:547`）→ toast。
+
+### 8.1 原生标题栏 `winstyle.py`
+
+- `icon_path()`（`:15-32`）：`sys._MEIPASS/1.ico` → 产品目录 `1.ico` → cwd `1.ico`。
+  为什么不复用 `utils.helpers.get_icon_path`：原文「那个模块顶层 import tkinter,Qt 进程不能碰（会把 `_tkinter`
+  拉进来,还会多花 0.26s 启动）」（`:19-20`）。
+- `style_window_hwnd(hwnd, dark=False, round_corners=True)`（`:36-64`）只做四件 DWM 事：
+  `DWMWA_USE_IMMERSIVE_DARK_MODE(20)`（`:51`）、`DWMWA_CAPTION_COLOR(35)` 深 `0x202020`/浅 `0xF0F0F0` 按 BGR 拼（`:52-58`）、
+  `DWMWA_TEXT_COLOR(36)` 深 `0xffffff`/浅 `0x000000`（`:59`）、`DWMWA_WINDOW_CORNER_PREFERENCE(33)=2` 圆角（`:60-61`）。
+- 为什么要显式写底色字色：「只把 immersive dark 设回 0 不会恢复浅色标题栏(DWM 对第一次的 dark 有粘性)」（`:49-50`）。
+- ⚠ 原文：「不要给窗口加半透明 / 无边框:窗口一旦是 layered,DWM 会跳过自己的弹出 / 关闭 / 最小化动画
+  (实测"窗口啪一下就没了")。所以保持原生框,只改标题栏配色。」（`:7-8`）。
+- 异常一律静默返回 False（`:9`、`:63-64`），界面退回系统默认外观。
+
+---
+
+## 9. 线程模型（worker → 主线程）
+
+- 口径在 `ui/qt_main/migration.py:4-7`：Tk 用 `root.after` 队列泵，Qt 用 **Signal**（worker 子线程 `emit`，
+  AutoConnection 自动排队回主线程）。**绝不能在 worker 线程里碰控件。**
+- `MigrationWorker(QObject)`：`log_signal(str,str)`（`:24`）、`progress_signal(int,str,float,str)`（`:28`）、
+  `finished_signal(bool,str)`（`:30`）、`@QtCore.Slot()` `run`（`:51-52`）。
+  为什么信号参数用 `str` 不用 `object`（`:26-27`）：`object` 在部分 PySide6 版本要先 `qRegisterMetaType`。
+- `PrepareWorker(QObject)`：`finished_signal(object)` 回 `{"plan","disk"}` 或 `{"error"}`（`:88-96`、`:102-128`）。
+- 装配（`window.py:2988-2997`）：`moveToThread` + `started.connect(worker.run)` + 结果连到**绑定方法** `self._on_prepared_slot`。
+- `RollbackWorker` 同一套（`history.py:40-65`）；`history.py:6` 明说与 `migration.py` 同一线程模式。
+- `window.log` 为什么标 `@QtCore.Slot(str, str)`（`window.py:3868-3869`）：为被 `QMetaObject.invokeMethod`
+  从后台线程跨线程调用（扫描线程报错走这条路），理由在 docstring `:3872-3874`；worker 日志走 `log_signal` → `log` 正常信号连接。
+- **反面证据 1**：`Q_ARG(object, ...)` 在 PySide6 报 `Unable to find a QMetaType for object` →
+  扫描结果改用 `Signal(object)` `_scan_done`（`window.py:385-388`、`:3469-3473`）。
+- **反面证据 2**：网络探测**能把结果序列化成 str** 才敢用 `invokeMethod`（`window.py:2097-2120`）。
+
+---
+
+## 10. 动画与帧
+
+- `utils/anim.py` 对外入口：`hold()`/`release()`/`holding()`（`:48,59,72`，引用计数，回零才 `timeEndPeriod(1)`）、
+  `refresh_hz(win)`（`:174`）、`frame_ms(win)`（`:200`）、`slow_ms()`（`:207`）、`is_slow(win)`（`:212`）、
+  `delay(win, slow)`（`:232`）、`FrameLoop(widget, step)`（`:245`）。常量 `FPS_CAP=240`（`:36`）、`FPS_SLOW=30`（`:37`）、
+  `_MS_MIN=4`（`:38`）、`_MS_MAX=33`（`:39`）。`FrameLoop` 是 Tk 专用（`widget.after:293`、`after_cancel:343`、`bind("<Destroy>"):330`）。
+- Qt 侧用 `ui/qt_frame_anim.py` 的 `FrameAnim(QObject)`（`:44`）：接口是 `QVariantAnimation` 子集（`:15-19`），
+  内部 `QVariantAnimation` 只算插值**从不 `start()`**（`:53`），节拍来自 `PreciseTimer`（`:55-57`）；
+  `start()` 里 `_frame_ms(self._w)` + 立刻出第一帧（`:95-98`）；`setCurrentTime` 不发 `finished`，所以自己 `emit`（`:108-109`）。
+- 已接入：`grad_button.py:194,198,203`、`main_tabs.py:77,387`、`messages.py:491`、`settings.py:234,475`、
+  `settings_widgets.py:71`、`switch_row.py:61`、`window.py:626,3314,3848`。
+  例外：`flip_button.py:318-321` 与 `toast.py:378-382` 自己用 `QTimer`，但同样取 `anim.frame_ms`。
+- **帧粒度事实**（`utils/anim.py:4-20`）：实测 `after(16)` = 50.0fps / p90 30.45ms、`after(4)` = 64.3fps、
+  `timeBeginPeriod(1)` 之后 `after(4)` = 232.5fps；`anim.py:18-20` 警告「别在忙泵里量」。
+- Qt 侧差异（`ui/qt_frame_anim.py:4-8`）：`QVariantAnimation` 固定 16ms，240Hz 屏同长度动画只有 9/10/…/38 次
+  `valueChanged`，Tk 侧能跑到 230fps。所以 Qt 的动画**看起来比 Tk 少帧**是机制差异，不是丢帧 bug。
+
+### 10.1 滚动缓动继承链（改之前先看顺序）
+
+- `ui/qt_main/smooth.py` 只做「主界面几种控件的组合」：从 `ui.qt_big_view` 取 `SmoothTextEdit as _BigSmoothTextEdit`
+  与 `_SmoothWheel`（`:24-25`）。
+- 混入本体 `_SmoothWheel` 在 `ui/qt_big_view.py:1286`；`smooth.py` 里派生：`SmoothScrollArea(_SmoothWheel, QScrollArea)`
+  48px（`:28-32`）、`SmoothTree(_SmoothWheel, QTreeWidget)` 3×行高 + `ScrollPerPixel`（`:35-49`）、
+  `SmoothList(...QListWidget)` 60px（`:52-60`）、`SmoothLogText(_BigSmoothTextEdit)` 3×linespace 下限 12（`:63-74`）、
+  `StaticTextEdit` 直接 `wheelEvent` → `e.ignore()`（`:77-81`）。
+- `qt_big_view.py` 侧派生：`SmoothTable(QTableView):1483`、`SmoothCards(QListView):1491`、`SmoothTextEdit(QTextEdit):1496`；
+  参数 `WHEEL_EASE=0.44`（`:1306`）、`WHEEL_SNAP_PX=0.6`（`:1307`）、`GLIDE_SCALE`（`:1310`）、`set_speed()`（`:1313-1323`）、
+  `apply_config_speed()`（`:1325-1333`）、默认 `wheel_px()=48`（`:1335-1341`）。手感数值与 Tk 对照在 `smooth.py:8-13`。
+
+---
+
+## 11. 配置契约（最容易踩死的地方）
+
+### 11.1 两边的 `save_config()` 不对称
+
+- **Qt 是合并**：`config = dict(self.config)`（`window.py:3954`），只 `update` 它自己编辑的 15 个键（`:3955-3971`：
+  `source/target/world/dry_run/overwrite/extra_conflict/mod_list/config_list/extra_list/list_tab/edit_enabled/`
+  `blank_exit_edit/sfx_on/sfx_hover/sfx_press`），再 `save_raw_config(config)`（`:3972`）。**不清理任何键**。
+- **Tk 是全量重建** 40+ 键、没有 `dict(self.config)` 底（`ui/main_window.py:744-815`），写盘
+  `atomic_json(CONFIG_FILE, config, indent=4)`（`:819-820`）。**配置键的权威列表就在这里**（注释 `:804-805`、`utils/config.py:65-69`）。
+- `save_raw_config` 本身是读-改-写保留式：`merged = load_raw_config(); merged.update(dict(data))` + `atomic_json`（`utils/config.py:72-76`）。
+
+### 11.2 后果（三个真实陷阱）
+
+1. Qt 的 `self.config` 是**启动快照**（`window.py:412` 读一次，全文 58 处 `self.config.get(`），
+   所以外部（Tk 设置窗 / 另一个进程 / 手改 JSON）在 Qt 启动后改的键，会被 Qt 下次保存用快照旧值**写回**。
+2. 手删的键会被 Qt 的 `save_raw_config` **复活**（因为快照里还在）。
+3. 唯一明确只有 Qt 写的键：`extra_defaults` 被 Qt 清成 `[]` 并写回（`window.py:2764-2765`），Tk 故意不写（`ui/main_window.py:776-777`）。
+
+另外两条走原始字典的写路径：设置窗 `save_raw_config(raw)`（`settings.py:1102-1103`）、`edit_enabled` 单独 raw 写（`window.py:1865-1866`）。
+设置保存的总落盘点在 `window.py:888`（方法体 `_apply_settings` 起于 `:769`）。
+
+### 11.3 启动读了哪些键
+
+`self.config = fx.from_config(load_raw_config())`（`window.py:412`，注释 `:410-411`），紧随其后读：
+`language`/`theme`（`:417-424`）、路径与开关（`:427-439`）、`edit_enabled`/`blank_exit_edit`（`:456-457`）、
+`pack_warning_collapsed`（`:1021`）、`list_tab`（`:1092`）、`start_btn_feel`（`:1206`）。
+唯一晚读盘的是滚轮档位：首次滚轮才 `load_raw_config()` 取 `scroll_speed`（`ui/qt_big_view.py:1329-1330`），
+随后又被 `self.config["scroll_speed"]` 覆盖（`window.py:853`）。
+
+### 11.4 所以「加一个新配置键」要怎么做
+
+- 键必须进 Tk 的 `ui/main_window.py save_config()` 全量列表，否则用户下次在任何地方改设置就会把它抹掉
+  （这条是仓库硬约束，见根 `AGENTS.md`）。
+- Qt 侧如果要写它，**优先走 `save_raw_config({...})` 单键写**（保留式，不碰别人的键）；
+  别只把它塞进 `self.config` 再整体 `save_config()` —— 那会把快照里其它键的旧值一起写回。
+- 启动后要立刻读（`load_config()` 之后马上），晚读会被别处的 `save_config()` 用默认值写回。
+
+---
+
+## 12. 测试
+
+- 跑法：`python tools/run_all.py`（全量）/ `python tools/run_all.py qt_main`（只跑文件名带 `qt_main` 的）
+  （`tools/run_all.py:11-14`）。筛选是**文件名子串**（`测试目录.glob("test_*.py")` + `if 关键字 and 关键字 not in p.name: continue`，`:28-34`、`:71`）。
+- **每个测试文件独立进程**：含 `TestCase` 走 `python -m unittest <module>`，老式冒烟脚本直接当脚本跑（`:42-44`）；
+  `cwd=tools`、`PYTHONIOENCODING=utf-8`、`MCTOOL_LANG=zh`（`:40-41`、`:49`）；单文件超时 300s（`:25`）；全过退出码 0（`:95-102`）。
+  理由（`run_all.py:4-9`）：Qt 测试各建 QApplication/主窗并 monkeypatch 全局，同进程会「单跑通过、全量随机挂」。
+  **不要拿 `unittest discover` 当 CI 信号。**
+- Qt 测试硬要求：`offscreen` 必须在 import PySide6 **之前**设 —— 20 个文件用
+  `os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")`（如 `tools/test_qt_main_widgets.py:8`、`tools/test_qt_main_overview.py:9`），
+  `tools/test_qt_scroll_regressions.py:22` 直接赋值。所以不需要真实显示器/可见窗口。
+  `QApplication` 单例统一 `QtWidgets.QApplication.instance() or QtWidgets.QApplication([])`（如 `tools/test_qt_frames_and_scroll.py:35`、`tools/test_qt_win.py:27`）。
+- 配置必须隔离：`MCTOOL_CONFIG` 指向临时目录 + `_testcfg.use_config`（`tools/test_qt_fallback.py:9-21`），历史目录也指临时目录。
+
+### 12.1 21 个 `test_qt_*` 按用途分组
+
+- **平台 / 宿主契约**：`test_qt_fallback`（PySide6 载入后绝不在同进程建 `Tk()`；`_重启为纯Tk进程` 要放锁、`MCTOOL_MAIN=tk` 压过后端）、
+  `test_qt_win`（`fit_window` 尺寸钳制，离屏跑）、`test_qt_scroll_regressions`（Qt 必须绝不被 import 进 Tk 应用进程）。
+- **主界面 parity**：`test_qt_main_parity`、`test_qt_main_lists_parity`、`test_qt_main_input_parity`、`test_qt_main_links_buttons`、
+  `test_qt_main_settings_parity`、`test_qt_main_history_parity`、`test_qt_main_completion`、`test_qt_main_pack_warning`、
+  `test_qt_main_edit_sfx`、`test_qt_main_message_center`。
+- **外观与自绘控件数值**：`test_qt_main_look`（基准图 `_dctest/accept/shots/tk_main.png`）、`test_qt_visual_parity`、
+  `test_qt_main_widgets`（toast + flip 按钮离屏渲染）、`test_qt_main_widgets2`（SwitchRow/MainTabs/BottomBar 文案与顺序）、
+  `test_qt_star_slider`、`test_qt_frames_and_scroll`、`test_qt_update_fixes`、`test_qt_main_overview`。
+
+---
+
+## 13. 13 条坑（会再踩）
+
+1. **Qt 进程不能 import tkinter**，也不能 import 顶层 import tkinter 的模块（`ui.mw_common`、`utils.helpers`）：
+   `ui/qt_main/buttons.py:11`、`look.py:13`、`settings.py:54`、`winstyle.py:4-5`、`app_qt.py:12-14`。
+   共享主线程 → GIL 致命崩溃，是这套结构存在的**唯一原因**。
+2. **`tk()` 不能做成模块级常量**：它取屏幕缩放，导入时 `QApplication` 可能还没建（`window.py:50`）。
+3. **信号必须连到 `self` 的 Slot 方法，不能连 lambda**：lambda 没有接收对象，Qt 判不出排到哪个线程，
+   会直接在 worker 线程执行 → 越线程碰界面（`window.py:2993-2994`）。
+4. **`list`/`None` 不能用 `invokeMethod` + `Q_ARG(object)`** 回主线程（PySide6 报 `Unable to find a QMetaType for object`），
+   改走 `Signal(object)`（`window.py:3471-3473`）。
+5. **一次物理点击会依次送给被点控件和它的每一层祖先**，应用级 `eventFilter` 会看到同一次点击好几遍 →
+   必须记 origin 并在事件循环转一圈前跳过（`window.py:1932-1936`；`messages.py:702-703` 同理要排除主窗口自己）。
+6. **`grab()` 的位图通常没有 alpha 通道**，直接 `DestinationOut` 擦出来是黑的；必须先铺 `ARGB32_Premultiplied` 画布（`window.py:596-597`）。
+7. **窗口不要加半透明/无边框**（`winstyle.py:7-8`）：一旦 layered，DWM 会跳过弹出/关闭/最小化动画。
+8. **控件级 `::item` 样式表会让 `QStyleSheetStyle` 接管 item 绘制**，`Qt::BackgroundRole`/`ForegroundRole` 失效，
+   分组行必须自绘（`settings.py:88-91`）。
+9. **`QPainter` 必须先显式 `NoPen`**：只设画刷时，默认画笔会给轨道和圆钮描 1px 浅色边（`switch_row.py:181-184`）。
+10. **复用 `ensure_app` 会连带把 `quitOnLastWindowClosed` 改成 False**，主界面调完必须恢复，
+    否则「切一次主题后关窗退不出程序」（`window.py:663-665`）。
+11. **`QtDiffView` 不能传 `parent=self`**（普通 QWidget 会被画进主窗口而不是弹出来）；**`hooks` 不能给 None**
+    （图标懒加载/动画都走 `hooks["after"]`，给空就静默失效）（`window.py:3658-3661`）。
+12. **滚轮缓动混入必须写在前面**（反过来 Qt 自带 `wheelEvent` 先命中）、`QAbstractItemView` 必须 `ScrollPerPixel`、
+    `QPlainTextEdit` 不能套这个混入（单位是行，按像素会一次滚几十行）（`smooth.py:16-20`）；
+    `SmoothTree` 空树时 `sizeHintForRow(0)` 返回 `-1`，不能写 `or 20`（`-1` 是真值）（`smooth.py:44-49`）。
+13. **`valueChanged` 不能做信号对信号连接**（PySide6 6.12 直接 `RuntimeError`），且 `frame_ms` 必须传**顶层窗口**，
+    否则子控件被强制原生化（`ui/qt_frame_anim.py:22,25-26`）；动画期间不 `hold()` 就被 15.6ms 粒度卡回约 64fps
+    （`utils/anim.py:238`，项目里已踩三次 `:248-250`）。
+
+---
+
+## 14. 已知遗留 / 待验证
+
+- `ui/qt_main/__init__.py` 的模块清单（docstring `:12-17`）已过期：`paths.py`（`:14`）、`lists.py`（`:15`）、
+  `log.py`（`:17`）三个文件**目录里不存在**（这三块都在 `window.py` 里），照抄会写出死路径。
+- `buttons.py:113 ButtonPrefsDialog` 与 `window.py:1546 _open_button_prefs` 全仓无调用点（真入口在设置窗第 4 页）。
+- `star_slider.py` / `pulse_demo.py` 是独立可预览控件，**主界面未 import**（`pulse_demo` 只被 `flip_button.py:84` 注明同曲线），用途待定。
+- `ui/mw_qt.py:118-179` 的 `_pump_qt`/`_flush_qt_deletes` 空转（见 §7）。
+- 本册行号基线是 2026-11-28 的工作区（含未提交改动）；提交 `d4d8035` 上可能差几行。
+- 未亲读、只按结构推断的项：`star_slider` 的预期用途、`pulse_demo` 是否会挂到「开始迁移」按钮。
+
+---
+
+## 15. 启动闪屏：两个入口共用一份（2026-11-29）
+
+- `ui/qt_main/boot_splash.py` 是**唯一**的启动闪屏时序：`start()` 拉起独立进程并返回
+  `(句柄, t0)`，`finish()` 补足 1.5s 最短时长再 `close()`。正式入口 `app_qt.run` 和
+  预览入口 `python -m ui.qt_main` 都必掉用这两个函数（`start` → 建窗口 → `finish` → `show`）。
+- 踩过的坑：预览入口 `__main__.py` 以前**整段没有闪屏**，从 `python -m ui.qt_main` 起来的
+  Qt 窗口永远看不到启动动画——用户报的「Qt版启动动画没了」就是它（配置里
+  `main_window_backend` 还是 `tk`，说明用户走的是预览入口，不是 `app.py`）。
+- `SPLASH_MIN_SEC` 现在定义在 `boot_splash`，`app_qt.SPLASH_MIN_SEC` 只是别名。
+- 回归测试：`tools/test_qt_boot_splash.py`（时序、最短时长、关掉开关时不碰 Qt、预览入口顺序）。
+
+---
+
+## 16. 尾部药丸溢出 &「↩ 还原清单」（2026-11-29）
+
+- **「↩ 还原清单」**（`window.py:1398-1410` → `_restore_archive_lists`）：应用过档案后
+  （`_applied_lists` 有值）才显示。它把**档案里那份**三清单重铺回主界面，**路径一个字不动**；
+  和「↩ 还原到应用前」不同——那颗退的是应用前的界面快照（连路径/存档名一起退）。
+  别把两者合掉，语义不一样。
+- **药丸优先级**（`main_tabs.py` `TailHandle.priority`）：窗口放不下时按数字从小到大省掉，
+  同优先级从右往左。当前 pack=2 / restore=1 / apply=9。主入口的优先级必须最大。
+- **两条兜底**：省到只剩一颗还放不下时，按可用宽度等分压缩（下限 40px，见
+  `layout_items`），文字走 `_tail_text` 的右端省略。所以最小窗口下主入口是「被压窄 +
+  可能带 …」，不是「被裁掉/点不到」。
+- **`setTabText` 必须调 `_sync_tails()`**：清单条数一挂上去标签就变宽，可用宽度骤降。
+  以前不重算，实测 858 宽的窗口里主入口只剩 1.4% 可见。加标签文字的任何新路径都要顾这条。
+- **已知下限**：药丸区窄到 46px 以下时 40px 的压缩下限兜不住（右边缘越界）。主窗口最小 720
+  ⇒ 药丸区约 240，走不到；只有把 MainTabs 嵌进更窄的宿主时才会。见 `layout_items` 的注释。
+- 回归测试：`tools/test_qt_main_widgets2.py`（MainTabs 几何/压缩/省略/条数重算）、
+  `tools/test_qt_main_lists_parity.py` 的 `TailPillFitTests`（真窗口最小宽四种组合、1100 宽、
+  条数 0→456、英文 1000）。

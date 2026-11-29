@@ -29,7 +29,7 @@ _CFG_PATH = os.environ["MCTOOL_CONFIG"]
 def setUpModule():                     # 全量跑时各模块各用各的临时配置
     _use_config(_CFG_PATH)
 
-from PySide6 import QtCore, QtWidgets  # noqa: E402
+from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 from utils import config as _cfg  # noqa: E402
 from utils import secrets  # noqa: E402
 
@@ -129,6 +129,88 @@ class DialogThemeAndButtonsTests(_Base):
         self.assertEqual(d.sfx_test_btn.property("kind"), "neutral")
         self.assertEqual(d.close_btn.property("kind"), "danger")     # 关闭即完成（改动已落地）
         self.assertIsNone(d.findChild(QtWidgets.QDialogButtonBox))   # 没有「确定/取消」
+
+    def test_tab_bar_does_not_paint_its_own_background(self):
+        """药丸是画在窗口底色上的：页签条若自己铺一层主题底色，药丸右侧就会
+        多出一条与对话框底色不同的灰带（用户反馈「药丸背景有问题」）。"""
+        d = self.dialog()
+        d.resize(760, 620)
+        d.show()
+        pump(60)
+        bar = d._tabs.tabBar()
+        img = d.grab().toImage()
+        y = bar.height() // 2
+        origin = bar.mapTo(d, QtCore.QPoint(0, 0))
+        # 最后一颗药丸右侧的空白区：必须与对话框自己的窗口底色一致
+        last = bar.tabRect(bar.count() - 1)
+        empty_x = origin.x() + last.x() + last.width() + 10
+        empty = QtGui.QColor(img.pixel(empty_x, origin.y() + y))
+        dialog_bg = QtGui.QColor(img.pixel(10, d.height() - 80))
+        self.assertEqual(empty.name(), dialog_bg.name())
+        # 药丸之间的间隙同理
+        gap_x = origin.x() + bar.tabRect(1).x() - 2
+        gap = QtGui.QColor(img.pixel(gap_x, origin.y() + y))
+        self.assertEqual(gap.name(), dialog_bg.name())
+        d.close()
+
+
+class ButtonsPageTreeTests(_Base):
+    """「界面按钮」表对齐 Tk 的 Treeview：整行直角选中、列宽、分组淡彩底、隐藏行红字。"""
+
+    def _dialog(self, theme="dark", **cfg):
+        from utils import theme as thememod
+        self.host.theme = dict(thememod.DARK_THEME if theme == "dark"
+                               else thememod.LIGHT_THEME)
+        return self.dialog(theme=theme, **cfg)
+
+    def test_tree_uses_own_qss_instead_of_the_global_rounded_blue_item(self):
+        d = self._dialog("dark")
+        t = d.btn_tree
+        self.assertEqual(t.objectName(), "settingsBtnTree")
+        qss = t.styleSheet()
+        self.assertIn("#settingsBtnTree::item:selected", qss)
+        self.assertIn("border-radius: 0px", qss)              # 不要圆角色块
+        self.assertIn(d._theme["ttk_select_bg"], qss)         # 选中色跟主题走
+        self.assertIn(d._theme["ttk_select_fg"], qss)         # 文字色也取自主题
+        self.assertNotIn(d._theme["card_sel_bar"], qss)       # 不再用全局那支亮蓝
+        self.assertEqual(t.selectionBehavior(),
+                         QtWidgets.QAbstractItemView.SelectRows)   # 整行选中
+
+    def test_first_column_stretches_and_status_column_is_fixed(self):
+        d = self._dialog()
+        h = d.btn_tree.header()
+        self.assertEqual(h.sectionResizeMode(0), QtWidgets.QHeaderView.Stretch)
+        self.assertEqual(h.sectionResizeMode(1), QtWidgets.QHeaderView.Fixed)
+        self.assertEqual(h.sectionSize(1), 90)                # 同 Tk 的 width=90
+
+    def test_group_rows_are_tinted_spanned_and_bold(self):
+        d = self._dialog("dark")
+        t = d.btn_tree
+        top = t.topLevelItem(0)
+        self.assertTrue(top.font(0).bold())
+        bg = top.data(0, QtCore.Qt.UserRole + 2)
+        self.assertTrue(bg and bg.startswith("#"))
+        self.assertNotEqual(bg, d._theme["ttk_bg"])           # 混出了组色，不是底色
+        self.assertTrue(t.isFirstColumnSpanned(0, QtCore.QModelIndex()))
+
+    def test_hidden_rows_use_fail_fg(self):
+        d = self._dialog("dark", buttons_hidden=["add_mods"])
+        t = d.btn_tree
+        kids = [t.topLevelItem(i).child(j)
+                for i in range(t.topLevelItemCount())
+                for j in range(t.topLevelItem(i).childCount())]
+        hid = next(k for k in kids if k.data(0, QtCore.Qt.UserRole)
+                   and k.data(0, QtCore.Qt.UserRole)[1] == "add_mods")
+        self.assertEqual(hid.foreground(0).color().name(), d._theme["fail_fg"])
+
+    def test_reset_defaults_restores_order_and_hidden(self):
+        """「恢复默认」以前 NameError（DEFAULT_ORDER 只是构建方法的局部名字）。"""
+        d = self._dialog("dark", buttons_hidden=["add_mods"],
+                         button_order={"path": ["copy_target", "browse_source"]})
+        d._reset_btns()
+        self.assertEqual(d.btn_tree.topLevelItem(0).child(0).text(0),
+                         "📂 浏览…（来源路径）")
+        self.assertEqual(d._cfg["buttons_hidden"], [])
 
 
 class OnlineTagsTests(_Base):

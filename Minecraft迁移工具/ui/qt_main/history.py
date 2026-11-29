@@ -23,7 +23,7 @@ from ui.qt_win import fit_window
 from utils.i18n import tr, trp  # noqa: E402
 from utils import history_store  # noqa: E402
 from ui.qt_main.dialog_style import apply_button_styles, set_button_kind, theme_for  # noqa: E402
-from ui.qt_main.smooth import SmoothLogText, StaticTextEdit  # noqa: E402
+from ui.qt_main.smooth import StaticTextEdit  # noqa: E402
 from ui.qt_main.grad_button import GradientButton, tk  # noqa: E402
 
 # 回滚类别的中文标签(键见 core.migrator._RESTORE_PARTS)
@@ -408,6 +408,69 @@ class _RoundPanel(QtWidgets.QWidget):
         p.end()
 
 
+class _SlideHost(QtWidgets.QWidget):
+    """右栏的裁剪容器:面板整块横移时超出的部分被裁掉(Tk 是把详情画在 Canvas 里)。
+
+    Tk 的「放大/还原」和「切档案」都只让详情内容滑一下(30px、OutCubic、160ms),
+    左栏宽度的收/放是瞬间切换的 —— 逐帧改宽度要重渲所有卡片,150ms 排不出几帧。
+    Qt 这边同理:直接把 layout 里的控件 move 走,下一轮重排又会拽回去,所以让容器
+    在 resizeEvent 里按 _dx 摆子控件的位置,动画只改 _dx。
+    """
+
+    SLIDE_PX = 30.0
+    SLIDE_MS = 160
+
+    def __init__(self, child, parent=None):
+        super().__init__(parent)
+        self._child = child
+        child.setParent(self)
+        self._dx = 0.0
+        self._anim = None
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._place()
+
+    def _place(self):
+        self._child.setGeometry(int(round(self._dx)), 0, self.width(), self.height())
+
+    def _get_dx(self):
+        return self._dx
+
+    def _set_dx(self, value):
+        self._dx = float(value)
+        self._place()
+
+    dx = QtCore.Property(float, _get_dx, _set_dx)
+
+    def slide_in(self, direction=1, duration=None):
+        """从 direction*30px 滑回原位(+1 从右、-1 从左),OutCubic 同 Tk 的 `_滑内容`。"""
+        try:
+            from ui.qt_main.grad_button import tk
+            offset = float(tk(self.SLIDE_PX))
+        except Exception:
+            offset = self.SLIDE_PX
+        old = self._anim
+        if old is not None:
+            try:
+                old.stop()
+                old.deleteLater()
+            except Exception:
+                pass
+        anim = QtCore.QPropertyAnimation(self, b"dx", self)
+        anim.setDuration(int(duration or self.SLIDE_MS))
+        anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
+        anim.setStartValue(offset * float(direction))
+        anim.setEndValue(0.0)
+        anim.finished.connect(self._finish_slide)
+        self._anim = anim
+        anim.start()
+
+    def _finish_slide(self):
+        self._dx = 0.0
+        self._place()
+
+
 class HistoryDialog(QtWidgets.QDialog):
     """历史记录窗口:左列表 + 右详情 + 底部回滚/删除/清空。
 
@@ -473,7 +536,9 @@ class HistoryDialog(QtWidgets.QDialog):
         self.right_panel = _RoundPanel()
         right = QtWidgets.QVBoxLayout(self.right_panel)
         right.setContentsMargins(14, 12, 14, 12)
-        split.addWidget(self.right_panel, 1)
+        # 右栏放进裁剪容器:放大/还原与切档案时整块滑入(同 Tk,见 _SlideHost)
+        self.right_host = _SlideHost(self.right_panel)
+        split.addWidget(self.right_host, 1)
         self.detail = StaticTextEdit()               # 概览(只读,富文本;滚轮不动内容)
         self.detail.setReadOnly(True)
         self.detail.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
@@ -492,7 +557,10 @@ class HistoryDialog(QtWidgets.QDialog):
         # Tk 的顺序(从右往左 pack):计数在最右,「⤢ 放大」在它左边
         self.zoom_btn = QtWidgets.QPushButton(tr("⤢  放大"))
         self.zoom_btn.setObjectName("histZoom")
-        self.zoom_btn.setCheckable(True)
+        # Tk 是无底色的平面标签:没有选中态,只切文字;放大与否自己记(别用 checkable)
+        self._zoomed = False
+        self.zoom_btn.setCheckable(False)
+        self.zoom_btn.setFocusPolicy(QtCore.Qt.NoFocus)
         self.zoom_btn.setCursor(QtCore.Qt.PointingHandCursor)
         self.zoom_btn.clicked.connect(self._toggle_zoom)
         log_bar.addWidget(self.zoom_btn)
@@ -500,12 +568,16 @@ class HistoryDialog(QtWidgets.QDialog):
         self.log_count = QtWidgets.QLabel("")
         log_bar.addWidget(self.log_count)
         right.addLayout(log_bar)
-        self.log_view = SmoothLogText()               # 日志(只读,逐行上色,滚轮缓动)
+        # 日志框与主界面同一个 LogEdit(像素平滑滚动,同 Tk 的 _SmoothText);
+        # 双击定位是主界面独占的功能,这里不传 on_double_click 就什么都不做。
+        from ui.qt_main.window import LogEdit
+        self.log_view = LogEdit()
         self.log_view.setReadOnly(True)
         self.log_view.setLineWrapMode(QtWidgets.QTextEdit.WidgetWidth)
         self.log_view.setObjectName("histLog")
         mono = self.log_view.font()
         mono.setFamily("Consolas")
+        mono.setPointSizeF(9.0)                    # Tk: font=("Consolas", 9)
         self.log_view.setFont(mono)
         right.addWidget(self.log_view, 1)
 
@@ -560,6 +632,7 @@ class HistoryDialog(QtWidgets.QDialog):
         bg = t.get("panel_bg", t.get("bg", "#f0f0f0"))
         dark = str(t.get("bg", "")).lower() in ("#2e2e2e", "#1e1e1e", "#252525", "#202020")
         bd = t.get("border") or ("#3a3a3a" if dark else "#d0d0d0")
+        btn = t.get("button_bg", "#e0e0e0")
         self.setStyleSheet(
             # QDialog 的底色不吃主窗口的 QMainWindow 规则;不写这一条时取的是进程调色板,
             # 深色主题下会变成浅灰底 + 白字(标题几乎看不见)
@@ -570,12 +643,23 @@ class HistoryDialog(QtWidgets.QDialog):
             "border-radius:0;padding:0;font-size:9pt;font-family:'Microsoft YaHei';}"
             "QTextEdit#histLog{background:%(bg)s;color:%(fg)s;border:1px solid %(bd)s;"
             "border-radius:0;padding:6px 8px;font-size:9pt;font-family:Consolas;}"
+            # 日志框的滚动条:12px、无箭头,同主界面 #logEdit(Tk 那根是 10px 细条)
+            "QTextEdit#histLog QScrollBar:vertical{background:%(bg)s;width:12px;"
+            "margin:0;border:none;}"
+            "QTextEdit#histLog QScrollBar::handle:vertical{background:%(btn)s;"
+            "border-radius:5px;min-height:22px;}"
+            "QTextEdit#histLog QScrollBar::handle:vertical:hover{background:%(hover)s;}"
+            "QTextEdit#histLog QScrollBar::add-line:vertical,"
+            "QTextEdit#histLog QScrollBar::sub-line:vertical{height:0;border:none;"
+            "background:transparent;}"
+            "QTextEdit#histLog QScrollBar::add-page:vertical,"
+            "QTextEdit#histLog QScrollBar::sub-page:vertical{background:transparent;}"
             # 只作用于「⤢ 放大」那颗(Tk 是细边文字链);底部那排仍是渐变按钮
             "QPushButton#histZoom{color:%(accent)s;background:transparent;"
             "border:1px solid %(bd)s;border-radius:0;padding:1px 9px;"
             "font-size:9pt;font-weight:normal;min-height:0;max-height:15px;}"
             "QPushButton#histZoom:hover{background:%(hover)s;}"
-            % {"bg": bg, "fg": fg, "bd": bd, "accent": accent, "hover": hover})
+            % {"bg": bg, "fg": fg, "bd": bd, "accent": accent, "hover": hover, "btn": btn})
         self.title_label.setObjectName("histTitle")
         self.title_label.setStyleSheet("font-size:15pt;font-weight:bold;"
                                        "background:transparent;border:none;")
@@ -688,6 +772,10 @@ class HistoryDialog(QtWidgets.QDialog):
         self._fit_overview()
         self._show_log(rec)
         self._set_buttons_for(rec)
+        if self.isVisible():
+            # 切档案时详情从右边滑进来(同 Tk 的 _滑入,160ms OutCubic);窗口还没显示时
+            # (构造 / 刷新)不跑动画,免得白起一堆定时器
+            self.right_host.slide_in(+1)
 
     # ---------- 日志(按级别上色) ----------
     def _theme(self):
@@ -707,9 +795,12 @@ class HistoryDialog(QtWidgets.QDialog):
         """右下角完整日志:新档案按存下来的级别上色,旧档案按行里的图标 / 关键字推断。
 
         列表页拿到的记录不带 log(太大),所以这里按 id 再读一次完整档案。
+        上色规则与主界面 window.log 同一套:级别给底色,INFO 行再按内容叠子类色
+        (阶段/统计/提示/操作/通过,见 ui/log_kinds.py),ERROR 行铺 danger_bg 淡红底。
         """
         from core.history_view import log_lines
         from PySide6 import QtGui
+        from ui import log_kinds as _lk
         self.log_view.clear()
         if not rec:
             self.log_count.setText("")
@@ -723,15 +814,33 @@ class HistoryDialog(QtWidgets.QDialog):
         if not lines:
             # 同 Tk:占位那行也按 INFO 灰插入,计数是「1 行」
             lines, count = [("INFO", tr("（这份档案没有日志）"))], 1
+        theme = self._theme()
         colors = self._level_colors()
+        danger_bg = theme.get("danger_bg", "#ffc7c7")
         cursor = self.log_view.textCursor()
         fmts = {}
         for level, text in lines:
-            fmt = fmts.get(level)
+            # INFO 的子类只看行内容(图标 + 中英文关键词);认不出来就保持 INFO 灰
+            kind = None
+            if level == "INFO":
+                try:
+                    kind = _lk.classify(text)
+                except Exception:
+                    kind = None
+            key = (level, kind)
+            fmt = fmts.get(key)
             if fmt is None:
                 fmt = QtGui.QTextCharFormat()
-                fmt.setForeground(QtGui.QColor(colors.get(level, colors["INFO"])))
-                fmts[level] = fmt
+                color = colors.get(level, colors["INFO"])
+                if kind is not None:
+                    color = _lk.kind_color(theme, kind) or color
+                    if _lk.LINE_KINDS[kind][3]:
+                        fmt.setFontWeight(QtGui.QFont.Bold)     # 阶段行加粗(同 Tk)
+                fmt.setForeground(QtGui.QColor(color))
+                if level == "ERROR":
+                    # 同 Tk 主日志:只有错误行铺淡红底,警告/模拟不铺
+                    fmt.setBackground(QtGui.QColor(danger_bg))
+                fmts[key] = fmt
             cursor.insertText(text + "\n", fmt)
         # 行高:Tk 是 linespace + spacing1 + spacing3(=1+1)。QSS 没有 line-height,
         # 只能逐块钉成固定高度,否则中英文行高会随字形忽高忽低。
@@ -745,9 +854,13 @@ class HistoryDialog(QtWidgets.QDialog):
         self.log_view.moveCursor(QtGui.QTextCursor.Start)
         self.log_count.setText(trp("{0} 行", count))
 
-    def _toggle_zoom(self):
-        """放大 / 还原日志:放大时藏起左边的列表和上面的概览,让日志占满窗口(同 Tk,不另开窗口)。"""
-        on = self.zoom_btn.isChecked()
+    def _toggle_zoom(self, _checked=False):
+        """放大 / 还原日志:放大时藏起左边的列表和上面的概览,让日志占满窗口(同 Tk,不另开窗口)。
+
+        布局瞬间切换,动感交给右栏整块滑一下(同 Tk 的 `_滑内容`:160ms OutCubic、30px)。
+        """
+        on = not self._zoomed
+        self._zoomed = on
         self.list_widget.setVisible(not on)
         self.detail.setVisible(not on)
         if on:
@@ -755,6 +868,14 @@ class HistoryDialog(QtWidgets.QDialog):
             self.zoom_head.setText(self._head_html(rec) if rec else "")
         self.zoom_head.setVisible(bool(on))
         self.zoom_btn.setText(tr("⤡  还原") if on else tr("⤢  放大"))
+        self.right_host.slide_in(+1 if on else -1)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # 打开窗口时详情也从右边滑进来(Tk 打开时同样走一次 `_滑内容(+1)`)
+        if not getattr(self, "_did_initial_slide", False):
+            self._did_initial_slide = True
+            self.right_host.slide_in(+1)
     # ---------- 详情 ----------
     def _detail_html(self, rec):
         """概览:标题(时间 · 类型)、结果、源 / 目标、四行统计(数字上色)、耗时、失败条数。"""

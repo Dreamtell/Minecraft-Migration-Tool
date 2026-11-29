@@ -1,0 +1,233 @@
+# -*- coding: utf-8 -*-
+"""Qt 消息中心(右下抽屉)的回归测试:呈现层对齐 Tk ui/message_center.py。
+
+只测"看得见的东西":贴右下、尺寸、标题/底栏文案、空态、卡片分组与 ×N、
+级别色、长文本省略、主题跟随。消息存储与 API 不变,所以这里直接往
+MessageStore 里灌数据,再让抽屉重画。
+"""
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+_tmp = tempfile.TemporaryDirectory(prefix="mctool-qt-msg-")
+CFG = Path(_tmp.name) / "config.json"
+CFG.write_text('{"language":"zh","theme":"light","net_float_on":false}', encoding="utf-8")
+os.environ["MCTOOL_CONFIG"] = str(CFG)
+os.environ["MCTOOL_LANG"] = "zh"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
+
+from _testcfg import use_config as _use_config   # noqa: E402
+
+
+def setUpModule():
+    _use_config(str(CFG))
+
+
+from PySide6 import QtCore, QtGui, QtWidgets   # noqa: E402
+from utils import config as _cfg               # noqa: E402
+
+_cfg.CONFIG_FILE = CFG
+APP = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+# Tk 抽屉的设计尺寸(ui/message_center.py):宽 372、离右/下边 10、最高 560。
+_W = 372
+_MARGIN = 10
+_H_MAX = 560
+
+
+def pump(ms=60):
+    end = time.perf_counter() + ms / 1000.0
+    while time.perf_counter() < end:
+        APP.processEvents(QtCore.QEventLoop.AllEvents, 5)
+        time.sleep(0.002)
+
+
+def _find_color(image, hexcolor, tol=6):
+    """图里有没有接近这个颜色的像素(卡片色条/等级图标是纯色填充)。"""
+    want = QtGui.QColor(hexcolor)
+    for y in range(image.height()):
+        for x in range(image.width()):
+            c = image.pixelColor(x, y)
+            if (abs(c.red() - want.red()) <= tol
+                    and abs(c.green() - want.green()) <= tol
+                    and abs(c.blue() - want.blue()) <= tol):
+                return True
+    return False
+
+
+class MessageDockTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from ui.qt_main.window import QtMainWindow
+        cls.W = QtMainWindow
+
+    def setUp(self):
+        self.w = self.W()
+        self.w.resize(1000, 760)
+        self.w.show()
+        pump(40)
+        store = getattr(self.w, "_msg_store", None)
+        if store is not None:
+            store.clear()
+
+    def tearDown(self):
+        dock = getattr(self.w, "_msg_dock", None)
+        if dock is not None:
+            dock.set_close_on_outside_click(False)
+            dock.hide()
+            dock.deleteLater()
+        self.w.hide()
+        self.w._close_session_log()
+        self.w.deleteLater()
+        pump(40)
+
+    def open_dock(self):
+        self.w.toggle_message_center()
+        pump(50)
+        return self.w._msg_dock
+
+    def edges(self, widget):
+        g = widget.geometry()
+        return g.left(), g.top(), g.left() + g.width(), g.top() + g.height()
+
+    # ---------------------------------------------------------------- 尺寸/位置
+    def test_drawer_is_a_floating_card_at_bottom_right(self):
+        """Tk 是贴主界面右下的抽屉,不是占满右侧一整条停靠面板。"""
+        dock = self.open_dock()
+        self.assertTrue(dock.isVisible())
+        self.assertTrue(dock.isFloating())
+        l, t, r, b = self.edges(dock)
+        ml, mt, mr, mb = self.edges(self.w)
+        self.assertAlmostEqual(dock.width(), _W, delta=2)
+        self.assertLessEqual(dock.height(), _H_MAX)
+        self.assertAlmostEqual(mr - r, _MARGIN, delta=3)
+        self.assertAlmostEqual(mb - b, _MARGIN, delta=3)
+        self.assertGreater(dock.height(), 160)       # 不是被压成一条
+
+    def test_drawer_follows_the_main_window(self):
+        dock = self.open_dock()
+        self.w.move(self.w.x() + 40, self.w.y() + 24)
+        pump(60)
+        l, t, r, b = self.edges(dock)
+        ml, mt, mr, mb = self.edges(self.w)
+        self.assertAlmostEqual(mr - r, _MARGIN, delta=3)
+        self.assertAlmostEqual(mb - b, _MARGIN, delta=3)
+        self.w.resize(820, 620)
+        pump(80)
+        l, t, r, b = self.edges(dock)
+        ml, mt, mr, mb = self.edges(self.w)
+        self.assertAlmostEqual(mr - r, _MARGIN, delta=3)
+        self.assertAlmostEqual(mb - b, _MARGIN, delta=3)
+        self.assertAlmostEqual(dock.width(), _W, delta=2)
+
+    # ---------------------------------------------------------------- 文案
+    def test_header_and_footer_texts_match_tk(self):
+        dock = self.open_dock()
+        self.assertEqual(dock.title_label.text(), "消息中心")
+        self.assertEqual(dock.badge_label.text(), "")
+        self.assertEqual(dock.clear_btn.text(), "清空")
+        self.assertEqual(dock.header_close.text(), "✕")
+        self.assertEqual(dock.close_btn.text(), "✕ 关闭")
+        self.assertEqual(dock.footnote_label.text(), "灰字为上次运行留下")
+
+    def test_empty_state_matches_tk(self):
+        dock = self.open_dock()
+        self.assertIs(dock.stack.currentWidget(), dock.empty_page)
+        self.assertEqual(dock.empty_title.text(), "还没有消息")
+        self.assertEqual(dock.empty_hint.text(),
+                         "操作提示会记在这里，吐司消失后也能回看")
+
+    # ---------------------------------------------------------------- 卡片
+    def test_repeats_fold_into_one_row_with_count(self):
+        store = self.w._msg_store
+        store.add("同一个开关打开了", "warn", key="sw")
+        store.add("同一个开关关闭了", "warn", key="sw")
+        store.add("普通提示", "info")
+        dock = self.open_dock()
+        dock.refresh()
+        pump(20)
+        self.assertEqual(len(dock._rows), 2)
+        self.assertEqual(dock._rows[0]["n"], 2)
+        self.assertIn("关闭", dock._rows[0]["text"])     # 用最后一条的文案
+        self.assertEqual(dock.badge_label.text(), "2 条")
+        self.assertIs(dock.stack.currentWidget(), dock.list_holder)
+
+    def test_latest_message_is_at_the_bottom(self):
+        store = self.w._msg_store
+        for i in range(24):
+            store.add("消息 %02d" % i, "info")
+        dock = self.open_dock()
+        dock.refresh()
+        pump(60)
+        self.assertEqual(dock._rows[0]["text"], "消息 00")
+        self.assertEqual(dock._rows[-1]["text"], "消息 23")
+        bar = dock.list.verticalScrollBar()
+        self.assertEqual(bar.value(), bar.maximum())     # 打开就停在最新一条
+
+    def test_unread_card_keeps_its_level_color(self):
+        """未读卡片左侧色条/图标用级别色(用户报的就是"看不出级别")。"""
+        store = self.w._msg_store
+        store.add("出错了", "error")
+        dock = self.open_dock()
+        dock.refresh()
+        pump(40)
+        self.assertTrue(dock._rows[0]["未读"])
+        img = dock.list.viewport().grab().toImage()
+        self.assertTrue(_find_color(img, "#e53935"), "卡片上找不到错误色")
+
+    def test_long_text_is_elided_instead_of_growing_forever(self):
+        store = self.w._msg_store
+        store.add("很长的消息 " * 300, "info")
+        dock = self.open_dock()
+        dock.refresh()
+        pump(60)
+        option = QtWidgets.QStyleOptionViewItem()
+        option.rect = QtCore.QRect(0, 0, dock.list.viewport().width(), 0)
+        height = dock.list.itemDelegate().sizeHint(
+            option, dock.list.model().index(0, 0)).height()
+        self.assertGreater(height, 30)
+        self.assertLess(height, 130)                # 正文最多几行 + 标题
+
+    def test_hover_highlights_the_card_under_the_cursor(self):
+        store = self.w._msg_store
+        store.add("第一条", "info")
+        dock = self.open_dock()
+        dock.refresh()
+        pump(40)
+        before = dock.list.viewport().grab().toImage()
+        dock.set_hover_row(0)
+        pump(20)
+        after = dock.list.viewport().grab().toImage()
+        self.assertEqual(dock.hover_row(), 0)
+        self.assertNotEqual(before.pixelColor(8, 8), after.pixelColor(8, 8))
+
+    # ---------------------------------------------------------------- 主题
+    def test_theme_switch_repaints_with_theme_colors(self):
+        dock = self.open_dock()
+        light_bg = dock.card_bg()
+        from ui.qt_main.window import DARK_THEME
+        dock.set_theme(DARK_THEME)
+        pump(20)
+        self.assertNotEqual(light_bg, dock.card_bg())
+        self.assertEqual(dock.card_bg(), "#262626")      # 同 Tk 深色卡底
+        self.assertEqual(dock.title_label.palette().color(
+            QtGui.QPalette.WindowText).name(), DARK_THEME["fg"])
+
+    # ---------------------------------------------------------------- 关闭
+    def test_close_button_hides_the_drawer(self):
+        dock = self.open_dock()
+        dock.close_btn.click()
+        pump(30)
+        self.assertFalse(dock.isVisible())
+        self.w.toggle_message_center()
+        pump(30)
+        self.assertTrue(dock.isVisible())
+        self.assertTrue(dock.isFloating())
+
+
+if __name__ == "__main__":
+    unittest.main()

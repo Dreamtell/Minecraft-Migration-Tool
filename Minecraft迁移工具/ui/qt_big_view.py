@@ -77,11 +77,15 @@ CARD_MARGIN = 5
 ICON_PX = 44
 RADIUS = 9
 
-# 双击间隔：直接用 Qt 自己的双击事件（clicked / doubleClicked），不再手写判定。
-# 唯一要调的就是这个数（用户在手感上一点点试出来的，改一个数即可）。
-# 现在的值：两次单击绝不会被并成双击，只有"哒哒"很快的两下才算双击；
-# 慢一点的双击认不出来，那种情况走右键菜单「ℹ 详情」（表格/卡片视图都有）。
+# 双击判定：不用 Qt 的 doubleClicked，自己看"上一次点击"（见 QtBigView._card_press）。
+# 为什么：Qt 的 doubleClicked 只管时间，不管两次落在哪儿 —— 快速点两张不同的卡片、
+# 或者在同一张卡上差半张卡的位置，都会当成双击弹出详情（用户报"双击过于敏感"）。
+# Tk 版是先认出条目、再由系统判双击，这里按同一口径手写：
+# 同一条目 + 间隔不超过 QApplication.doubleClickInterval() + 落点位移 < 6px。
+# DOUBLE_CLICK_MS 仍是应用级的双击间隔（ensure_app 里统一设），也是双击后
+# 吃掉紧随那次 clicked 的等待时长。
 DOUBLE_CLICK_MS = 175
+DOUBLE_CLICK_SLOP = 6       # 两次点击的位移阈值（px），超过就不算同一次双击
 
 
 # ---- 关于拖入：Qt 窗口上做不了（三种接法都实测会偶发崩解释器） ----
@@ -3786,7 +3790,8 @@ class QtBigView(QtWidgets.QWidget):
         self.card_delegate = CardDelegate(self.store, th, self.cards)
         self.cards.setItemDelegate(self.card_delegate)
         self.cards.clicked.connect(self._on_card_click)
-        self.cards.doubleClicked.connect(self._on_card_double)
+        # 注意：**不接** doubleClicked。双击由 _card_press 自己判定（同一条目 +
+        # 间隔 + 位移），Qt 的原生双击太容易误触，详见模块顶部的说明。
         self.cards.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self.cards.customContextMenuRequested.connect(self._on_card_menu)
         self.cards.viewport().setMouseTracking(True)
@@ -3842,6 +3847,8 @@ class QtBigView(QtWidgets.QWidget):
         self._dialogs = []              # 非模态对话框/菜单的引用（防回收）
         self._card_hit = (-1, None)
         self._dc_row = None             # 双击后要吃掉一次 clicked 的行号（见 _eat_click）
+        # 上一次卡片点击：(行号, 时间, 落点)。手写双击判定用，见 _card_press
+        self._last_click = None
         # 摘要常驻 200ms 刷一次：扫描结果是一条一条回来的，如果只在 reset 时统计，
         # 扫描期间计数会一直停在 0。200ms 一次全量统计，三千条也只要 0.3ms。
         self._summary_text = ""
@@ -3945,6 +3952,12 @@ class QtBigView(QtWidgets.QWidget):
                     self._card_mouse_move(ev)
                 elif t == QtCore.QEvent.Leave:
                     self._card_leave(ev)
+                elif t in (QtCore.QEvent.MouseButtonPress,
+                           QtCore.QEvent.MouseButtonDblClick):
+                    # 第二次按下 Qt 可能报 Press，也可能（间隔极短时）报 DblClick，
+                    # 两种都要过一遍自己的判定 —— 见 _card_press
+                    if ev.button() == QtCore.Qt.LeftButton:
+                        self._card_press(ev)
         return super().eventFilter(obj, ev)
 
     def _table_mouse_move(self, ev):
@@ -3965,13 +3978,14 @@ class QtBigView(QtWidgets.QWidget):
                                               self.table_model.index(
                                                   r, self.table_model.columnCount() - 1))
 
-    # 交互规则就两条，全部交给 Qt 自己的事件：
-    #   单击（clicked）       = 选中/取消选中
-    #   双击（doubleClicked） = 打开详情，且**不改选中态**
-    # Qt 的事件顺序是：单击按下/抬起 → clicked；双击按下 → doubleClicked；双击抬起 → clicked。
-    # 所以双击实际会翻两次选中态（净变化为 0），但中间会闪一下高亮。为了让它"保持原状态"
-    # 干净利落，doubleClicked 里直接把第一下造成的选中变化瞬间撤回，并记下这一行，让紧接着
-    # 那次 clicked 不再翻转（_eat_click）。判定本身没有任何手写逻辑，全是 Qt 原生事件。
+    # 交互规则就两条：
+    #   单击 = 选中/取消选中
+    #   双击 = 打开详情，且**不改选中态**
+    # 表格视图仍接 Qt 的 doubleClicked（表格在放大窗口里不显示，只留给内部兼容）；
+    # 卡片视图改成 _card_press 自己判（同一条目 + 间隔 + 位移），否则 Qt 会把
+    # "快速点两张卡 / 同一张卡差半张卡的位置"也认成双击。
+    # 双击的第一次按下会先走 clicked 翻一次选中态，判成双击时立刻撤回（_restore_row_instant），
+    # 并记下这一行，让抬起时那次 clicked 不再翻转（_eat_click）。
     # 间隔由 ensure_app() 里的 setDoubleClickInterval(DOUBLE_CLICK_MS) 统一设定。
     def _on_table_click(self, index):
         if not index.isValid():
@@ -4052,13 +4066,42 @@ class QtBigView(QtWidgets.QWidget):
             return
         self._toggle_row(index.row())
 
-    def _on_card_double(self, index):
-        if not index.isValid():
+    def _card_press(self, ev):
+        """卡片按下时自己判双击（不用 Qt 的 doubleClicked，原因见模块顶部）。
+
+        口径和 Tk 版一致：同一条目 + 距上一次点击不超过应用双击间隔 +
+        两次落点位移 < DOUBLE_CLICK_SLOP。悬停图标上的连点不算双击（那是点两次图标）。
+        判定通过时立刻走 _double_row，并靠 _dc_row 吃掉紧扣着的那次 clicked，
+        选中态不会因为双击闪一下。
+        """
+        pos = ev.position().toPoint()
+        idx = self.cards.indexAt(pos)
+        row = idx.row() if idx.isValid() else -1
+        act = None
+        if row >= 0:
+            rect = self.cards.visualRect(idx)
+            for i, (name, _g) in enumerate(self.card_delegate.actions):
+                if self.card_delegate.action_rect(rect, i).contains(pos):
+                    act = name
+                    break
+        if row < 0 or act:
+            self._last_click = None      # 空白处/图标上不参与双击配对
             return
-        row, act = getattr(self, "_card_hit", (-1, None))
-        if act and row == index.row():
-            return                       # 连点悬停图标不算"双击开详情"
-        self._double_row(index.row())
+        now = time.monotonic()
+        key = id(self.store.at(row))     # 记条目本身：两次点击之间列表重排也不会认错
+        last = self._last_click
+        self._last_click = (key, now, pos)
+        if last is None:
+            return
+        last_key, last_t, last_pos = last
+        interval = QtWidgets.QApplication.doubleClickInterval() / 1000.0
+        dx = pos.x() - last_pos.x()
+        dy = pos.y() - last_pos.y()
+        if (key == last_key
+                and 0.0 <= now - last_t <= interval
+                and dx * dx + dy * dy < DOUBLE_CLICK_SLOP * DOUBLE_CLICK_SLOP):
+            self._last_click = None           # 三连击不再接着触发第二次双击
+            self._double_row(row)
 
     def _on_card_menu(self, pos):
         idx = self.cards.indexAt(pos)
@@ -5014,8 +5057,8 @@ def ensure_app(theme: dict = None):
     except Exception:
         pass
     try:
-        # 双击间隔就靠它：显式写死 DOUBLE_CLICK_MS（免得用户改了系统双击速度后
-        # 这个窗口跟着变）。数值含义见模块顶部说明。
+        # 双击间隔：应用级统一写死 DOUBLE_CLICK_MS（免得用户改了系统双击速度后
+        # 这个窗口跟着变）。卡片视图的手写双击判定读的就是这个值（见 _card_press）。
         app.setDoubleClickInterval(DOUBLE_CLICK_MS)
     except Exception:
         pass

@@ -24,7 +24,9 @@ _QT_DIR = Path(__file__).resolve().parent.parent.parent / "_qt"
 if _QT_DIR.is_dir() and str(_QT_DIR) not in sys.path:
     sys.path.insert(0, str(_QT_DIR))
 
-SPLASH_MIN_SEC = 1.5
+# 闪屏最短时长：真实定义在 boot_splash（两个入口共用），这里只留个别名，
+# 老的引用（和排查脚本）还能拿到。
+from ui.qt_main.boot_splash import SPLASH_MIN_SEC  # noqa: E402,F401
 
 
 def qt_available():
@@ -105,7 +107,8 @@ def run(icon_path=None):
     from utils import i18n
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
-    app.setFont(QtGui.QFont("Microsoft YaHei", 9))
+    from ui.qt_main import fonts          # 字体分层：全局基准 9pt，具体控件按角色覆写
+    fonts.install(app)
     if icon_path:
         app.setWindowIcon(QtGui.QIcon(icon_path))
 
@@ -137,16 +140,10 @@ def run(icon_path=None):
     except Exception:
         pass
 
-    # 闪屏(独立进程,失败就不显示,别挡启动)
-    splash = None
-    t0 = time.perf_counter()
-    if bool(cfg.get("splash", True)):
-        try:
-            from ui import splash_qt
-            handle = splash_qt.launch()
-            splash = splash_qt.wait_ready(handle)
-        except Exception:
-            splash = None
+    # 闪屏(独立进程,失败就不显示,别挡启动)。时序与预览入口共用一份:
+    # 拉起子进程 → 建主窗口 → 补足最短时长 → 收闪屏 → 显示主窗口
+    from ui.qt_main import boot_splash
+    splash, splash_t0 = boot_splash.start()
 
     from ui.qt_main.window import QtMainWindow
     win = QtMainWindow()
@@ -171,14 +168,7 @@ def run(icon_path=None):
     server.show_requested.connect(win.show_from_tray)
 
     # 凑够闪屏最短时长,再收闪屏、显示主窗口
-    if splash is not None:
-        remain = SPLASH_MIN_SEC - (time.perf_counter() - t0)
-        if remain > 0:
-            time.sleep(remain)
-        try:
-            splash.close()
-        except Exception:
-            pass
+    boot_splash.finish(splash, splash_t0)
     win.show()
     win.raise_()
     win.activateWindow()

@@ -8,7 +8,8 @@
   · 条右端挂尾部药丸(⚠ 更新提醒 / 🔁 应用上次记录):**按住 1 秒才触发**(防误点),
     按住期间药丸从左往右填满,松手/移出作废
   · 锁定:迁移 / 扫描期间不让切页(set_locked)
-  · 页面切入:新页从下方 10px 滑到位,150ms OutCubic
+  · 页面切入:新页从下方 10px 滑到位,150ms OutCubic。滑的是一张快照,页本身在动画期间
+    不动也不重排(见 _SnapSlide),动画结束才显示 —— 否则每帧重画整页,144Hz 下药丸会掉帧
   · 时长都乘 fx.anim_scale();「特效强度」关闭时一律直接到位
 
 对外模仿 QTabWidget 的一个子集(addTab / widget / count / setTabText / tabText / setCurrentIndex /
@@ -86,8 +87,38 @@ class _Bar(QtWidgets.QWidget):
         f.setBold(True)
         return f
 
+    def _tail_span(self, label_end):
+        """尾部药丸区:(起点, 右端)。
+
+        起点 = 最后一个标签后留一个 GAP,压到标签右边 GAP 那条线为止;右端 = 右内边距
+        (width-6)。宽度为 0(还没布局)时退回标签末尾,免得按 0 宽算出一串负坐标。
+        """
+        if self.width() <= 0:
+            return float(label_end), float(label_end)
+        return float(label_end), float(self.width()) - 6.0
+
+    def tail_available(self):
+        """尾部药丸区真正能用的宽度。宽度为 0(还没布局)时返回 0,调用方据此跳过判断。
+
+        和 layout_items 取同一段区间(见 _tail_span):差一个 GAP 就会出现「这里判定放得下、
+        实际画出来过界」。
+        """
+        if self.width() <= 0:
+            return 0.0
+        fm = QtGui.QFontMetrics(self.font_())
+        x = LEFT
+        for t in self._tabs._labels:
+            x += fm.horizontalAdvance(t) + PAD_X * 2 + GAP
+        first, right = self._tail_span(x)
+        return max(0.0, right - first)
+
     def layout_items(self):
-        """返回 ([(x, w)...标签], [(x, w)...尾按钮])。尾按钮贴右端,放不下就紧接在标签后面。"""
+        """返回 ([(x, w)...标签], [(x, w)...尾按钮])。
+
+        尾按钮贴右端;药丸区放不下时**压缩每颗的宽度**(而不是把起点夹回标签后面就完事——
+        那样宽度没变,右边缘照样冲出控件,最右边那颗连点都点不到)。
+        返回的 (x, w) 是绘制和命中测试的唯一来源,别在别处另算一套。
+        """
         fm = QtGui.QFontMetrics(self.font_())
         x = LEFT
         tabs = []
@@ -97,11 +128,20 @@ class _Bar(QtWidgets.QWidget):
             x += w + GAP
         tails = []
         if self._tabs._tails:
-            ws = [fm.horizontalAdvance(t["text"]) + PAD_X * 2 for t in self._tabs._tails]
-            total = sum(ws) + GAP * (len(ws) - 1)
-            start = max(self.width(), x + 6) - 6 - total
-            if start < x + GAP:
-                start = x + GAP
+            ws = [float(fm.horizontalAdvance(t["text"]) + PAD_X * 2) for t in self._tabs._tails]
+            n = len(ws)
+            gaps = GAP * (n - 1)
+            first, right = self._tail_span(x)
+            avail = max(0.0, right - first)
+            if sum(ws) + gaps > avail:
+                # 均分可用宽度:下限 40 是「还看得出是个药丸、手指点得中」的底线。
+                # 文字放不下由 _tail_text 的右端省略收尾,这里只管几何。
+                # ⚠ 药丸区窄到 46px 以下时这个下限就兜不住了(右边缘会越界 40-avail)。
+                # 主窗口最小 720 ⇒ 药丸区最少也有 240 左右,走不到;嵌进更窄的宿主时才会。
+                cap = max(40.0, (avail - gaps) / n) if n else 0.0
+                ws = [min(w, cap) for w in ws]
+            # 从右端倒推起点:哪怕压到下限也顶多贴着标签,绝不会越过右内边距
+            start = max(0.0, right - (sum(ws) + gaps))
             for w in ws:
                 tails.append((start, w))
                 start += w + GAP
@@ -267,6 +307,17 @@ class _Bar(QtWidgets.QWidget):
         return "#ff6b70" if dark else "#c5221f"
 
     # ---- 绘制 ----
+    def _tail_text(self, j, w):
+        """药丸上真正要画的字。
+
+        宽度可能被 layout_items 压缩过:原文照画只会被裁掉半截字,看着像坏了。
+        留 12px 给两端的内边距做右端省略;放得下时 elidedText 原样返回 ——
+        和压缩功能加进来之前逐像素一致。
+        """
+        fm = QtGui.QFontMetrics(self.font_())
+        return fm.elidedText(self._tabs._tails[j]["text"], QtCore.Qt.ElideRight,
+                             int(max(0, w - 12)))
+
     def paintEvent(self, e):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
@@ -333,48 +384,237 @@ class _Bar(QtWidgets.QWidget):
             t = self._tabs._tails[j]
             p.setPen(QtGui.QColor(self._tail_fg(t["kind"]) if t.get("enabled", True)
                                   else th.get("muted_fg", "#888888")))
-            p.drawText(QtCore.QRectF(x, PILL_Y, w, PILL_H), QtCore.Qt.AlignCenter, t["text"])
+            # 宽度被压缩过就右端省略(见 _tail_text),别让文字压在邻居身上
+            txt = self._tail_text(j, w)
+            p.drawText(QtCore.QRectF(x, PILL_Y, w, PILL_H), QtCore.Qt.AlignCenter, txt)
+        p.end()
+
+
+class _SnapSlide(QtWidgets.QWidget):
+    """切页动画期间盖在页面上的那张位图。
+
+    为什么不让页本身滑动:Qt 里每挪一像素,露出来的区域都要重画,页里装着 QTextEdit
+    和一整排自绘按钮时,144Hz 下一帧的预算(7ms)很容易被吃掉,药丸的补间就掉帧 ——
+    用户看到的就是"药丸卡顿"(Tk 那边是原生控件,移动便宜,所以同样的写法不显)。
+    这里在切页前把目标页按**最终尺寸**排一次版、拍成位图;动画只挪这张图,
+    页本身固定不动、保持隐藏,动画结束再显示 —— 动画期间页里的布局/文档一次都不用重算。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._pix = None
+        self._bg = QtGui.QColor("#f0f0f0")
+        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(QtCore.Qt.WA_NoSystemBackground, True)
+        self.hide()
+
+    def set_bg(self, color):
+        self._bg = QtGui.QColor(color)
+        self.update()
+
+    def set_pixmap(self, pix):
+        self._pix = pix
+        self.update()
+
+    def paintEvent(self, e):
+        p = QtGui.QPainter(self)
+        # WA_NoSystemBackground 下没人替我们铺底:位图比控件小(刚缩放/位图空)时,
+        # 不填就是未初始化的黑块。先铺主题底色,再画位图。
+        p.fillRect(self.rect(), self._bg)
+        if self._pix is not None and not self._pix.isNull():
+            p.drawPixmap(0, 0, self._pix)
         p.end()
 
 
 class _Pages(QtWidgets.QWidget):
-    """页面容器:只显示当前页,切换时新页从下方 10px 滑到位。"""
+    """页面容器:只显示当前页,切换时新页从下方 10px 滑到位。
+
+    滑动期间真正显示的是一张快照(见 _SnapSlide),目标页在动画结束后才显示。
+    """
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._pages = []
+        self._bg = QtGui.QColor("#f0f0f0")
         self._anim = FrameAnim(self)
         self._anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
         self._anim.valueChanged.connect(self._on_anim)
+        self._anim.finished.connect(self._on_anim_done)
         self._cur_page = None
         self._dy = 0
+        self._sliding = False
+        self._slide = _SnapSlide(self)
+        self._activate_timer = QtCore.QTimer(self)
+        self._activate_timer.setSingleShot(True)
+        self._activate_timer.timeout.connect(self._end_slide)
+        # 预热:一页一拍,每拍之间让出一次事件循环(见 prewarm)
+        self._prewarm_timer = QtCore.QTimer(self)
+        self._prewarm_timer.setInterval(0)
+        self._prewarm_timer.timeout.connect(self._prewarm_step)
+        self._prewarm_idx = 0
 
     def add(self, page):
         page.setParent(self)
         page.hide()
+        page.setGeometry(0, 0, self.width(), self.height())
         self._pages.append(page)
+
+    def set_bg(self, color):
+        self._bg = QtGui.QColor(color)
+        self._slide.set_bg(color)
+        self.update()
+
+    def paintEvent(self, e):
+        # 快照滑动时控件下移 10px,顶上露出的那一条就是这里;页本身是透明的裸
+        # QWidget,不铺底就透出未绘制的黑底。
+        p = QtGui.QPainter(self)
+        p.fillRect(self.rect(), self._bg)
+        p.end()
+
+    def _fit_all(self):
+        """把每一页都摆成容器大小(包括藏着的)。
+
+        藏着的页如果不摆,切过去时要当场重排一遍(877 行的文本框重排文本,真窗口里
+        实测能到 20ms+),正好卡在切页动画起步那一帧上。这里提前摆好,切页时只差拍照。
+        """
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return
+        for pg in self._pages:
+            if pg.geometry().getRect() != (0, 0, w, h):
+                pg.setGeometry(0, 0, w, h)
+
+    # ---- 快照预热 ----
+    def prewarm(self, delay_ms=180):
+        """空闲时按顺序把每一页先拍一遍(位图直接丢掉),只为了把冷启动成本挪开。
+
+        第一次 `_snapshot` 要现做这页的布局和字体栅格:真窗口 1000x1080 实测
+        冷 10~14ms、再拍 2~3ms。这 10ms 正好落在「点击 → 药丸第一帧」之间,
+        用户看到的就是切页先顿一下。预热之后那次点击同步部分只剩 2~3ms。
+
+        一页一拍、每拍之间让出一次事件循环:三页连着拍会自己凑成一次 ~30ms 的卡顿。
+        """
+        self._prewarm_idx = 0
+        if self._pages:
+            self._prewarm_timer.start(max(0, int(delay_ms)))
+
+    def _prewarm_step(self):
+        if self._prewarm_idx >= len(self._pages):
+            self._prewarm_timer.stop()
+            return
+        if self._sliding:
+            # 正在滑动:别在这时候拍(拍出来也是这一瞬间的样子),更不该挤进这几帧里。
+            # 定时器是 0ms 的,先停掉再隔 200ms 重来 —— 否则会在这里空转
+            self._prewarm_timer.stop()
+            self._prewarm_timer.start(200)
+            return
+        page = self._pages[self._prewarm_idx]
+        self._prewarm_idx += 1
+        if page.width() > 0 and page.height() > 0:
+            self._snapshot(page)              # 结果不要:要的是它把布局/字体栅格做热
+        if self._prewarm_idx >= len(self._pages):
+            self._prewarm_timer.stop()
 
     def show_page(self, idx, animate):
         self._anim.stop()
-        for i, pg in enumerate(self._pages):
-            pg.setVisible(i == idx)
-        self._cur_page = self._pages[idx] if 0 <= idx < len(self._pages) else None
-        scale = _anim_scale()
-        if self._cur_page is None:
+        self._end_slide(show_page=False)       # 上一次滑动没收尾:位图收起,页交给下面的循环处理
+        target = self._pages[idx] if 0 <= idx < len(self._pages) else None
+        for pg in self._pages:
+            pg.hide()
+        self._cur_page = target
+        if target is None:
             return
-        if animate and scale > 0:
+        w, h = self.width(), self.height()
+        # 先把页摆到最终位置:动画期间不用再改它的几何,显示时也不用再重排一次
+        if w > 0 and h > 0:
+            target.setGeometry(0, 0, w, h)
+        scale = _anim_scale()
+        if animate and scale > 0 and w > 0 and h > 0:
+            # 页藏着拍:让它先 show 再拍会触发一次性的 polish/首帧,真窗口里实测偶发 18ms
+            pix = self._snapshot(target)
+            if pix is not None:
+                # 页继续藏,动画只挪位图;结束(或窗口尺寸变了)再把它显示出来
+                self._sliding = True
+                self._dy = 10
+                self._slide.setGeometry(0, 10, w, h)
+                self._slide.set_pixmap(pix)
+                self._slide.show()
+                self._slide.raise_()
+                self._anim.setStartValue(10.0)
+                self._anim.setEndValue(0.0)
+                self._anim.setDuration(max(1, int(PAGE_MS * scale)))
+                self._anim.start()
+                return
+            # 拍不出位图(极少见):退回老办法,直接挪真页
+            target.show()
             self._dy = 10
             self._anim.setStartValue(10.0)
             self._anim.setEndValue(0.0)
             self._anim.setDuration(max(1, int(PAGE_MS * scale)))
             self._anim.start()
         else:
+            target.show()
             self._dy = 0
         self._place()
 
+    def _snapshot(self, page):
+        """把页(可以是藏着的)按当前尺寸拍成位图。
+
+        藏着的页不会自己跑布局,先把布局压实;实测藏着的页拍出来和显示着的完全一样
+        (逐像素比对过),但不会像 show 一下再拍那样偶发一次几十毫秒的尖峰。
+
+        不能直接用 page.grab():页是没有自绘背景的裸 QWidget,圆角外边距这类透明处
+        拿到的是一块未初始化的内存,真实平台上就是纯黑(截图里卡片上方/右侧的黑边)。
+        先填一层主题底色再 render,透明处露出来的就是窗口底色。
+        """
+        try:
+            lay = page.layout()
+            if lay is not None:
+                lay.activate()
+            dpr = page.devicePixelRatioF() or 1.0
+            pix = QtGui.QPixmap(max(1, round(page.width() * dpr)),
+                                max(1, round(page.height() * dpr)))
+            pix.setDevicePixelRatio(dpr)
+            pix.fill(self._bg)
+            # 不带 DrawWindowBackground:否则 Qt 会拿页自己的 palette 窗口色把刚填好的
+            # 主题底整个盖掉(裸 QWidget 的 palette 是系统默认浅色,深色主题下会亮一圈)。
+            page.render(pix, QtCore.QPoint(), QtGui.QRegion(),
+                        QtWidgets.QWidget.RenderFlag.DrawChildren)
+        except Exception:
+            return None
+        return None if pix.isNull() else pix
+
     def _on_anim(self, v):
         self._dy = int(round(float(v)))
+        if self._sliding:
+            self._slide.move(0, self._dy)      # 只挪位图,页不动
+        else:
+            self._place()
+
+    def _on_anim_done(self):
+        self._dy = 0
+        if self._sliding:
+            # 页动画(150ms)比药丸(170ms)短:现在就显示页的话,页的首帧会挤在药丸最后
+            # 几帧里(实测药丸最后一帧被拖到 17-23ms)。等药丸落位再激活 —— 位图这时
+            # 已经停在最终位置,画面上看不出这几十毫秒。
+            delay = int(max(0.0, (SLIDE_MS - PAGE_MS) * _anim_scale())) + 8
+            self._activate_timer.start(delay)
+            return
+        self._end_slide()
         self._place()
+
+    def _end_slide(self, show_page=True):
+        """结束快照滑动:收起位图。默认把真正的页显示出来(滚动区在这时才激活);
+        切到别的页时由调用方传 False —— 那一页马上要被藏起来,不用先亮一下。"""
+        self._activate_timer.stop()
+        if not self._sliding:
+            self._slide.hide()
+            return
+        self._sliding = False
+        self._slide.hide()
+        self._place()
+        if show_page and self._cur_page is not None:
+            self._cur_page.show()
 
     def _place(self):
         if self._cur_page is not None:
@@ -382,7 +622,13 @@ class _Pages(QtWidgets.QWidget):
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        self._place()
+        self._fit_all()
+        if self._sliding:                      # 动画中窗口变了:直接到位,别让快照和页对不上
+            self._anim.stop()
+            self._dy = 0
+            self._end_slide()
+        else:
+            self._place()
 
 
 class TailHandle:
@@ -392,7 +638,8 @@ class TailHandle:
     click() 直接触发命令——给键盘和程序用;真人鼠标走长按 1 秒(防误点,同 Tk)。
     """
 
-    def __init__(self, tabs, key, kind, text="", command=None, visible=True):
+    def __init__(self, tabs, key, kind, text="", command=None, visible=True,
+                 priority=5):
         self._tabs = tabs
         self.key = key
         self.kind = kind
@@ -400,6 +647,10 @@ class TailHandle:
         self.command = command
         self._enabled = True
         self._visible = bool(visible)
+        # 放不下时先去掉谁:数字小的先走。主入口(应用上次记录)给大值,
+        # 单纯提示类的给小值。都一样时一颗也不丢,全部等分压缩 + 右端省略文字
+        # (丢谁都是丢一个入口,压窄至少还点得中)。
+        self.priority = int(priority)
 
     def text(self):
         return self._text
@@ -444,6 +695,7 @@ class MainTabs(QtWidgets.QWidget):
         self.bar = _Bar(self)
         self.bar.clicked.connect(self._on_bar_click)
         self.pages = _Pages(self)
+        self.pages.set_bg(self._bg_color())
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
@@ -488,6 +740,9 @@ class MainTabs(QtWidgets.QWidget):
         if anim is not None and anim.state() == QtCore.QAbstractAnimation.Running:
             anim.stop()
         self.bar.snap_selection()
+        # 标签一宽一窄,药丸区的可用宽度跟着变(清单条数 0→456 时实测只差几个像素就能
+        # 把主入口挤到 1.4%):重算一遍集合,别等用户再动一下窗口。文字没变时上面已早退。
+        self._sync_tails()
 
     def currentIndex(self):
         return self._cur
@@ -515,22 +770,60 @@ class MainTabs(QtWidgets.QWidget):
             self.bar._cancel_press()
         self.bar.update()
 
-    def add_tail(self, key, kind, text, command, visible=True):
-        """加一颗尾部药丸,返回它的句柄。kind: "warn"(红)/"apply"(蓝)。"""
-        h = TailHandle(self, key, kind, text, command, visible)
+    def add_tail(self, key, kind, text, command, visible=True, priority=5):
+        """加一颗尾部药丸,返回它的句柄。kind: "warn"(红)/"apply"(蓝)。
+
+        priority 决定窗口放不下时谁先被省掉(小的先走)。主入口别用默认值。
+        """
+        h = TailHandle(self, key, kind, text, command, visible, priority)
         self._handles.append(h)
         self._sync_tails()
         return h
 
     def _sync_tails(self):
-        """按句柄状态重生成要画的尾按钮:隐藏的不画;禁用的照画但点不动、不给悬停。"""
-        self._tails = [{"text": h._text, "command": (h.command if h._enabled else None),
-                        "kind": h.kind, "enabled": h._enabled, "handle": h}
-                       for h in self._handles if h._visible]
+        """按句柄状态重生成要画的尾按钮:隐藏的不画;禁用的照画但点不动、不给悬停。
+
+        还要看宽度:药丸区放不下时按 priority 从小到大省掉——不然被裁的是最右边那颗
+        (「应用上次记录」),文字没了还是次要的,点都点不到。省到只剩一颗就不省了,
+        交给 layout_items 压缩宽度 + 省略文字。
+        """
+        tails = [{"text": h._text, "command": (h.command if h._enabled else None),
+                  "kind": h.kind, "enabled": h._enabled, "handle": h,
+                  "priority": h.priority}
+                 for h in self._handles if h._visible]
+        if tails and self.bar.width() > 0:
+            fm = QtGui.QFontMetrics(self.bar.font_())
+            avail = self.bar.tail_available()
+            while len(tails) > 1:
+                widths = [fm.horizontalAdvance(t["text"]) + PAD_X * 2 for t in tails]
+                if sum(widths) + GAP * (len(widths) - 1) <= avail:
+                    break
+                lowest = min(t["priority"] for t in tails)
+                if lowest >= max(t["priority"] for t in tails):
+                    break                     # 一样重要:一颗都不丢,全部压缩 + 省略文字
+                # 同优先级从右往左丢(右边的通常更次要)
+                idx = max(i for i, t in enumerate(tails) if t["priority"] == lowest)
+                tails.pop(idx)
+        if [t["handle"].key for t in tails] != [t["handle"].key for t in self._tails]:
+            self.bar._tail_hover = -1         # 列表换了,旧下标指着别人了
+        self._tails = tails
         self.bar._cancel_press()
         self.bar.update()
 
+    def resizeEvent(self, event):
+        """宽度变了要重算「放得下几颗药丸」——不重算的话缩窗口时药丸还停在旧布局上。"""
+        super().resizeEvent(event)
+        self._sync_tails()
+
     def set_theme(self, theme):
         self.theme = dict(theme or {})
+        self.pages.set_bg(self._bg_color())
         self.bar.update()
         self.pages.update()
+
+    def prewarm_snapshots(self, delay_ms=180):
+        """把三页的快照先热一遍(见 _Pages.prewarm)。主窗口在迁移结束时调一次。"""
+        self.pages.prewarm(delay_ms)
+
+    def _bg_color(self):
+        return self.theme.get("bg", "#f0f0f0")

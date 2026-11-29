@@ -185,11 +185,15 @@ class SegmentedControl(QtWidgets.QWidget):
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
         th = self._theme
         h = self.height()
-        # 轨道：圆角 = 高的一半（Tk 的 _圆角矩形((_total_w, 高), 高/2.0, 边色)）
-        p.setPen(QtGui.QPen(_mix(_c(th, "entry_bg", "#ffffff"),
-                                 _c(th, "muted_fg", "#9e9e9e"), 0.45), 1))
-        p.setBrush(_c(th, "entry_bg", "#ffffff"))
-        p.drawRoundedRect(QtCore.QRectF(0.5, 0.5, self.width() - 1, h - 1), h / 2.0, h / 2.0)
+        # 轨道：**实心**胶囊，底色 = entry_bg 往 muted_fg 混 0.45（Tk 的
+        # _圆角矩形((_total_w, 高), 高/2.0, 边色) 就是整块填这个色）。
+        # 之前画成「entry_bg 填充 + 1px 描边」：深色主题下只剩一圈亮线，
+        # 远看像直角方框，和 Tk 那颗灰药丸完全不同（用户反馈「药丸有瑕疵」）。
+        # 整块填实后两端半圆一眼可见，选中块的圆角也有同一圈灰药丸衬着。
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(_mix(_c(th, "entry_bg", "#ffffff"),
+                        _c(th, "muted_fg", "#9e9e9e"), 0.45))
+        p.drawRoundedRect(QtCore.QRectF(0, 0, self.width(), h), h / 2.0, h / 2.0)
 
         cur = self._index() if self._items else -1
         radius = max(1.0, (h - self.INSET * 2) / 2.0)
@@ -254,9 +258,17 @@ class SliderRow(QtWidgets.QWidget):
     """整宽滑杆 + 右端大号数值(开始前倒计时、历史保存份数)。
 
     Tk 版是 ui/slider_row.SliderRow:轨道 6px、圆点 14px、右端数值 11 号粗体,松手才回调。
+    几何按 Tk 的 _track_span 逐像素算:轨道左端 = PAD + 圆点半径(两端的半圆正好
+    包住圆点),右端 = 宽 - 数值宽 - 12 - 圆点半径。这样圆点在两端时和轨道同心,
+    数值也紧挨着轨道(原来是写死的 46px,轨道短了一截、圆点整体偏左)。
     """
 
     valueChanged = QtCore.Signal(int)
+
+    _TRACK_H = 6         # 轨道粗细(同 Tk)
+    _KNOB = 14           # 圆点直径(同 Tk)
+    _GAP = 12            # 轨道右端与数值之间的空隙(同 Tk)
+    _PAD = 2             # 轨道左端留白(同 Tk)
 
     def __init__(self, minimum, maximum, value, theme=None, parent=None, width_hint=320):
         super().__init__(parent)
@@ -297,8 +309,26 @@ class SliderRow(QtWidgets.QWidget):
         self._theme = dict(theme or {})
         self.update()
 
+    def _value_font(self):
+        f = QtGui.QFont(self.font())
+        f.setPointSizeF(11.0)
+        f.setBold(True)
+        return f
+
+    def _label_w(self):
+        """右侧数值要占多宽(位数会变,按最宽的那个量,同 Tk 的 _label_w)。"""
+        fm = QtGui.QFontMetrics(self._value_font())
+        return max(fm.horizontalAdvance(str(self._min)),
+                   fm.horizontalAdvance(str(self._max))) + 2
+
     def _track(self):
-        return QtCore.QRectF(8, self.height() / 2 - 3, max(1, self.width() - 8 - 46), 6)
+        w = max(40, self.width())
+        左 = self._PAD + self._KNOB // 2
+        右 = w - self._label_w() - self._GAP - self._KNOB // 2
+        if 右 <= 左:
+            右 = 左 + 1
+        return QtCore.QRectF(左, self.height() / 2.0 - self._TRACK_H / 2.0,
+                             右 - 左, self._TRACK_H)
 
     def _value_at(self, x):
         t = self._track()
@@ -342,26 +372,28 @@ class SliderRow(QtWidgets.QWidget):
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
         th = self._theme
         t = self._track()
+        圆角 = self._TRACK_H / 2.0                 # 胶囊:半径 = 轨道高的一半(Tk 同值)
         p.setPen(QtCore.Qt.NoPen)
         p.setBrush(_c(th, "ttk_trough_bg", "#d0d0d0"))
-        p.drawRoundedRect(t, 3, 3)
+        p.drawRoundedRect(t, 圆角, 圆角)
         k = 0.0 if self._max == self._min else (self._value - self._min) / float(self._max - self._min)
-        fill = QtCore.QRectF(t.x(), t.y(), t.width() * k, t.height())
-        p.setBrush(_c(th, "switch_on", "#4da3f0"))
-        p.drawRoundedRect(fill, 3, 3)
         cx = t.x() + t.width() * k
-        # 圆点：实心主色球，悬停/拖动时放大一档（同 Tk 的 14→16px），比白底描边环更像现代滑杆
+        填宽 = max(0.0, cx - t.x())
+        if 填宽 > 0.5:
+            # 填充条也从左端半圆起画,右端藏在圆点下面(Tk 同一画法)
+            p.setBrush(_c(th, "switch_on", "#4da3f0"))
+            p.drawRoundedRect(QtCore.QRectF(t.x(), t.y(), 填宽, t.height()),
+                              min(圆角, 填宽 / 2.0), min(圆角, 填宽 / 2.0))
+        # 圆点：实心主色球,与轨道同心；悬停/拖动时放大一档(同 Tk 的 14→16px)
         radius = 8.0 if (self._hover or self._dragging) else 7.0
         p.setPen(QtCore.Qt.NoPen)
         p.setBrush(_c(th, "switch_on", "#4da3f0"))
         p.drawEllipse(QtCore.QPointF(cx, t.center().y()), radius, radius)
 
-        f = self.font()
-        f.setPointSizeF(11.0)
-        f.setBold(True)
-        p.setFont(f)
+        p.setFont(self._value_font())
         p.setPen(_c(th, "data_num_fg", "#6a1b9a"))
-        p.drawText(QtCore.QRectF(self.width() - 40, 0, 40, self.height()),
+        # 数值右端贴控件右边 1px(Tk 的 value 文本 anchor="e", x = w - 1)
+        p.drawText(QtCore.QRectF(self.width() - 61, 0, 60, self.height()),
                    QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter, str(self._value))
 
 
@@ -612,6 +644,9 @@ def make_row(label_text, widget, theme=None):
     f.setPointSizeF(9.0)
     lab.setFont(f)
     th = dict(theme or {})
+    # 打标：设置窗换主题时靠这个属性把这批裸 QLabel 一起重新上色（见
+    # settings.SettingsDialog.set_theme）。不加的话颜色是构造时写死的。
+    lab.setProperty("rowLabel", True)
     lab.setStyleSheet("color: %s;" % (th.get("fg") or "#000000"))
     lay.addWidget(lab)
     lay.addWidget(widget)

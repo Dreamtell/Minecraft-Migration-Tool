@@ -1,0 +1,856 @@
+[
+  {
+    "name": "ConnectorIncompatibleFabricMods",
+    "java_path": "advanced/ConnectorIncompatibleFabricMods.java",
+    "log_types": [
+      "LOG"
+    ],
+    "message_key": "warnings.connector_incompatible_fabric_mods",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 3000,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "MixinApply",
+    "java_path": "advanced/MixinApply.java",
+    "log_types": [
+      "LOG"
+    ],
+    "message_key": "warnings.mixin_apply_common_start",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "ModuleFind",
+    "java_path": "advanced/ModuleFind.java",
+    "log_types": [
+      "LOG",
+      "STDERR_STREAM"
+    ],
+    "message_key": "warnings.module_find",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "ModuleResolution",
+    "java_path": "advanced/ModuleResolution.java",
+    "log_types": [
+      "LOG",
+      "STDERR_STREAM"
+    ],
+    "message_key": "warnings.module_resolution",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "CodexAnalysis",
+    "java_path": "codex/CodexAnalysis.java",
+    "log_types": [],
+    "message_key": null,
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "CodexMessage",
+    "java_path": "codex/CodexMessage.java",
+    "log_types": [],
+    "message_key": null,
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "ErroringEntity",
+    "java_path": "codex/ErroringEntity.java",
+    "log_types": [],
+    "message_key": "warnings.codex_erroring_entity",
+    "extra_message_keys": [],
+    "patterns": [
+      "A block in the world is causing problems\\.",
+      "The entity '.*?' at the location .*? is causing issues while ticking\\."
+    ],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "AlLibAlcCleanup",
+    "java_path": "hs_err/AlLibAlcCleanup.java",
+    "log_types": [
+      "HS_ERR"
+    ],
+    "message_key": "warnings.alc_cleanup",
+    "extra_message_keys": [],
+    "patterns": [
+      "AL lib: \\(EE\\) alc_cleanup: 1 device not closed"
+    ],
+    "priority": 2000,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "Atio6axx",
+    "java_path": "hs_err/Atio6axx.java",
+    "log_types": [
+      "HS_ERR"
+    ],
+    "message_key": "warnings.atio6axx",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "GPUDriverIssue",
+    "java_path": "hs_err/GPUDriverIssue.java",
+    "log_types": [
+      "HS_ERR"
+    ],
+    "message_key": "warnings.gpu_driver_issue",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "Ig7icd64",
+    "java_path": "hs_err/Ig7icd64.java",
+    "log_types": [
+      "HS_ERR"
+    ],
+    "message_key": "warnings.ig7icd64",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "InsufficientMemory",
+    "java_path": "hs_err/InsufficientMemory.java",
+    "log_types": [
+      "HS_ERR"
+    ],
+    "message_key": "warnings.insufficient_memory",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "JavaTooHigh",
+    "java_path": "hs_err/JavaTooHigh.java",
+    "log_types": [
+      "HS_ERR"
+    ],
+    "message_key": "warnings.java_too_high",
+    "extra_message_keys": [],
+    "patterns": [
+      "$JAVA_VERSION$"
+    ],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "Jemalloc",
+    "java_path": "hs_err/Jemalloc.java",
+    "log_types": [
+      "HS_ERR"
+    ],
+    "message_key": "warnings.jemalloc",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "Jvm",
+    "java_path": "hs_err/Jvm.java",
+    "log_types": [
+      "HS_ERR"
+    ],
+    "message_key": "warnings.jvm",
+    "extra_message_keys": [
+      "warnings_common.instruction"
+    ],
+    "patterns": [
+      "$HALF_OF_PROCESSORS$"
+    ],
+    "priority": 0,
+    "conflicting": [
+      "AlLibAlcCleanup"
+    ],
+    "dont_show_key": null
+  },
+  {
+    "name": "LibGLFWDotSo",
+    "java_path": "hs_err/LibGLFWDotSo.java",
+    "log_types": [
+      "HS_ERR"
+    ],
+    "message_key": "warnings.libglfw_so",
+    "extra_message_keys": [
+      "warnings_common.repository"
+    ],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "LibOpenALDotSo",
+    "java_path": "hs_err/LibOpenALDotSo.java",
+    "log_types": [
+      "HS_ERR"
+    ],
+    "message_key": "warnings.libopenal_so",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "MacJDK",
+    "java_path": "hs_err/MacJDK.java",
+    "log_types": [
+      "HS_ERR"
+    ],
+    "message_key": "warnings.macjdk",
+    "extra_message_keys": [
+      "warnings_common.here"
+    ],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "MacOSIncompatibleShaderDriverIssue",
+    "java_path": "hs_err/MacOSIncompatibleShaderDriverIssue.java",
+    "log_types": [
+      "HS_ERR"
+    ],
+    "message_key": "warnings.lib_gl_programmability",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "ModernIntelDriverIssue",
+    "java_path": "hs_err/ModernIntelDriverIssue.java",
+    "log_types": [
+      "HS_ERR"
+    ],
+    "message_key": "warnings.modern_intel_driver_issue",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "nglMultiDrawElementsBaseVertex",
+    "java_path": "hs_err/nglMultiDrawElementsBaseVertex.java",
+    "log_types": [
+      "HS_ERR"
+    ],
+    "message_key": "warnings.0x0000",
+    "extra_message_keys": [],
+    "patterns": [
+      "Java frames:.*\\R.*org\\.lwjgl\\.opengl\\.GL32C\\.nglMultiDrawElementsBaseVertex\\(IJIJIJ\\)V.*"
+    ],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "Nvoglv64",
+    "java_path": "hs_err/Nvoglv64.java",
+    "log_types": [
+      "HS_ERR"
+    ],
+    "message_key": "warnings.nvoglv64",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "AzureLibAddons",
+    "java_path": "log/AzureLibAddons.java",
+    "log_types": [
+      "LOG",
+      "CRASH_REPORT",
+      "STDERR_STREAM"
+    ],
+    "message_key": "warnings.azure_lib_addons",
+    "extra_message_keys": [],
+    "patterns": [
+      "(?i)java\\.lang\\.(ClassNotFoundException|NoClassDefFoundError): mod[./]azure[./]azurelib"
+    ],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "CorruptedModJar",
+    "java_path": "log/CorruptedModJar.java",
+    "log_types": [
+      "LOG",
+      "CRASH_REPORT",
+      "STDERR_STREAM"
+    ],
+    "message_key": "warnings.corrupted_mod_jar",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "Create6Addons",
+    "java_path": "log/Create6Addons.java",
+    "log_types": [
+      "LOG",
+      "CRASH_REPORT"
+    ],
+    "message_key": "warnings.c6a",
+    "extra_message_keys": [
+      "warnings_common.here"
+    ],
+    "patterns": [
+      "(?i)java\\.lang\\.(ClassNotFoundException|NoClassDefFoundError): com[./]simibubi[./]create[./](?!foundation[./]ponder[./]PonderWorld\\b)[^ ]+",
+      "(?i)java\\.lang\\.(ClassNotFoundException|NoClassDefFoundError): com[./]jozufozu[./]flywheel",
+      "(?i)java\\.lang\\.(ClassNotFoundException|NoClassDefFoundError): dev[./]engine_room[./]flywheel",
+      "(?i)java\\.lang\\.(ClassNotFoundException|NoClassDefFoundError): net[./]createmod",
+      ".*Caused by: org\\.spongepowered\\.asm\\.mixin\\.throwables\\.ClassMetadataNotFoundException: net\\.createmod\\.catnip\\.data\\.Couple.*"
+    ],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "CtovWithoutLithostitched",
+    "java_path": "log/CtovWithoutLithostitched.java",
+    "log_types": [
+      "LOG"
+    ],
+    "message_key": "warnings.ctov_without_lithostitched",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": "warnings.ctov_without_lithostitched"
+  },
+  {
+    "name": "CurseForgeCorrupted",
+    "java_path": "log/CurseForgeCorrupted.java",
+    "log_types": [
+      "LOG"
+    ],
+    "message_key": "warnings.curseforge_corrupted",
+    "extra_message_keys": [
+      "gui.analysis.find_corrupted_installation_jar",
+      "gui.analysis.show_install_folder"
+    ],
+    "patterns": [
+      "Missing or unsupported mandatory dependencies:\\R\\s*Mod ID: 'minecraft', Requested by: .*?, Actual version: '\\[MISSING\\]'",
+      "Missing or unsupported mandatory dependencies:\\R\\s*Mod ID: 'neoforge', Requested by: .*?, Actual version: '\\[MISSING\\]'",
+      "Error loading class: net/minecraft/world/level/biome/Biome \\(java\\.lang\\.IllegalStateException: Unable to find method \\(\\)Lnet/minecraft/world/level/biome/",
+      "Failed to reveal CurseForge Install folder"
+    ],
+    "priority": 2000,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "DiskSpaceEnded",
+    "java_path": "log/DiskSpaceEnded.java",
+    "log_types": [
+      "LOG",
+      "CRASH_REPORT"
+    ],
+    "message_key": "warnings.disk_space_ended",
+    "extra_message_keys": [],
+    "patterns": [
+      "java\\.io\\.IOException: There is not enough space on the disk"
+    ],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "DuplicatedCrashAssistantMod",
+    "java_path": "log/DuplicatedCrashAssistantMod.java",
+    "log_types": [
+      "LOG"
+    ],
+    "message_key": null,
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 10000,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "DuplicatedMods",
+    "java_path": "log/DuplicatedMods.java",
+    "log_types": [
+      "LOG"
+    ],
+    "message_key": "warnings.duplicated_mods",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "EpicFightAddons",
+    "java_path": "log/EpicFightAddons.java",
+    "log_types": [
+      "LOG",
+      "CRASH_REPORT"
+    ],
+    "message_key": "warnings.epic_fight_addons",
+    "extra_message_keys": [],
+    "patterns": [
+      "(?i)java\\.lang\\.(ClassNotFoundException|NoClassDefFoundError): yesman[./]epicfight"
+    ],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "FeatureOrderCycle",
+    "java_path": "log/FeatureOrderCycle.java",
+    "log_types": [
+      "LOG",
+      "CRASH_REPORT"
+    ],
+    "message_key": "warnings.feature_order_cycle",
+    "extra_message_keys": [],
+    "patterns": [
+      "java\\.lang\\.IllegalStateException: Feature order cycle found",
+      "com\\.alcatrazescapee\\.cyanide\\.codec\\.FeatureCycleDetector\\$FeatureCycleException: A feature cycle was found\\."
+    ],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "FerriteCoreNeighborTable",
+    "java_path": "log/FerriteCoreNeighborTable.java",
+    "log_types": [
+      "STDERR_STREAM"
+    ],
+    "message_key": "warnings.ferritecore_neighbor_table",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "GeckoLibOculusCompat",
+    "java_path": "log/GeckoLibOculusCompat.java",
+    "log_types": [
+      "LOG"
+    ],
+    "message_key": "warnings.geckolib_oculus_compat",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": "warnings.geckolib_oculus_compat"
+  },
+  {
+    "name": "GroovyModLoaderIPv6",
+    "java_path": "log/GroovyModLoaderIPv6.java",
+    "log_types": [
+      "CRASH_REPORT"
+    ],
+    "message_key": "warnings.groovy_mod_loader_ipv6",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "IrlandaCoreBackDoor",
+    "java_path": "log/IrlandaCoreBackDoor.java",
+    "log_types": [
+      "LOG"
+    ],
+    "message_key": "warnings.irlanda_core_backdoor",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": "warnings.irlanda_core_backdoor"
+  },
+  {
+    "name": "JnaPermissionIssue",
+    "java_path": "log/JnaPermissionIssue.java",
+    "log_types": [
+      "LOG"
+    ],
+    "message_key": "warnings.jna_permission_issue",
+    "extra_message_keys": [],
+    "patterns": [
+      "Caused by: java\\.lang\\.NoClassDefFoundError: Could not initialize class com\\.sun\\.jna\\."
+    ],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "KubeJSDataPack",
+    "java_path": "log/KubeJSDataPack.java",
+    "log_types": [
+      "LOG"
+    ],
+    "message_key": "warnings.kubejs_datapack",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "LanguageProviderMismatch",
+    "java_path": "log/LanguageProviderMismatch.java",
+    "log_types": [
+      "LOG",
+      "CRASH_REPORT"
+    ],
+    "message_key": "warnings.language_provider_mismatch",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "LegacyTooManyIds",
+    "java_path": "log/LegacyTooManyIds.java",
+    "log_types": [
+      "LOG",
+      "CRASH_REPORT"
+    ],
+    "message_key": "warnings.legacy_too_many_ids",
+    "extra_message_keys": [],
+    "patterns": [
+      "java\\.lang\\.RuntimeException: Invalid id 4096 - maximum id range exceeded\\."
+    ],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "McdaMcdwVsClumps",
+    "java_path": "log/McdaMcdwVsClumps.java",
+    "log_types": [
+      "CRASH_REPORT"
+    ],
+    "message_key": "warnings.mcda_mcdw_vs_clumps",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "MedievalOriginsVsForgeOrigins",
+    "java_path": "log/MedievalOriginsVsForgeOrigins.java",
+    "log_types": [
+      "LOG",
+      "STDERR_STREAM"
+    ],
+    "message_key": "warnings.medieval_origins",
+    "extra_message_keys": [],
+    "patterns": [
+      "Caused by: java\\.lang\\.ClassCastException: class net\\.minecraft\\.world\\.item\\.ItemStack cannot be cast to class io\\.github\\.apace100\\.apoli\\.access\\.EntityLinkedItemStack \\(net\\.minecraft\\.world\\.item\\.ItemStack is in module"
+    ],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "MissingEmbeddiumForOculus",
+    "java_path": "log/MissingEmbeddiumForOculus.java",
+    "log_types": [
+      "LOG"
+    ],
+    "message_key": "warnings.missing_embeddium_for_oculus",
+    "extra_message_keys": [],
+    "patterns": [
+      ".*Error loading class: net/caffeinemc/mods/sodium/api/memory/MemoryIntrinsics \\(java\\.lang\\.ClassNotFoundException: net\\.caffeinemc\\.mods\\.sodium\\.api\\.memory\\.MemoryIntrinsics\\).*",
+      "java\\.lang\\.NoClassDefFoundError: net/caffeinemc/mods/sodium/api/vertex/buffer/VertexBufferWriter"
+    ],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "MissingIndium",
+    "java_path": "log/MissingIndium.java",
+    "log_types": [
+      "LOG",
+      "CRASH_REPORT"
+    ],
+    "message_key": "warnings.missing_indium",
+    "extra_message_keys": [],
+    "patterns": [
+      "Caused by: java\\.lang\\.NullPointerException: No fabric renderer found",
+      "java\\.lang\\.NullPointerException: Cannot invoke \"net\\.fabricmc\\.fabric\\.api\\.renderer\\.v1\\.Renderer\\.meshBuilder\\(\\)\" because the return value of \"net\\.fabricmc\\.fabric\\.api\\.renderer\\.v1\\.RendererAccess\\.getRenderer\\(\\)\" is null"
+    ],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "MissingUnsupportedDependencies",
+    "java_path": "log/MissingUnsupportedDependencies.java",
+    "log_types": [
+      "LOG"
+    ],
+    "message_key": "warnings.missing_unsupported_dependencies",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [
+      "CurseForgeCorrupted"
+    ],
+    "dont_show_key": null
+  },
+  {
+    "name": "ModernFixWatchDog",
+    "java_path": "log/ModernFixWatchDog.java",
+    "log_types": [
+      "LOG"
+    ],
+    "message_key": "warnings.modernifx_watchdog",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "NeoForgeVersion1_20_1",
+    "java_path": "log/NeoForgeVersion1_20_1.java",
+    "log_types": [
+      "LOG"
+    ],
+    "message_key": "warnings.neo_version1_20_1",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "Optifine",
+    "java_path": "log/Optifine.java",
+    "log_types": [
+      "LOG"
+    ],
+    "message_key": "warnings.optifine",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": "warnings.optifine"
+  },
+  {
+    "name": "OutOfMemoryError",
+    "java_path": "log/OutOfMemoryError.java",
+    "log_types": [
+      "LOG",
+      "CRASH_REPORT"
+    ],
+    "message_key": "warnings.out_of_memory_error",
+    "extra_message_keys": [],
+    "patterns": [
+      "java\\.lang\\.OutOfMemoryError"
+    ],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "ResourceLocationException",
+    "java_path": "log/ResourceLocationException.java",
+    "log_types": [
+      "LOG",
+      "CRASH_REPORT"
+    ],
+    "message_key": "warnings.resource_location_exception",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "Rubidium",
+    "java_path": "log/Rubidium.java",
+    "log_types": [
+      "LOG"
+    ],
+    "message_key": "warnings.rubidium",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "ScriptedAnalysis",
+    "java_path": "log/ScriptedAnalysis.java",
+    "log_types": [],
+    "message_key": null,
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 10000,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "ServerConfigCorrupted",
+    "java_path": "log/ServerConfigCorrupted.java",
+    "log_types": [
+      "CRASH_REPORT"
+    ],
+    "message_key": "warnings.server_config_corrupted",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "SimpleCloudsShaders",
+    "java_path": "log/SimpleCloudsShaders.java",
+    "log_types": [
+      "LOG"
+    ],
+    "message_key": "warnings.simple_clouds_shaders",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "UnsupportedClassVersion",
+    "java_path": "log/UnsupportedClassVersion.java",
+    "log_types": [
+      "LOG",
+      "CRASH_REPORT"
+    ],
+    "message_key": "warnings.unsupported_class_version",
+    "extra_message_keys": [],
+    "patterns": [
+      "java\\.lang\\.UnsupportedClassVersionError: ([\\w/]+) has been compiled by a more recent version of the Java Runtime \\(class file version (\\d+)(?:\\.\\d+)?\\), this version of the Java Runtime only recognizes class file versions up to (\\d+)(?:\\.\\d+)?"
+    ],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "UsedByAnotherProcess",
+    "java_path": "log/UsedByAnotherProcess.java",
+    "log_types": [
+      "LOG",
+      "CRASH_REPORT"
+    ],
+    "message_key": "warnings.used_by_another_process",
+    "extra_message_keys": [],
+    "patterns": [
+      "java\\.nio\\.file\\.FileSystemException: (.+): The process cannot access the file because it is being used by another process"
+    ],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "Version1_21",
+    "java_path": "log/Version1_21.java",
+    "log_types": [
+      "LOG"
+    ],
+    "message_key": "warnings.version1_21",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "WaterMediaVLCMissing",
+    "java_path": "log/WaterMediaVLCMissing.java",
+    "log_types": [
+      "LOG"
+    ],
+    "message_key": "warnings.watermedia_vlc_missing",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "PhysX_64",
+    "java_path": "win_event/PhysX_64.java",
+    "log_types": [
+      "LAUNCHER_LOG"
+    ],
+    "message_key": "warnings.physics",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  },
+  {
+    "name": "WasClosedByWindows",
+    "java_path": "win_event/WasClosedByWindows.java",
+    "log_types": [
+      "WIN_EVENT"
+    ],
+    "message_key": "warnings.closed_by_windows",
+    "extra_message_keys": [],
+    "patterns": [],
+    "priority": 0,
+    "conflicting": [],
+    "dont_show_key": null
+  }
+]

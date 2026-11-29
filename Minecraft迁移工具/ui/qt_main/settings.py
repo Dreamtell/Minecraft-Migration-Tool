@@ -26,6 +26,7 @@ from utils import history_store  # noqa: E402
 from utils import fx  # noqa: E402
 from utils import secrets  # noqa: E402
 from ui.qt_main.dialog_style import apply_button_styles, set_button_kind, set_muted_label, theme_for  # noqa: E402
+from ui.qt_main.grad_button import GradientButton, tk as _tk  # noqa: E402
 from ui.qt_main.smooth import SmoothScrollArea, SmoothTree  # noqa: E402
 from ui.qt_frame_anim import FrameAnim  # noqa: E402
 from ui.qt_main.switch_row import SwitchRow  # noqa: E402
@@ -48,6 +49,119 @@ SECTION_COLORS = {
     "look": "#8e24aa", "migrate": "#7e57c2", "tags": "#00897b", "extra": "#3949ab",
     "view": "#00838f", "buttons": "#00acc1", "close": "#fb8c00", "links": "#43a047",
 }
+
+# 「界面按钮」表的组色：与 ui/mw_common.py 的 _GROUP_COLORS 同值。
+# ⚠ 不能 import ui.mw_common（那个模块顶层 import tkinter，Qt 进程不能碰 Tk），
+# 所以这里留一份副本；Tk 那边把日志区分成 log_left / log_right 两组，Qt 是一排。
+_BTN_GROUP_COLORS = {
+    "path": "#42a5f5",
+    "path_target": "#26c6da",
+    "mods": "#66bb6a",
+    "config": "#ffa726",
+    "extra": "#26a69a",
+    "action": "#ef5350",
+    "log": "#ab47bc",
+}
+
+
+def _mix_color(color_a, color_b, t):
+    """两个 #rrggbb 按 t 混色（同 ui/mw_common._mix，t=0 全取 a，t=1 全取 b）。"""
+    try:
+        a = [int(color_a[i:i + 2], 16) for i in (1, 3, 5)]
+        b = [int(color_b[i:i + 2], 16) for i in (1, 3, 5)]
+        return "#%02x%02x%02x" % tuple(
+            max(0, min(255, int(round(a[i] + (b[i] - a[i]) * t)))) for i in range(3))
+    except Exception:
+        return color_a
+
+
+# 「界面按钮」表的行数据角色（0 号列 UserRole 存 (gkey, key)，往后排）
+_ROLE_HIDDEN = QtCore.Qt.UserRole + 1
+_ROLE_GROUP_BG = QtCore.Qt.UserRole + 2
+_ROLE_TEXT_FG = QtCore.Qt.UserRole + 3
+_ROLE_BOLD = QtCore.Qt.UserRole + 4
+
+
+class _BtnTreeDelegate(QtWidgets.QStyledItemDelegate):
+    """分组行 / 隐藏行自己画。
+
+    ⚠ 这棵树上有控件级 `::item` 样式表后，Qt 的 QStyleSheetStyle 接管 item 绘制，
+    不再认 `Qt::BackgroundRole` / `Qt::ForegroundRole`（实测底色会被刷回树底色）。
+    所以这里分三类，**每类只有一种画法**，不和 QSS 抢：
+      · 分组行：整行淡彩底 + 主色粗体字，不走 super()；
+      · 隐藏行：红字只在**未选中**时生效，选中时用主题的选中字色（选中色优先）；
+        背景由 _BtnTree.drawRow 铺（选中/悬停铺满整行，含缩进那一条），这里只写字；
+      · 普通行：交给 super()，选中/悬停/直角那套走控件级 QSS。
+    """
+
+    def _draw_text(self, painter, option, index, fg, bold=False, fill=None):
+        """按 option.font 画这一格的文字；fill 给了就先铺这一格的底。
+
+        内边距和控件级 QSS 的 `::item { padding: 5px 14px 5px 6px }` 保持一致，
+        否则自己画字的行（分组 / 隐藏）会和走 QSS 的普通行差几像素。
+        """
+        font = QtGui.QFont(option.font)
+        if bold:
+            font.setBold(True)
+        align = index.data(QtCore.Qt.TextAlignmentRole)
+        align = (QtCore.Qt.Alignment(int(align)) if align is not None
+                 else QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter)
+        rect = option.rect.adjusted(6, 0, -14, 0)
+        text = QtGui.QFontMetrics(font).elidedText(
+            str(index.data(QtCore.Qt.DisplayRole) or ""),
+            QtCore.Qt.ElideRight, max(0, rect.width()))
+        painter.save()
+        if fill is not None:
+            painter.fillRect(option.rect, QtGui.QColor(fill))
+        painter.setFont(font)
+        painter.setPen(QtGui.QColor(fg))
+        painter.drawText(rect, int(align | QtCore.Qt.AlignVCenter), text)
+        painter.restore()
+
+    def paint(self, painter, option, index):
+        bg = index.data(_ROLE_GROUP_BG)
+        if bg:
+            fg = index.data(_ROLE_TEXT_FG) or option.palette.color(
+                QtGui.QPalette.Text).name()
+            self._draw_text(painter, option, index, fg,
+                            bold=bool(index.data(_ROLE_BOLD)), fill=bg)
+            return
+        if index.data(_ROLE_HIDDEN):
+            th = getattr(self.parent(), "_btn_tree_colors", None) or {}
+            selected = bool(option.state & QtWidgets.QStyle.State_Selected)
+            fg = (th.get("sel_fg") if selected else th.get("fail_fg")) or "#c62828"
+            self._draw_text(painter, option, index, fg)
+            return
+        super().paint(painter, option, index)
+
+
+class _BtnTree(SmoothTree):
+    """设置页「界面按钮」表：分组行的淡彩底要像 Tk 那样铺满整行。
+
+    QSS 的 `::item` 背景只从文字那一格画起，展开箭头/缩进那一小条会露出树底色，
+    所以整行底色在 drawRow 里先补一遍。隐藏行同理：选中/悬停的整行底色也在这里铺，
+    否则缩进条和状态列之间会断开（delegate 只写字，不铺底）。
+    """
+
+    def _row_selected(self, option, index):
+        if option.state & QtWidgets.QStyle.State_Selected:
+            return True
+        sm = self.selectionModel()
+        return bool(sm is not None and sm.isSelected(index))
+
+    def drawRow(self, painter, option, index):
+        bg = index.data(_ROLE_GROUP_BG)
+        if bg:
+            painter.fillRect(option.rect, QtGui.QColor(bg))
+        elif index.data(_ROLE_HIDDEN):
+            th = getattr(self, "_btn_tree_colors", None) or {}
+            if self._row_selected(option, index):
+                painter.fillRect(option.rect, QtGui.QColor(
+                    th.get("sel_bg") or "#d0d0d0"))
+            elif option.state & QtWidgets.QStyle.State_MouseOver:
+                painter.fillRect(option.rect, QtGui.QColor(
+                    th.get("hover_bg") or "#e9eef5"))
+        super().drawRow(painter, option, index)
 
 
 def extra_status_text(lines, source):
@@ -250,7 +364,9 @@ class _PillTabBar(QtWidgets.QTabBar):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
         p.setRenderHint(QtGui.QPainter.TextAntialiasing, True)
-        p.fillRect(self.rect(), QtGui.QColor(self._bg))
+        # 不铺整条底色：Tk 的药丸是直接画在窗口底色上的。这里若用主题 bg 填满
+        # 整条（宽度只到最后一个药丸），药丸右侧会露出一块与对话框底色（调色板的
+        # 窗口色）不同的灰带，看着就像"药丸背后有一条多余的背景"。
         p.setFont(self.font())
         cur = self.currentIndex()
         p.setPen(QtCore.Qt.NoPen)
@@ -315,6 +431,82 @@ class SettingsDialog(QtWidgets.QDialog):
         self._page_anim = None
         self._tabs.currentChanged.connect(self._on_tab_changed)
 
+    # ================= 换主题（主窗口切开着的时候） =================
+    def _resolve_theme(self, theme):
+        """theme 可以是主窗口的 theme 字典，也可以是 "light"/"dark" 字符串。
+
+        字符串按名字取完整主题（**不能**回头问父窗口：主窗口正在换主题的途中
+        调过来时，父窗口那本字典可能还是旧的）；字典只补缺的键。
+        """
+        from utils import theme as theme_mod
+        if isinstance(theme, dict):
+            if theme.get("bg") and theme.get("fg"):
+                return dict(theme)
+            name = "dark" if self._background_is_dark(theme.get("bg")) else "light"
+            merged = dict(theme_mod.DARK_THEME if name == "dark" else theme_mod.LIGHT_THEME)
+            merged.update(theme)
+            return merged
+        name = str(theme or "light")
+        base = theme_mod.DARK_THEME if name == "dark" else theme_mod.LIGHT_THEME
+        return dict(base)
+
+    @staticmethod
+    def _background_is_dark(bg):
+        c = QtGui.QColor(bg or "")
+        if not c.isValid():
+            return False
+        return 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue() < 140
+
+    def set_theme(self, theme):
+        """主窗口切了主题，设置窗还开着时跟着换。
+
+        设置窗的配色是构造时冻结的（`self._theme` + 各控件的 QSS/自绘缓存），
+        主窗口只换全局 QSS/调色板，不碰这个对话框，所以页签条、分区卡、开关、
+        滑杆、分段条、说明文字、快捷链接、「界面按钮」树会整片停在旧主题
+        （实测浅色窗里嵌着深色树）。这里一次性全部重刷，幂等。
+        """
+        th = self._resolve_theme(theme)
+        if th == self._theme:
+            return
+        self._theme = th
+        # 1) 对话框级 QSS（语义按钮 / 调色板）——这一步也会把子控件重新 polish 一遍
+        apply_button_styles(self, th)
+        # 2) 药丸页签条（自绘，缓存了颜色）
+        self._tab_style()
+        # 3) 各页的自绘控件（分区卡 / 开关 / 分段条 / 滑杆 / 步进 / 选择卡 / 说明文字）
+        for cls in (SettingsSection, SwitchRow, SegmentedControl, SliderRow,
+                    StepperRow, OptionCards, MutedLabel):
+            for w in self.findChildren(cls):
+                fn = getattr(w, "set_theme", None)
+                if callable(fn):
+                    fn(th)
+        # make_row 生成的左标签是裸 QLabel，颜色写在自己的样式表里
+        fg = th.get("fg") or "#000000"
+        for lab in self.findChildren(QtWidgets.QLabel):
+            if lab.property("rowLabel"):
+                lab.setStyleSheet("color: %s;" % fg)
+        # 4) 快捷链接：自绘渐变按钮 + 四角露出的容器底色（吃对话框调色板）
+        corner = self.palette().color(QtGui.QPalette.Window).name()
+        for btn in (getattr(self, "link_buttons", None) or {}).values():
+            btn.set_theme(th)
+            btn.set_corner_bg(corner)
+        # 5) 「界面按钮」表：样式表 + 分组淡彩 / 隐藏红字都要按新主题重算
+        if hasattr(self, "btn_tree"):
+            self._style_btn_tree()
+            self._paint_btn_tree()
+        # 6) 主题页的分段条跟着外部切换走（否则主窗口换成深色，这里还指着“浅色”）
+        if hasattr(self, "theme_seg"):
+            self.theme_seg.setValue("dark" if self._theme_is_dark() else "light")
+        # 7) 滚动区 / 页面底色：Holder 是裸 QWidget，吃调色板；主窗口换主题时
+        #    app palette 已经换过了，这里让它们按新调色板重铺一次（QSS 不管这些底）
+        for scroll in self.findChildren(SmoothScrollArea):
+            scroll.setAutoFillBackground(False)
+            holder = scroll.widget()
+            if holder is not None:
+                holder.setAutoFillBackground(True)
+            scroll.viewport().update()
+        self.update()
+
     # ================= 公共小工具 =================
     def _page(self):
         """一页 = 滚动区 + 竖排容器。"""
@@ -367,6 +559,9 @@ class SettingsDialog(QtWidgets.QDialog):
             fn = getattr(self._parent_win, "_apply_settings", None)
             if callable(fn):
                 fn(self._values_full(), silent=True)
+            if "theme" in values:
+                # 从本窗切主题（主窗口那边也会回调 set_theme，这里兜底一次，幂等）
+                self.set_theme(str(values.get("theme") or "light"))
         finally:
             self._applying = False
 
@@ -521,12 +716,19 @@ class SettingsDialog(QtWidgets.QDialog):
         link_row = QtWidgets.QWidget()
         ll = QtWidgets.QHBoxLayout(link_row)
         ll.setContentsMargins(0, 0, 0, 0)
-        ll.setSpacing(8)
+        ll.setSpacing(8)                       # Tk: pack(side="left", padx=(0, 8))
         self.link_buttons = {}
-        for key, label, url, _colors in _LINKS:
-            btn = QtWidgets.QPushButton(tr(label))
-            btn.setFixedHeight(28)
-            btn.setMinimumWidth(150)
+        # Tk 这四颗是 create_gradient_button(colors=..., width=150, height=28,
+        # 微软雅黑 9 粗体)；原来用原生 QPushButton 吃全局 QSS，深灰底白字，和 Tk
+        # 的彩色渐变完全不是一路（用户反馈「快捷链接的按钮很奇怪」）。
+        # 圆角外露的是**对话框调色板**的窗口底色（深色系统下是 #1e1e1e，不是主题
+        # bg 的 #2e2e2e），不显式给 corner bg 四角会露出方块。
+        角落底色 = self.palette().color(QtGui.QPalette.Window).name()
+        for key, label, url, colors in _LINKS:
+            btn = GradientButton(tr(label), theme=self._theme, height=28,
+                                 width=int(round(_tk(150))),   # Tk 的 150 是物理像素
+                                 font_pt=9.0, bold=True, colors=colors)
+            btn.set_corner_bg(角落底色)
             btn.setToolTip(url)
             btn.clicked.connect(lambda _=False, u=url: self.open_link(u))
             ll.addWidget(btn)
@@ -729,6 +931,8 @@ class SettingsDialog(QtWidgets.QDialog):
         self._btn_groups = GROUPS
         self._btn_labels = LABELS
         self._btn_locked = set(LOCKED)
+        # 「恢复默认」在别的方法里用；DEFAULT_ORDER 原来只是这里的局部名字
+        self._btn_default = DEFAULT_ORDER
         hidden = set(self._cfg.get("buttons_hidden") or [])
         order_cfg = self._cfg.get("button_order") or {}
         self._btn_order = {}
@@ -737,11 +941,34 @@ class SettingsDialog(QtWidgets.QDialog):
             rest = [k for k in (DEFAULT_ORDER.get(gkey) or []) if k not in saved]
             self._btn_order[gkey] = saved + rest
 
-        self.btn_tree = SmoothTree()
+        self.btn_tree = _BtnTree()
+        self.btn_tree.setObjectName("settingsBtnTree")
+        self.btn_tree.setItemDelegate(_BtnTreeDelegate(self.btn_tree))
         self.btn_tree.setColumnCount(2)
         self.btn_tree.setHeaderLabels([tr("按钮"), tr("状态")])
         self.btn_tree.setRootIsDecorated(True)
         self.btn_tree.setUniformRowHeights(True)
+        self.btn_tree.setWordWrap(False)
+        self.btn_tree.setTextElideMode(QtCore.Qt.ElideRight)
+        # 整行选中（Tk 的 Treeview 也是这样，点了哪一行整条变色）
+        self.btn_tree.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.btn_tree.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self.btn_tree.setAllColumnsShowFocus(True)
+        self.btn_tree.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        # 列宽：按钮名那列吃掉全部余宽（原来两列都是固定宽，名字被挤成「...」），
+        # 状态列固定 90（同 Tk 的 column("状态", width=90)）
+        header = self.btn_tree.header()
+        header.setStretchLastSection(False)
+        header.setSectionsClickable(False)
+        header.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
+        header.setSectionResizeMode(1, QtWidgets.QHeaderView.Fixed)
+        header.resizeSection(1, 90)
+        # 状态列右对齐：Tk 那边是 anchor="center"，但 Qt 上 90px 的列里两字居中，
+        # 右边会剩一大块空白、表头和值又差几像素（用户反馈"状态列留白过大、
+        # 和文字列对不齐"）。改成右对齐 + 固定内边距，表头和值就压在同一条线上。
+        self.btn_tree.headerItem().setTextAlignment(
+            1, QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        self._style_btn_tree()
         self.btn_tree.itemDoubleClicked.connect(lambda *_: self._toggle_btn_visible())
         sec.add(self.btn_tree)
         self._fill_btn_tree(hidden)
@@ -765,7 +992,74 @@ class SettingsDialog(QtWidgets.QDialog):
             self._theme))
         self._tabs.addTab(page, tr("🔘 界面按钮"))
 
-    def _fill_btn_tree(self, hidden):
+    def _theme_is_dark(self):
+        """主题深浅：按底色亮度判（同 _PillTabBar.set_theme 的写法，别信名字）。"""
+        base = QtGui.QColor(self._theme.get("bg") or "#f0f0f0")
+        if not base.isValid():
+            return False
+        return 0.299 * base.red() + 0.587 * base.green() + 0.114 * base.blue() < 140
+
+    def _style_btn_tree(self):
+        """这张表自己的样式（对齐 Tk 的 ttk Treeview）。
+
+        look.build_qss 给所有 QTreeWidget 都上了圆角 item + 亮蓝选中（主界面那些
+        列表在用），设置页这张表跟着变成了"圆角亮蓝小色块"；控件级样式表比全局
+        规则更具体，能把 item 那几条整段盖掉。选中色用主题的 ttk_select_bg /
+        ttk_select_fg（Tk 的 Treeview 就是这两支），不写死白字。
+        """
+        th = self._theme or {}
+        sel_bg = th.get("ttk_select_bg") or th.get("hover_bg") or "#d0d0d0"
+        sel_fg = th.get("ttk_select_fg") or th.get("fg") or "#000000"
+        # Tk 的 Treeview 底色是 ttk_bg（不是输入框那种 entry_bg）：选中色 ttk_select_bg
+        # 就是按它配的，压在 entry_bg 上（深色主题 3e3e3e vs 3a3a3a）几乎看不出来
+        tree_bg = th.get("ttk_bg") or th.get("entry_bg") or "#ffffff"
+        tree_fg = th.get("ttk_fg") or th.get("fg") or "#000000"
+        hover_bg = th.get("hover_bg") or _mix_color(
+            tree_bg, "#ffffff" if self._theme_is_dark() else "#000000", 0.06)
+        # 描边跟主题走（全局 QSS 那条 10px 圆角是给主界面列表的，这里要 Tk 的直角方框）
+        border = _mix_color(tree_bg, "#ffffff" if self._theme_is_dark() else "#000000", 0.16)
+        # delegate / drawRow 自己画分组行、隐藏行时用的颜色（不再去猜 QSS 有没有生效）
+        self.btn_tree._btn_tree_colors = {
+            "sel_bg": sel_bg, "sel_fg": sel_fg,
+            "hover_bg": hover_bg, "fail_fg": th.get("fail_fg") or "#c62828",
+            "tree_bg": tree_bg,
+        }
+        self.btn_tree.setStyleSheet(
+            "QTreeWidget#settingsBtnTree {"
+            " background: %s; color: %s; show-decoration-selected: 1;"
+            # padding: 0 —— 全局 QSS 给 QTreeWidget 留了 4px 内边距，状态列右侧会
+            # 多出一条 4px 空白，看着像"状态列的留白特别大"，和 Tk 的方框也对不上
+            " border: 1px solid %s; border-radius: 0px; padding: 0px; outline: 0; }"
+            # 直角、不缩边：选中行从左边展开箭头一直铺到滚动条
+            "QTreeWidget#settingsBtnTree::item { border-radius: 0px;"
+            " padding: 5px 14px 5px 6px; }"
+            "QTreeWidget#settingsBtnTree::item:hover { background: %s; }"
+            "QTreeWidget#settingsBtnTree::item:selected,"
+            "QTreeWidget#settingsBtnTree::item:selected:hover {"
+            " background: %s; color: %s; border-radius: 0px; }"
+            % (tree_bg, tree_fg, border, hover_bg, sel_bg, sel_fg))
+
+    def _select_btn_key(self, gkey, key):
+        """按 (分组, 键) 选中一行（重填树之后保住原来的选中项）。"""
+        if not key:
+            return
+        for i in range(self.btn_tree.topLevelItemCount()):
+            top = self.btn_tree.topLevelItem(i)
+            for j in range(top.childCount()):
+                it = top.child(j)
+                if it.data(0, QtCore.Qt.UserRole) == (gkey, key):
+                    self.btn_tree.setCurrentItem(it)
+                    self.btn_tree.scrollToItem(it)
+                    return
+
+    def _fill_btn_tree(self, hidden, keep=None):
+        """重建整棵树。keep=(分组, 键) 时重填后重新选中那一行。
+
+        以前 clear() 之后选中项就丢了：点「显示 / 隐藏」或「↑ 上移」后用户再点
+        一次，作用的是别人（或没有选中项直接没反应），看起来像"按钮坏了"。
+        """
+        if keep is None:
+            keep = self._selected_btn()
         self.btn_tree.clear()
         for gkey, glabel in self._btn_groups:
             top = QtWidgets.QTreeWidgetItem([glabel, ""])
@@ -778,9 +1072,56 @@ class SettingsDialog(QtWidgets.QDialog):
                     status = tr("隐藏") if key in hidden else tr("显示")
                 it = QtWidgets.QTreeWidgetItem([label, status])
                 it.setData(0, QtCore.Qt.UserRole, (gkey, key))
+                # 两列都要打标：delegate 是按格（列）画的，只标 0 列的话
+                # 状态列还是走 QSS，选中时红字/白字的覆盖规则会和左列不一致
+                for _col in (0, 1):
+                    it.setData(_col, _ROLE_HIDDEN, key in hidden)
+                it.setTextAlignment(1, QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+                it.setToolTip(0, label)          # 窗口再窄也能看到完整名字
                 top.addChild(it)
             self.btn_tree.addTopLevelItem(top)
+            # 分组行横跨两列：淡彩底才能像 Tk 那样铺满整行，状态列也不再空出一格
+            self.btn_tree.setFirstColumnSpanned(
+                self.btn_tree.indexOfTopLevelItem(top), QtCore.QModelIndex(), True)
             top.setExpanded(True)
+        self._paint_btn_tree()
+        if keep and keep[0]:
+            self._select_btn_key(keep[0], keep[1])
+
+    def _paint_btn_tree(self):
+        """分组行淡彩底 + 加粗，隐藏行红字（同 Tk 的 _theme_settings_tree）。
+
+        混色公式照抄：底色往树的底色上混 0.78（深）/ 0.80（浅），
+        前景往白/黑上混 0.35 / 0.30。
+        """
+        th = self._theme or {}
+        base = th.get("ttk_bg") or th.get("entry_bg") or "#ffffff"
+        dark = self._theme_is_dark()
+        fail = th.get("fail_fg") or "#c62828"
+        bold = self.btn_tree.font()
+        bold.setBold(True)
+        for i in range(self.btn_tree.topLevelItemCount()):
+            top = self.btn_tree.topLevelItem(i)
+            try:
+                gkey = self._btn_groups[i][0]
+            except (IndexError, TypeError):
+                gkey = ""
+            color = _BTN_GROUP_COLORS.get(gkey, "#78909c")
+            bg = _mix_color(color, base, 0.78 if dark else 0.80)
+            fg = _mix_color(color, "#ffffff" if dark else "#000000",
+                            0.35 if dark else 0.30)
+            top.setData(0, _ROLE_GROUP_BG, bg)
+            top.setData(0, _ROLE_TEXT_FG, fg)
+            top.setData(0, _ROLE_BOLD, True)
+            # 不再 setBackground/setForeground：这棵树有控件级 `::item` QSS，
+            # 角色色会被 QStyleSheetStyle 刷掉，留着只会让人误以为它在生效。
+            # 分组行的底和字统一由 _BtnTreeDelegate 按上面三个角色画。
+            top.setFont(0, bold)
+            for j in range(top.childCount()):
+                child = top.child(j)
+                if child.data(0, _ROLE_HIDDEN):
+                    for col in (0, 1):
+                        child.setForeground(col, QtGui.QBrush(QtGui.QColor(fail)))
 
     def _selected_btn(self):
         it = self.btn_tree.currentItem()
@@ -799,7 +1140,8 @@ class SettingsDialog(QtWidgets.QDialog):
         else:
             hidden.append(key)
         self._cfg["buttons_hidden"] = hidden
-        self._fill_btn_tree(set(hidden))
+        # 重填整棵树，但把刚才那一行重新选中：下一步「上移 / 再点一次」还作用在它身上
+        self._fill_btn_tree(set(hidden), keep=(gkey, key))
         self._live({"buttons_hidden": hidden})
 
     def _move_btn(self, delta):
@@ -817,15 +1159,17 @@ class SettingsDialog(QtWidgets.QDialog):
         self._btn_order[gkey] = order
         self._cfg["button_order"] = dict(self._btn_order)
         hidden = set(self._cfg.get("buttons_hidden") or [])
-        self._fill_btn_tree(hidden)
+        self._fill_btn_tree(hidden, keep=(gkey, key))
         self._live({"button_order": dict(self._btn_order)})
 
     def _reset_btns(self):
-        self._btn_order = {g: list(DEFAULT_ORDER.get(g) or []) for g, _ in self._btn_groups} \
-            if isinstance(DEFAULT_ORDER, dict) else {}
+        gkey, key = self._selected_btn()     # 恢复默认之后还要能接着操作同一行
+        default = getattr(self, "_btn_default", {})
+        self._btn_order = {g: list(default.get(g) or []) for g, _ in self._btn_groups} \
+            if isinstance(default, dict) else {}
         self._cfg["buttons_hidden"] = []
         self._cfg["button_order"] = dict(self._btn_order)
-        self._fill_btn_tree(set())
+        self._fill_btn_tree(set(), keep=(gkey, key))
         self._live({"buttons_hidden": [], "button_order": dict(self._btn_order)})
 
     # ================= 页 5：后台与退出 =================

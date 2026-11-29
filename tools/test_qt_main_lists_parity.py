@@ -138,23 +138,32 @@ class PresetMenuTests(_WinBase):
 
     def test_menu_lists_all_presets_and_ticks_existing(self):
         self.w._replace_text(self.w.extra_text, "shaderpacks/\nkubejs")
-        with mock.patch.object(QtWidgets.QMenu, "popup"):
-            self.w._open_extra_preset_menu()
-        acts = self.w._preset_menu.actions()
-        self.assertEqual(len(acts), 14)
-        by = {a.text().split()[0]: a.text() for a in acts}
-        self.assertIn("✅", by["shaderpacks/"])
-        self.assertIn("✅", by["kubejs/"])                # 清单里写的是 kubejs(无斜杠)也算已在
-        self.assertNotIn("✅", by["resourcepacks/"])
+        self.w._open_extra_preset_menu()
+        menu = self.w._preset_menu
+        self.assertIsNotNone(menu)
+        self.assertEqual(len(menu.rows), 14)
+        by = {r.entry: r.in_list for r in menu.rows}
+        self.assertTrue(by["shaderpacks/"])
+        self.assertTrue(by["kubejs/"])                   # 清单里写的是 kubejs(无斜杠)也算已在
+        self.assertFalse(by["resourcepacks/"])
+        menu.close()
 
     def test_clicking_a_menu_item_adds_it(self):
+        from PySide6 import QtGui
         (self.src / "kubejs").mkdir()
         self.set_source(self.src)
-        with mock.patch.object(QtWidgets.QMenu, "popup"):
-            self.w._open_extra_preset_menu()
-        act = next(a for a in self.w._preset_menu.actions() if a.text().startswith("kubejs/"))
-        act.trigger()
+        self.w._open_extra_preset_menu()
+        menu = self.w._preset_menu
+        row = next(r for r in menu.rows if r.entry == "kubejs/")
+        # 点行 = 左键按下 + 松开（行按 mouseReleaseEvent 判定）
+        pos = QtCore.QPointF(4, 4)
+        for kind in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonRelease):
+            ev = QtGui.QMouseEvent(kind, pos, pos, QtCore.Qt.LeftButton,
+                                   QtCore.Qt.LeftButton, QtCore.Qt.NoModifier)
+            QtWidgets.QApplication.sendEvent(row, ev)
         self.assertEqual(self.lines(self.w.extra_text), ["kubejs/"])
+        self.assertTrue(menu.alive(), "点一项后卡片不关（可以连着加）")
+        menu.close()
 
     def test_add_when_present_in_source(self):
         (self.src / "shaderpacks").mkdir()
@@ -311,6 +320,216 @@ class ApplyRecordTests(_WinBase):
     def test_pack_pill_still_there_for_the_update_warning(self):
         self.assertTrue(hasattr(self.w, "pack_pill"))
         self.assertIs(self.w.pack_pill.parentWidget(), self.w.apply_pill.parentWidget())
+
+
+class RestoreArchiveListsTests(_WinBase):
+    """「↩ 还原清单」:应用过档案之后,把**档案里那份**三清单再铺回来,路径不动。
+
+    它和「↩ 还原到应用前」是两回事:那颗退的是应用之前的界面快照(连路径一起退),
+    这颗只认档案内容 —— 应用之后用户把清单改乱了,按档案重铺一遍。
+    """
+
+    def test_restore_pill_is_hidden_until_a_record_is_applied(self):
+        self.assertFalse(self.w.restore_pill.isVisible())
+        self.assertEqual(self.w.apply_pill.text(), "🔁 应用上次记录")
+        # 顺序:⚠ 更新提醒 → 还原清单 → 应用上次记录(句柄的创建顺序就是画出来的顺序)
+        keys = [h.key for h in self.w.tabs._handles]
+        self.assertLess(keys.index("pack"), keys.index("restore"))
+        self.assertLess(keys.index("restore"), keys.index("apply"))
+
+    def test_pill_shows_up_after_apply(self):
+        self.w._apply_record(_record())
+        self.assertTrue(self.w.restore_pill.isVisible())
+        # 和「应用上次记录」同一侧、同一个宿主
+        self.assertIs(self.w.restore_pill.parentWidget(), self.w.apply_pill.parentWidget())
+
+    def test_restore_brings_back_the_archive_lists_and_keeps_the_paths(self):
+        self.w._apply_record(_record())                  # 档案里带三条路径,一并回填
+        self.assertEqual((self.w.source_edit.text(), self.w.target_edit.text(),
+                          self.w.world_edit.text()),
+                         (r"C:\packs\old", r"C:\packs\new", "世界A"))
+        # 应用之后用户又把三份清单改乱了,路径也换成了别处。
+        # 路径必须改成**和档案不一样**的值,否则「还原时顺手按档案回填路径」这个 bug
+        # 也能通过 —— 那就等于这条断言什么都没验到。
+        self.w._replace_text(self.w.mod_text, "乱.jar")
+        self.w._replace_text(self.w.config_text, "乱.cfg")
+        self.w._replace_text(self.w.extra_text, "乱/")
+        self.w.source_edit.setText(r"D:\user\changed")
+        self.w.target_edit.setText(r"D:\user\changed2")
+        self.w.world_edit.setText("另一个世界")
+        self.w.restore_pill.click()                      # 药丸这时可见且可用
+        self.assertEqual(self.lines(self.w.mod_text), ["a.jar", "b.jar"])
+        self.assertEqual(self.lines(self.w.config_text), ["x.toml"])
+        self.assertEqual(self.lines(self.w.extra_text), ["kubejs/"])
+        # 关键区别:只重铺清单,路径框一个字都不动(连用户后来改的也不动)
+        self.assertEqual((self.w.source_edit.text(), self.w.target_edit.text(),
+                          self.w.world_edit.text()),
+                         (r"D:\user\changed", r"D:\user\changed2", "另一个世界"))
+
+    def test_without_an_applied_record_it_refuses(self):
+        before = self.w._snapshot_ui()
+        with mock.patch.object(self.w, "toast") as toast:
+            self.assertFalse(self.w._restore_archive_lists())
+        self.assertEqual(toast.call_args.args[1], "warn")
+        self.assertIn("还没有应用过任何档案", toast.call_args.args[0])
+        self.assertEqual(self.w._snapshot_ui(), before)
+
+    def test_refused_while_busy(self):
+        self.w._apply_record(_record())
+        self.w._replace_text(self.w.mod_text, "乱.jar")
+        before = self.w._snapshot_ui()
+        self.w._scanning = True
+        with mock.patch.object(self.w, "toast") as toast:
+            self.assertFalse(self.w._restore_archive_lists())
+        self.w._scanning = False
+        self.assertEqual(toast.call_args.args[1], "warn")
+        self.assertEqual(self.w._snapshot_ui(), before)   # 清单没被换
+
+    def test_pill_is_greyed_while_busy(self):
+        self.w._apply_record(_record())
+        self.w._scanning = True
+        self.w._refresh_busy_state()
+        self.assertFalse(self.w.restore_pill.isEnabled())
+        self.w._scanning = False
+        self.w._refresh_busy_state()
+        self.assertTrue(self.w.restore_pill.isEnabled())
+
+
+class TailPillFitTests(_WinBase):
+    """页签行右端三颗药丸必须完整落在条里:被裁出条外就「看得见一半、点也点不到」。
+
+    真窗口的页签条比窗口窄 42(最小宽 720 → 条 678,和实机一致),所以这里直接量 bar。
+    """
+
+    def setUp(self):
+        super().setUp()
+        # 这个配置键是持久化的:本类的「横幅展开」用例会把它存成 False,下个窗口里
+        # ⚠ 药丸就藏起来了、三颗不在场。每个用例开头钉成「收起」,结束时还原。
+        from utils import config as _cfg
+        self.w.pack_warning_bar.set_collapsed(True)
+        self.addCleanup(_cfg.save_raw_config, {"pack_warning_collapsed": True})
+        pump(20)
+
+    def _show_restore(self):
+        # 应用过档案才有这颗;置个空档案让三颗同时在场
+        self.w._applied_lists = {"mods": [], "configs": [], "extras": []}
+        self.w._refresh_restore_pill()
+        pump(20)
+
+    def _keys(self):
+        return [t["handle"].key for t in self.w.tabs._tails]
+
+    def _tails(self):
+        return self.w.tabs.bar.layout_items()[1]
+
+    def _assert_inside(self, tag):
+        bar = self.w.tabs.bar
+        tails = self._tails()
+        self.assertTrue(tails, tag)
+        for x, w in tails:
+            self.assertGreaterEqual(x, 0, tag)
+            self.assertLessEqual(x + w, bar.width() + 0.5, tag)
+        return tails
+
+    def _apply_tail(self):
+        keys = self._keys()
+        self.assertIn("apply", keys)
+        i = keys.index("apply")
+        return i, self._tails()[i]
+
+    @staticmethod
+    def _elided(bar, txt, w):
+        from PySide6 import QtGui
+        fm = QtGui.QFontMetrics(bar.font_())
+        return fm.elidedText(txt, QtCore.Qt.ElideRight, int(max(0, w - 12)))
+
+    def test_apply_pill_fits_at_minimum_width(self):
+        """最小宽(bar 约 678):横幅展开/收起、有没有条数,主入口都完整可见、点得到。"""
+        from PySide6 import QtGui
+        self._show_restore()
+        self.w.resize(self.w.minimumWidth(), 720)
+        pump(40)
+        bar = self.w.tabs.bar
+        self.assertLessEqual(bar.width(), 690)            # 真的是最小宽那一档
+        fm = QtGui.QFontMetrics(bar.font_())
+        QtTest = __import__("PySide6.QtTest", fromlist=["QTest"]).QTest
+
+        for collapsed in (True, False):                   # 横幅收起 / 展开
+            self.w.pack_warning_bar.set_collapsed(collapsed)
+            pump(30)
+            for lines in (0, 456):
+                self.w.mod_text.setPlainText("\n".join("mods/m%d.jar" % i for i in range(lines)))
+                self.w._refresh_badges()
+                pump(20)
+                idx, (x, w) = self._apply_tail()
+                tag = "min/collapsed=%s/lines=%d" % (collapsed, lines)
+                self._assert_inside(tag)
+                self.assertLessEqual(x + w, bar.width() - 5.5)     # 右内边距留着
+                self.assertGreater(w, 40)                          # 不是只剩一条缝
+                txt = self._elided(bar, self.w.apply_pill.text(), w)
+                self.assertTrue(txt and txt != "…", tag)           # 文字可读(最多带 …)
+                if w >= fm.horizontalAdvance(self.w.apply_pill.text()) + 12:
+                    self.assertEqual(txt, self.w.apply_pill.text(), tag)   # 放得下就一个字不少
+                # 鼠标落在它身上:命中测试认它,按下走的是它的长按流程(满 1 秒才触发)
+                self.assertEqual(bar._hit_tail(int(x + w / 2)), idx, tag)
+                pos = QtCore.QPoint(int(x + w / 2), 20)
+                QtTest.mousePress(bar, QtCore.Qt.LeftButton, pos=pos)
+                self.assertEqual(bar._press, idx, tag)
+                QtTest.mouseRelease(bar, QtCore.Qt.LeftButton, pos=pos)
+                self.assertEqual(bar._press, -1, tag)
+
+    def test_wide_window_keeps_all_three_uncut(self):
+        from PySide6 import QtGui
+        self._show_restore()
+        self.w.resize(1100, 720)
+        pump(40)
+        bar = self.w.tabs.bar
+        self.assertEqual(self._keys(), ["pack", "restore", "apply"])
+        tails = self._assert_inside("wide")
+        fm = QtGui.QFontMetrics(bar.font_())
+        total = sum(w for _x, w in tails) + 4 * 2
+        self.assertAlmostEqual(tails[0][0], bar.width() - 6 - total, places=0)   # 贴右端,位置没变
+        for (x, w), t in zip(tails, self.w.tabs._tails):
+            self.assertEqual(w, fm.horizontalAdvance(t["text"]) + 22 * 2)        # 没压缩
+            self.assertEqual(self._elided(bar, t["text"], w), t["text"])         # 没省略
+
+    def test_count_change_recomputes_the_pill_set(self):
+        """858 宽的条里,清单从 0 条变到 456 条:药丸集合跟着重算,不用用户再动一下窗口。"""
+        self._show_restore()
+        self.w.resize(900, 720)                    # bar ≈ 858,正是实测出问题的那一档
+        pump(40)
+        bar = self.w.tabs.bar
+        self.assertLessEqual(abs(bar.width() - 858), 30)
+        before = self._keys()
+        self.assertIn("restore", before)           # 无条数时三颗放得下
+        for box, n in ((self.w.mod_text, 456), (self.w.config_text, 12), (self.w.extra_text, 3)):
+            box.setPlainText("\n".join("x%d.jar" % i for i in range(n)))
+        self.w._refresh_badges()                   # 只改文字,不 resize
+        pump(30)
+        self.assertNotEqual(self._keys(), before)  # 集合重算了
+        self._assert_inside("counts")
+
+    def test_english_apply_pill_fits_at_1000(self):
+        """英文文案宽得多:1000 宽下主入口仍要完整显示。"""
+        from PySide6 import QtGui
+        from utils import i18n
+        self._show_restore()
+        i18n.set_language_qt("en")
+        i18n.install_qt()
+        self.addCleanup(lambda: (i18n.set_language_qt("zh"), i18n.uninstall()))
+        self.w._refresh_badges()                   # 标签换成英文
+        self.w._refresh_apply_pill()               # 药丸文字也换
+        pump(20)
+        self.w.resize(1000, 720)
+        pump(40)
+        bar = self.w.tabs.bar
+        _idx, (x, w) = self._apply_tail()
+        self._assert_inside("en/1000")
+        fm = QtGui.QFontMetrics(bar.font_())
+        txt = self.w.apply_pill.text()
+        self.assertGreater(fm.horizontalAdvance(txt), fm.horizontalAdvance("🔁 应用上次记录"))
+        self.assertGreaterEqual(w, fm.horizontalAdvance(txt) + 44)     # 完整放下,没压缩
+        self.assertEqual(self._elided(bar, txt, w), txt)
 
 
 class ApplyLastRecordTests(_WinBase):

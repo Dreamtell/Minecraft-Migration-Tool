@@ -42,16 +42,35 @@ class FlipButtonTests(unittest.TestCase):
         self.host.close()
         self.host.deleteLater()
 
+    def idle(self):
+        """把 hover/扫光清干净：这几个断言要的是「静止态」的像素。
+
+        离屏平台会把指针默认放在控件上，扫光会按 Tk 的行为在悬停期间循环，
+        画面本来就在动。
+        """
+        self.btn._hv = 0.0
+        self.btn._hv_target = 0.0
+        self.btn._sweep_t0 = None
+        pump(30)
+
     def test_front_face_matches_tk_colors(self):
+        self.idle()
         img = grab(self.btn)
         # 竖直渐变：上面比下面亮，取色接近 Tk 版 face_top / face_bot
         top = QtGui.QColor(img.pixel(80, 3))
         bot = QtGui.QColor(img.pixel(80, 34))
         self.assertGreater(top.green(), bot.green())
         self.assertLess(abs(top.green() - 0x2a), 12)
-        # 左侧 accent 竖条
+        # 左侧 accent 竖条：静止时 = 描边色 lerp(edge, accent, 0)（同 Tk，几乎看不见）
         acc = QtGui.QColor(img.pixel(5, 19))
-        self.assertGreater(acc.green(), 150)
+        edge = QtGui.QColor(fb._schemes(True)["idle"]["edge"])
+        self.assertLessEqual(abs(acc.green() - edge.green()), 8)
+        # 悬停才点亮
+        self.btn._hv = self.btn._hv_target = 1.0
+        self.btn._sweep_t0 = None
+        pump(30)
+        lit = QtGui.QColor(grab(self.btn).pixel(5, 19))
+        self.assertGreater(lit.green(), acc.green() + 40)
 
     def test_knife_frame_at_half(self):
         self.btn._anim_t0 = time.perf_counter()
@@ -67,22 +86,28 @@ class FlipButtonTests(unittest.TestCase):
     def test_flip_round_trip_runs_on_real_time_and_calls_done(self):
         self.btn.set_feel("crisp")
         self.btn.flip_to_back("⏳ 迁移中...")
+        # 新契约（同 Tk）：翻面途中 is_back()/text() 仍指向**当前显示**的一面，
+        # 动画结束才切换。
+        self.assertFalse(self.btn.is_back())
+        self.assertEqual(self.btn.text(), "🚀 开始迁移")
+        pump(PRESETS_MS("crisp") + 120)
         self.assertTrue(self.btn.is_back())
         self.assertEqual(self.btn.text(), "⏳ 迁移中...")
-        pump(PRESETS_MS("crisp") + 120)
         self.assertEqual(self.btn._f, 1.0)
         self.assertIsNone(self.btn._anim_t0)
         back = QtGui.QColor(grab(self.btn).pixel(5, 19))
         self.assertGreater(back.red(), 180)            # 背面红色竖条
         done = []
         self.btn.flip_to_front("🚀 开始迁移", done=lambda: done.append(1))
+        self.assertTrue(self.btn.is_back())            # 仍在背面，直到翻完
         pump(PRESETS_MS("crisp") + 120)
         self.assertEqual(done, [1])
         self.assertEqual(self.btn._f, 0.0)
-        # 正面文字有逐字波浪，所以这一面现在**本来就在动**；
-        # 关掉波浪才该停表（"没有东西在动就不空转"这条约束仍然成立）
+        self.assertFalse(self.btn.is_back())
+        # 正面文字的波浪会让这一面本来就在动；关掉波浪、清掉悬停与扫光后才该停表
         self.assertTrue(self.btn._timer.isActive())
         self.btn.set_wave(False)
+        self.idle()
         pump(120)
         self.assertFalse(self.btn._timer.isActive())
 
@@ -97,25 +122,31 @@ class FlipButtonTests(unittest.TestCase):
         pump(600)
         self.assertNotEqual(first, row(grab(self.btn)))    # 逐字亮度在变
         self.btn.set_wave(False)
-        pump(120)
+        self.idle()                                        # 悬停扫光也是"在动"，一并清掉
         still = row(grab(self.btn))
         pump(400)
         self.assertEqual(still, row(grab(self.btn)))       # 关掉后完全静止
 
     def test_dry_run_turns_front_yellow(self):
+        """模拟运行的正面是琥珀色系：静止竖条（= 描边色）从绿偏变成红偏。"""
+        self.idle()
+        idle_edge = QtGui.QColor(grab(self.btn).pixel(5, 19))
+        self.assertGreater(idle_edge.green(), idle_edge.red())
         self.btn.set_dry_run(True)
-        acc = QtGui.QColor(grab(self.btn).pixel(5, 19))
-        self.assertGreater(acc.red(), 200)
-        self.assertGreater(acc.green(), 160)
-        self.assertLess(acc.blue(), 120)
+        self.idle()
+        dry_edge = QtGui.QColor(grab(self.btn).pixel(5, 19))
+        self.assertGreater(dry_edge.red(), dry_edge.green())
+        self.assertGreater(dry_edge.red(), idle_edge.red() + 15)
 
     def test_disabled_front_is_grey_but_back_stays_red(self):
         self.btn.setEnabled(False)
-        acc = QtGui.QColor(grab(self.btn).pixel(5, 19))
-        self.assertLess(abs(acc.red() - acc.green()), 10)
-        self.btn._target, self.btn._f = "back", 1.0
+        self.idle()
+        edge = QtGui.QColor(grab(self.btn).pixel(5, 19))
+        self.assertLess(abs(edge.red() - edge.green()), 10)     # 禁用是中性灰
+        self.btn._shown_side, self.btn._target, self.btn._f = "back", "back", 1.0
+        # 背面竖条静止时同样是描边色（lerp 到 0），但那是红族（r 明显大于 g）
         back = QtGui.QColor(grab(self.btn).pixel(5, 19))
-        self.assertGreater(back.red(), 180)
+        self.assertGreater(back.red() - back.green(), 20)
 
     def test_clicked_signal_still_works(self):
         hits = []
@@ -356,7 +387,9 @@ class MainWindowSmokeTests(unittest.TestCase):
             w._unlock_after_prepare()
             pump(fb.PRESETS["crisp"]["ms"] + 100)
             self.assertFalse(w.start_btn.is_back())
-            self.assertEqual(w.start_btn.text(), "🚀 开始迁移")
+            # 同 Tk：正面文案随「模拟运行」状态变（默认开着模拟运行）
+            want = "🚀 模拟运行" if w.dry_run_check.isChecked() else "🚀 开始迁移"
+            self.assertEqual(w.start_btn.text(), want)
             self.assertTrue(w.start_btn.isEnabled())
             w.config["toast_on"] = False
             w.toast("关掉之后不弹", "info")

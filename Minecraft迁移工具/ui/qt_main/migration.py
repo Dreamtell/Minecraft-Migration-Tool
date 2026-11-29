@@ -184,17 +184,31 @@ class ProgressDialog(QtWidgets.QDialog):
     """迁移进度对话框(非模拟运行时显示)。
 
     对应Tk版的 ui/dialogs.ProgressWindow,但用Qt原生控件。
+
+    和 Tk 版的两点区别都是为了让「迁移期间还能切页」成立(用户要求):
+
+    1. **非模态**。以前这里是 setModal(True):复制文件期间整个主窗口收不到鼠标事件,
+       用户连页签都切不了,想看一眼别的清单只剩「关掉进度窗」这一条路。
+    2. **跟着主窗口浮**(Qt.Tool)。所属关系交给窗口管理器,它天然盖在主窗口之上、
+       跟着主窗口一起最小化;但**不设** WindowStaysOnTopHint —— 那个是
+       WS_EX_TOPMOST,会让它跑到别的程序(浏览器、微信)上面去,并不是想要的效果。
     """
 
     def __init__(self, parent, total_files, total_size, theme=None):
-        super().__init__(parent)
+        # Qt.Tool:主窗口的附属窗(不进任务栏、不抢焦点、永远在主窗口之上);
+        # 只留标题栏 + 关闭按钮,和 Tk 的 Toplevel 一致
+        super().__init__(parent, QtCore.Qt.Tool
+                         | QtCore.Qt.WindowTitleHint
+                         | QtCore.Qt.WindowCloseButtonHint)
         self.theme = theme or {}
         self.total_files = total_files
         self.total_size = max(1, total_size)
         self._cancel_cb = None
+        # 迁移还在跑时关窗不算取消(见 closeEvent);结束时由调用方 mark_done()
+        self._running = True
         self.setWindowTitle(tr("迁移进度"))
         fit_window(self, 480, 200, 560, 260)
-        self.setModal(True)
+        self.setModal(False)
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -219,6 +233,18 @@ class ProgressDialog(QtWidgets.QDialog):
             trp("0 / {0} 个文件", total_files))
         layout.addWidget(self.stats_label)
 
+        # 点 ✕ 时的就地提示(默认不占位)。文案复用 i18n 里已有的那条 ——
+        # utils/i18n.py 是公共层,新串得走那边的翻译表,这里不擅自加键。
+        self.hint_label = QtWidgets.QLabel("")
+        hint_font = self.hint_label.font()
+        hint_font.setBold(True)
+        self.hint_label.setFont(hint_font)
+        self.hint_label.setWordWrap(True)
+        self.hint_label.setStyleSheet(
+            f"color: {self.theme.get('fail_fg', '#c62828')};")
+        self.hint_label.setVisible(False)
+        layout.addWidget(self.hint_label)
+
         btn_row = QtWidgets.QHBoxLayout()
         btn_row.addStretch()
         self.cancel_btn = QtWidgets.QPushButton(tr("取消迁移"))
@@ -228,6 +254,13 @@ class ProgressDialog(QtWidgets.QDialog):
 
     def set_cancel_callback(self, cb):
         self._cancel_cb = cb
+
+    def mark_done(self):
+        """迁移真的结束了(成功/失败/取消都算):之后 close() 才关得掉。
+
+        必须在 close() 之前调 —— closeEvent 靠它区分「用户误点 ✕」和「收尾关窗」。
+        """
+        self._running = False
 
     def _on_cancel(self):
         self.cancel_btn.setEnabled(False)
@@ -252,16 +285,41 @@ class ProgressDialog(QtWidgets.QDialog):
 
         最后几次进度信号和 finished 信号挨得很近,直接关窗用户只看到条走到 2/3 就没了。
         """
+        self._running = False          # 收尾阶段允许关窗(见 closeEvent)
         self.bar.setValue(100)
         self.stats_label.setText(trp("{0} / {1} 个文件", self.total_files, self.total_files))
         self.cancel_btn.setEnabled(False)
+        self._hide_hint()
         self.repaint()
         if on_done is not None:
             QtCore.QTimer.singleShot(self.FINISH_HOLD_MS, on_done)
 
+    def _hide_hint(self):
+        try:
+            if self.hint_label.isVisible():
+                self.hint_label.setVisible(False)
+        except RuntimeError:            # 底层 C++ 对象已销毁
+            pass
+
     def closeEvent(self, event):
-        # 关闭进度窗 = 取消(和Tk版一致,点X要先确认由调用方处理)
-        if self._cancel_cb:
-            self._cancel_cb()
+        """点 ✕ **不再等于取消迁移**(模态时代的老语义)。
+
+        Tk 版(ui/dialogs.ProgressWindow.on_close_request)是弹一次 askyesno 再决定要不要
+        取消;这里改成更硬的「直接不关」+ 就地提示:非模态窗随时可能被误点,再弹一个
+        确认框只会把用户正在做的别的事打断两次。真正的取消只认「取消迁移」按钮。
+
+        迁移已经结束(mark_done / finish 之后)就照常关 —— _on_migration_finished
+        收尾时正是走这条路。
+        """
+        if self._running:
+            # 文案由 i18n 里已有的两条拼出来(公共层的键不在这个文件的改动范围内):
+            # 中文「迁移进行中，暂不能关闭。」/ 英文「A migration is running, so you
+            # cannot Close yet.」
+            self.hint_label.setText(trp("迁移进行中，暂不能{0}。", tr("关闭")))
+            self.hint_label.setVisible(True)
+            # 语言无关的引导:焦点落到「取消迁移」上,用户一眼看到该点哪个
+            self.cancel_btn.setFocus()
+            event.ignore()
+            return
         event.accept()
 

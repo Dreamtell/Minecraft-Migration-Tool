@@ -88,14 +88,33 @@ class MainWindowTests(unittest.TestCase):
         pump(30)
 
     def _finish(self, success=True, err="", silent=False):
-        self.w._silent_run = silent
-        self.w._worker_thread = None
-        self.w._progress_dialog = None
+        info, crit, notify, _log = self._finish_direct(success, err, silent=silent)
+        return info, crit, notify
+
+    def _finish_direct(self, success=True, err="", silent=False, dry_run=True,
+                       elapsed=None, total_files=0, target=""):
+        """只驱动收尾 `_on_migration_finished`,不真跑迁移(worker/线程/进度窗全置空)。
+
+        `dry_run=False` 才算「真跑过一次」——只有这条路会弹自绘完成卡片
+        (见 window._on_migration_finished 的 _mig_dry_run 分支);给 `elapsed` 就把起点
+        拨回去,卡片上的「耗时」才有确定值。日志也一并 mock 掉,测试不去碰会话日志文件。
+        """
+        w = self.w
+        w._silent_run = silent
+        w._worker_thread = None
+        w._progress_dialog = None
+        w._mig_dry_run = dry_run
+        w._mig_total_files = total_files
+        w._mig_started_at = (None if elapsed is None
+                             else time.perf_counter() - float(elapsed))
+        w._failed_items = []
+        w.target_path = target
         with mock.patch.object(QtWidgets.QMessageBox, "information") as info, \
                 mock.patch.object(QtWidgets.QMessageBox, "critical") as crit, \
-                mock.patch.object(self.w, "_notify") as notify:
-            self.w._on_migration_finished(success, err)
-        return info, crit, notify
+                mock.patch.object(w, "_notify") as notify, \
+                mock.patch.object(w, "log") as log:
+            w._on_migration_finished(success, err)
+        return info, crit, notify, log
 
     def test_silent_run_skips_message_boxes_but_notifies(self):
         info, crit, notify = self._finish(True, silent=True)
@@ -106,12 +125,53 @@ class MainWindowTests(unittest.TestCase):
         crit.assert_not_called()
         self.assertEqual(notify.call_count, 1)
 
-    def test_normal_run_still_shows_message_boxes(self):
-        info, crit, notify = self._finish(True, silent=False)
-        info.assert_called_once()
+    def test_dry_run_completion_logs_and_shows_no_card(self):
+        """模拟运行跑完:不弹任何窗口,只有日志里那行「模拟运行完成」。"""
+        info, crit, notify, log = self._finish_direct(True, dry_run=True, total_files=7)
+        info.assert_not_called()
+        crit.assert_not_called()
+        # 卡片引用是懒建的(只有 _show_migration_done 里才赋值),没有 = 没弹过
+        self.assertIsNone(getattr(self.w, "_done_card", None), "模拟运行不该弹卡片")
+        消息 = [str(c.args[0]) for c in log.call_args_list if c.args]
+        self.assertTrue(any("模拟运行完成" in m for m in 消息), 消息)
+
+    def test_completion_shows_a_card_instead_of_message_box(self):
+        """真跑完不再弹原生 QMessageBox.information,改成自绘完成卡片。
+
+        原用例的意思是「完成时用户要看得到反馈」,只是反馈换了载体 —— 这里逐项核对
+        卡片上该有的东西(文件数 / 耗时 / 失败数 / 目标 + 两颗按钮)。
+        """
+        info, crit, notify, log = self._finish_direct(
+            True, dry_run=False, elapsed=1.0, total_files=42,
+            target=str(Path(_tmp.name) / "tgt-done"))
+        info.assert_not_called()                                # 原生框已经换成卡片
+        crit.assert_not_called()
         notify.assert_not_called()                              # 窗口没在托盘 → 不发通知
-        info, crit, notify = self._finish(False, "boom", silent=False)
+        self.assertTrue(any("迁移完成" in str(c.args[0])
+                            for c in log.call_args_list if c.args))
+        card = getattr(self.w, "_done_card", None)
+        self.assertIsNotNone(card, "真跑完却没弹完成卡片")
+        try:
+            self.assertTrue(card.isVisible())                    # 可见的反馈,不是只写日志
+            文字 = "\n".join(l.text() for l in card.findChildren(QtWidgets.QLabel))
+            for 片段 in ("迁移文件", "42 个", "耗时", "1.0 秒", "失败", "0 个",
+                        "目标", "tgt-done"):
+                self.assertIn(片段, 文字)
+            按钮 = [b.text() for b in card._buttons]
+            self.assertIn("📂 打开目标文件夹", 按钮)
+            self.assertIn("关闭", 按钮)
+        finally:
+            card.hide()
+            self.w._done_card = None
+            card.deleteLater()
+            pump(20)
+
+    def test_failure_still_uses_message_box(self):
+        """失败路径没改:仍然走 QMessageBox.critical,不弹完成卡片。"""
+        info, crit, notify, _log = self._finish_direct(False, "boom", dry_run=False)
         crit.assert_called_once()
+        info.assert_not_called()
+        self.assertIsNone(getattr(self.w, "_done_card", None))
 
     def test_progress_dialog_closes_after_hold_on_success(self):
         from ui.qt_main.migration import ProgressDialog

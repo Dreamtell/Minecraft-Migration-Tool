@@ -131,6 +131,30 @@ class ColorParityTests(unittest.TestCase):
             self.assertIn(theme["card_sel_bar"].lower(), chunk.lower())
             self.assertNotIn("accent_fg", chunk)
 
+    def test_semantic_button_hover_mixes_toward_white_28_percent(self):
+        """Tk 的悬停是向白混 28.3%，不是每通道 +40（+40 会让蓝更艳、红更橙）。"""
+        from ui.qt_main import look
+        self.assertEqual(look.mix_white("#1e88e5"), "#5eaaec")      # 放大查看/检查存在
+        self.assertEqual(look.mix_white("#43a047"), "#78bb7b")      # 添加模组/扫描差异
+        self.assertEqual(look.mix_white("#e53935"), "#ec716e")      # 清空清单
+
+    def test_semantic_button_does_not_darken_when_pressed(self):
+        """Tk 按下只下沉、不变暗；QSS 的 pressed 必须与 hover 同色。"""
+        from ui.qt_main import look
+        qss = look.build_qss(LIGHT_THEME)
+        for kind in ("neutral", "add", "danger"):
+            hover = qss.split('QPushButton[tone="%s"]:hover{background:' % kind, 1)[1].split("}", 1)[0]
+            pressed = qss.split('QPushButton[tone="%s"]:pressed{background:' % kind, 1)[1].split("}", 1)[0]
+            self.assertEqual(pressed, hover, kind)
+
+    def test_semantic_button_padding_matches_tk(self):
+        """Tk 的 _BTN_TEXT_PAD=18 是左右合计（各 9），不是每侧 18。"""
+        from ui.qt_main import look
+        qss = look.build_qss(LIGHT_THEME)
+        rule = qss.split('QPushButton[tone="neutral"]{', 1)[1].split("}", 1)[0]
+        self.assertIn("padding:0 9px", rule)
+        self.assertNotIn("0 18px", rule)
+
 
 class LogColorTests(_Win):
     def last_block_format(self, editor):
@@ -171,6 +195,163 @@ class LogColorTests(_Win):
                          QtGui.QColor(self.w.theme["danger_bg"]).name().lower())
 
 
+class GradientButtonHeightTests(_Win):
+    def test_qss_does_not_stretch_self_drawn_buttons(self):
+        """全局 QSS 的 kind 规则有 min-height:30，会把 28 高（快捷链接）和
+        20 高（底栏 📌）的自绘按钮一起撑高，圆角与内留白全错位。"""
+        from ui.qt_main.grad_button import GradientButton
+        pump(40)
+        self.assertEqual(self.w.bottom_bar.pin_btn.height(), 20)
+        self.assertEqual(self.w.start_btn.height(), 44)
+        self.w._open_settings()
+        pump(80)
+        d = self.w._settings_dlg
+        for btn in d.link_buttons.values():
+            self.assertIsInstance(btn, GradientButton)
+            self.assertEqual(btn.height(), 28, btn.text())
+        d.close()
+
+
+class SwitchPaintTests(unittest.TestCase):
+    """开关是纯色填充、没有描边（同 Tk）。只设画刷不设画笔会让 QPainter 用默认画笔
+    描一圈边：深色主题下看着像白框，边缘也毛糙。"""
+
+    def render(self, on):
+        from ui.qt_main.switch_row import SwitchRow
+        host = QtWidgets.QWidget()
+        host.setStyleSheet("background:#2e2e2e;")
+        lay = QtWidgets.QHBoxLayout(host)
+        lay.setContentsMargins(0, 0, 0, 0)
+        sw = SwitchRow(DARK_THEME, "模拟运行", compact=True, accent="switch_on")
+        sw.setChecked(on)
+        lay.addWidget(sw)
+        host.resize(sw.width() + 20, sw.height() + 10)
+        host.show()
+        self.addCleanup(host.deleteLater)
+        pump(60)
+        return sw.grab().toImage().convertToFormat(QtGui.QImage.Format_ARGB32)
+
+    def assert_no_outline(self, img, x, track):
+        """轨道边缘只能出现「底色 ↔ 轨道色」之间的过渡色；任何偏离都说明有描边。"""
+        bg = QtGui.QColor(img.pixel(0, 0))
+        tr = QtGui.QColor(track)
+        for y in range(img.height()):
+            c = QtGui.QColor(img.pixel(x, y))
+            for ch, (lo, hi) in enumerate((
+                    (min(bg.red(), tr.red()), max(bg.red(), tr.red())),
+                    (min(bg.green(), tr.green()), max(bg.green(), tr.green())),
+                    (min(bg.blue(), tr.blue()), max(bg.blue(), tr.blue())))):
+                v = (c.red(), c.green(), c.blue())[ch]
+                self.assertTrue(lo - 6 <= v <= hi + 6,
+                                "x=%d y=%d %s 不在底色与轨道色之间（有描边？）" % (x, y, c.name()))
+
+    def test_track_has_no_pen_outline(self):
+        img = self.render(True)
+        self.assert_no_outline(img, 5, DARK_THEME["switch_on"])
+
+    def test_left_edge_is_not_flush(self):
+        """紧凑开关的轨道左边贴着控件边界，直接画会被裁成平口；
+        绘制时偏半像素后，最左一列是「底色→轨道色」之间的过渡，而不是整块轨道色。"""
+        img = self.render(False)
+        cy = img.height() // 2
+        left = QtGui.QColor(img.pixel(0, cy))
+        track = QtGui.QColor(DARK_THEME["muted_fg"])
+        bg = QtGui.QColor(img.pixel(0, 0))
+        self.assertLess(left.lightness(), track.lightness())      # 不是满色，已做抗锯齿
+        self.assertGreater(left.lightness(), bg.lightness())      # 也不是纯底色（没被裁掉）
+
+
+class SegmentedBandTests(_Win):
+    """「覆盖 / 跳过」这一条：轨道是一个胶囊，高亮块是**内缩 2px 的独立药丸**——
+    外侧贴着轨道弧线，内侧也收成半圆（同 Tk SegmentedControl：块高 = 高-4、
+    圆角 = 块高/2、左右各缩 2）。用户反馈过三轮，最终口径是「两端都要弧线」。"""
+
+    def render(self, value):
+        seg = self.w._conflict_seg
+        seg.setValue(value)
+        pump(260)
+        img = seg.grab().toImage()
+        return seg, img
+
+    def test_highlight_is_inset_on_both_ends(self):
+        seg, img = self.render("overwrite")
+        cy = img.height() // 2
+        mid = img.width() // 2
+        accent = seg._accent().name().lower()
+        base = QtGui.QColor(self.w.theme["entry_bg"]).name().lower()
+        px = lambda x: QtGui.QColor(img.pixel(x, cy)).name().lower()
+        # 外侧：最外一列是轨道描边，往内 4px 已是选中色
+        self.assertNotEqual(px(0), accent)
+        self.assertEqual(px(4), accent)
+        # 内侧：没铺到中线，中线前 2px 已经回到轨道底色（说明内端也内缩并收圆）
+        self.assertEqual(px(mid - 6), accent)
+        self.assertEqual(px(mid), base)
+
+    def test_switching_to_the_right_half_keeps_the_same_geometry(self):
+        seg, img = self.render("skip")
+        cy = img.height() // 2
+        mid = img.width() // 2
+        w = img.width()
+        accent = seg._accent().name().lower()
+        base = QtGui.QColor(self.w.theme["entry_bg"]).name().lower()
+        px = lambda x: QtGui.QColor(img.pixel(x, cy)).name().lower()
+        self.assertEqual(px(mid - 1), base)
+        self.assertEqual(px(mid + 6), accent)
+        self.assertNotEqual(px(w - 1), accent)      # 右端也是弧线，不是方角
+        self.assertEqual(px(w - 5), accent)
+
+    def test_both_ends_are_visibly_rounded(self):
+        """在靠近顶部的一行里，高亮块的水平范围要比中线处窄 —— 圆角的直接证据。"""
+        seg, img = self.render("overwrite")
+        accent = seg._accent().name().lower()
+        def span(y):
+            xs = [x for x in range(img.width())
+                  if QtGui.QColor(img.pixel(x, y)).name().lower() == accent]
+            return (xs[0], xs[-1]) if xs else None
+        mid_span = span(img.height() // 2)
+        top_span = span(4)
+        self.assertIsNotNone(top_span)
+        self.assertGreater(top_span[0], mid_span[0] + 2)      # 顶部左边明显内收
+        self.assertLess(top_span[1], mid_span[1] - 2)         # 顶部右边也内收（内端是弧）
+
+
+class MenuThemeTests(_Win):
+    def test_preset_menu_follows_the_current_theme(self):
+        """「＋ 常用目录」卡片必须显式跟主题：底色、描边、圆角都按当前 theme 来
+        （QMenu 吃系统样式，切到浅色后就是一个白底方框，和这套圆角控件完全不搭）。"""
+        self.w._open_extra_preset_menu()
+        pump(30)
+        menu = self.w._preset_menu
+        light_card = menu.card.name().lower()
+        self.assertEqual(light_card, str(self.w.theme["entry_bg"]).lower())
+        self.assertTrue(menu.testAttribute(QtCore.Qt.WA_TranslucentBackground))
+        # 圆角是真画出来的：四角不是卡片底色（画的是圆角路径，不是填满的方框）
+        img = menu.grab().toImage()
+        self.assertFalse(img.isNull())
+        corner = QtGui.QColor(img.pixel(1, 1)).name().lower()
+        self.assertNotEqual(corner, light_card)
+        # 卡片底色占绝大多数：不要取正中心那一个点——它落在说明文字列上，
+        # 换字体/语言/缩放后可能正好压在字形上，断言会随环境漂。
+        total = img.width() * img.height()
+        hits = 0
+        for y in range(0, img.height(), 7):
+            for x in range(0, img.width(), 7):
+                if QtGui.QColor(img.pixel(x, y)).name().lower() == light_card:
+                    hits += 1
+        self.assertGreater(hits / float(max(1, (img.width() // 7) * (img.height() // 7))),
+                           0.3, "卡片底色应占主体")
+        menu.close()
+
+        self.w._toggle_theme()
+        pump(200)
+        self.w._open_extra_preset_menu()
+        pump(30)
+        menu2 = self.w._preset_menu
+        self.assertEqual(menu2.card.name().lower(), str(self.w.theme["entry_bg"]).lower())
+        self.assertNotEqual(menu2.card.name().lower(), light_card)      # 两套主题确实不同
+        menu2.close()
+
+
 class ThemeRevealTests(_Win):
     def test_reveal_is_a_noop_without_a_snapshot(self):
         self.w._play_theme_reveal(None)                 # 不抛
@@ -188,6 +369,70 @@ class ThemeRevealTests(_Win):
         finally:
             fx.set_level(old)
             APP.processEvents()
+
+    def test_reveal_overlay_cleans_up_and_never_masks_the_window(self):
+        shot = self.w.grab()
+        self.w._play_theme_reveal(shot)
+        pump(30)
+        overlays = [c for c in self.w.findChildren(QtWidgets.QWidget)
+                    if c.parent() is self.w and c is not self.w.centralWidget()
+                    and type(c).__name__ == "QWidget"]
+        self.assertEqual(len(overlays), 1)                    # 动画期间有浮层
+        self.assertTrue(self.w.mask().isEmpty())              # 但绝不能给窗口上遮罩
+        pump(900)                                             # 动画结束
+        overlays = [c for c in self.w.findChildren(QtWidgets.QWidget)
+                    if c.parent() is self.w and c is not self.w.centralWidget()
+                    and type(c).__name__ == "QWidget"]
+        self.assertEqual(overlays, [])                        # 浮层被删掉，不残留
+
+    def test_partial_repaint_matches_a_full_repaint(self):
+        """揭示浮层的任何一次局部重绘，结果都必须与整帧重绘完全一致。
+
+        之前为了省帧，按「条带拼出的圆环」增量重绘：条带覆盖不到的窄缝就永远
+        停在旧主题上，用户看到的是满屏横条。这条测试锁住「局部 == 整帧」。
+        """
+        shot = self.w.grab()
+        self.w._play_theme_reveal(shot)
+        pump(40)
+        overlay = next(c for c in self.w.findChildren(QtWidgets.QWidget)
+                       if getattr(c, "_reveal", None) is not None)
+        # 停掉动画，固定在一个中间半径再比较（否则两次 grab 之间半径还在变）
+        for a in overlay.findChildren(QtCore.QAbstractAnimation):
+            try:
+                a.stop()
+            except Exception:
+                pass
+        st = overlay._reveal
+        st["r"] = 140.0
+        overlay.update()                       # 整帧重画
+        pump(60)
+        full = overlay.grab().toImage()
+        # 只给一小块区域（跨在圆边缘上）发重绘，其余像素保留
+        rect = QtCore.QRect(max(0, int(st["cx"]) - 30), max(0, int(st["cy"]) - 30), 60, 60)
+        overlay.update(rect)
+        pump(60)
+        part = overlay.grab().toImage()
+        for y in range(rect.top(), rect.bottom(), 3):
+            for x in range(rect.left(), rect.right(), 3):
+                self.assertEqual(part.pixel(x, y), full.pixel(x, y),
+                                 "局部重绘与整帧重绘在 (%d,%d) 不一致（残影）" % (x, y))
+        overlay.hide()
+        overlay.deleteLater()
+
+    def test_switching_theme_keeps_the_quit_on_last_window_closed_policy(self):
+        """切主题时 ensure_app 会无条件关掉它（那是给独立进程写的），主界面必须原样恢复。"""
+        app = QtWidgets.QApplication.instance()
+        before = app.quitOnLastWindowClosed()
+        try:
+            app.setQuitOnLastWindowClosed(True)
+            self.w._toggle_theme()
+            pump(200)
+            self.assertTrue(app.quitOnLastWindowClosed())
+            self.w._toggle_theme()
+            pump(200)
+            self.assertTrue(app.quitOnLastWindowClosed())
+        finally:
+            app.setQuitOnLastWindowClosed(before)
 
 
 if __name__ == "__main__":

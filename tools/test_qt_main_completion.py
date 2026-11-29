@@ -124,10 +124,25 @@ class MainWindowCompletionTests(unittest.TestCase):
     def test_countdown_flips_back_and_runs_a_visible_zero_state(self):
         now = [100.0]
         prepared = mock.Mock()
-        with mock.patch("ui.qt_main.window.time.perf_counter", side_effect=lambda: now[0]), \
-                mock.patch.object(self.window, "_begin_prepare", prepared):
+
+        def patch_clock():
+            # ⚠ mock.patch 打在 time 模块对象上，会连带冻结 pump() 自己的计时，
+            # 所以「等翻面动画跑完」必须放在 patch 外面。
+            return mock.patch("ui.qt_main.window.time.perf_counter",
+                              side_effect=lambda: now[0])
+
+        with patch_clock():
             self.window._begin_countdown(2, {"dry_run": False})
-            self.assertTrue(self.window.start_btn.is_back())
+        # 同 Tk：flip 已发起（_target=back），但 is_back() 要等翻面动画结束才为真
+        self.assertEqual(self.window.start_btn._target, "back")
+        self.assertIsNotNone(self.window.start_btn._anim_t0)
+        # 先停掉倒计时：pump 用的是真实时钟，而 _countdown_end 是用 mock 算的，
+        # 不停的话真实时钟一进来倒计时就被判定为已到期、直接开跑。
+        self.window._countdown_timer.stop()
+        pump(700)
+        self.assertTrue(self.window.start_btn.is_back())
+
+        with patch_clock(), mock.patch.object(self.window, "_begin_prepare", prepared):
             self.assertEqual(self.window.start_btn._progress, 1.0)
 
             now[0] += 0.5

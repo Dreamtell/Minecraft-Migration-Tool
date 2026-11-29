@@ -1,0 +1,504 @@
+# -*- coding: utf-8 -*-
+"""Qt「崩溃诊断」窗口（ui/qt_main/crash_page.py）的回归测试。
+
+用**真 core** 跑（不 mock）：临时实例目录里放真日志 + 一个最小 jar，
+MCTOOL_CONFIG 指到临时文件，所以 mod 快照也落在临时目录里。
+
+覆盖：
+  · 卡片数量与优先级顺序（core 的 analyse 已排好序，界面必须原样渲染）
+  · 正文保留 HTML 标签（QLabel RichText）与换行
+  · 动作按钮：本仓库 Qt 侧没有 find_missing_class / search_mods 的落点 → 不显示
+  · 三种空状态：路径无效 / 实例有效但没日志 / 没命中任何已知原因
+  · 未启用规则提示（skipped_rules 目前 5 条）
+  · 中英文各一条：验证 language 参数真的传给了 analyse（不是只改界面）
+  · 重复点击被忽略、关窗时线程能安全收尾、快照只在点按钮时写
+
+离屏跑（QT_QPA_PLATFORM=offscreen），不碰真实配置。
+"""
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+_tmp = tempfile.TemporaryDirectory(prefix="mctool-qt-crash-")
+CFG = Path(_tmp.name) / "config.json"
+CFG.write_text('{"language":"zh","theme":"dark","net_float_on":false}', encoding="utf-8")
+os.environ["MCTOOL_CONFIG"] = str(CFG)
+os.environ["MCTOOL_LANG"] = "zh"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
+
+from _testcfg import use_config as _use_config   # noqa: E402
+_CFG_PATH = os.environ["MCTOOL_CONFIG"]
+
+
+def setUpModule():
+    _use_config(_CFG_PATH)
+
+
+from PySide6 import QtCore, QtWidgets  # noqa: E402
+from utils import config as _cfg  # noqa: E402
+from utils.theme import DARK_THEME, LIGHT_THEME  # noqa: E402
+from utils import i18n  # noqa: E402
+
+_cfg.CONFIG_FILE = CFG
+APP = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+# 条件稳定的一组样例：latest.log 命中 OutOfMemoryError（优先级 0），
+# hs_err_pid*.log 命中 AlLibAlcCleanup（优先级 2000）→ 后者必须排在前面。
+OOM_TEXT = ("Loading Minecraft 1.20.1 with Fabric Loader 0.15.11\n"
+            "-Xmx8G -XX:+UseG1GC\n"
+            "java.lang.OutOfMemoryError: Java heap space\n")
+ALC_TEXT = "AL lib: (EE) alc_cleanup: 1 device not closed\n"
+MIXIN_TEXT = ("Caused by: org.spongepowered.asm.mixin.throwables."
+              "ClassMetadataNotFoundException: com.example.Missing\n")
+QUIET_TEXT = "nothing interesting here\n"
+
+
+def pump(ms):
+    end = time.perf_counter() + ms / 1000.0
+    while time.perf_counter() < end:
+        APP.processEvents(QtCore.QEventLoop.AllEvents, 5)
+        time.sleep(0.002)
+
+
+def pump_until(predicate, timeout=20.0):
+    """跑事件循环直到 predicate() 为真（后台线程的结果要排队回主线程）。"""
+    end = time.perf_counter() + timeout
+    while time.perf_counter() < end:
+        APP.processEvents(QtCore.QEventLoop.AllEvents, 5)
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return False
+
+
+def make_jar(path):
+    """最小可解析 jar（load_mods 会读 fabric.mod.json）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as jar:
+        jar.writestr("fabric.mod.json", json.dumps({"id": "foo", "version": "1.0"}))
+
+
+def make_instance(log_text=None, hs_err_text=None, with_logs=True):
+    """造一个 core.instance_check 认可的实例：mods/ + config/ + options.txt（+ logs/）。"""
+    tmp = tempfile.TemporaryDirectory(prefix="mctool-crash-inst-")
+    root = Path(tmp.name)
+    (root / "mods").mkdir()
+    (root / "config").mkdir()
+    (root / "options.txt").write_text("", encoding="utf-8")
+    make_jar(root / "mods" / "foo.jar")
+    if with_logs:
+        (root / "logs").mkdir()
+        if log_text is not None:
+            (root / "logs" / "latest.log").write_text(log_text, encoding="utf-8")
+        if hs_err_text is not None:
+            (root / "hs_err_pid123.log").write_text(hs_err_text, encoding="utf-8")
+    return tmp, root
+
+
+class CrashWindowTests(unittest.TestCase):
+    def setUp(self):
+        from ui.qt_main.crash_page import CrashWindow
+        i18n.set_language_qt("zh")
+        self.win = CrashWindow(None, LIGHT_THEME)
+        self.addCleanup(self._cleanup)
+
+    def _cleanup(self):
+        try:
+            self.win.wait_for_worker(20000)
+        except Exception:
+            pass
+        try:
+            self.win.close()
+            self.win.deleteLater()
+        except RuntimeError:
+            pass
+        pump(20)
+        i18n.set_language_qt("zh")
+
+    def _analyse(self, root):
+        self.win.set_instance_dir(str(root))
+        self.win.start_analysis()
+        self.assertTrue(pump_until(lambda: not self.win._busy, 30), "分析线程没有在 30s 内结束")
+        return self.win.cards
+
+    def test_卡片数量与优先级顺序(self):
+        tmp, root = make_instance(OOM_TEXT, ALC_TEXT)
+        self.addCleanup(tmp.cleanup)
+        cards = self._analyse(root)
+        titles = [c.title_label.text() for c in cards]
+        self.assertEqual(titles, ["AlLibAlcCleanup", "OutOfMemoryError"])   # 2000 分在前
+        self.assertEqual([c.priority for c in cards], [2000, 0])
+
+    def test_状态行_日志数_命中数_未启用规则数(self):
+        from core.crash_analyser import skipped_rules
+        tmp, root = make_instance(OOM_TEXT, ALC_TEXT)
+        self.addCleanup(tmp.cleanup)
+        self._analyse(root)
+        skipped = len(skipped_rules())
+        # 别写死具体条数：规则还会继续移植，数字变了不该让界面测试变红。
+        # 要锁的是「界面上不许装成全量」这层语义。
+        self.assertGreaterEqual(skipped, 1)
+        self.assertIn("已分析 2 个日志", self.win.status_label.text())
+        self.assertIn("命中 2 条", self.win.status_label.text())
+        self.assertIn("%d 条规则未启用" % skipped, self.win.status_label.text())
+        self.assertEqual(self.win.skipped_count, skipped)
+
+    def test_正文保留RichText标签与换行(self):
+        tmp, root = make_instance(OOM_TEXT)
+        self.addCleanup(tmp.cleanup)
+        cards = self._analyse(root)
+        self.assertEqual(len(cards), 1)
+        text = cards[0].body_label.text()
+        self.assertEqual(cards[0].body_label.textFormat(), QtCore.Qt.RichText)
+        self.assertIn("<strong>", text)                 # 标签原样保留，没被剥掉
+        self.assertIn("<br/>", text)                    # 原始换行转成了富文本换行
+        self.assertIn("java.lang.OutOfMemoryError", text)
+        self.assertNotIn("$", text)                     # 占位符都渲染掉了
+
+    def test_相关日志名(self):
+        tmp, root = make_instance(OOM_TEXT, ALC_TEXT)
+        self.addCleanup(tmp.cleanup)
+        cards = self._analyse(root)
+        self.assertIn("hs_err_pid123.log", cards[0].logs_label.text())
+        self.assertIn("latest.log", cards[1].logs_label.text())
+
+    def test_动作按钮_没有Qt落点就不显示(self):
+        """core 会产出 find_missing_class / search_mods，但两个 UI 都没有落点。
+
+        约定：不自己实现一套，也不改 Tk —— 卡片上不显示按钮，缺什么写进报告。
+        """
+        from ui.qt_main import crash_page
+        from core.crash_analyser import analyse, from_instance_dir, load_mods
+        tmp, root = make_instance(MIXIN_TEXT)
+        self.addCleanup(tmp.cleanup)
+
+        # core 侧确实带动作
+        mods = load_mods(root)
+        ctx = from_instance_dir(root, mods=mods)
+        findings = analyse(ctx.logs, ctx, language="zh")
+        mixin = [f for f in findings if f.reason_name == "MixinApply"]
+        self.assertTrue(mixin and mixin[0].actions)
+        self.assertEqual(mixin[0].actions[0]["kind"], "find_missing_class")
+
+        cards = self._analyse(root)
+        card = [c for c in cards if c.title_label.text() == "MixinApply"]
+        self.assertTrue(card, "MixinApply 应该出一张卡")
+        self.assertEqual(card[0].action_buttons, [])
+        self.assertEqual(crash_page.ACTION_HANDLERS, {})   # 没有注册任何动作处理者
+
+    def test_空状态_路径无效(self):
+        tmp = tempfile.TemporaryDirectory(prefix="mctool-crash-bad-")
+        self.addCleanup(tmp.cleanup)
+        self.win.set_instance_dir(tmp.name)
+        self.win.start_analysis()
+        pump(50)
+        self.assertIsNone(self.win._thread)                 # 没起线程
+        self.assertEqual(len(self.win.cards), 1)
+        self.assertIn("不是有效的", self.win.cards[0].title_label.text())
+        self.assertIn("路径无效", self.win.status_label.text())
+        self.assertIn("mods", self.win.cards[0].body_label.text())
+
+    def test_空状态_实例有效但没日志(self):
+        tmp, root = make_instance(with_logs=False)
+        self.addCleanup(tmp.cleanup)
+        self._analyse(root)
+        self.assertEqual(len(self.win.cards), 1)
+        self.assertIn("没有日志", self.win.cards[0].title_label.text())
+        self.assertIn("已分析 0 个日志", self.win.status_label.text())
+        self.assertIn("命中 0 条", self.win.status_label.text())
+        from core.crash_analyser import skipped_rules
+        self.assertIn("%d 条规则未启用" % len(skipped_rules()), self.win.status_label.text())
+
+    def test_空状态_没有命中任何已知原因(self):
+        tmp, root = make_instance(QUIET_TEXT)
+        self.addCleanup(tmp.cleanup)
+        self._analyse(root)
+        self.assertEqual(len(self.win.cards), 1)
+        self.assertIn("没有命中", self.win.cards[0].title_label.text())
+        self.assertIn("已分析 1 个日志", self.win.status_label.text())
+        self.assertIn("命中 0 条", self.win.status_label.text())
+
+    def test_语言参数传给了analyse(self):
+        tmp, root = make_instance(OOM_TEXT)
+        self.addCleanup(tmp.cleanup)
+
+        i18n.set_language_qt("zh")
+        cards = self._analyse(root)
+        zh_text = cards[0].body_label.text()
+        self.assertIn("当前内存参数", zh_text)
+        self.assertIn("为Minecraft分配的内存不足", zh_text)
+
+        i18n.set_language_qt("en")
+        cards = self._analyse(root)
+        en_text = cards[0].body_label.text()
+        self.assertIn("Current memory arguments", en_text)
+        self.assertIn("not enough memory", en_text)
+        self.assertNotIn("当前内存参数", en_text)
+
+    def test_重复点击被忽略(self):
+        tmp, root = make_instance(OOM_TEXT)
+        self.addCleanup(tmp.cleanup)
+        self.win.set_instance_dir(str(root))
+        self.win.start_analysis()
+        first = self.win._thread
+        self.assertIsNotNone(first)
+        self.win.start_analysis()                     # 忙的时候再点：直接忽略
+        self.assertIs(self.win._thread, first)
+        self.assertFalse(self.win.analyse_btn.isEnabled())
+        self.assertEqual(self.win.analyse_btn.text(), "正在分析…")
+        self.assertTrue(pump_until(lambda: not self.win._busy, 30))
+        self.assertTrue(self.win.analyse_btn.isEnabled())
+
+    def test_关窗时线程安全收尾(self):
+        """分析途中关窗：窗口只是隐藏，线程照常收尾，不留野指针。"""
+        tmp, root = make_instance(OOM_TEXT)
+        self.addCleanup(tmp.cleanup)
+        self.win.set_instance_dir(str(root))
+        self.win.start_analysis()
+        self.win.close()
+        self.assertTrue(pump_until(
+            lambda: not self.win._busy and self.win._thread is None, 30))
+        self.assertFalse(self.win.isVisible())
+        self.assertIsNone(self.win._thread)           # 线程引用已清掉
+        self.assertEqual(len(self.win.cards), 1)      # 结果还是回来了（只是窗口没显示）
+
+    def test_快照只在点按钮时写(self):
+        from core.crash_analyser.snapshots import snapshot_path
+        tmp, root = make_instance(OOM_TEXT)
+        self.addCleanup(tmp.cleanup)
+        self.win.set_instance_dir(str(root))
+        pump(30)
+        self.assertFalse(snapshot_path(root).is_file())    # 只填路径不写快照
+        self._analyse(root)
+        self.assertTrue(snapshot_path(root).is_file())     # 点「开始分析」才写
+
+
+class MainWindowEntryTests(unittest.TestCase):
+    """主界面上的两个入口：顶栏「🩺 崩溃诊断」+ 源路径卡里的小链接。"""
+
+    def setUp(self):
+        from ui.qt_main.window import QtMainWindow
+        self.w = QtMainWindow()
+        self.w.show()
+        pump(30)
+
+    def tearDown(self):
+        win = getattr(self.w, "_crash_win", None)
+        if win is not None:
+            try:
+                win.wait_for_worker(20000)
+                win.close()
+                win.deleteLater()
+            except RuntimeError:
+                pass
+        self.w._migration_running = False
+        self.w.hide()
+        self.w._close_session_log()
+        self.w.deleteLater()
+        pump(30)
+        i18n.set_language_qt("zh")
+
+    def test_顶栏按钮打开单例窗口(self):
+        from ui.qt_main.crash_page import CrashWindow
+        self.w.source_path = ""
+        self.w.source_edit.setText("")
+        self.w.crash_btn.click()
+        pump(30)
+        first = self.w._crash_win
+        self.assertIsInstance(first, CrashWindow)
+        self.assertTrue(first.isVisible())
+        self.assertIn("崩溃诊断", first.windowTitle())
+        self.assertEqual(first.path_edit.text(), "")
+        # 再点一次：复用同一个窗口，并把当前源路径带进去
+        # （clicked 自带的 checked=False 不能被当成 instance_dir —— 踩过）
+        tmp, root = make_instance(with_logs=False)
+        self.addCleanup(tmp.cleanup)
+        self.w.source_edit.setText(str(root))
+        pump(20)
+        self.w.crash_btn.click()
+        pump(30)
+        self.assertIs(self.w._crash_win, first)
+        self.assertEqual(first.path_edit.text(), str(root))
+
+    def test_源路径卡里的小链接(self):
+        tmp, root = make_instance(with_logs=False)
+        self.addCleanup(tmp.cleanup)
+        self.w.source_path = ""
+        self.w.source_edit.setText("")
+        pump(10)
+        link = self.w.crash_link
+        self.assertIsNotNone(link)
+        self.assertTrue(self.w._src_card.isAncestorOf(link))   # 链接在路径卡里面
+        self.assertFalse(link.isEnabled())                      # 没填路径 → 置灰
+        self.assertIn("先选择旧版整合包路径", link.toolTip())
+
+        self.w.source_edit.setText(str(root))                   # 填了路径 → 可点
+        pump(20)
+        self.assertTrue(link.isEnabled())
+        link.click()
+        pump(30)
+        self.assertIsNotNone(self.w._crash_win)
+        self.assertEqual(self.w._crash_win.path_edit.text(), str(root))
+
+
+class LogFolderButtonTests(unittest.TestCase):
+    """底部「📂 打开日志文件夹」+ 模块级 logs_folder。
+
+    布局定义在 core/crash_analyser/logs.py，这里锁的是界面这一层跟它保持一致：
+    <实例>/logs → <实例>/.minecraft/logs，都没有就退到实例根目录并说明原因。
+    os.startfile 全程替换掉 —— 测试里绝不能真弹资源管理器。
+    """
+
+    def setUp(self):
+        from ui.qt_main import crash_page
+        self.page = crash_page
+        i18n.set_language_qt("zh")
+        self.win = crash_page.CrashWindow(None, LIGHT_THEME)
+        self.addCleanup(self._cleanup)
+
+    def _cleanup(self):
+        try:
+            self.win.close()
+            self.win.deleteLater()
+        except RuntimeError:
+            pass
+        pump(20)
+        i18n.set_language_qt("zh")
+
+    def _instance(self, logs=True, dot_logs=False):
+        """只要目录结构够 logs_folder 判断就行（不走 instance_check）。"""
+        tmp = tempfile.TemporaryDirectory(prefix="mctool-crash-logs-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        if logs:
+            (root / "logs").mkdir()
+        if dot_logs:
+            (root / ".minecraft" / "logs").mkdir(parents=True)
+        return root
+
+    # ---------------- logs_folder ----------------
+    def test_logs_folder_优先实例下的logs(self):
+        root = self._instance(logs=True, dot_logs=True)
+        self.assertEqual(self.page.logs_folder(str(root)), root / "logs")
+
+    def test_logs_folder_退到点minecraft下的logs(self):
+        root = self._instance(logs=False, dot_logs=True)
+        self.assertEqual(self.page.logs_folder(str(root)), root / ".minecraft" / "logs")
+
+    def test_logs_folder_都没有返回None(self):
+        root = self._instance(logs=False)
+        self.assertIsNone(self.page.logs_folder(str(root)))
+
+    def test_logs_folder_空串与不存在目录返回None(self):
+        self.assertIsNone(self.page.logs_folder(""))
+        self.assertIsNone(self.page.logs_folder("   "))
+        self.assertIsNone(self.page.logs_folder(None))
+        missing = Path(tempfile.gettempdir()) / "mctool-不存在的实例目录-xyz"
+        self.assertIsNone(self.page.logs_folder(str(missing)))
+
+    def test_logs_folder_空串不能返回当前目录(self):
+        """Path("") 就是 Path(".")：先判空串，否则 cwd 里有 logs/ 时会被当成实例。"""
+        tmp = tempfile.TemporaryDirectory(prefix="mctool-crash-cwd-")
+        self.addCleanup(tmp.cleanup)
+        (Path(tmp.name) / "logs").mkdir()
+        old = os.getcwd()
+        os.chdir(tmp.name)
+        self.addCleanup(os.chdir, old)
+        self.assertIsNone(self.page.logs_folder(""))
+
+    # ---------------- 按钮可用性 ----------------
+    def test_按钮初始置灰_填了路径后自动可点(self):
+        self.assertEqual(self.win.path_edit.text(), "")
+        self.assertFalse(self.win.open_logs_btn.isEnabled())
+        self.assertIn("先选择", self.win.open_logs_btn.toolTip())
+
+        root = self._instance()
+        self.win.set_instance_dir(str(root))
+        pump(10)
+        self.assertTrue(self.win.open_logs_btn.isEnabled())
+        self.assertNotIn("先选择", self.win.open_logs_btn.toolTip())
+        # 和主界面「执行日志」那颗按钮区分开
+        self.assertIn("执行日志", self.win.open_logs_btn.toolTip())
+
+    def test_清空路径后又置灰(self):
+        root = self._instance()
+        self.win.set_instance_dir(str(root))
+        self.assertTrue(self.win.open_logs_btn.isEnabled())
+        self.win.path_edit.setText("")
+        pump(10)
+        self.assertFalse(self.win.open_logs_btn.isEnabled())
+
+    def test_分析中按钮仍然可点(self):
+        """它只读：分析时正是用户想翻日志的时候，不能跟着 analyse_btn 一起禁用。"""
+        root = self._instance()
+        self.win.set_instance_dir(str(root))
+        self.win._set_busy(True)                 # 走真实入口，别只改标志位
+        try:
+            self.assertTrue(self.win.open_logs_btn.isEnabled())
+            with mock.patch("os.startfile", create=True) as startfile:
+                self.win.open_logs_btn.click()
+            startfile.assert_called_once()
+        finally:
+            self.win._set_busy(False)
+
+    # ---------------- 点击 ----------------
+    def test_点按钮打开实例的logs目录(self):
+        root = self._instance()
+        self.win.set_instance_dir(str(root))
+        with mock.patch("os.startfile", create=True) as startfile:
+            self.win.open_logs_btn.click()
+        startfile.assert_called_once()
+        self.assertEqual(Path(startfile.call_args[0][0]), root / "logs")
+
+    def test_没有logs时打开实例根目录并提示(self):
+        root = self._instance(logs=False)
+        self.win.set_instance_dir(str(root))
+        with mock.patch("os.startfile", create=True) as startfile:
+            self.win.open_logs_btn.click()
+        startfile.assert_called_once()
+        self.assertEqual(Path(startfile.call_args[0][0]), root)
+        text = self.win.status_label.text()
+        self.assertIn("日志文件夹还没生成", text)
+        self.assertIn(str(root), text)
+
+    def test_目录不存在时弹warning(self):
+        missing = Path(tempfile.gettempdir()) / "mctool-不存在的实例-xyz"
+        self.win.set_instance_dir(str(missing))
+        with mock.patch("os.startfile", create=True) as startfile, \
+                mock.patch.object(QtWidgets.QMessageBox, "warning") as warning:
+            self.win.open_logs_btn.click()
+        startfile.assert_not_called()
+        warning.assert_called_once()
+        self.assertIn("目录不存在", warning.call_args[0][2])
+        self.assertIn(str(missing), warning.call_args[0][2])
+
+    def test_打开失败弹critical且不往外抛(self):
+        root = self._instance()
+        self.win.set_instance_dir(str(root))
+        with mock.patch("os.startfile", create=True,
+                        side_effect=OSError("拒绝访问")) as startfile, \
+                mock.patch.object(QtWidgets.QMessageBox, "critical") as critical:
+            self.win.open_logs_btn.click()          # 异常不许漏到事件循环
+        self.assertTrue(startfile.called)
+        critical.assert_called_once()
+        self.assertIn("无法打开文件夹", critical.call_args[0][2])
+        self.assertIn("拒绝访问", critical.call_args[0][2])
+
+    def test_路径为空时什么也不做(self):
+        with mock.patch("os.startfile", create=True) as startfile, \
+                mock.patch.object(QtWidgets.QMessageBox, "warning") as warning:
+            self.win.open_logs_btn.click()          # 置灰的按钮本来就点不动
+            self.win._open_logs_folder()            # 直接调也不许有动作
+        startfile.assert_not_called()
+        warning.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -61,6 +61,15 @@ def _hex(r, g, b):
                               max(0, min(255, int(b))))
 
 
+def mix_white(h, k=0.283):
+    """向白混 k(同 Tk create_gradient_button 的 _brighten:0.30×1.18×4/5 = 28.3%)。
+
+    注意这**不是**每通道 +40：+40 在蓝色上会明显更艳、红色更偏橙，和 Tk 观感对不上。
+    """
+    r, g, b = _rgb(h)
+    return _hex(*(round(c + (255 - c) * k) for c in (r, g, b)))
+
+
 def lighten(h, amount=40):
     """悬停时每个色标整体提亮(同 helpers.lighten_color)。"""
     r, g, b = _rgb(h)
@@ -130,14 +139,15 @@ def button_rules(theme):
     for kind, (c0, c1) in KIND_COLORS.items():
         out.append(
             'QPushButton[tone="%(k)s"]{background:%(n)s;color:#ffffff;font-weight:bold;'
-            'border:none;border-radius:%(r)dpx;padding:0 18px;min-height:%(ht)dpx;max-height:%(ht)dpx;}'
+            'font-family:"Microsoft YaHei";font-size:9pt;'
+            'border:none;border-radius:%(r)dpx;padding:0 9px;min-height:%(ht)dpx;max-height:%(ht)dpx;}'
             'QPushButton[tone="%(k)s"]:hover{background:%(h)s;}'
-            'QPushButton[tone="%(k)s"]:pressed{background:%(p)s;}'
+            # 按下不变暗(Tk 只下沉不改面色);这里保持悬停亮面
+            'QPushButton[tone="%(k)s"]:pressed{background:%(h)s;}'
             # 禁用:单色面 + 暗字(同 Tk _disabled_face/_disabled_fg),必须排在 hover 之后
             'QPushButton[tone="%(k)s"]:disabled{background:%(df)s;color:%(dg)s;}'
             % {"k": kind, "r": BTN_RADIUS, "ht": BTN_HEIGHT, "n": _grad(c0, c1),
-               "h": _grad(lighten(c0), lighten(c1)),
-               "p": _grad(shade(c0, -28), shade(c1, -28)),
+               "h": _grad(mix_white(c0), mix_white(c1)),
                "df": dis_face, "dg": dis_fg})
     # 只有普通 QPushButton 走这里;自绘按钮见 grad_button.py
     out.append('QPushButton[kind="log"]{min-height:28px;max-height:28px;}')
@@ -148,6 +158,11 @@ def button_rules(theme):
     # 主操作行的高按钮（同 Tk 的 btn_h = 44）:必须排在 kind 规则之后,
     # 否则 kind 规则里的 min/max-height:30 会把 setFixedHeight 压回去。
     out.append('QPushButton[tall="true"]{min-height:44px;max-height:44px;}')
+    # 自绘渐变按钮（GradientButton）的高度完全由它自己的 setFixedHeight 决定，
+    # 不能被上面 kind 规则的 30px 下限撑高——否则 28 高的快捷链接、20 高的 📌
+    # 全会被撑到 30，圆角与内部留白也跟着错位。
+    out.append('QPushButton[grad="true"]{min-height:0px;max-height:16777215px;'
+               'background:transparent;border:none;}')
     return "".join(out)
 
 
@@ -332,11 +347,13 @@ def build_qss(theme):
         QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus {{
             border: 2px solid {bd_focus};
         }}
+        /* QToolTip 是原生顶层窗口,窗口本身不透明:圆角处会露出窗口的白底矩形,
+           看起来就是「外方内圆」的怪框(截图里主题按钮的提示框)。这里改直角 + 细边框。 */
         QToolTip {{
             background: {g("entry_bg", "#fff")};
             color: {g("entry_fg", "#000")};
             border: 1px solid {lighten(bd, 10)};
-            border-radius: 8px;
+            border-radius: 0;
             padding: 5px 9px;
         }}
         QListWidget, QTreeWidget {{
@@ -431,6 +448,55 @@ def build_qss(theme):
             selection-color: #ffffff;
         }}
     """
+
+
+def menu_qss(theme):
+    """弹出菜单的样式（「＋ 常用目录 ▾」这类主界面下拉）。
+
+    QMenu 默认吃系统/调色板，主界面自己的 QSS 管不到它：深色主题下看着还算像样，
+    切到浅色就退回一个白底方框，和这套自绘控件的圆角/间距完全不搭。
+    这里显式给一套跟随主题的卡片样式；配合 WA_TranslucentBackground + 无边框，
+    圆角才是真圆角（否则四角会漏出黑底）。
+    """
+    t = theme or {}
+    g = t.get
+    edge = tone(g("entry_bg", "#ffffff"), 0.16)
+    return f"""
+        QMenu {{
+            background: {g("entry_bg", "#ffffff")};
+            color: {g("fg", "#000000")};
+            border: 1px solid {edge};
+            border-radius: 10px;
+            padding: 6px;
+        }}
+        QMenu::item {{
+            padding: 6px 18px 6px 12px;
+            border-radius: 6px;
+            background: transparent;
+        }}
+        QMenu::item:selected {{
+            background: {g("card_sel_bar", "#2f7fd1")};
+            color: #ffffff;
+        }}
+        QMenu::item:disabled {{
+            color: {g("muted_fg", "#888888")};
+            background: transparent;
+        }}
+        QMenu::separator {{
+            height: 1px;
+            background: {edge};
+            margin: 4px 8px;
+        }}
+    """
+
+
+def style_menu(menu, theme):
+    """把弹出菜单按当前主题打扮好（调用方应在每次弹出前调一次，主题切换后自然跟上）。"""
+    menu.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
+    menu.setWindowFlags(menu.windowFlags() | QtCore.Qt.FramelessWindowHint
+                        | QtCore.Qt.NoDropShadowWindowHint)
+    menu.setStyleSheet(menu_qss(theme))
+    return menu
 
 
 def kind_for(name):

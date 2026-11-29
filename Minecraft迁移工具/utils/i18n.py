@@ -2221,6 +2221,18 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "the record selected in history",
     "↩ 还原到应用前":
         "↩ Undo restore",
+    "↩ 还原清单":
+        "↩ Restore lists",
+    "还没有应用过任何档案":
+        "No archive has been applied yet",
+    "↩ 清单已还原":
+        "↩ Lists restored",
+    "↩ 已按档案还原清单（模组 {0} / config {1} / 其它 {2}）":
+        "↩ Restored the archive's lists (mods {0} / config {1} / other {2})",
+    "日志文件夹还没生成，已打开实例目录：{0}":
+        "No log folder yet — opened the instance folder instead: {0}",
+    "⚠ 目录不存在：{0}":
+        "⚠ Folder not found: {0}",
     "回滚：这次还原哪些":
         "Rollback: what to restore",
     "勾掉的类别这次不动（迁移后的内容会原样留着）。":
@@ -2566,6 +2578,17 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "No version.json or options.txt; cannot be recognized as a valid instance",
     "已勾选 {0} 个文件夹": "{0} folders ticked",
     "本次还原：{0}": "Restoring this time: {0}",
+    # ---- 第十一批:Qt 完成卡片 / 模拟运行完成提示 ----
+    # 键必须与 ui/qt_main/window.py 里的字面量逐字一致(这几处用的是半角 : 和 ,)
+    "迁移文件": "Files migrated",
+    "📂 打开目标文件夹": "📂 Open target folder",
+    "文件已经复制到目标实例,可以直接启动游戏。":
+        "Files have been copied to the target instance. You can start the game now.",
+    "🧪 模拟运行完成:{0} 个文件只是演练,没有改动任何文件":
+        "🧪 Dry run complete: {0} files simulated; nothing was changed",
+    "{0:.1f} 秒": "{0:.1f}s",
+    "⚠ 目标目录不存在:{0}": "⚠ Target folder does not exist: {0}",
+    "⚠ 打不开目标文件夹:{0}": "⚠ Could not open the target folder: {0}",
 }
 
 

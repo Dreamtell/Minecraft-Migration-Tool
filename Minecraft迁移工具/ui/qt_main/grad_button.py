@@ -3,9 +3,9 @@
 
 为什么不用 QSS:Tk 的按钮是 Canvas 自绘的,它的样子里有四件事 QSS 表达不了 ——
   · 彩色「面」比控件四周各小 3/4 物理像素(PADX/PADY = 1.5/2),浮起/沉下都在这个余量里走;
-  · 悬停是「整面向白色混 30%」并浮起 1.6px、扫一道光、落三层阴影;
+  · 悬停是「整面向白色混 28.3%」(Tk _brighten 顶层档)并浮起 1.6px、扫一道光、落三层阴影;
   · 按下**不变暗**,只是沉下去 1.4px(Tk 只有位移,没有换色);
-  · 开头的 emoji 单独画、上提 3px,和文字留 6px —— QSS 只有一整串文字。
+  · 开头的 emoji 单独画、按符号上提(默认 3px,➕ 不提),和文字留 6px —— QSS 只有一整串文字。
 这四件都在这里按 Tk 的同一套数值画。
 
 尺寸约定(这一条最容易错):
@@ -26,7 +26,12 @@ from ui.qt_frame_anim import FrameAnim
 
 PADX, PADY = 1.5, 2.0        # Tk:面四周留白(物理像素)
 SYM_GAP = 6                  # Tk:图标和文字之间的空隙(物理像素)
-SYM_DY = 3                   # Tk:图标上提(物理像素)
+# Tk helpers._sym_dy:图标上提几像素(9 号粗体的视觉中心比汉字低);➕ 本身就居中,不提;
+# 字号 > 10(「查看历史」那种)也不用提。
+SYM_DY_DEFAULT = 3
+SYM_DY_BY_SYM = {"➕": 0}
+SYM_DY_MAX_PT = 10
+SYM_MIN_W = 17               # Tk _SYM_W:回退字形在 Windows 下几乎等宽(物理像素)
 MEASURE_PT = 15.0            # Tk 量宽缓存里那颗字体(见模块说明)
 TEXT_PAD = 18                # Tk _BTN_TEXT_PAD(左右合计)
 MIN_W = 44                   # Tk 下限(物理像素)
@@ -66,9 +71,9 @@ def _bg_of(theme):
     return (theme or {}).get("bg", "#f0f0f0")
 
 
-def disabled_colors(theme):
+def disabled_colors(theme, bg=None):
     """禁用态:面色 tone(容器底, 0.14)、字色 tone(容器底, 0.68)(同 Tk)。"""
-    bg = _bg_of(theme)
+    bg = bg or _bg_of(theme)
     return look.tone(bg, 0.14), look.tone(bg, 0.68)
 
 
@@ -93,6 +98,13 @@ def _clean(text):
     return str(text or "").replace("️", "")
 
 
+def _sym_dy(sym, font_pt):
+    """这个符号在这个字号下要上提几像素(同 Tk helpers._sym_dy,物理像素)。"""
+    if float(font_pt) > SYM_DY_MAX_PT:
+        return 0.0
+    return float(SYM_DY_BY_SYM.get(sym, SYM_DY_DEFAULT))
+
+
 def measure_width(text, dpr=None):
     """按钮宽度(逻辑像素):复刻 Tk `max(44, 量宽@15磅 + 18)` 那条规则。"""
     dpr = _dpr() if dpr is None else dpr
@@ -102,7 +114,9 @@ def measure_width(text, dpr=None):
     f.setPointSizeF(MEASURE_PT)
     fm = QtGui.QFontMetrics(f)
     if lead and rest:
-        adv = EMOJI_W + fm.horizontalAdvance(rest)
+        # Tk 量的是**整串**(emoji 换成估算宽,emoji 后面的空格照常量) ——
+        # 这里按 s[len(lead):] 量,把「📂 浏览...」里那个空格算进去,宽度才对得上。
+        adv = EMOJI_W + fm.horizontalAdvance(s[len(lead):])
     else:
         adv = fm.horizontalAdvance(s)
     need = adv + TEXT_PAD / dpr
@@ -157,6 +171,7 @@ class GradientButton(QtWidgets.QPushButton):
         self._text = str(text or "")
         self._kind = look.kind_for(kind) if kind else ""
         self.setProperty("kind", self._kind)      # 外部的按钮键映射仍按这个属性读
+        self.setProperty("grad", True)            # 告诉 QSS：高度由我自己的 setFixedHeight 决定
         self._theme = dict(theme or {})
         self._h = float(height)
         self._icon = icon                 # "sun" / "moon" / None
@@ -164,6 +179,7 @@ class GradientButton(QtWidgets.QPushButton):
         self._font_pt = float(font_pt)
         self._bold = bool(bold)
         self._explicit_w = width
+        self._corner_bg = None            # 容器底色(同 Tk canvas bg);None = 用主题 bg
         self._t = 0.0                     # 悬停进度(OutBack 会过冲到 1 出头)
         self._press = 0.0
         self._sweep = -1.0
@@ -214,6 +230,18 @@ class GradientButton(QtWidgets.QPushButton):
     def set_theme(self, theme):
         self._theme = dict(theme or {})
         self.update()
+
+    def set_corner_bg(self, color):
+        """四角露出的容器底色(同 Tk create_gradient_button 的 set_corner_bg)。
+
+        按钮坐在底色和主题 bg 不同的容器上时(如底栏的 📌)必须显式给,否则圆角外
+        会露出一圈主题底色。传 None 回到主题 bg。
+        """
+        self._corner_bg = color or None
+        self.update()
+
+    def _corner_color(self):
+        return self._corner_bg or _bg_of(self._theme)
 
     def set_icon(self, icon):
         self._icon = icon
@@ -273,55 +301,80 @@ class GradientButton(QtWidgets.QPushButton):
 
     def enterEvent(self, e):
         if self.isEnabled():
-            self._anim(self._a, 1.0)
+            # 悬停浮起 190ms OutBack(带回弹);扫光每次进来都从左边重新扫一遍(340ms OutCubic)
+            self._anim(self._a, 1.0, 190, QtCore.QEasingCurve.OutBack)
             self._sweep = 0.0
-            self._anim(self._sw, 1.0)
+            self._sw.stop()
+            self._sw.setStartValue(0.0)
+            self._sw.setEndValue(1.0)
+            self._sw.start()
         super().enterEvent(e)
 
     def leaveEvent(self, e):
+        # 离开 150ms OutCubic 落回静止(同 Tk);扫光不打断,自己走完
         self._anim(self._a, 0.0, 150, QtCore.QEasingCurve.OutCubic)
         super().leaveEvent(e)
 
     def mousePressEvent(self, e):
-        self._anim(self._pa, 1.0)
+        # 按下 90ms 线性沉下去(同 Tk;不变暗)
+        self._anim(self._pa, 1.0, 90, QtCore.QEasingCurve.Linear)
         super().mousePressEvent(e)
 
     def mouseReleaseEvent(self, e):
+        # 松手 200ms OutBack 弹回静止
         self._anim(self._pa, 0.0, 200, QtCore.QEasingCurve.OutBack)
         super().mouseReleaseEvent(e)
+
+    def changeEvent(self, e):
+        if e.type() == QtCore.QEvent.EnabledChange and not self.isEnabled():
+            # 同 Tk set_state("disabled"):把动画收干净,不许停在浮起/按下/扫光的样子
+            for anim in (getattr(self, "_a", None), getattr(self, "_pa", None),
+                         getattr(self, "_sw", None)):
+                if anim is not None:
+                    anim.stop()
+            self._t = 0.0
+            self._press = 0.0
+            self._sweep = -1.0
+        super().changeEvent(e)
+        self.update()
 
     # ---- 绘制 ----
     def paintEvent(self, _e):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
         dpr = _dpr()
-        t = max(0.0, min(1.18, self._t))
-        press = max(0.0, min(1.0, self._press))
+        # 四角:同 Tk 的 canvas bg —— 整块先铺容器底色,圆角外露出来的就是它。
+        # 不铺的话露出的是 QSS QPushButton 的按钮灰(#e0e0e0),和卡片底色对不上。
+        p.fillRect(self.rect(), QtGui.QColor(self._corner_color()))
+        enabled = self.isEnabled()
+        t = max(0.0, min(1.18, self._t)) if enabled else 0.0
+        press = max(0.0, min(1.0, self._press)) if enabled else 0.0
         # 浮起 1.6px、按下沉 1.4px(按下时浮起量收掉一半,像真被按下去)
         lift = (-tk(1.6) * min(1.0, t) * (1.0 - press * 0.5) + tk(1.4) * press)
         padx, pady = tk(PADX), tk(PADY)
         r = QtCore.QRectF(padx, pady + lift,
                           self.width() - 2 * padx, self.height() - 2 * pady)
-        radius = max(0.0, min(tk(8), tk(self._h) / 3.0))
-        enabled = self.isEnabled()
+        # Tk:radius = min(8, height // 3)(整除;20 高的 📌 是 6,不是 6.67)
+        radius = tk(max(0, min(8, int(self._h) // 3)))
         if enabled:
             c1, c2 = self.colors()
-            # 悬停:整面往白里混 30%(Tk 的 _brighten)
-            k = 0.30 * min(1.0, t)
+            # 悬停:整面向白混(同 Tk _brighten 的 6 档:顶层 4 档 = 0.30×1.18×4/5 = 28.3%,
+            # OutBack 过冲到 5 档时到 35.4%;上限 0.36)
+            level = int(round(min(1.0, t / 1.18) * 5))
+            k = min(0.36, 0.30 * (1.18 * level / 5.0))
             c1, c2 = _mix(c1, "#ffffff", k), _mix(c2, "#ffffff", k)
             fg = "#ffffff"
         else:
-            face, fg = disabled_colors(self._theme)
+            face, fg = disabled_colors(self._theme, self._corner_color())
             c1 = c2 = face
         p.setPen(QtCore.Qt.NoPen)
-        # 阴影:三层 (dy, alpha),悬停变大、按下收窄
-        if enabled:
-            k = (0.4 + 0.6 * min(1.0, t)) * (1.0 - 0.55 * press)
-            for dy, a in ((3.6, 20), (2.4, 30), (1.2, 42)):
-                col = QtGui.QColor(0, 0, 0, int(a * k))
-                p.setBrush(col)
-                p.drawRoundedRect(r.adjusted(-tk(0.6), tk(dy), tk(0.6), tk(dy)),
-                                  radius, radius)
+        # 投影:三层 (dy, alpha) 常驻(禁用态也有),静止 ×0.4、悬停涨到 1、按下收窄;
+        # Tk 把它分成 4 档(round),这里照做。矩形与面同宽同高,只是整体下移 dy。
+        sh_lv = int(round(min(1.0, t) * (1.0 - 0.55 * press) * 3))
+        kf = 0.4 + 0.6 * (sh_lv / 3.0)
+        for dy, a in ((3.6, 20), (2.4, 30), (1.2, 42)):
+            p.setBrush(QtGui.QColor(0, 0, 0, int(a * kf)))
+            p.drawRoundedRect(r.translated(0.0, tk(dy)), radius, radius)
         # 面:严格竖直渐变(Tk 的 band 是同一列同色;AnimButton 当年画成了斜的)
         g = QtGui.QLinearGradient(r.topLeft(), r.bottomLeft())
         g.setColorAt(0.0, QtGui.QColor(c1))
@@ -359,19 +412,18 @@ class GradientButton(QtWidgets.QPushButton):
         p.setPen(QtGui.QColor(fg))
         p.setFont(self.font())
         fm = QtGui.QFontMetrics(self.font())
-        dy = 0.0
-        if lead and rest and self._font_pt <= 10:
-            # 图标单独画、上提 3px;文字跟在 6px 之后(同 Tk)
+        if lead and rest:
+            # 图标单独画、按符号上提(9 号粗体:默认 3,➕ 不提;字号 > 10 也不提),
+            # 文字跟在 6px 之后(同 Tk draw_content)
             gap = tk(SYM_GAP)
-            sym_w = fm.horizontalAdvance(lead)
+            sym_w = max(tk(SYM_MIN_W), float(fm.horizontalAdvance(lead)))
             rest_w = fm.horizontalAdvance(rest)
             total = sym_w + gap + rest_w
             x0 = r.center().x() - total / 2.0
-            up = tk(SYM_DY)
+            up = tk(_sym_dy(lead, self._font_pt))
             p.drawText(QtCore.QRectF(x0, r.top() - up, sym_w + 2, r.height()),
                        QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, lead)
             p.drawText(QtCore.QRectF(x0 + sym_w + gap, r.top(), rest_w + 2, r.height()),
                        QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, rest)
-            del dy
             return
         p.drawText(r, QtCore.Qt.AlignCenter, text)

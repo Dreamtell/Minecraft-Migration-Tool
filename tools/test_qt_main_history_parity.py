@@ -354,8 +354,8 @@ class HistoryDialogViewTests(_WinBase):
 
 
 class HistoryDialogLogTests(_WinBase):
-    def colors_by_line(self, d):
-        """每一行日志的前景色(#rrggbb 小写)。"""
+    def formats_by_line(self, d):
+        """每一行日志的首个片段的 (文字, 前景, 背景, 字重)。"""
         doc = d.log_view.document()
         out = []
         blk = doc.begin()
@@ -366,9 +366,49 @@ class HistoryDialogLogTests(_WinBase):
                 while not it.atEnd():
                     frag = it.fragment()
                     break
-                out.append((blk.text(), frag.charFormat().foreground().color().name().lower()))
+                fmt = frag.charFormat()
+                out.append((blk.text(),
+                            fmt.foreground().color().name().lower(),
+                            fmt.background().color().name().lower(),
+                            fmt.fontWeight()))
             blk = blk.next()
         return out
+
+    def colors_by_line(self, d):
+        """每一行日志的前景色(#rrggbb 小写)。"""
+        return [(text, fg) for text, fg, _bg, _w in self.formats_by_line(d)]
+
+    def test_info_subkind_colors_match_the_main_log(self):
+        """历史日志的 90% 是 INFO；不叠子类色就会「所有行看起来一个颜色」。"""
+        from ui import log_kinds
+        history_store.save_record(rec(log_lines=[
+            ["INFO", "【复制阶段】开始复制文件"],      # phase：青色 + 加粗
+            ["INFO", "📦 待迁移文件 377 个"],          # stat：数据色
+            ["INFO", "一行认不出子类的普通信息"],       # 保持 INFO 灰
+        ]))
+        d = self.dialog()
+        t = d._theme()
+        got = {text: (fg, bg, w) for text, fg, bg, w in self.formats_by_line(d)}
+        phase = got["【复制阶段】开始复制文件"]
+        self.assertEqual(phase[0], log_kinds.kind_color(t, "phase").lower())
+        self.assertEqual(phase[2], QtGui.QFont.Bold)
+        stat = got["📦 待迁移文件 377 个"]
+        self.assertEqual(stat[0], log_kinds.kind_color(t, "stat").lower())
+        plain = got["一行认不出子类的普通信息"]
+        self.assertEqual(plain[0], t["log_info_fg"].lower())
+        self.assertNotEqual(plain[2], QtGui.QFont.Bold)
+
+    def test_error_line_gets_the_danger_background(self):
+        """同 Tk 主日志：只有错误行铺淡红底。"""
+        history_store.save_record(rec(log_lines=[
+            ["INFO", "开始"],
+            ["ERROR", "❌ 出错了"],
+        ]))
+        d = self.dialog()
+        t = d._theme()
+        got = {text: (fg, bg, w) for text, fg, bg, w in self.formats_by_line(d)}
+        self.assertEqual(got["❌ 出错了"][1], t["danger_bg"].lower())
+        self.assertNotEqual(got["开始"][1], t["danger_bg"].lower())
 
     def test_each_line_gets_the_color_of_its_level(self):
         history_store.save_record(rec())

@@ -178,6 +178,10 @@ class SwitchRow(QtWidgets.QWidget):
     def paintEvent(self, e):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        # ⚠ 必须先显式 NoPen：只设画刷的话，QPainter 的默认画笔会给轨道和圆钮
+        # 描一圈 1px 的浅色边（深色主题下尤其明显，像套了个白框，边缘看着也毛糙）。
+        # Tk 的开关是纯色填充、没有描边。
+        p.setPen(QtCore.Qt.NoPen)
         th = self._theme
         muted = QtGui.QColor(th.get("muted_fg", "#888888"))
         gray = self._gray_on_disabled()
@@ -187,11 +191,13 @@ class SwitchRow(QtWidgets.QWidget):
             if not self.isEnabled():
                 base = _mix(base, QtGui.QColor(128, 128, 128), 0.06)
             on = self._accent() if not gray else base
-            p.setPen(QtCore.Qt.NoPen)
             p.setBrush(_mix(base, on, 0.18 * t))
             p.drawRoundedRect(QtCore.QRectF(0, 1.5, self.width(), h - 3), 10, 10)
         # 轨道:关 = muted_fg,开 = 强调色
-        ox, oy = self._pad_l, (h - self._sh) / 2.0
+        # 左端 +0.5px：紧凑开关的 _pad_l 是 0（与 Tk 同值），轨道圆角正好压在控件
+        # 边界上时最外一列像素会被裁掉、看着像被平切了一刀；偏移半像素后左端就是
+        # 正常的抗锯齿圆角。几何数值本身不变。
+        ox, oy = self._pad_l + 0.5, (h - self._sh) / 2.0
         on_color = muted if gray else self._accent()
         p.setBrush(_mix(muted, on_color, t))
         p.drawRoundedRect(QtCore.QRectF(ox, oy, self._sw, self._sh), self._sh / 2.0, self._sh / 2.0)

@@ -983,8 +983,11 @@ class ScanFlowTests(_WinBase):
         warn.assert_called_once()
 
 class DiffApplyTests(_WinBase):
-    def test_apply_in_diff_view_appends_and_keeps_existing_entries(self):
-        """用户决定保持「追加」(Tk 是整张替换):清单里原有的条目不能被覆盖。"""
+    def test_apply_in_diff_view_replaces_the_list_like_tk(self):
+        """「应用所选」是**整张替换**（同 Tk 的 apply_callback：先 delete 再 insert）。
+
+        之前这里写成追加，扫一次差异再点应用，清单会从几百条涨到两千多条。
+        """
         self.w._replace_text(self.w.mod_text, "Keep.jar")
         captured = {}
 
@@ -1004,9 +1007,24 @@ class DiffApplyTests(_WinBase):
                 pass
         with mock.patch("ui.qt_diff_view.QtDiffView", FakeView):
             self.w._open_diff_view([("B.jar", "新增", "B.jar", 1.0, "", "?", "?", "?", "x")])
-        captured["cb"](["B.jar"])
-        self.assertEqual(self.lines(self.w.mod_text), ["Keep.jar", "B.jar"])
+        captured["cb"](["B.jar", "C.jar"])
+        self.assertEqual(self.lines(self.w.mod_text), ["B.jar", "C.jar"])
         self.w._unlock_edit("diff")
+
+    def test_apply_with_nothing_selected_leaves_the_list_alone(self):
+        """取消全部勾选后点应用：不该把整份清单清空。"""
+        self.w._replace_text(self.w.mod_text, "Keep.jar\nAlso.jar")
+        self.assertEqual(self.w._apply_diff_selection([]), 0)
+        self.assertEqual(self.lines(self.w.mod_text), ["Keep.jar", "Also.jar"])
+        self.assertEqual(self.w._apply_diff_selection(None), 0)
+        self.assertEqual(self.lines(self.w.mod_text), ["Keep.jar", "Also.jar"])
+
+    def test_apply_does_not_pile_up_when_repeated(self):
+        """反复应用同一批：清单长度稳定（追加实现下每点一次就翻倍）。"""
+        for _ in range(3):
+            self.w._apply_diff_selection(["A.jar", "B.jar"])
+        self.assertEqual(self.lines(self.w.mod_text), ["A.jar", "B.jar"])
+        self.assertIn("2", self.w.tabs.tabText(0))          # 页签上的条数徽章
 
 
 class ExtraConflictRowTests(_WinBase):
