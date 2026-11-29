@@ -18,6 +18,9 @@ CFG = Path(_tmp.name) / "config.json"
 CFG.write_text('{"language":"zh","theme":"light","net_float_on":false}', encoding="utf-8")
 os.environ["MCTOOL_CONFIG"] = str(CFG)
 os.environ["MCTOOL_LANG"] = "zh"
+# 抽屉尺寸按「Tk 设计像素 × UI_SCALE ÷ DPR」换算。这个文件跑在离屏平台,离屏的 DPR 恒为
+# 1.0,而 UI_SCALE 读的是真实系统缩放(125% 的机器上是 1.25),不钉死就会把 372 算成 465。
+os.environ.setdefault("MCTOOL_UI_SCALE", "1.0")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
 
 from _testcfg import use_config as _use_config   # noqa: E402
