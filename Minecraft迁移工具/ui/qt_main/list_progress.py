@@ -24,6 +24,7 @@ Tk 的实测，不另起炉灶：
 0.0（只剩轨道）。这里默认照做（`hide_when_short=False`）；想让这种短清单干脆不占地方，
 构造时传 `hide_when_short=True`，它会 `setVisible(False)`。
 """
+import math
 import time
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -67,7 +68,11 @@ class ListProgress(QtWidgets.QWidget):
         super().__init__(parent)
         self._theme = dict(theme or {})
         self._h = int(height)                 # Tk 口径的高度（物理像素）
-        self._px = _logic_h(self._h)          # 实际 setFixedHeight 用的逻辑像素
+        # 控件逻辑高与绘制高都随屏幕缩放现算（见 _refresh_metrics）：
+        # 设备上恒画 _h 个整行，分数缩放时多留一行给亚像素偏移，否则厚度会在 5~6 之间晃
+        self._dpr = 1.0
+        self._px = _logic_h(self._h)          # 兜底值，show 时会被 _refresh_metrics 覆盖
+        self._refresh_metrics()
         self._hide_when_short = bool(hide_when_short)
         self._flow_idle = max(0.0, float(flow_idle))
 
@@ -79,7 +84,6 @@ class ListProgress(QtWidgets.QWidget):
         self._flow_left = 0.0                 # 高光还能流多久（秒）
         self._last_tick = 0.0
 
-        self.setFixedHeight(self._px)
         self.setSizePolicy(QtWidgets.QSizePolicy.Expanding,
                            QtWidgets.QSizePolicy.Fixed)
         # 只是一条指示器：不吃鼠标、不抢焦点
@@ -174,7 +178,35 @@ class ListProgress(QtWidgets.QWidget):
         w = float(self.width())
         if self._shown <= 0.002 or w <= 2:
             return 0.0
-        return max(float(self._px), w * self._shown)
+        return max(self._bar_h(), w * self._shown)
+
+    def _bar_h(self):
+        """绘制高（逻辑像素）：设备上恒为设计高度的整数行（6 ÷ 缩放）。"""
+        dpr = float(getattr(self, "_dpr", 1.0) or 1.0)
+        return max(2.0, float(self._h)) / dpr
+
+    def _refresh_metrics(self):
+        """按所在屏幕的缩放算控件高。
+
+        设计高 6 是**物理**像素：控件逻辑高取 ceil(6/dpr)，分数缩放（125%/150%/175%）
+        时再多留 1 逻辑像素给亚像素偏移 —— 否则控件只能画 ceil 个设备行，厚度会在
+        5~6 之间来回变（用户在不同显示器上看到的"小问题"就是这个）。
+        """
+        try:
+            dpr = float(self.devicePixelRatioF()) or 1.0
+        except Exception:
+            dpr = 1.0
+        self._dpr = dpr
+        need = float(self._h) / dpr
+        extra = 0 if abs(need - round(need)) < 1e-6 else 1
+        self._px = max(2, int(math.ceil(need)) + extra)
+        self.setFixedHeight(self._px)
+
+    def event(self, e):
+        # 窗口拖到缩放不同的副屏：控件逻辑高要重算，否则物理厚度会变成 10px 那种
+        if e.type() == getattr(QtCore.QEvent, "ScreenChangeInternal", object()):
+            self._refresh_metrics()
+        return super().event(e)
 
     def is_animating(self):
         """节拍器在不在跑（静止时必须是 False）。"""
@@ -298,6 +330,7 @@ class ListProgress(QtWidgets.QWidget):
 
     def showEvent(self, e):
         super().showEvent(e)
+        self._refresh_metrics()               # 这时才知道真实屏幕缩放
         self._ensure_tick()                   # 切回这一页时接着流
 
     def hideEvent(self, e):
@@ -325,28 +358,37 @@ class ListProgress(QtWidgets.QWidget):
         return track, c0, c1
 
     def paintEvent(self, _e):
-        w, h = float(self.width()), float(self.height())
-        if w <= 2.0 or h <= 0.0:
+        w = float(self.width())
+        if w <= 2.0:
             return
+        # 画在「设计高度 ÷ 缩放」的整设备行上：控件逻辑高可能多出 1 像素（见 _refresh_metrics），
+        # 这里再按窗口坐标的小数偏移对齐一次，厚度才不会在 5~6 物理像素之间来回变
+        dpr = float(getattr(self, "_dpr", 1.0) or 1.0)
+        hh = self._bar_h()
+        try:
+            top = float(self.mapTo(self.window(), QtCore.QPoint(0, 0)).y())
+        except Exception:
+            top = 0.0
+        y0 = (top * dpr - math.floor(top * dpr)) / dpr
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
         p.setPen(QtCore.Qt.NoPen)
-        radius = h / 2.0                      # 胶囊
+        radius = hh / 2.0                     # 胶囊
         track, c0, c1 = self._colors()
         # 轨道：整条
         p.setBrush(track)
-        p.drawRoundedRect(QtCore.QRectF(0.0, 0.0, w, h), radius, radius)
+        p.drawRoundedRect(QtCore.QRectF(0.0, y0, w, hh), radius, radius)
         fill_w = self.fill_width()
         if fill_w <= 0.0:
             return
         path = QtGui.QPainterPath()
-        path.addRoundedRect(QtCore.QRectF(0.0, 0.0, fill_w, h), radius, radius)
+        path.addRoundedRect(QtCore.QRectF(0.0, y0, fill_w, hh), radius, radius)
         p.save()
         p.setClipPath(path)                   # 高光和填充一起裁圆角（两端不会露方角）
         grad = QtGui.QLinearGradient(0.0, 0.0, fill_w, 0.0)
         grad.setColorAt(0.0, c0)              # 左暗右亮，同 Tk 的 _fill_img
         grad.setColorAt(1.0, c1)
-        p.fillRect(QtCore.QRectF(0.0, 0.0, fill_w, h), grad)
+        p.fillRect(QtCore.QRectF(0.0, y0, fill_w, hh), grad)
         # 流动高光：宽 max(40, w*0.38)，从填充段左端外扫到右端外，三角衰减
         light_w = max(40.0, w * 0.38)
         x = -light_w + (fill_w + light_w) * self._flow
@@ -354,6 +396,6 @@ class ListProgress(QtWidgets.QWidget):
         lg.setColorAt(0.0, QtGui.QColor(255, 255, 255, 0))
         lg.setColorAt(0.5, QtGui.QColor(255, 255, 255, _LIGHT_ALPHA))
         lg.setColorAt(1.0, QtGui.QColor(255, 255, 255, 0))
-        p.fillRect(QtCore.QRectF(x, 0.0, light_w, h), lg)
+        p.fillRect(QtCore.QRectF(x, y0, light_w, hh), lg)
         p.restore()
         p.end()

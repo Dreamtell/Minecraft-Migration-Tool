@@ -112,6 +112,60 @@ class MainActionRowTests(_Win):
         pump(60)
         self.assertEqual(bar.value(), 0)
 
+    def test_blurring_a_list_must_not_make_its_progress_bar_jump(self):
+        """点空白处那一瞬,清单下的进度条不能先塌再涨回来（用户报的「抖一下」）。
+
+        `_blur_list_texts` 里 setTextCursor 会触发 ensureCursorVisible:滚动条先跳到
+        光标所在的 4、再被写回 899。ListProgress 的 valueChanged 是直连的,而
+        set_fraction 对「往回退」是**瞬时吸附** —— 于是填充段一帧塌成 5px,
+        再花约 280ms 缓动涨回。修法是整段挡住滚动条信号,进度条收不到这次往返。
+        """
+        from ui.qt_main.list_progress import ListProgress
+        ed = self.w.mod_text
+        ed.setPlainText("\n".join("mod-%03d.jar" % i for i in range(300)))
+        pump(40)
+        bar = ed.verticalScrollBar()
+        bar.setValue(bar.maximum() // 2)          # 滚到中段,比例约 0.5
+        pump(200)                                 # 等高光流完、进度条停表
+        progs = [p for p in self.w.findChildren(ListProgress) if p._content is ed]
+        self.assertEqual(len(progs), 1, "清单下面应当只有一条进度条")
+        prog = progs[0]
+        before, frac = prog.shown_fraction(), prog.fraction()
+        filled = prog.fill_width()
+        self.assertGreater(before, 0.3, "前提:清单已滚到中段")
+
+        self.w._blur_list_texts()                 # 同一次事件分发内就检查
+        self.assertAlmostEqual(prog.fraction(), frac, places=4)
+        # 只判「不塌」:缓动本来就会继续朝目标走,填充段可以变宽,绝不能变窄
+        self.assertGreaterEqual(prog.fill_width(), filled - 1.0)
+        worst = prog.fill_width()
+        for _ in range(24):                       # 再盯 120ms,不能中途塌下去
+            pump(5)
+            worst = min(worst, prog.fill_width())
+        self.assertGreaterEqual(worst, filled - 1.0, "进度条在失焦时塌过")
+        self.assertAlmostEqual(prog.fraction(), frac, places=4)
+        self.assertEqual(bar.value(), bar.maximum() // 2)
+
+    def test_undo_must_not_make_the_progress_bar_jump(self):
+        """撤销/重做走的是同一条坑:setPlainText 归 0、setTextCursor 跳光标,两次都会发滚动信号。
+
+        整段要挡住信号,最后只按最终值同步一次 —— 否则撤销一下进度条先闪到 0 再涨回来。
+        """
+        from ui.qt_main.list_progress import ListProgress
+        ed = self.w.mod_text
+        ed.setPlainText("\n".join("mod-%03d.jar" % i for i in range(300)))
+        pump(40)
+        bar = ed.verticalScrollBar()
+        bar.setValue(bar.maximum() // 2)
+        pump(200)
+        prog = [p for p in self.w.findChildren(ListProgress) if p._content is ed][0]
+        filled = prog.fill_width()
+        self.assertGreater(filled, 100.0)
+
+        ed._restore(ed.toPlainText().replace("mod-299", "mod-299-x"))
+        self.assertGreaterEqual(prog.fill_width(), filled - 1.0, "撤销时进度条塌过")
+        self.assertAlmostEqual(prog.fraction(), bar.value() / max(1, bar.maximum()), places=3)
+
 
 class ColorParityTests(unittest.TestCase):
     def test_light_flip_faces_use_the_tk_colors(self):

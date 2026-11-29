@@ -110,18 +110,33 @@ class ListEdit(_SmoothWheel, QtWidgets.QTextEdit):
         self._last = self.toPlainText()
 
     def _restore(self, text):
+        """撤销/重做:换内容 + 把光标和滚动位置放回去。
+
+        和 `_blur_list_texts` 同一条坑:setPlainText 会把视图归 0、setTextCursor 会
+        把视图滚到光标处,两次都会发 valueChanged。进度条对"往回退"是瞬时吸附,
+        先画 0、再画回到原比例 —— 撤销一下清单下面的条就闪一下。所以整段挡住信号,
+        最后只让进度条按**最终**值同步一次(内容变短时最终比例本来就该变)。
+        """
         bar = self.verticalScrollBar()
+        hbar = self.horizontalScrollBar()
         pos, caret = bar.value(), self.textCursor().position()
+        # 三条信号都要挡:两条滚动条(setPlainText 归 0 / setTextCursor 跳光标都会发值),
+        # 还有文本框自己的 textChanged —— ListProgress 也挂在它上面,setPlainText 会先
+        # 发一次「内容空了」,进度条据此把显示比例按到 0
+        guards = (QtCore.QSignalBlocker(bar), QtCore.QSignalBlocker(hbar),
+                  QtCore.QSignalBlocker(self))
         self._restoring = True
         try:
             self.setPlainText(text)
+            self._last = text
+            cur = self.textCursor()
+            cur.setPosition(min(caret, len(text)))
+            self.setTextCursor(cur)
+            bar.setValue(min(pos, bar.maximum()))
         finally:
             self._restoring = False
-        self._last = text
-        cur = self.textCursor()
-        cur.setPosition(min(caret, len(text)))
-        self.setTextCursor(cur)
-        bar.setValue(min(pos, bar.maximum()))
+            del guards                       # 解除屏蔽后进度条按最终值算一次
+        bar.valueChanged.emit(bar.value())   # 通知一次:比例该变就变,但不经过"归 0"
 
     def undo(self):
         if not self._undo_stack:
@@ -1826,9 +1841,17 @@ class QtMainWindow(QtWidgets.QMainWindow):
         if not hasattr(self, "_btn_rows") or "log" not in self._btn_rows:
             return
         try:
-            widths = [self._btn_rows["log"]["layout"].minimumSize().width() + 90,
-                      self._source_row_layout.minimumSize().width() + 60,
-                      self._target_row_layout.minimumSize().width() + 60]
+            # 路径行只算**固定部分**：那两个输入框由 _sync_path_widths 按当行宽度
+            # setFixedWidth，行的 minimumSize 于是跟着窗口走。直接拿它当「内容需要的
+            # 最小宽度」就是正反馈：最大化（行宽 2048）→ minW 被顶到 1400 → 还原时
+            # Qt 严格遵守 minW，只能停在 1400×1080；1400 宽下行最小宽又算成 1418，
+            # 卡死降不回去。所以先扣掉输入框当前宽度，只留这一行除输入框以外的
+            # 固定控件 + 输入框下限 160（见 _sync_path_widths 的 max(160, ...)）。
+            widths = [self._btn_rows["log"]["layout"].minimumSize().width() + 90]
+            for row, edit in ((self._source_row_layout, self.source_edit),
+                              (self._target_row_layout, self.target_edit)):
+                fixed = row.minimumSize().width() - edit.minimumWidth()
+                widths.append(max(0, fixed) + 160 + 60)
             required = max(getattr(self, "_base_minimum_width", 720),
                            720, min(1400, max(widths)))
             screen = self.screen() or QtWidgets.QApplication.primaryScreen()
@@ -2206,6 +2229,11 @@ class QtMainWindow(QtWidgets.QMainWindow):
 
         注意别让视图跟着光标跑:setTextCursor 会让 QTextEdit 把光标滚回可见区,
         用户已经滚到别处时,看起来就是「点一下别处,清单自己乱滚」。
+
+        光把位置写回去还不够:valueChanged 是直连 ListProgress 的,先发「跳到 4」
+        再发「回到 899」,进度条按前者**瞬时吸附**到底(只画 5px),再花约 280ms
+        缓动涨回来 —— 用户看到的就是「点空白处,清单下的进度条抖一下」。
+        所以这整段要挡住滚动条信号,让进度条根本收不到这次往返。
         """
         for name in ("mod_text", "config_text", "extra_text"):
             w = getattr(self, name, None)
@@ -2214,12 +2242,17 @@ class QtMainWindow(QtWidgets.QMainWindow):
             vb = w.verticalScrollBar()
             hb = w.horizontalScrollBar()
             vy, hx = vb.value(), hb.value()
-            cur = w.textCursor()
-            cur.clearSelection()
-            w.setTextCursor(cur)
-            vb.setValue(vy)          # 还原滚动位置，别让视图跳到光标处
-            hb.setValue(hx)
-            w.clearFocus()
+            # 屏蔽必须留引用:只写 QtCore.QSignalBlocker(vb) 会被立刻回收、等于没屏
+            guards = (QtCore.QSignalBlocker(vb), QtCore.QSignalBlocker(hb))
+            try:
+                cur = w.textCursor()
+                cur.clearSelection()
+                w.setTextCursor(cur)
+                vb.setValue(vy)      # 还原滚动位置,别让视图跳到光标处
+                hb.setValue(hx)
+            finally:
+                del guards           # 出作用域即解除屏蔽
+            w.clearFocus()           # 焦点与信号无关,放屏蔽外
         self.setFocus()
 
     def _save_edit_prefs(self):

@@ -293,6 +293,37 @@ class WindowSizingTests(_WinBase):
         self.assertEqual(self.w.minimumHeight(),
                          min(max(wide_need, narrow_need, 700), self.screen_cap_h()))
 
+    def test_min_width_does_not_grow_with_the_window(self):
+        """窗口拉宽再收窄，最小宽度不能跟着涨（最大化一次就回不去）。
+
+        真平台实测：打开 1000×1080 → 最大化（行宽 2048）→ 还原变成 1400×1080。
+        原因是最小宽度被当前宽度牵着走：_sync_path_widths 按行宽把路径框
+        setFixedWidth(1785)，这一行的 minimumSize 于是跟着窗口变宽，
+        _update_window_constraints 又把它当成「内容需要的最小宽度」。
+
+        离屏虚拟屏只有 800 宽，_update_window_constraints 会把结果夹到 720，
+        正好盖住这个问题，所以这里换一块 2048×1232 的假屏幕。
+        """
+        class _Screen:                     # 只用到 availableGeometry()
+            def __init__(self, w, h):
+                self._r = QtCore.QRect(0, 0, w, h)
+
+            def availableGeometry(self):
+                return self._r
+
+        w = self.w
+        with mock.patch.object(w, "screen", lambda: _Screen(2048, 1232)):
+            w.resize(1000, w.height())
+            pump(60)
+            base = w.minimumWidth()
+            self.assertLessEqual(base, 1000, "打开时最小宽度就超过设计宽")
+            w.resize(1600, w.height())      # 模拟最大化时的行宽
+            pump(120)
+            w.resize(1000, w.height())
+            pump(120)
+            self.assertLessEqual(w.minimumWidth(), base, "收窄后最小宽度没降回来")
+            self.assertLessEqual(w.width(), 1000, "收窄后窗口留在放大的尺寸")
+
     def test_window_is_centered_like_tk(self):
         from PySide6 import QtWidgets as W
         screen = self.w.screen() or W.QApplication.primaryScreen()
