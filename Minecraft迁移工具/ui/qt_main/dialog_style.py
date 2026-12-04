@@ -20,9 +20,13 @@ def theme_for(dialog, name=None):
         return inherited
 
     dark = name == "dark"
+    # 兜底主题也要带 fg / entry_bg：少了 fg，make_row 的标签会拿到 #000000，
+    # 深色窗上就是黑字黑底（这类子窗的父窗口没有 theme 字典时会出现）。
     return {
         "bg": "#2e2e2e" if dark else "#f0f0f0",
+        "fg": "#ffffff" if dark else "#000000",
         "muted_fg": "#aaaaaa" if dark else "#6b6b6b",
+        "entry_bg": "#3e3e3e" if dark else "#ffffff",
     }
 
 

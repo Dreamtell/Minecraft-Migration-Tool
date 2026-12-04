@@ -12,6 +12,7 @@ Tk 版要 PIL 烤帧表、Tk text item 补字体回退；Qt 的 QPainter 有抗�
 （clicked / setText / text / setEnabled），主窗口原来对 start_btn 的调用不用改。
 """
 import math
+import re
 import time
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -85,6 +86,19 @@ _TICK_MS = 8
 _WAVE_MS = 1400.0       # 一个完整循环（用户在 demo 里定的 1.4 秒）
 _WAVE_AMP = 1.0         # 0=不动，1=最暗到 30% 亮度（用户定的满格）
 _WAVE_STAGGER = 0.14    # 每字错开相位（用户定的 0.14）
+_EMOJI_HEAD = re.compile(
+    r"^([\U0001F000-\U0001FAFF\u2190-\u21FF\u2300-\u23FF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\s]+)(.*)$",
+    re.S)
+
+
+def _split_emoji_prefix(label):
+    """把 "🚀 开始迁移" 拆成 ("🚀 ", "开始迁移")：波浪只作用在正文上。"""
+    m = _EMOJI_HEAD.match(label or "")
+    if not m:
+        return "", label or ""
+    return m.group(1), m.group(2)
+
+
 _WAVE_FRAME = 33        # 30fps 足够，别为一行字把整个按钮按 60fps 重绘
 
 
@@ -540,21 +554,86 @@ class FlipButton(QtWidgets.QPushButton):
         sg.setColorAt(1.0, clear)
         p.fillRect(QtCore.QRectF(0, 0, w, h), QtGui.QBrush(sg))
 
+    def _wave_source(self, label, color):
+        """把整行字渲染成一张透明底图，之后只对这层做渐变遮罩。
+
+        缓存按 (文字, 颜色, 字号) 存，主题切换换 key 自然失效。
+        """
+        cache = getattr(self, "_wave_cache", None)
+        if cache is None:
+            cache = self._wave_cache = {}
+        key = (label, color.name(), self.font().pixelSize(), round(float(self.devicePixelRatioF()), 2))
+        pm = cache.get(key)
+        if pm is not None:
+            return pm
+        fm = QtGui.QFontMetricsF(self.font())
+        dpr = max(1.0, float(self.devicePixelRatioF()))   # 按屏幕 DPR 渲染，别让系统再放大
+        w = int(math.ceil(fm.horizontalAdvance(label))) + 6
+        h = int(math.ceil(fm.height())) + 6
+        pm = QtGui.QPixmap(max(1, int(w * dpr)), max(1, int(h * dpr)))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(QtCore.Qt.transparent)
+        pp = QtGui.QPainter(pm)
+        pp.setRenderHint(QtGui.QPainter.TextAntialiasing)
+        pp.setFont(self.font())
+        pp.setPen(color)
+        pp.drawText(QtCore.QPointF(3.0, 3.0 + fm.ascent()), label)
+        pp.end()
+        if len(cache) > 8:
+            cache.clear()
+        cache[key] = pm
+        return pm
+
     def _draw_wave_text(self, p, rect, label, pal, text_alpha):
-        """逐字波浪：每个字的亮度按 cos 曲线走，字与字错开相位。"""
-        fm = QtGui.QFontMetricsF(p.font())
-        total = sum(fm.horizontalAdvance(ch) for ch in label)
-        x = rect.left() + (rect.width() - total) / 2.0
-        y = rect.center().y() + (fm.ascent() - fm.descent()) / 2.0
+        """逐字波浪（精密版）：不再按字跳变，而是整行叠一张连续的亮度渐变。
+
+        旧版每个字只有一个 alpha，五个字就是五档台阶，看着像"闪"；
+        现在把字渲染成底图，再沿 x 方向按正弦取 24 个渐变档做 DestinationIn，
+        亮度在字与字之间也是连续的，波浪像"光带扫过整行"。
+        """
+        color = QtGui.QColor(pal["title"])
+        # 表情/符号前缀（🚀 之类）不参与波浪，只有正文那部分随光带变亮变暗
+        pref, body = _split_emoji_prefix(label)
+        if not body:
+            p.setOpacity(_clamp(text_alpha))
+            p.setPen(color)
+            p.drawText(rect, QtCore.Qt.AlignCenter, label)
+            p.setOpacity(1.0)
+            return
+        fm = QtGui.QFontMetricsF(self.font())
+        pref_w = fm.horizontalAdvance(pref) if pref else 0.0
+        body_w = fm.horizontalAdvance(body)
+        base_y = rect.center().y() + (fm.ascent() - fm.descent()) / 2.0
+        x0 = rect.center().x() - (pref_w + body_w) / 2.0
+        if pref:
+            p.setOpacity(_clamp(text_alpha))
+            p.setPen(color)
+            p.drawText(QtCore.QPointF(x0, base_y), pref)
+            p.setOpacity(1.0)
+        src = self._wave_source(body, color)
         lo = 1.0 - 0.70 * _WAVE_AMP
-        for i, ch in enumerate(label):
+        n = max(1, len(body))
+        lw = src.width() / src.devicePixelRatio() if src.devicePixelRatio() else src.width()
+        grad = QtGui.QLinearGradient(0.0, 0.0, float(lw), 0.0)
+        steps = 24
+        for i in range(steps + 1):
+            u = i / float(steps)
             k = 0.5 - 0.5 * math.cos(2.0 * math.pi *
-                                     ((self._wave_phase + i * _WAVE_STAGGER) % 1.0))
-            c = QtGui.QColor(pal["title"])
-            c.setAlphaF(_clamp(text_alpha) * (lo + (1.0 - lo) * k))
-            p.setPen(c)
-            p.drawText(QtCore.QPointF(x, y), ch)
-            x += fm.horizontalAdvance(ch)
+                                     ((self._wave_phase + u * n * _WAVE_STAGGER) % 1.0))
+            grad.setColorAt(u, QtGui.QColor(255, 255, 255,
+                                            int(round(255 * (lo + (1.0 - lo) * k)))))
+        out = src.copy()
+        mp = QtGui.QPainter(out)
+        mp.setCompositionMode(QtGui.QPainter.CompositionMode_DestinationIn)
+        mp.fillRect(out.rect(), QtGui.QBrush(grad))
+        mp.end()
+        p.setOpacity(_clamp(text_alpha))
+        ow = out.width() / (out.devicePixelRatio() or 1.0)
+        oh = out.height() / (out.devicePixelRatio() or 1.0)
+        # 底图左边留了 3px 防裁切，贴到前缀右端时补回来
+        p.drawPixmap(int(round(x0 + pref_w - 3.0)),
+                     int(round(rect.center().y() - oh / 2.0)), out)
+        p.setOpacity(1.0)
 
     def _draw_knife(self, p, w, h, ang, side):
         pal = self._palette(side, True)

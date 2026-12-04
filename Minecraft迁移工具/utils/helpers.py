@@ -4007,8 +4007,10 @@ class SegmentedControl(tk.Canvas):
         """(轨道图, 高亮块图, 悬停底图)：都是圆角图，缓存住。"""
         高 = self._h
         if self._track_img is None:
-            边 = _mix_color(self.theme.get("entry_bg", "#ffffff"),
-                            self.theme.get("muted_fg", "#9e9e9e"), 0.45)
+            # 轨道不再用「灰药丸」：底色向 entry_bg 轻混，几乎是背景色的一层淡底，
+            # 只把这一组圈出来，不抢选中块的注意力（用户反馈原来的灰块太扎眼）。
+            边 = _mix_color(self.theme.get("bg", "#f0f0f0"),
+                            self.theme.get("entry_bg", "#ffffff"), 0.60)
             self._track_img = _PILImageTk.PhotoImage(
                 _圆角矩形((self._total_w, 高), 高 / 2.0, self._rgb(边)))
         if self._pill_img is None:

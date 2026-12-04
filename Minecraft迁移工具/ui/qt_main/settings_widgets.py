@@ -185,14 +185,11 @@ class SegmentedControl(QtWidgets.QWidget):
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
         th = self._theme
         h = self.height()
-        # 轨道：**实心**胶囊，底色 = entry_bg 往 muted_fg 混 0.45（Tk 的
-        # _圆角矩形((_total_w, 高), 高/2.0, 边色) 就是整块填这个色）。
-        # 之前画成「entry_bg 填充 + 1px 描边」：深色主题下只剩一圈亮线，
-        # 远看像直角方框，和 Tk 那颗灰药丸完全不同（用户反馈「药丸有瑕疵」）。
-        # 整块填实后两端半圆一眼可见，选中块的圆角也有同一圈灰药丸衬着。
+        # 轨道：实心胶囊，但底色只比窗口背景亮一点点（bg 往 entry_bg 混 0.60），
+        # 起「把这一组圈出来」的作用，不再是一颗扎眼的灰色药丸（用户要求去掉灰底）。
+        # Tk 那边同色同算法（utils/helpers.SegmentedControl._geoms）。
         p.setPen(QtCore.Qt.NoPen)
-        p.setBrush(_mix(_c(th, "entry_bg", "#ffffff"),
-                        _c(th, "muted_fg", "#9e9e9e"), 0.45))
+        p.setBrush(_mix(_c(th, "bg", "#f0f0f0"), _c(th, "entry_bg", "#ffffff"), 0.60))
         p.drawRoundedRect(QtCore.QRectF(0, 0, self.width(), h), h / 2.0, h / 2.0)
 
         cur = self._index() if self._items else -1
@@ -596,9 +593,12 @@ class SettingsSection(QtWidgets.QWidget):
         col = self._color.name()
         self.tint.setStyleSheet("background: %s; border: none;" % col)
         self.head.setStyleSheet("color: %s; background: transparent;" % col)
-        # 只给这一个 Frame 上边框：裸 QFrame 选择器会把里面所有 QFrame 一起描边
+        # 只给这一个 Frame 上边框：裸 QFrame 选择器会把里面所有 QFrame 一起描边。
+        # 底色完全透明：设置窗背后有动态背景，这里再铺一层灰就会把它盖成一片死灰。
+        # 只留 1px 主色描边做分组，控件自己该有的底色（输入框/胶囊）各自负责。
         self.frame.setStyleSheet(
-            "QFrame#sectionBody { border: 1px solid %s; border-radius: 0px; }" % col)
+            "QFrame#sectionBody { border: 1px solid %s; border-radius: 0px;"
+            " background: transparent; }" % col)
 
     def add(self, widget, spacing=0):
         if spacing:

@@ -157,23 +157,72 @@ class PulseText(QtWidgets.QWidget):
         fm = QtGui.QFontMetricsF(self._font())
         return max(float(_u(6)), (self.width() - fm.horizontalAdvance(self._text)) / 2.0)
 
+    def _source(self, text=None):
+        """整行字渲染成透明底图（缓存），之后只对这层做渐变遮罩。"""
+        text = self._text if text is None else text
+        key = (text, self._color().name(), self._font().pixelSize(),
+               round(float(self.devicePixelRatioF()), 2))
+        cache = getattr(self, "_src_cache", None)
+        if cache is None:
+            cache = self._src_cache = {}
+        pm = cache.get(key)
+        if pm is not None:
+            return pm
+        f = self._font()
+        fm = QtGui.QFontMetricsF(f)
+        dpr = max(1.0, float(self.devicePixelRatioF()))    # 按屏幕 DPR 渲染，否则会被系统放大变糊
+        w = int(math.ceil(fm.horizontalAdvance(text))) + 6
+        h = int(math.ceil(fm.height())) + 6
+        pm = QtGui.QPixmap(max(1, int(w * dpr)), max(1, int(h * dpr)))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(QtCore.Qt.transparent)
+        pp = QtGui.QPainter(pm)
+        pp.setRenderHint(QtGui.QPainter.TextAntialiasing)
+        pp.setFont(f)
+        pp.setPen(QtGui.QPen(self._color()))
+        pp.drawText(QtCore.QPointF(3.0, 3.0 + fm.ascent()), text)
+        pp.end()
+        if len(cache) > 8:
+            cache.clear()
+        cache[key] = pm
+        return pm
+
     def paintEvent(self, _ev):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing)
-        p.setRenderHint(QtGui.QPainter.TextAntialiasing)
-        f = self._font()
-        fm = QtGui.QFontMetricsF(f)
-        p.setFont(f)
-
+        from ui.qt_main.flip_button import _split_emoji_prefix
+        pref, body = _split_emoji_prefix(self._text)
+        fm = QtGui.QFontMetricsF(self._font())
+        pref_w = fm.horizontalAdvance(pref) if pref else 0.0
+        body_w = fm.horizontalAdvance(body) if body else 0.0
+        base_y = (self.height() + fm.ascent() - fm.descent()) / 2.0
+        x0 = (self.width() - (pref_w + body_w)) / 2.0
+        if pref:
+            p.setPen(self._color())
+            p.drawText(QtCore.QPointF(x0, base_y), pref)
+        if not body:
+            p.end()
+            return
+        src = self._source(body)
         lo = 1.0 - 0.70 * self._amp           # 幅度 1 → 最低 30% 亮度
-        base = self._color()
-        x = self._text_x()
-        y = (self.height() + fm.ascent() - fm.descent()) / 2.0
-        for i, ch in enumerate(self._text):
-            k = self._ease((self._phase + i * self._stagger) % 1.0)
-            p.setPen(QtGui.QPen(_with_alpha(base, 255 * (lo + (1.0 - lo) * k))))
-            p.drawText(QtCore.QPointF(x, y), ch)
-            x += fm.horizontalAdvance(ch)
+        n = max(1, len(body))
+        lw = src.width() / (src.devicePixelRatio() or 1.0)
+        grad = QtGui.QLinearGradient(0.0, 0.0, float(lw), 0.0)
+        steps = 24
+        for i in range(steps + 1):
+            u = i / float(steps)
+            k = self._ease((self._phase + u * n * self._stagger) % 1.0)
+            grad.setColorAt(u, QtGui.QColor(255, 255, 255,
+                                            int(round(255 * (lo + (1.0 - lo) * k)))))
+        out = src.copy()
+        mp = QtGui.QPainter(out)
+        mp.setCompositionMode(QtGui.QPainter.CompositionMode_DestinationIn)
+        mp.fillRect(out.rect(), QtGui.QBrush(grad))
+        mp.end()
+        ow = out.width() / (out.devicePixelRatio() or 1.0)
+        oh = out.height() / (out.devicePixelRatio() or 1.0)
+        p.drawPixmap(int(round(x0 + pref_w - 3.0)),
+                     int(round((self.height() - oh) / 2.0)), out)
         p.end()
 
     def sizeHint(self):
