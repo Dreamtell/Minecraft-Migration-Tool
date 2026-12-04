@@ -1,15 +1,17 @@
 # utils/fx.py
-"""特效强度：一个 4 档的开关，统管启动动画 / 浮标粒子 / 翻转手感 / 消息卡片动画。
+"""特效强度：一个 4 档的开关，只管**纯装饰**：启动动画 / 浮标粒子 / 消息卡片动画。
 
-    off       关闭   —— 不要动画：不闪屏、不画粒子、按钮最干脆、消息卡片直接出现
+    off       关闭   —— 不要装饰动画：不闪屏、不画粒子、消息卡片直接出现
     light     轻     —— 都保留，但更快更少
     standard  标准   —— 默认，和旧版观感一致
-    full      全开   —— 闪屏更久、粒子更多、按钮更沉、卡片更慢
+    full      全开   —— 闪屏更久、粒子更多、卡片更慢
+
+注意「按钮翻面」等**交互反馈**不在这里：它们始终按原速度播，详见 ui/flip_button.py。
 
 为什么不让各模块自己读配置：
 - 这些值在**每次动画**里都要用（一秒几十次），读文件太贵；
   所以启动时 bootstrap(cfg) 把档位放进模块级缓存，动画只读缓存。
-- 派生的旧键（splash / float_edge_fx / start_btn_feel）在设置生效时由
+- 派生的旧键（splash / float_edge_fx）在设置生效时由
   apply_to() 一起写回配置，Tk 版和 Qt 版因此不需要各写一套判断。
 
 这个模块只依赖标准库（不 import Qt / tkinter），闪屏子进程也能用。
@@ -31,17 +33,16 @@ DEFAULT = "standard"
 # particle —— 粒子数量倍率（0 = 不画）
 # splash   —— 是否显示启动闪屏
 # edge_fx  —— 浮标贴边时是否显示绿光带 + 粒子
-# feel     —— 「开始迁移」按钮翻转手感（ui/flip_button.py 的 PRESETS 键）
 # toast    —— 消息卡片淡入淡出的基准毫秒数（0 = 立刻出现）
 PRESETS = {
     "off": {"anim": 0.0, "particle": 0.0, "splash": False, "edge_fx": False,
-            "feel": "crisp", "toast": 0},
+            "toast": 0},
     "light": {"anim": 0.60, "particle": 0.50, "splash": True, "edge_fx": True,
-              "feel": "crisp", "toast": 110},
+              "toast": 110},
     "standard": {"anim": 1.0, "particle": 1.0, "splash": True, "edge_fx": True,
-                 "feel": "standard", "toast": 160},
+                 "toast": 160},
     "full": {"anim": 1.40, "particle": 1.80, "splash": True, "edge_fx": True,
-             "feel": "heavy", "toast": 260},
+             "toast": 260},
 }
 
 _cache = {"level": DEFAULT}
@@ -117,7 +118,6 @@ def derived(level=None):
         "fx_level": normalize(level if level is not None else current()),
         "splash": bool(p["splash"]),
         "float_edge_fx": bool(p["edge_fx"]),
-        "start_btn_feel": str(p["feel"]),
     }
 
 
@@ -132,8 +132,8 @@ def apply_to(cfg, level=None):
 def from_config(cfg):
     """如果配置里已经有 fx_level，就按它反推三档派生值；没有就原样返回。
 
-    用于「老配置升级」：老配置只有 splash / start_btn_feel / float_edge_fx
-    这些散键，没人给 fx_level 时保留用户原来的选择，不擅自改。
+    用于「老配置升级」：老配置只有 splash / float_edge_fx 这些散键，
+    没人给 fx_level 时保留用户原来的选择，不擅自改。
     """
     if not isinstance(cfg, dict) or "fx_level" not in cfg:
         return cfg

@@ -5,8 +5,7 @@
   · 卡片形态:高 46,圆角 10 的底,轨道 44×22,圆钮 16,左边距 12,开关到文字 12,标题 10 号粗体,
     说明 9 号;开着时底色往强调色混 18%,说明换成警示语
   · 紧凑形态:高 26,没有卡片底,轨道 36×18,圆钮 14,左边距 0,开关到文字 8,标题 10 号
-  · 圆钮左右各留 3,滑动 130ms,OutCubic,按真实时间插值(时长再乘 fx.anim_scale(),「特效强度」
-    关掉时直接到位)
+  · 圆钮左右各留 3,滑动 130ms,OutCubic,按真实时间插值;时长固定,不再受「特效强度」影响
   · 禁用:整条灰掉、点不动、不是手型;keep_state_when_disabled 的开关禁用后颜色不变
 
 对外接口模仿 QCheckBox 的子集(toggled / isChecked / setChecked / setEnabled / isEnabled),
@@ -30,11 +29,8 @@ def _mix(c0, c1, t):
 
 
 def _anim_scale():
-    try:
-        from utils import fx
-        return float(fx.anim_scale())
-    except Exception:
-        return 1.0
+    # 开关滑动不再受「特效强度」影响（用户明确要求摘出来），恒定为 1。
+    return 1.0
 
 
 class SwitchRow(QtWidgets.QWidget):
@@ -155,10 +151,6 @@ class SwitchRow(QtWidgets.QWidget):
         target = 1.0 if self._on else 0.0
         scale = _anim_scale()
         self._anim.stop()
-        if scale <= 0:                                   # 特效强度「关闭」:直接到位
-            self._t = target
-            self.update()
-            return
         self._anim.setStartValue(float(self._t))
         self._anim.setEndValue(target)
         self._anim.setDuration(max(1, int(DURATION * 1000 * scale)))

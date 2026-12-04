@@ -171,12 +171,20 @@ class SwitchRowTests(unittest.TestCase):
         w.setChecked(True)
         self.assertIn("#ff6b6b", desc_colors(w))                              # 深色主题的警示色
 
-    def test_anim_scale_zero_jumps_without_animation(self):
-        w = self.make(compact=True)
-        with mock.patch("ui.qt_main.switch_row._anim_scale", return_value=0.0):
+    def test_switch_animation_ignores_fx_level(self):
+        """开关滑动已从「特效强度」里摘出来：档位关闭时照样播动画。"""
+        from utils import fx
+        old = fx.current()
+        try:
+            fx.set_level("off")
+            import ui.qt_main.switch_row as sr
+            self.assertEqual(sr._anim_scale(), 1.0)       # 不再读 fx.anim_scale()
+            w = self.make(compact=True)
             w.toggle()
-        self.assertEqual(w._t, 1.0)                       # 「特效强度」关闭:一步到位
-        self.assertFalse(w._anim.state() == QtCore.QAbstractAnimation.Running)
+            self.assertGreater(w._anim.duration(), 0)     # 时长没有被压成 0
+            self.assertEqual(w._anim.state(), QtCore.QAbstractAnimation.Running)
+        finally:
+            fx.set_level(old)
 
     def test_theme_switch_repaints(self):
         w = self.make(compact=True, accent="switch_on")
@@ -460,13 +468,22 @@ class MainTabsTests(unittest.TestCase):
         tabs, _ = t.bar.layout_items()
         self.assertAlmostEqual(t.bar._sel_x, tabs[2][0], places=1)
 
-    def test_anim_scale_zero_snaps(self):
-        t = self.make()
-        with mock.patch("ui.qt_main.main_tabs._anim_scale", return_value=0.0):
+    def test_page_swap_ignores_fx_level(self):
+        """页签切换同样已从「特效强度」里摘出来：档位关闭时照样滑。"""
+        from utils import fx
+        old = fx.current()
+        try:
+            fx.set_level("off")
+            import ui.qt_main.main_tabs as mt
+            self.assertEqual(mt._anim_scale(), 1.0)
+            t = self.make()
             t.setCurrentIndex(1)
-        tabs, _ = t.bar.layout_items()
-        self.assertAlmostEqual(t.bar._sel_x, tabs[1][0], places=1)
-        self.assertEqual(t.pages._dy, 0)
+            tabs, _ = t.bar.layout_items()
+            self.assertNotAlmostEqual(t.bar._sel_x, tabs[1][0], places=1)  # 起点，不是瞬移
+            pump(300)
+            self.assertAlmostEqual(t.bar._sel_x, tabs[1][0], places=1)     # 落位
+        finally:
+            fx.set_level(old)
 
     def test_page_slides_in_from_below(self):
         """滑的是快照,不是页本身:页固定按最终尺寸排好版,动画期间不挪、不重排。"""

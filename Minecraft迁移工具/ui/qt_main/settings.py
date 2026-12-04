@@ -633,6 +633,14 @@ class SettingsDialog(QtWidgets.QDialog):
         row, _ = make_row(tr("特效强度："), self.fx_seg, self._theme)
         sec.add(row)
 
+        # 「开始迁移」翻转手感：与特效强度解耦的一组独立设置
+        self.feel_seg = SegmentedControl(
+            [(tr("干脆"), "crisp"), (tr("标准"), "standard"), (tr("沉"), "heavy")],
+            str(self._cfg.get("start_btn_feel", "standard") or "standard"), self._theme)
+        self.feel_seg.valueChanged.connect(lambda v: self._live({"start_btn_feel": v}))
+        row, _ = make_row(tr("开始迁移按钮手感："), self.feel_seg, self._theme)
+        sec.add(row)
+
         # 开始前倒计时：标题行 + 说明 + 整宽滑杆（同 Tk 的三段结构）
         head = QtWidgets.QWidget()
         hl = QtWidgets.QHBoxLayout(head)
@@ -1200,7 +1208,8 @@ class SettingsDialog(QtWidgets.QDialog):
             "fx_level": level,
             "splash": d["splash"],
             "float_edge_fx": d["float_edge_fx"],
-            "start_btn_feel": d["start_btn_feel"],
+            "start_btn_feel": (self.feel_seg.value() if hasattr(self, "feel_seg")
+                               else str(self._cfg.get("start_btn_feel", "standard") or "standard")),
             "language": self.lang_seg.value() if hasattr(self, "lang_seg") else i18n.language(),
             "dry_run": bool(getattr(self._parent_win, "dry_run", self._cfg.get("dry_run", True))),
             "overwrite": bool(getattr(self._parent_win, "overwrite_mods", self._cfg.get("overwrite", False))),

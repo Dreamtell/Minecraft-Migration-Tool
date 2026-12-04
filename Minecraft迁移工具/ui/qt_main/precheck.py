@@ -32,7 +32,6 @@ from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
 from ui.qt_frame_anim import FrameAnim  # noqa: E402
 from ui.qt_main.grad_button import GradientButton, tk  # noqa: E402
-from utils import fx  # noqa: E402
 from utils.dpi import px  # noqa: E402
 from utils.i18n import trp  # noqa: E402
 
@@ -320,19 +319,13 @@ class _Card(QtWidgets.QDialog):
     # 节拍交给 FrameAnim（按刷新率排帧），不用 QVariantAnimation 的固定 16ms。
     @staticmethod
     def _特效倍率():
-        """特效强度对动画时长的倍率；0 表示不要动画（直接到终态）。"""
-        try:
-            return float(fx.anim_scale())
-        except Exception:
-            return 1.0
+        """弹出/收回动画的时长倍率；恒为 1（不再受「特效强度」影响）。"""
+        return 1.0
 
     def _播放弹出(self):
         self._base_pos = QtCore.QPoint(self.pos())
         self._dy = 0
         倍率 = self._特效倍率()
-        if 倍率 <= 0.0:
-            self._应用帧(0, 1.0)
-            return
         # 先把第 0 帧摆上去再起补间：FrameAnim 的第一帧要等第一次定时器触发（~4ms），
         # 这中间窗口是「全不透明 + 错位」的，会闪一下。Tk 版同样在 deiconify 之前
         # 先压到 alpha 0.02。
@@ -356,9 +349,6 @@ class _Card(QtWidgets.QDialog):
             self._立刻关(收尾)
             return
         倍率 = self._特效倍率()
-        if 倍率 <= 0.0:
-            self._立刻关(收尾)
-            return
         self._起补间(
             max(1, int(round(_收起ms * 倍率))), QtCore.QEasingCurve.InQuad,
             0.0, 1.0, self._收回帧, lambda: self._立刻关(收尾))

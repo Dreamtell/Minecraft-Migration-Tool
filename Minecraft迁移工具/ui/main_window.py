@@ -86,7 +86,7 @@ class MigrationGUI(
         except Exception:
             pass
 
-        # 读了配置先按「特效强度」派生一遍 splash / float_edge_fx / start_btn_feel：
+        # 读了配置先按「特效强度」派生一遍 splash / float_edge_fx：
         # 老配置里没有 fx_level 时 fx.from_config() 原样返回，行为跟以前完全一致。
         self.config = fx.from_config(self.load_config())
         # 上次停在三份清单的哪一页（0 模组 / 1 config / 2 其它）。
@@ -136,14 +136,14 @@ class MigrationGUI(
         self.dry_run = tk.BooleanVar(value=self.config.get("dry_run", True))
         self.overwrite_mods = tk.BooleanVar(value=self.config.get("overwrite", False))
         # 「开始迁移」按钮的翻转手感：crisp（干脆）/ standard（标准）/ heavy（沉）。
-        # 参数表在 ui/flip_button.py 的 PRESETS；设置 →「🎨 外观与启动」里能改。
+        # 参数表在 ui/flip_button.py 的 PRESETS；只认这个配置键，**不受「特效强度」影响**。
         self.start_btn_feel = tk.StringVar(
             value=str(self.config.get("start_btn_feel", "standard") or "standard"))
         if self.start_btn_feel.get() not in ("crisp", "standard", "heavy"):
             self.start_btn_feel.set("standard")
-        # 特效强度：off / light / standard / full，统管启动动画、浮标粒子、
-        # 翻转手感、消息卡片动画（见 utils/fx.py）。派生值已经写进上面几个旧键，
-        # 这里只记档位本身，设置窗要拿它回显。
+        # 特效强度：off / light / standard / full，只管启动动画、浮标粒子、
+        # 消息卡片动画（见 utils/fx.py）；按钮翻面等交互反馈不受它影响。
+        # 派生值已经写进 splash / float_edge_fx 两个旧键，这里只记档位本身，设置窗要拿它回显。
         self.fx_level = fx.normalize(self.config.get("fx_level"))
         # 正式迁移前再确认一次（默认开；设置里可以关）
         self.confirm_migrate = tk.BooleanVar(value=self.config.get("confirm_migrate", True))
@@ -748,8 +748,8 @@ class MigrationGUI(
             "dry_run": self.dry_run.get(),
             "overwrite": self.overwrite_mods.get(),
             "start_btn_feel": self.start_btn_feel.get(),
-            # 特效强度档位（4 档，统管启动动画/浮标粒子/翻转手感/消息卡片动画）。
-            # 派生出去的 splash / float_edge_fx / start_btn_feel 三个键也照旧写，
+            # 特效强度档位（4 档，只管启动动画/浮标粒子/消息卡片动画）。
+            # 派生出去的 splash / float_edge_fx 两个键也照旧写，
             # 老版本或别的分支读它们时行为不变
             "fx_level": str(getattr(self, "fx_level", fx.DEFAULT)),
             "confirm_migrate": self.confirm_migrate.get(),

@@ -10,7 +10,7 @@
   · 锁定:迁移 / 扫描期间不让切页(set_locked)
   · 页面切入:新页从下方 10px 滑到位,150ms OutCubic。滑的是一张快照,页本身在动画期间
     不动也不重排(见 _SnapSlide),动画结束才显示 —— 否则每帧重画整页,144Hz 下药丸会掉帧
-  · 时长都乘 fx.anim_scale();「特效强度」关闭时一律直接到位
+  · 时长固定，不再受「特效强度」影响（用户要求把页签切换从特效强度里摘出来）
 
 对外模仿 QTabWidget 的一个子集(addTab / widget / count / setTabText / tabText / setCurrentIndex /
 currentIndex / currentChanged / tabBar),主窗口里原来按 QTabWidget 写的代码基本不用改。
@@ -37,11 +37,8 @@ _TAIL_NUM = re.compile(r"^(.*?)(\d+)$", re.S)
 
 
 def _anim_scale():
-    try:
-        from utils import fx
-        return float(fx.anim_scale())
-    except Exception:
-        return 1.0
+    # 页签切换不再受「特效强度」影响（用户明确要求摘出来），恒定为 1。
+    return 1.0
 
 
 def _lighten(h, amount=40):

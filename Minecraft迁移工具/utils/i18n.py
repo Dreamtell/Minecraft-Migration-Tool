@@ -219,14 +219,11 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "干脆": "Crisp",
     "标准": "Standard",
     "沉": "Heavy",
-    # 特效强度（4 档，统管启动动画/浮标粒子/翻转手感/消息卡片动画）
+    # 特效强度（4 档：只管启动动画/浮标粒子/消息卡片动画，不碰按钮翻面）
     "特效强度": "Effect intensity",
     "特效强度：": "Effect intensity:",
     "轻": "Light",
     "全开": "Full",
-    "※ 关掉后没有启动动画、边缘粒子和消息卡片动画，按钮翻得最干脆":
-        "Off disables the splash animation, edge particles and toast animation; "
-        "the start button then flips with the snappiest feel.",
     "✨ 特效强度已设为「{0}」": "✨ Effect intensity set to {0}",
     "浅色": "Light",
     "深色": "Dark",
@@ -1997,6 +1994,8 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "Drawing requires matplotlib:\n\npip install matplotlib\n\n({0})",
     "秒（先填满，再滚动）":
         "Seconds (fills up first, then scrolls)",
+    "约 {0} 秒前":
+        "about {0}s ago",
     "{0} 无数据":
         "{0}: no data",
     "{0} 当前 {1} ms":

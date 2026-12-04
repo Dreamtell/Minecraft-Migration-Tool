@@ -27,7 +27,7 @@ Tk 那边踩过的坑，这里逐条对应（1~6 是 Tk 的，7~8 是 Qt 侧补�
      真正 hide + 释放内容要等动画播完（同 precheck）。系统自己把窗口藏掉（点外面）时
      走 hideEvent，直接收尾，别让补间把已经看不见的窗口又摆回来。
   8) 补间用 ui/qt_frame_anim.FrameAnim（按刷新率排帧），不用 QVariantAnimation 的
-     固定 16ms 节拍；时长乘 utils.fx.anim_scale()，特效关（0）时直接到终态、不建补间。
+     固定 16ms 节拍；时长固定，不再受「特效强度」影响。
 
 对外只暴露 show_preset_menu(host, button, theme, on_add, get_existing=None)，
 window.py 只调这一个；行点击回调 on_add(条目) 由调用方负责真正写进清单。
@@ -46,7 +46,6 @@ from core.extra_presets import norm_entry, preset_groups  # noqa: E402
 from ui.qt_frame_anim import FrameAnim  # noqa: E402
 from ui.qt_main import fonts  # noqa: E402
 from ui.qt_main.grad_button import tk  # noqa: E402
-from utils import fx  # noqa: E402
 from utils.dpi import px  # noqa: E402
 from utils.i18n import tr  # noqa: E402
 
@@ -524,11 +523,8 @@ class PresetMenu(QtWidgets.QWidget):
     # 圆角是 paintEvent 里画的 path，窗口不透明度只乘在最后合成上。
     @staticmethod
     def _fx_scale():
-        """特效强度对动画时长的倍率；0 表示不要动画（直接到终态）。"""
-        try:
-            return float(fx.anim_scale())
-        except Exception:
-            return 1.0
+        """展开/收起动画的时长倍率；恒为 1（不再受「特效强度」影响）。"""
+        return 1.0
 
     def _pop_frame(self, t):
         """t: 0→1。从按钮那侧朝外轻移到位，透明度 0.02→1。"""
@@ -608,13 +604,9 @@ class PresetMenu(QtWidgets.QWidget):
         """算好位置再显示（先显示再挪会闪一下）。"""
         self._place(button)
         self._closing = False
-        scale = self._fx_scale()
         # 先把第 0 帧摆上去再 show：FrameAnim 的第一帧要等第一次定时器（~4ms），
         # 这中间窗口是「全不透明 + 错位」的，会闪一下（precheck 同样先压好再显示）。
-        if scale > 0.0:
-            self._pop_frame(0.0)
-        else:
-            self._apply_frame(0, 1.0)
+        self._pop_frame(0.0)
         self.show()
         try:
             self.raise_()
@@ -625,10 +617,9 @@ class PresetMenu(QtWidgets.QWidget):
         except Exception:
             pass
         self.setFocus(QtCore.Qt.PopupFocusReason)
-        if scale > 0.0:
-            self._start_tween(max(1, int(round(_POP_MS * scale))),
-                              QtCore.QEasingCurve.OutCubic, 0.0, 1.0,
-                              self._pop_frame, lambda: self._apply_frame(0, 1.0))
+        self._start_tween(max(1, int(round(_POP_MS))),
+                          QtCore.QEasingCurve.OutCubic, 0.0, 1.0,
+                          self._pop_frame, lambda: self._apply_frame(0, 1.0))
 
     # ---------------- 状态 ----------------
     def _watch_app(self):
@@ -680,10 +671,6 @@ class PresetMenu(QtWidgets.QWidget):
         if self._closing or not self.isVisible() or self._base_pos is None:
             self._finish_close()
             return
-        scale = self._fx_scale()
-        if scale <= 0.0:
-            self._finish_close()
-            return
         self._closing = True
         # 从当前帧接着往回收（正常情况就是 0 偏移 / 不透明度 1）
         self._close_from_dy = int(self._dy)
@@ -691,7 +678,7 @@ class PresetMenu(QtWidgets.QWidget):
             self._close_from_op = float(self.windowOpacity())
         except Exception:
             self._close_from_op = 1.0
-        self._start_tween(max(1, int(round(_CLOSE_MS * scale))),
+        self._start_tween(max(1, int(round(_CLOSE_MS))),
                           QtCore.QEasingCurve.InQuad, 0.0, 1.0,
                           self._close_frame, self._finish_close)
 

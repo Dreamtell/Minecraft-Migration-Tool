@@ -51,8 +51,9 @@ class FxPresetTests(unittest.TestCase):
         p = fx.preset("off")
         self.assertFalse(p["splash"])
         self.assertFalse(p["edge_fx"])
-        self.assertEqual(p["feel"], "crisp")
         self.assertEqual(p["toast"], 0)
+        # 翻转手感不属于特效强度，档位里不该再有 feel
+        self.assertNotIn("feel", p)
         self.assertEqual(fx.PRESETS["off"]["particle"], 0.0)
 
     def test_derived_keys_match_preset(self):
@@ -62,15 +63,16 @@ class FxPresetTests(unittest.TestCase):
             self.assertEqual(d["fx_level"], lv)
             self.assertEqual(d["splash"], p["splash"])
             self.assertEqual(d["float_edge_fx"], p["edge_fx"])
-            self.assertEqual(d["start_btn_feel"], p["feel"])
+            self.assertNotIn("start_btn_feel", d)
 
     def test_apply_to_writes_into_config(self):
-        cfg = {"theme": "dark"}
+        cfg = {"theme": "dark", "start_btn_feel": "crisp"}
         fx.apply_to(cfg, "full")
         self.assertEqual(cfg["theme"], "dark")
         self.assertEqual(cfg["fx_level"], "full")
         self.assertTrue(cfg["splash"])
-        self.assertEqual(cfg["start_btn_feel"], "heavy")
+        # 翻面手感是独立设置，拨档位不许覆盖它
+        self.assertEqual(cfg["start_btn_feel"], "crisp")
 
     def test_legacy_config_without_level_is_untouched(self):
         cfg = {"splash": False, "start_btn_feel": "crisp", "float_edge_fx": False}
@@ -149,7 +151,7 @@ class QtSettingsFxTests(unittest.TestCase):
             self.assertEqual(vals["fx_level"], lv)
             self.assertEqual(vals["splash"], p["splash"])
             self.assertEqual(vals["float_edge_fx"], p["edge_fx"])
-            self.assertEqual(vals["start_btn_feel"], p["feel"])
+            self.assertEqual(vals["start_btn_feel"], "standard")   # 不随档位变
         dlg.close()
 
     def test_slider_snaps_between_levels(self):
@@ -196,7 +198,7 @@ class QtSettingsFxTests(unittest.TestCase):
         self.assertTrue(silent)
         self.assertEqual(vals["fx_level"], "full")
         self.assertEqual(vals["splash"], fx.preset("full")["splash"])
-        self.assertEqual(vals["start_btn_feel"], fx.preset("full")["feel"])
+        self.assertEqual(vals["start_btn_feel"], "standard")
 
         texts = {b.text() for b in dlg.findChildren(QtWidgets.QPushButton)}
         self.assertFalse(texts & {"确定", "取消", "OK", "Cancel"})
@@ -257,7 +259,7 @@ class TkSettingsFxTests(unittest.TestCase):
             self.assertEqual(stub.fx_level, lv)
             self.assertEqual(stub.splash_enabled, p["splash"])
             self.assertEqual(stub.float_edge_fx, p["edge_fx"])
-            self.assertEqual(stub.start_btn_feel.get(), p["feel"])
+            self.assertEqual(stub.start_btn_feel.get(), "standard")   # 翻面手感不被档位改动
             self.assertEqual(stub.settings_fx_var.get(), lv)
             self.assertEqual(stub.saved, 1)
             self.assertEqual(fx.current(), lv)
