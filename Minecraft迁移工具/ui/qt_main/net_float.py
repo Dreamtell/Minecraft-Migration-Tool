@@ -645,70 +645,332 @@ class _EdgeGlow(QtWidgets.QWidget):
         p.end()
 
 
+def _is_dark(theme):
+    """深色主题判定(与 Tk 版 is_dark_theme 同口径,失败时按背景亮度兜底)。"""
+    try:
+        from utils.theme import is_dark_theme
+        return bool(is_dark_theme(theme))
+    except Exception:
+        try:
+            c = QtGui.QColor((theme or {}).get("bg", "#ffffff"))
+            return (c.red() * 299 + c.green() * 587 + c.blue() * 114) / 1000.0 < 128
+        except Exception:
+            return False
+
+
+def _pchip(xs, ys):
+    """Fritsch-Carlson 单调三次插值(与 Tk 版同算法),返回 y(x)。"""
+    n = len(xs)
+    if n == 0:
+        return lambda _x: 0.0
+    if n < 3:
+        if n == 1:
+            return lambda _x: ys[0]
+        k = (ys[1] - ys[0]) / (xs[1] - xs[0]) if xs[1] > xs[0] else 0.0
+        return lambda x: ys[0] + k * (x - xs[0])
+    h = [xs[i + 1] - xs[i] for i in range(n - 1)]
+    d = [(ys[i + 1] - ys[i]) / h[i] if h[i] > 1e-9 else 0.0 for i in range(n - 1)]
+    m = [0.0] * n
+    m[0], m[-1] = d[0], d[-1]
+    for i in range(1, n - 1):
+        if d[i - 1] * d[i] <= 0:
+            m[i] = 0.0
+        else:
+            w1, w2 = 2 * h[i] + h[i - 1], h[i] + 2 * h[i - 1]
+            m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i])
+
+    def ev(x):
+        if x <= xs[0]:
+            return ys[0]
+        if x >= xs[-1]:
+            return ys[-1]
+        lo, hi = 0, n - 1
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if xs[mid] <= x:
+                lo = mid
+            else:
+                hi = mid
+        t = (x - xs[lo]) / h[lo] if h[lo] > 1e-9 else 0.0
+        t2, t3 = t * t, t * t * t
+        return ((2 * t3 - 3 * t2 + 1) * ys[lo]
+                + (t3 - 2 * t2 + t) * h[lo] * m[lo]
+                + (-2 * t3 + 3 * t2) * ys[lo + 1]
+                + (t3 - t2) * h[lo] * m[lo + 1])
+    return ev
+
+
 class _Chart(QtWidgets.QWidget):
-    """两条延迟折线(Modrinth / CurseForge),横轴最近 window_s 秒。"""
+    """延迟曲线(视觉对齐 Tk 版 ui/mw_pages.py 的 matplotlib 画法)。
+
+    · 底色 = 主题 bg;网格 #3f3f3f(深)/#e3e3e3(浅);文字 #c8c8c8/#444444
+    · 线宽 2.2 圆头,下面垫 10% 同色面积;采样点 3px,末端 6px(新样本 0.35s 缓动)
+    · 纵轴上限 = max(500, ceil(峰值*1.2/500)*500),只有掉到 60% 以下才缩(滞回)
+    · 横轴「先填满再滚动」:数据不足 120 秒时曲线从左边界往右长
+    """
 
     def __init__(self, theme, window_s=120, parent=None):
         super().__init__(parent)
         self.theme = theme
-        self.window_s = window_s
+        self.window_s = float(window_s)
         self.setMinimumSize(520, 240)
+        self.setMouseTracking(True)
+        self._cap = None
+        self._tail = {}          # 名 -> [上一次的末端值, 时间]
+        self._sig = {}           # 名 -> (点数, 最后一刻)
+        self._hover_x = None     # 鼠标横坐标(画十字线用)
+        self._bg_cache = None    # (key, QPixmap):网格/刻度/图例等静态层
+        self._bg_key = None
 
+    def mouseMoveEvent(self, ev):
+        self._hover_x = float(ev.position().x())
+        self.update()
+
+    def leaveEvent(self, _ev):
+        self._hover_x = None
+        self.update()
+
+    def set_theme(self, theme):
+        self.theme = theme
+        self._bg_key = None
+        self.update()
+
+    # ---- 配色 ----
+    def _palette(self):
+        t = self.theme or {}
+        dark = _is_dark(t)
+        return {
+            "bg": QtGui.QColor(t.get("bg", "#ffffff")),
+            "fg": QtGui.QColor("#c8c8c8" if dark else "#444444"),
+            "grid": QtGui.QColor("#3f3f3f" if dark else "#e3e3e3"),
+            "dark": dark,
+            "series": (("#66bb6a", "#ffb74d") if dark else ("#2e7d32", "#ef6c00")),
+        }
+
+    def _cap_for(self, vals):
+        peak = max(vals) if vals else 0.0
+        target = max(500.0, math.ceil(peak * 1.2 / 500.0) * 500.0)
+        cur = self._cap
+        if cur is None or target > cur:
+            cur = target
+        elif target < cur * 0.6:      # 涨了立刻跟上,掉得多才缩
+            cur = target
+        self._cap = cur
+        return cur
+
+
+    def _render_static(self, pal, plot, cap, win, names):
+        """把网格/刻度/坐标轴/单位/图例画进一张 QPixmap(每帧只贴图,省掉文字排版)。"""
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        pm = QtGui.QPixmap(int(self.width() * dpr), int(self.height() * dpr))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(pal["bg"])
+        q = QtGui.QPainter(pm)
+        q.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        f = q.font()
+        f.setPixelSize(11)
+        q.setFont(f)
+        left = plot.left()
+        for i in range(6):
+            y = plot.bottom() - plot.height() * i / 5.0
+            q.setPen(QtGui.QPen(pal["grid"], 1))
+            q.drawLine(QtCore.QPointF(plot.left(), y), QtCore.QPointF(plot.right(), y))
+            q.setPen(pal["fg"])
+            q.drawText(QtCore.QRectF(0, y - 8, left - 8, 16),
+                       QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter,
+                       "%d" % round(cap * i / 5.0))
+        q.setPen(QtGui.QPen(pal["grid"], 1))
+        for sec in range(0, int(win) + 1, 20):
+            x = plot.left() + plot.width() * sec / win
+            q.drawLine(QtCore.QPointF(x, plot.top()), QtCore.QPointF(x, plot.bottom()))
+            q.setPen(pal["fg"])
+            q.drawText(QtCore.QRectF(x - 24, plot.bottom() + 3, 48, 15),
+                       QtCore.Qt.AlignHCenter | QtCore.Qt.AlignTop, "%d" % sec)
+            q.setPen(QtGui.QPen(pal["grid"], 1))
+        q.setPen(pal["fg"])
+        q.drawText(QtCore.QRectF(plot.left(), plot.bottom() + 20, plot.width(), 16),
+                   QtCore.Qt.AlignHCenter | QtCore.Qt.AlignTop,
+                   trp("秒（先填满，再滚动）"))
+        q.setPen(QtGui.QPen(pal["grid"], 1))
+        q.setBrush(QtCore.Qt.NoBrush)
+        q.drawRect(plot)
+        lx = plot.left()
+        for i, name in enumerate(names):
+            color = QtGui.QColor(pal["series"][i % 2])
+            pen = QtGui.QPen(color, 2.2)
+            pen.setCapStyle(QtCore.Qt.RoundCap)
+            q.setPen(pen)
+            q.drawLine(QtCore.QPointF(lx, 14.5), QtCore.QPointF(lx + 16, 14.5))
+            q.setPen(QtCore.Qt.NoPen)
+            q.setBrush(color)
+            q.drawEllipse(QtCore.QPointF(lx + 8, 14.5), 2.6, 2.6)
+            q.setPen(pal["fg"])
+            q.drawText(QtCore.QPointF(lx + 22, 19), name)
+            lx += 32 + q.fontMetrics().horizontalAdvance(name)
+        q.setPen(pal["fg"])
+        q.save()
+        q.translate(13.0, plot.center().y())
+        q.rotate(-90.0)
+        q.drawText(QtCore.QRectF(-30, -9, 60, 18), QtCore.Qt.AlignCenter, "ms")
+        q.restore()
+        q.end()
+        return pm
+
+    # ---- 绘制 ----
     def paintEvent(self, _ev):
         from ui import mw_net
-        series = mw_net.rtt_series()
+        pal = self._palette()
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
-        bg = QtGui.QColor(self.theme.get("text_bg", "#ffffff"))
-        fg = QtGui.QColor(self.theme.get("fg", "#000000"))
-        grid = QtGui.QColor(self.theme.get("muted_fg", "#888888"))
-        grid.setAlpha(70)
-        p.fillRect(self.rect(), bg)
+        p.fillRect(self.rect(), pal["bg"])
 
-        left, top, right, bottom = 46, 28, 12, 26
-        plot = QtCore.QRectF(left, top, self.width() - left - right,
-                             self.height() - top - bottom)
+        series = mw_net.rtt_series() or {}
         now = time.time()
-        t0 = now - self.window_s
-        vals = [v for pts in series.values() for t, v in pts if t >= t0]
-        ymax = max(100.0, (max(vals) if vals else 0) * 1.2)
+        win = self.window_s
 
-        # 网格 + 纵轴刻度
-        f = p.font()
-        f.setPixelSize(11)
-        p.setFont(f)
-        for i in range(5):
-            y = plot.bottom() - plot.height() * i / 4.0
-            p.setPen(grid)
-            p.drawLine(QtCore.QPointF(plot.left(), y), QtCore.QPointF(plot.right(), y))
-            p.setPen(fg)
-            p.drawText(QtCore.QRectF(0, y - 8, left - 6, 16),
-                       QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter, "%d" % (ymax * i / 4.0))
-        p.drawText(QtCore.QRectF(plot.left(), plot.bottom() + 4, plot.width(), 18),
-                   QtCore.Qt.AlignLeft, trp("{0} 秒前", self.window_s))
-        p.drawText(QtCore.QRectF(plot.left(), plot.bottom() + 4, plot.width(), 18),
-                   QtCore.Qt.AlignRight, tr("现在"))
+        # 数据起点(所有平台里最早的样本)。攒不满 120 秒时"从左往右长",
+        # 攒满后无缝切成"整体左移":两种映射在跨度=120 处完全等价,所以切换不跳。
+        oldest = None
+        for _pts in series.values():
+            if _pts:
+                oldest = _pts[0][0] if oldest is None else min(oldest, _pts[0][0])
+        span = (now - oldest) if oldest is not None else 0.0
+        filling = span < win - 1e-9
+        front_x = plot_left = 0.0
 
-        # 折线 + 图例
-        lx = plot.left()
-        for name, pts in series.items():
-            color = QtGui.QColor(_SERIES_COLORS.get(name, "#4c9aff"))
-            pts = [(t, v) for t, v in pts if t >= t0]
-            pen = QtGui.QPen(color)
-            pen.setWidthF(2.0)
+        left, top, right, bottom = 46, 34, 14, 40
+        plot = QtCore.QRectF(left, top, max(1.0, self.width() - left - right),
+                             max(1.0, self.height() - top - bottom))
+        plot_left = plot.left()
+        front_x = (plot.left() + plot.width() * (span / win)) if filling else plot.right()
+
+        vals = [v for pts in series.values() for t, v in pts if t >= now - win]
+        cap = self._cap_for(vals)
+
+        # ---- 静态层(网格/刻度/坐标轴/单位)缓存成图,换尺寸/主题/上限才重画 ----
+        names = tuple(str(k) for k in series.keys())
+        legend_sig = names
+        key = (self.width(), self.height(), round(float(self.devicePixelRatioF()), 2),
+               pal["bg"].name(), pal["fg"].name(), pal["grid"].name(),
+               round(cap, 3), int(win), tuple(pal["series"]), legend_sig)
+        if self._bg_key != key or self._bg_cache is None:
+            self._bg_cache = self._render_static(pal, plot, cap, win, names)
+            self._bg_key = key
+        if self._bg_cache is not None:
+            p.drawPixmap(0, 0, self._bg_cache)
+        if not vals:
+            p.setPen(pal["fg"])
+            p.drawText(plot, QtCore.Qt.AlignCenter, tr("还没有探测数据（等几秒）"))
+            p.end()
+            return
+
+        # ---- 每条线:出窗补点 → 平滑 → 面积 + 折线 + 点 + 末端 ----
+        cutoff = now - win
+        for idx, (name, raw) in enumerate(series.items()):
+            color = QtGui.QColor(pal["series"][idx % 2])
+            raw = list(raw or [])
+            pts, prev = [], None
+            for t0, v in raw:
+                if t0 < cutoff:
+                    prev = (t0, v)
+                    continue
+                if prev is not None:
+                    gap = t0 - prev[0]
+                    r = 0.5 if gap <= 0 else max(0.0, min(1.0, (cutoff - prev[0]) / gap))
+                    pts.append((cutoff, prev[1] + (v - prev[1]) * r))
+                prev = None
+                pts.append((t0, v))
+            if not pts:
+                continue
+
+            if filling:
+                xs = [plot.left() + plot.width() * ((t0 - oldest) / win) for t0, _v in pts]
+            else:
+                xs = [plot.left() + plot.width() * (1.0 - (now - t0) / win) for t0, _v in pts]
+            ys = [plot.bottom() - plot.height() * min(v, cap) / cap for _t, v in pts]
+
+            sig = (len(pts), pts[-1][0])
+            if self._sig.get(name) != sig:
+                old = self._tail.get(name)
+                self._tail[name] = [old[0] if old else ys[-1], time.time()]
+                self._sig[name] = sig
+            tail_from, tail_t0 = self._tail.get(name, [ys[-1], now])
+            ease = min(1.0, max(0.0, (now - tail_t0) / 0.35))
+            ys[-1] = tail_from + (ys[-1] - tail_from) * (1.0 - (1.0 - ease) ** 3)
+
+            ev = _pchip(xs, ys) if len(xs) >= 3 else None
+            line = QtGui.QPainterPath()
+            line.moveTo(xs[0], ys[0])
+            if ev is not None:
+                step = 2.0
+                x = xs[0] + step
+                while x < xs[-1]:
+                    line.lineTo(x, ev(x))
+                    x += step
+                line.lineTo(xs[-1], ys[-1])
+            else:
+                for x, y in zip(xs[1:], ys[1:]):
+                    line.lineTo(x, y)
+            if front_x > xs[-1] + 0.5:      # 把线头延伸到"现在",前端连续生长
+                line.lineTo(front_x, ys[-1])
+
+            area = QtGui.QPainterPath(line)
+            area.lineTo(front_x, plot.bottom())
+            area.lineTo(xs[0], plot.bottom())
+            area.closeSubpath()
+            fill = QtGui.QColor(color)
+            fill.setAlphaF(0.10)
+            p.setPen(QtCore.Qt.NoPen)
+            p.setBrush(fill)
+            p.drawPath(area)
+
+            pen = QtGui.QPen(color, 2.2)
+            pen.setCapStyle(QtCore.Qt.RoundCap)
+            pen.setJoinStyle(QtCore.Qt.RoundJoin)
             p.setPen(pen)
-            path = QtGui.QPainterPath()
-            for i, (t, v) in enumerate(pts):
-                x = plot.left() + plot.width() * (t - t0) / self.window_s
-                y = plot.bottom() - plot.height() * min(v, ymax) / ymax
-                (path.moveTo if i == 0 else path.lineTo)(x, y)
-            p.drawPath(path)
-            last = ("%d ms" % pts[-1][1]) if pts else tr("无数据")
-            p.fillRect(QtCore.QRectF(lx, 9, 10, 10), color)
-            p.setPen(fg)
-            label = "%s  %s" % (name, last)
-            p.drawText(QtCore.QPointF(lx + 14, 19), label)
-            lx += 24 + p.fontMetrics().horizontalAdvance(label)
+            p.setBrush(QtCore.Qt.NoBrush)
+            p.drawPath(line)
+
+            p.setPen(QtCore.Qt.NoPen)
+            p.setBrush(color)
+            for x, y in zip(xs, ys):
+                p.drawEllipse(QtCore.QPointF(x, y), 1.6, 1.6)
+
+
+        # ---- 十字线 + 悬浮提示(对齐 Tk 版 axvline + 圆角文本框) ----
+        hx = self._hover_x
+        if hx is not None and plot.left() <= hx <= plot.right():
+            frac = (hx - plot.left()) / max(1.0, plot.width())
+            t_at = (oldest + frac * win) if filling else (now - (1.0 - frac) * win)
+            back = max(0.0, now - t_at)
+            p.setPen(QtGui.QPen(pal["fg"], 1))
+            p.drawLine(QtCore.QPointF(hx, plot.top()), QtCore.QPointF(hx, plot.bottom()))
+            lines = [trp("约 {0} 秒前", int(round(back)))]
+            for idx, (name, raw) in enumerate(series.items()):
+                raw = list(raw or [])
+                if not raw:
+                    continue
+                tgt = now - back
+                near = min(raw, key=lambda pv: abs(pv[0] - tgt))
+                lines.append("%s  %d ms" % (name, round(near[1])))
+            f2 = p.font()
+            f2.setPixelSize(11)
+            p.setFont(f2)
+            fm2 = QtGui.QFontMetricsF(f2)
+            tw = max(fm2.horizontalAdvance(s) for s in lines) + 16
+            th = fm2.height() * len(lines) + 10
+            box_x = hx + 12
+            if box_x + tw > plot.right():
+                box_x = hx - 12 - tw
+            box_y = plot.top() + 8
+            p.setPen(QtGui.QPen(pal["grid"], 1))
+            p.setBrush(QtGui.QColor("#2b2b2b" if pal["dark"] else "#ffffff"))
+            p.drawRoundedRect(QtCore.QRectF(box_x, box_y, tw, th), 4, 4)
+            p.setPen(pal["fg"])
+            for i, sline in enumerate(lines):
+                p.drawText(QtCore.QPointF(box_x + 8,
+                                          box_y + 2 + fm2.ascent() + i * fm2.height()),
+                           sline)
         p.end()
 
 
@@ -718,17 +980,43 @@ class NetChartDialog(QtWidgets.QDialog):
     def __init__(self, parent, theme):
         super().__init__(parent)
         self.setWindowTitle(tr("网络延迟"))
-        fit_window(self, 560, 280, 660, 360)
+        fit_window(self, 520, 300, 760, 430)
         v = QtWidgets.QVBoxLayout(self)
         self.chart = _Chart(theme, parent=self)
         v.addWidget(self.chart, 1)
+        self.stats = QtWidgets.QLabel("")
+        self.stats.setStyleSheet("color: %s; font-size: 11px;" % theme.get("muted_fg", "#888"))
+        v.addWidget(self.stats)
         note = QtWidgets.QLabel(tr("只测 TCP 443 连通耗时,不调用任何 API、不消耗配额"))
         note.setStyleSheet("color: %s; font-size: 11px;" % theme.get("muted_fg", "#888"))
         v.addWidget(note)
         self._timer = QtCore.QTimer(self)
-        self._timer.timeout.connect(self.chart.update)
-        self._timer.start(1000)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start(33)          # 对齐 Tk 版:每帧重画,曲线是"滑"过去的,不是每秒跳一格
+        self._n = 29          # 让第一次 _tick 就把统计行填上
+        self._tick()
+
+    def _tick(self):
+        from ui import mw_net
+        self.chart.update()
+        self._n += 1
+        if self._n % 30:               # 统计行 1 秒刷一次就够(改 Label 比画图贵)
+            return
+        now = time.time()
+        parts = []
+        for name, pts in (mw_net.rtt_series() or {}).items():
+            vals = [v for t, v in (pts or []) if t >= now - self.chart.window_s]
+            if not vals:
+                parts.append(trp("{0} 无数据", name))
+            elif len(vals) < 2:
+                parts.append(trp("{0} 当前 {1} ms", name, int(vals[-1])))
+            else:
+                parts.append(trp("{0} 当前 {1} · 平均 {2} · 最高 {3}", name,
+                                 int(vals[-1]), int(sum(vals) / len(vals)), int(max(vals))))
+        self.stats.setText("    ｜    ".join(parts))
 
     def set_theme(self, theme):
-        self.chart.theme = theme
-        self.chart.update()
+        self.chart.set_theme(theme)
+        if hasattr(self, "stats"):
+            self.stats.setStyleSheet("color: %s; font-size: 11px;"
+                                     % theme.get("muted_fg", "#888"))
