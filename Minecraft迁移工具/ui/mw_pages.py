@@ -286,6 +286,16 @@ class PagesMixin:
                 宽 = self.root.winfo_width()
             except Exception:
                 return
+            if self._reflow_w is None:
+                # 窗口**第一次**显示出来触发的那次：只记基准宽度，不重排。
+                # 建界面时 _apply_button_layout 已经把按钮摆好了，这次重摆的结果和它
+                # 逐个控件完全一样（实测 25 个按钮 0 个位置/大小有变化），但重摆要先
+                # pack_forget/place_forget 全部按钮、等 Tk 下一次空闲才重画 ——
+                # 窗口已经可见，用户就看到「查看历史」「设置」「主题」等按钮
+                # 在启动后 0.4~0.8 秒里消失一下又出现（"启动时按钮闪一下"）。
+                # WrapRow 那几排自己绑了 <Map>/<Configure>，不靠这里。
+                self._reflow_w = 宽
+                return
             if 宽 == self._reflow_w:
                 return
             self._reflow_w = 宽
