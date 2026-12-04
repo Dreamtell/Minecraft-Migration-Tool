@@ -10,6 +10,7 @@
 """
 import sys
 import threading
+import time
 import webbrowser
 from pathlib import Path
 
@@ -28,6 +29,7 @@ from utils import secrets  # noqa: E402
 from ui.qt_main.dialog_style import apply_button_styles, set_button_kind, set_muted_label, theme_for  # noqa: E402
 from ui.qt_main.grad_button import GradientButton, tk as _tk  # noqa: E402
 from ui.qt_main.smooth import SmoothScrollArea, SmoothTree  # noqa: E402
+from ui.qt_main.settings_bg import SettingsBg  # noqa: E402
 from ui.qt_frame_anim import FrameAnim  # noqa: E402
 from ui.qt_main.switch_row import SwitchRow  # noqa: E402
 from ui.qt_main.settings_widgets import (  # noqa: E402
@@ -401,6 +403,14 @@ class SettingsDialog(QtWidgets.QDialog):
         self._theme = theme_for(self, str(cfg.get("theme", "light") or "light"))
         self._building = True                 # 构建期间不要触发「改了就落地」
         self._applying = False                # 防止 _live → 控件回写 → _live 递归
+        # 动态背景（星云 + 星空 + 线段吸引）。只负责持有状态，定时器在 show/hide 里起停。
+        self._bg = SettingsBg(self._theme, fx.normalize(cfg.get("fx_level")),
+                              self.devicePixelRatioF())
+        self._bg_last = 0.0
+        self._bg_interval = 33
+        self._bg_timer = QtCore.QTimer(self)
+        self._bg_timer.setTimerType(QtCore.Qt.PreciseTimer)
+        self._bg_timer.timeout.connect(self._bg_tick)
         fit_window(self, 660, 460, 760, 620)
 
         self._tabs = QtWidgets.QTabWidget()
@@ -430,6 +440,100 @@ class SettingsDialog(QtWidgets.QDialog):
         self._tab_style()
         self._page_anim = None
         self._tabs.currentChanged.connect(self._on_tab_changed)
+
+    # ================= 动态背景 =================
+    def _bg_refresh_interval(self):
+        """按屏幕刷新率算帧间隔（夹 24~240Hz）；拿不到就按 60。"""
+        hz = 0.0
+        try:
+            scr = self.screen() or QtGui.QGuiApplication.primaryScreen()
+            if scr is not None:
+                hz = float(scr.refreshRate())
+        except Exception:
+            hz = 0.0
+        if not (hz and hz > 1.0):
+            hz = 60.0
+        hz = max(24.0, min(240.0, hz))
+        return max(3, int(round(1000.0 / hz)))
+
+    def _bg_start(self):
+        """起表。off 档不起；已经在跑就不重起（重起会让 dt 断档、动画顿一下）。"""
+        if getattr(self, "_bg", None) is None or self._bg.is_off():
+            self._bg_stop()
+            return
+        self._bg_interval = self._bg_refresh_interval()
+        if not self._bg_timer.isActive():
+            self._bg_last = 0.0
+            self._bg_timer.start(self._bg_interval)
+
+    def _bg_stop(self):
+        self._bg_timer.stop()
+        self._bg_last = 0.0
+
+    def _bg_tick(self):
+        """一帧：推进物理 + 请求重绘。不可见时立刻停表（设置窗是 WO_DeleteOnClose 的单例，最容易漏停）。"""
+        if not self.isVisible() or self._bg.is_off():
+            self._bg_timer.stop()
+            return
+        now = time.perf_counter()
+        dt = 0.0 if not self._bg_last else min(0.05, now - self._bg_last)
+        self._bg_last = now
+        self._bg.step(dt, self._bg_mouse(), self.width(), self.height())
+        self.update()
+
+    def _bg_mouse(self):
+        """鼠标位置：设置窗里全是子控件，mouseMoveEvent 收不到，每帧问一次全局坐标。"""
+        try:
+            pt = self.mapFromGlobal(QtGui.QCursor.pos())
+        except Exception:
+            return None
+        if not self.rect().contains(pt):
+            return None
+        return QtCore.QPointF(pt)
+
+    def _bg_on_screen(self):
+        """拖到另一块屏幕：缩放可能变了，线段的领地半径要按新缩放重算。"""
+        try:
+            self._bg.set_scale(self.devicePixelRatioF())
+        except Exception:
+            pass
+        self._bg_start()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if getattr(self, "_bg", None) is not None:
+            self._bg.set_scale(self.devicePixelRatioF())
+            self._bg.set_theme(self._theme)
+            self._bg_start()
+        try:
+            wh = self.windowHandle()
+            if wh is not None and not getattr(self, "_bg_scr_hooked", False):
+                wh.screenChanged.connect(lambda *_: self._bg_on_screen())
+                self._bg_scr_hooked = True
+        except Exception:
+            pass
+
+    def hideEvent(self, e):
+        self._bg_stop()
+        if getattr(self, "_bg", None) is not None:
+            self._bg.invalidate()          # 下次打开按新尺寸/主题重烘
+        super().hideEvent(e)
+
+    def closeEvent(self, e):
+        self._bg_stop()
+        if getattr(self, "_bg", None) is not None:
+            self._bg.invalidate()
+        super().closeEvent(e)
+
+    def paintEvent(self, e):
+        """先画动态背景，再让对话框/子控件照常画 —— 只有页签圆角与卡片缝隙会透出它。"""
+        bg = getattr(self, "_bg", None)
+        if bg is not None and not bg.is_off():
+            p = QtGui.QPainter(self)
+            p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+            bg.paint(p, self.width(), self.height())
+            p.end()
+        super().paintEvent(e)
 
     # ================= 换主题（主窗口切开着的时候） =================
     def _resolve_theme(self, theme):
@@ -469,6 +573,8 @@ class SettingsDialog(QtWidgets.QDialog):
         if th == self._theme:
             return
         self._theme = th
+        if getattr(self, "_bg", None) is not None:
+            self._bg.set_theme(th)        # 缓存里带颜色，内部会作废重烘
         # 1) 对话框级 QSS（语义按钮 / 调色板）——这一步也会把子控件重新 polish 一遍
         apply_button_styles(self, th)
         # 2) 药丸页签条（自绘，缓存了颜色）
@@ -503,7 +609,7 @@ class SettingsDialog(QtWidgets.QDialog):
             scroll.setAutoFillBackground(False)
             holder = scroll.widget()
             if holder is not None:
-                holder.setAutoFillBackground(True)
+                holder.setAutoFillBackground(False)     # 页面透出动态背景，见 _page()
             scroll.viewport().update()
         self.update()
 
@@ -515,6 +621,11 @@ class SettingsDialog(QtWidgets.QDialog):
         scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
         holder = QtWidgets.QWidget()
+        # 透明：页面的底色交给设置窗 paintEvent 画的动态背景，这里不能再盖一层
+        holder.setAutoFillBackground(False)
+        holder.setStyleSheet("background: transparent;")
+        scroll.viewport().setAutoFillBackground(False)
+        scroll.setStyleSheet("QScrollArea{background:transparent;border:none;}")
         lay = QtWidgets.QVBoxLayout(holder)
         lay.setContentsMargins(12, 12, 12, 12)
         lay.setSpacing(10)
@@ -562,6 +673,14 @@ class SettingsDialog(QtWidgets.QDialog):
             if "theme" in values:
                 # 从本窗切主题（主窗口那边也会回调 set_theme，这里兜底一次，幂等）
                 self.set_theme(str(values.get("theme") or "light"))
+            if "fx_level" in values and getattr(self, "_bg", None) is not None:
+                # 四档要立刻看得出区别：off 停表，其余按新档位重建线段/星星
+                self._bg.set_level(fx.normalize(values.get("fx_level")))
+                if self.isVisible():
+                    self._bg_start()
+                else:
+                    self._bg_stop()
+                self.update()
         finally:
             self._applying = False
 

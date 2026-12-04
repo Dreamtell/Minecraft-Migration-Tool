@@ -473,6 +473,66 @@ class ThemeRevealTests(_Win):
         overlay.hide()
         overlay.deleteLater()
 
+    def test_reveal_does_not_zoom_the_old_picture_at_fractional_dpr(self):
+        """缩放 ≠ 100% 时，圆外的旧画面必须逐像素保持原位（不能被放大）。
+
+        drawImage/drawPixmap 的**源矩形**按位图自身的设备像素解释、不认 DPR；
+        目标矩形和画笔坐标才是逻辑像素。以前把逻辑 rect 同时当源矩形，只会取到
+        整图左上的 1/DPR 再拉满浮层 —— 切主题的一瞬间"布局突然放大"。连点时
+        `_toggle_theme` 开头的 `self.grab()` 会把上一次还没撤掉的浮层一起截进去
+        （按代码推断，这是"越点越大"的叠加来源；本测试只锁住单次揭示不放大）。
+
+        离屏平台的 DPR 恒为 1，所以这里自造一张带 DPR 的截图：按**逻辑**坐标画
+        16px 方格、每格一个独有颜色，再冻结在小半径，检查圆外的格子颜色没挪位。
+        """
+        from ui.qt_frame_anim import FrameAnim
+
+        def cell_color(ix, iy):
+            return QtGui.QColor.fromHsv((ix * 37 + iy * 91) % 360, 200, 220)
+
+        cell = 16
+        for dpr in (1.25, 1.5, 2.0):
+            with self.subTest(dpr=dpr):
+                shot = QtGui.QPixmap(int(round(self.w.width() * dpr)),
+                                     int(round(self.w.height() * dpr)))
+                shot.setDevicePixelRatio(dpr)
+                p = QtGui.QPainter(shot)
+                for iy in range(self.w.height() // cell + 1):
+                    for ix in range(self.w.width() // cell + 1):
+                        p.fillRect(ix * cell, iy * cell, cell, cell, cell_color(ix, iy))
+                p.end()
+
+                # 圆心放在左上角，右下大片区域在圆外，一定是"旧画面"
+                QtGui.QCursor.setPos(self.w.mapToGlobal(QtCore.QPoint(10, 10)))
+                self.w._play_theme_reveal(shot)
+                pump(30)
+                overlay = next(c for c in self.w.findChildren(QtWidgets.QWidget)
+                               if getattr(c, "_reveal", None) is not None and c.isVisible())
+                for a in overlay.findChildren(FrameAnim):
+                    a.stop()                       # 冻结在一个确定的半径
+                overlay._reveal["r"] = 30.0
+                overlay.update()
+                pump(60)
+                img = overlay.grab().toImage()
+
+                bad = total = 0
+                for iy in range(self.w.height() // cell):
+                    for ix in range(self.w.width() // cell):
+                        cx, cy = ix * cell + cell // 2, iy * cell + cell // 2
+                        if cx < 120 or cy < 120:   # 离开圆心和羽化带
+                            continue
+                        total += 1
+                        want = cell_color(ix, iy).rgb() & 0xFFFFFF
+                        if (img.pixel(int(cx * img.devicePixelRatio()),
+                                      int(cy * img.devicePixelRatio())) & 0xFFFFFF) != want:
+                            bad += 1
+                self.assertGreater(total, 100)
+                self.assertEqual(bad, 0, "dpr=%s：圆外 %d/%d 个方格被挪位（画面被放大了）"
+                                 % (dpr, bad, total))
+                overlay.hide()
+                overlay.deleteLater()
+                pump(30)
+
     def test_switching_theme_keeps_the_quit_on_last_window_closed_policy(self):
         """切主题时 ensure_app 会无条件关掉它（那是给独立进程写的），主界面必须原样恢复。"""
         app = QtWidgets.QApplication.instance()

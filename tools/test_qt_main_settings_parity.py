@@ -132,8 +132,12 @@ class DialogThemeAndButtonsTests(_Base):
 
     def test_tab_bar_does_not_paint_its_own_background(self):
         """药丸是画在窗口底色上的：页签条若自己铺一层主题底色，药丸右侧就会
-        多出一条与对话框底色不同的灰带（用户反馈「药丸背景有问题」）。"""
-        d = self.dialog()
+        多出一条与对话框底色不同的灰带（用户反馈「药丸背景有问题」）。
+
+        关掉动态背景再比：开着背景时这一整条本来就是星云/星空，各处像素本来
+        就不一样，测不出「条自己铺了一层底色」。这里要钉的是**条不自己铺底**。
+        """
+        d = self.dialog(fx_level="off")
         d.resize(760, 620)
         d.show()
         pump(60)

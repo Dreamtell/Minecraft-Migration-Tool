@@ -116,6 +116,35 @@ def three_d_shades(bg):
     return _hex(*light), _hex(*dark)
 
 
+def _ui_dpr():
+    """屏幕缩放。look 不能 import grad_button（那边反过来 import look），这里自己取一份。"""
+    try:
+        app = QtWidgets.QApplication.instance()
+        if app is not None:
+            scr = app.primaryScreen()
+            if scr is not None:
+                return max(0.5, float(scr.devicePixelRatio()))
+    except Exception:
+        pass
+    return 1.0
+
+
+def entry_h():
+    """输入框的**逻辑**高度：Tk 的 RoundedEntry 是 30 物理像素，换算后要让
+    高 × 缩放 尽量落在整设备像素上。
+
+    Qt 按逻辑像素排版、按设备像素绘制。30 逻辑在 125% 缩放下是 37.5 个设备像素，
+    边框于是落在半像素上：顶边亮、底边被冲淡，圆角下半圈还会被裁掉一块
+    （用户看到的「高亮框有时候有隐藏瑕疵」，只在 125% / 175% 这类分数缩放出现）。
+    取 30/缩放 就同时解决对齐和 Tk 尺寸一致两件事。
+    """
+    try:
+        h = int(round(float(ENTRY_HEIGHT) / _ui_dpr()))
+    except Exception:
+        h = int(ENTRY_HEIGHT)
+    return max(12, h)
+
+
 def entry_border(theme, focus=False):
     """圆角输入框 / 文本区的描边色(同 RoundedEntry._render)。"""
     dark = is_dark(theme)
@@ -189,13 +218,34 @@ def build_qss(theme):
             border-radius: {ENTRY_RADIUS}px;
             padding: 0 9px;
             font-size: 10pt;              /* 同 Tk RoundedEntry 默认 10 号 */
-            min-height: {ENTRY_HEIGHT - 2}px;
-            max-height: {ENTRY_HEIGHT - 2}px;
+            min-height: {entry_h() - 2}px;
+            max-height: {entry_h() - 2}px;
             selection-background-color: {sel_bg};
             selection-color: {sel_fg};
         }}
         QLineEdit:focus {{
+            /* 只换颜色、不改宽度：改宽度会让边框盒胀 2 逻辑像素，
+               分数缩放下重新落到半像素，聚焦的一瞬间框还会变形状。Tk 也只换描边色。 */
             border: 1px solid {bd_focus};
+        }}
+        /* 自绘圆角输入框（ui/qt_main/rounded_edit.py）：背景、圆角、内边距和描边都由
+           控件自己按**物理像素**画，这里只留字号/文字色/选区色和总高。
+           高度不含边框（border 已让出去），所以直接用 entry_h() 而不是 entry_h()-2。
+           放这条是为了让 125% / 150% 缩放下描边正好是 1 / 2 个设备像素（Tk 的规格），
+           而 QSS 的 px 是逻辑像素、还会取整，做不到。
+           ⚠ 必须把聚焦等状态一起列上：Qt 会把带状态的选择器优先算，
+              只写普通属性选择器压不住上面那条聚焦规则，聚焦时仍会画一圈方形描边
+              （实测左上角整行都是边框色）。 */
+        QLineEdit[roundedEdit="true"],
+        QLineEdit[roundedEdit="true"]:focus,
+        QLineEdit[roundedEdit="true"]:hover,
+        QLineEdit[roundedEdit="true"]:disabled,
+        QLineEdit[roundedEdit="true"]:read-only {{
+            background: transparent;
+            border: none;
+            padding: 0;
+            min-height: {entry_h()}px;
+            max-height: {entry_h()}px;
         }}
         QLineEdit#pathEdit {{
             color: {g("data_fg", g("entry_fg", "#000"))};
@@ -208,7 +258,10 @@ def build_qss(theme):
             color: {g("text_fg", "#000")};
             border: 1px solid {bd};
             border-radius: {AREA_RADIUS}px;
-            padding: {AREA_RADIUS}px;
+            /* 上内边距单独压到 2px:QSS 的 padding 之外还叠着文档边距(4px)和首行
+               字形自带的行顶留空(10pt 下约 6px),四边都给 8px 时实测"上 24 / 左 17"
+               设备像素,框看起来没把文字框正。压掉这段后 上 16 / 左 17,四边观感一致。 */
+            padding: 2px {AREA_RADIUS}px {AREA_RADIUS}px {AREA_RADIUS}px;
             font-size: 10pt;
             selection-background-color: {sel_bg};
             selection-color: {sel_fg};
@@ -345,7 +398,8 @@ def build_qss(theme):
         }}
         /* ---- 现代材质：只改 Qt 自有控件的观感，不动版式与尺寸 ---- */
         QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus {{
-            border: 2px solid {bd_focus};
+            /* 宽度与失焦态保持一致（1px），只换颜色 —— 理由同上一条。 */
+            border: 1px solid {bd_focus};
         }}
         /* QToolTip 是原生顶层窗口,窗口本身不透明:圆角处会露出窗口的白底矩形,
            看起来就是「外方内圆」的怪框(截图里主题按钮的提示框)。这里改直角 + 细边框。 */

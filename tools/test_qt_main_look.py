@@ -120,6 +120,39 @@ class QssTests(unittest.TestCase):
         self.assertEqual((look.BTN_RADIUS, look.BTN_HEIGHT, look.ENTRY_HEIGHT), (8, 30, 30))
         self.assertEqual((look.ENTRY_RADIUS, look.AREA_RADIUS), (12, 8))
 
+    def test_entry_height_lands_on_whole_device_pixels(self):
+        """输入框高 × 缩放必须落在整设备像素上，否则描边压在半个像素上。
+
+        30 逻辑像素在 125% 缩放下是 37.5 —— 顶边亮、底边被冲淡、圆角下半圈被裁
+        （用户报的「高亮框有时候有隐藏瑕疵」，只在分数缩放的机器上出现）。
+        取 Tk 的 30 物理像素 ÷ 缩放，两边就都对齐了。
+        """
+        from unittest import mock
+        from ui.qt_main import look
+        expect = {1.0: 30, 1.25: 24, 1.5: 20, 2.0: 15}
+        for dpr, want in expect.items():
+            with mock.patch.object(look, "_ui_dpr", lambda d=dpr: d):
+                h = look.entry_h()
+            self.assertEqual(h, want, "%.2f 缩放下应为 %s 逻辑像素" % (dpr, want))
+            self.assertAlmostEqual(h * dpr, round(h * dpr), delta=0.01)
+
+    def test_focus_only_changes_the_border_colour(self):
+        """聚焦不许改描边宽度：改宽度会让边框盒胀 2 逻辑像素，分数缩放下重新
+        落到半像素，聚焦那一刻高亮框还会变形状。Tk 也只换描边色。
+        """
+        import re
+        from ui.qt_main import look
+        from utils.theme import DARK_THEME, LIGHT_THEME
+        for theme in (DARK_THEME, LIGHT_THEME):
+            qss = look.build_qss(theme)
+            # 只认「选择器以 QLineEdit:focus 开头」的规则：注释里提到这几个字、
+            # 或别的规则的选择器列表里带上 focus 状态，都不该被当成本条测的对象。
+            rules = re.findall(r"(?m)^\s*QLineEdit:focus\b[^{]*\{([^}]*)\}", qss)
+            self.assertTrue(rules, "QSS 里应当有 QLineEdit:focus 规则")
+            for body in rules:
+                self.assertIn("1px", body)
+                self.assertNotIn("2px", body)
+
     def test_disabled_rule_comes_after_hover(self):
         """禁用必须排在悬停后面,否则灰按钮被鼠标一碰就亮起来。"""
         from ui.qt_main import look

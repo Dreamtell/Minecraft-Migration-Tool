@@ -525,6 +525,24 @@ CoarseTimer 与 PreciseTimer 都能排到 4ms（p50 4.00 / 4.01）。选 Precise
 
 ---
 
+### 设置窗动态背景（2026-12，`ui/qt_main/settings_bg.py`）
+
+设置窗（`SettingsDialog`）背后是星空 + 漂浮线段，鼠标靠近时牵出紫→蓝的软线。
+效果参数在 `settings_bg_demo.py` 里调定，搬进 `settings_bg.py` 时**一个数值都没改**。
+
+- **受 `utils/fx.py` 四档控制**：`off` 不画也不起表；`light` 60 线段 / 60 星星；
+  `standard` 150 / 140；`full` 200 / 180 且更亮。档位在设置窗里改会立刻生效。
+- **不可见就必须停表**：设置窗是 `WA_DeleteOnClose` 的单例，定时器挂在对话框上，
+  `hideEvent` / `closeEvent` 都要 `stop()` 并作废 `QPixmap` 缓存，否则关窗后还在烧 CPU。
+- **排帧按屏幕刷新率**：`_bg_refresh_interval()` 取 `screen().refreshRate()`，夹 24–240Hz。
+- **鼠标用全局坐标**：设置窗里全是子控件，`mouseMoveEvent` 收不到；每帧
+  `QCursor.pos()` → `mapFromGlobal()` 再判是否在窗内。
+- **两只缓存**：星云 + 暗角烘进 `QPixmap`（0.35 s 重烘）；**星星必须每帧现画** ——
+  放进缓存会变成 10Hz 跳帧，看起来在闪。换主题/换档位/跨屏缩放都必须作废缓存。
+- **透出方式**：分区卡 `#sectionBody` 底色用 `rgba(bg, 86%)`，页容器 `holder` 与其
+  viewport 设成透明 —— 否则不透明底色会把背景整块盖住（先试过只留四周边距，几乎看不见）。
+- 回归：`tools/test_qt_settings_bg.py`（档位数量、起停表、鼠标牵线、缓存作废、off 不画）。
+
 ## 六、待办
 
 | 优先级 | 事项 |
@@ -616,3 +634,37 @@ Tk 控件**没有真透明**：圆角只能靠"四角填父容器底色"假装�
   过渡肉眼读成直角。先查对比度，再怀疑几何。
 - 行宽 800+ 而圆角半径写死 9px 时，弧相对长边太微弱，也读成方角。半径按行高取。
 
+
+## 2026-12-05 交接：输入框描边 / 主题揭示 / 防连点
+
+### 圆角输入框改为按物理像素自绘
+- 新增 `ui/qt_main/rounded_edit.py` 的 `RoundedLineEdit`：背景、圆角、内边距、描边都在
+  `paintEvent` 里按**物理像素**画。QSS 的 px 是逻辑像素且会取整 —— 125% 下 1px 描边变成
+  1.25 个设备像素（四边抗锯齿覆盖率不同，看着上下厚薄不一），圆角 12→15、内边距 9→11.25。
+  实测 QSS 写 `0.8px` 会被取整回 `1px`，渲染结果与 `1px` 完全一样，所以只能自绘。
+- 规格对齐 Tk `RoundedEntry`：失焦 1 物理像素、聚焦 2 物理像素、圆角 12、左右内边距 9。
+- 两个坑：
+  1. `border: none` 之后 QLineEdit 会退回原生 frame 画一圈**方形**边框，必须 `setFrame(False)`；
+  2. QSS 的 `QLineEdit:focus` 规则会压过普通的 `[roundedEdit="true"]` 选择器，状态必须一起列上。
+- 已接：主界面「源路径 / 目标路径 / 存档名」三个框，`_apply_theme` 里跟着换主题。
+  未接：设置窗 CurseForge 密钥框、崩溃诊断窗路径框（仍是旧 QSS 画法，分数缩放下有同样问题）。
+- 测试：`tools/test_qt_rounded_edit.py`，在 100 / 125 / 150 / 200% 下量四边厚度、圆角、内边距。
+
+### 主题切换揭示动画（分数缩放）
+- `_play_theme_reveal` 里 `drawImage` 的**源矩形**按位图自身设备像素解释，目标矩形和画笔
+  是逻辑像素。以前把逻辑 rect 同时当源矩形，非 100% 缩放下只取到左上 1/DPR 再拉满 →
+  切主题瞬间画面放大；连点时下一次 `grab()` 把未撤掉的浮层一起截进去，于是越点越大。
+- 现在只换算源矩形，圆心 / 半径 / 画笔保持逻辑像素。回归测试在
+  `tools/test_qt_visual_parity.py::test_reveal_does_not_zoom_the_old_picture_at_fractional_dpr`。
+
+### 防连点
+- `GradientButton` 加 `click_guard_ms=300`（同 Tk `create_gradient_button`）：守卫期内鼠标
+  按下整个吞掉，不进入 down 态；系统双击也只算一次。代码里直接 `.click()` 不受影响。
+  主题按钮设 650ms（揭示动画 600ms）。
+- 测试：`tools/test_qt_click_guard.py`。
+
+### 悬停位移（未复现）
+- 五个方向（区块框 / QSS 悬停态 / 页签条 / 日志区 / 约束重算链）排查 + 离屏逐控件
+  Enter/Leave 实测：geometry、sizeHint 零变化。唯一真实位移是 `GradientButton` 面片在
+  **自身矩形内**上抬 1.6 物理像素（对齐 Tk，设计行为），不移动模块框。
+- 若仍报「整块模块位移」，优先怀疑真实 Windows 会话的 DWM / 分数缩放渲染，需要录屏定位。

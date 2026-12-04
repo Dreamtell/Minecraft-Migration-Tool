@@ -25,6 +25,7 @@ from ui.qt_main.pack_warning import palette as palette_warn
 from ui.qt_main import look
 from ui.qt_main import fonts
 from ui.qt_main.grad_button import GradientButton, tk
+from ui.qt_main.rounded_edit import RoundedLineEdit
 from ui.qt_big_view import SmoothTextEdit
 from ui.qt_frame_anim import FrameAnim
 from ui.qt_main.switch_row import SwitchRow
@@ -636,6 +637,9 @@ class QtMainWindow(QtWidgets.QMainWindow):
         # 清单滚动进度条的轨道/渐变取自主题，换主题要一起刷新
         for _lp in self.findChildren(ListProgress):
             _lp.set_theme(self.theme)
+        # 自绘圆角输入框：底色/描边色取自构造时的主题，换主题要跟着刷（同上面几类）
+        for _re in self.findChildren(RoundedLineEdit):
+            _re.set_theme(self.theme)
         if getattr(self, "warning_banner", None) is not None:
             self.warning_banner.set_theme(self.theme)
 
@@ -753,7 +757,10 @@ class QtMainWindow(QtWidgets.QMainWindow):
             overlay.setGeometry(self.rect())
             overlay._reveal = {"base": base, "work": work, "new": new_shot,
                                "cx": float(origin.x()), "cy": float(origin.y()),
-                               "r": 0.0}
+                               # 圆心/半径是逻辑像素；底图与 work 是设备像素位图，
+                               # 只有 drawImage 的源矩形要用到这个比例 —— 见 paint()。
+                               "r": 0.0,
+                               "dpr": float(base.devicePixelRatio() or 1.0)}
 
             def paint(_e, ov=overlay):
                 st = getattr(ov, "_reveal", None)
@@ -769,32 +776,49 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 if rect.isEmpty():
                     p.end()
                     return
+                # ⚠ 坐标系有两套，别混：
+                #   · 任何 QPainter（画在控件上，或画在带 DPR 的 QImage 上）的坐标都是
+                #     **逻辑**像素 —— 画笔自己会乘 DPR。paint 的事件 rect、圆心、半径
+                #     都是逻辑的，直接给 work 的画笔用，不能再乘 DPR（乘了就是
+                #     双重缩放：圆外的旧画面被放大 DPR 倍）。
+                #   · 只有 drawImage/drawPixmap 的**源矩形**按位图自身的设备像素解释、
+                #     不认 DPR。直接拿逻辑 rect 当源矩形，只会取到整图左上的 1/DPR 再
+                #     拉满：切主题的一瞬间画面像"布局突然变大"。
+                # 所以只有源矩形（dev）换算成设备像素，其余一律保持逻辑像素。
+                dpr = st.get("dpr", 1.0) or 1.0
+                dev = QtCore.QRectF(rect.x() * dpr, rect.y() * dpr,
+                                    rect.width() * dpr, rect.height() * dpr)
+                logical = QtCore.QRectF(rect)
                 ip = QtGui.QPainter(st["work"])
                 ip.setRenderHint(QtGui.QPainter.Antialiasing, True)
                 ip.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
-                ip.drawImage(rect, st["base"], rect)       # 恢复底图（只这一块）
+                ip.drawImage(logical, st["base"], dev)     # 恢复底图（只这一块）
                 ip.setCompositionMode(QtGui.QPainter.CompositionMode_DestinationOut)
-                grad = QtGui.QRadialGradient(QtCore.QPointF(st["cx"], st["cy"]),
-                                             max(1.0, r))
+                r_log = max(1.0, r)
+                grad = QtGui.QRadialGradient(QtCore.QPointF(st["cx"], st["cy"]), r_log)
                 # 羽化宽度固定(不随半径变宽):半径越小羽化越窄,末帧 r 走满时
                 # 整块画面的 alpha 都归零,不会在最远角留旧主题的淡影。
-                fill = min(_REVEAL_FEATHER, max(0.5, r * 0.5))
-                solid = max(0.0, 1.0 - fill / max(1.0, r))
+                fill = min(_REVEAL_FEATHER, max(0.5, r_log * 0.5))
+                solid = max(0.0, 1.0 - fill / max(1.0, r_log))
                 grad.setColorAt(0.0, QtGui.QColor(0, 0, 0, 255))
                 grad.setColorAt(solid, QtGui.QColor(0, 0, 0, 255))
                 grad.setColorAt(1.0, QtGui.QColor(0, 0, 0, 0))
                 ip.setPen(QtCore.Qt.NoPen)
                 ip.setBrush(QtGui.QBrush(grad))
-                ip.drawEllipse(QtCore.QPointF(st["cx"], st["cy"]),
-                               max(1.0, r), max(1.0, r))
+                ip.drawEllipse(QtCore.QPointF(st["cx"], st["cy"]), r_log, r_log)
                 ip.end()
                 # 不透明浮层要先把洞里的新界面铺上（只在本区域，成本随刷新面积）；
                 # 万一没截到新画面就退回半透明浮层，直接叠在实时界面上。
                 if st.get("new") is not None:
+                    # PySide 的 drawPixmap 不做 QRect/QRectF 混搭重载，目标和源统一用 QRectF。
+                    # new 的 DPR 单独取：理论上和 base 同源，但测试里可能是自造位图。
+                    nd = float(st["new"].devicePixelRatio() or 1.0)
+                    dev_new = QtCore.QRectF(rect.x() * nd, rect.y() * nd,
+                                            rect.width() * nd, rect.height() * nd)
                     p.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
-                    p.drawPixmap(rect, st["new"], rect)
+                    p.drawPixmap(QtCore.QRectF(rect), st["new"], dev_new)
                     p.setCompositionMode(QtGui.QPainter.CompositionMode_SourceOver)
-                p.drawImage(rect, st["work"], rect)
+                p.drawImage(QtCore.QRectF(rect), st["work"], dev)
                 p.end()
 
             overlay.paintEvent = paint
@@ -1202,7 +1226,10 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self.theme_btn = GradientButton(self._theme_btn_label(), kind="theme",
                                         theme=self.theme, height=34,
                                         font_pt=15.0, bold=False, icon_only=True,
-                                        icon=("sun" if self.theme is DARK_THEME else "moon"))
+                                        icon=("sun" if self.theme is DARK_THEME else "moon"),
+                                        # 揭示动画 600ms：期间再切会把半揭示的画面截进下一次，
+                                        # 守卫略长于动画，连点只认第一下
+                                        click_guard_ms=650)
         self.theme_btn.setToolTip(tr("切换浅色 / 深色主题"))
         self.theme_btn.clicked.connect(self._toggle_theme)
         topbar.addWidget(self.theme_btn)
@@ -1225,7 +1252,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         src_row.setContentsMargins(0, 0, 0, 0)
         src_row.setSpacing(8)
         src_box.addLayout(src_row)
-        self.source_edit = QtWidgets.QLineEdit(self.source_path)
+        self.source_edit = RoundedLineEdit(self.source_path, theme=self.theme, parent=self)
         self.source_edit.setObjectName("pathEdit")
         self.source_edit.textChanged.connect(self._on_source_changed)
         # 宽度不参与 stretch：两行控件数不同（源目录这行多一个「填充路径」），
@@ -1266,7 +1293,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         tgt_row = QtWidgets.QHBoxLayout(tgt_card)
         tgt_row.setContentsMargins(0, 0, 0, 0)
         tgt_row.setSpacing(8)
-        self.target_edit = QtWidgets.QLineEdit(self.target_path)
+        self.target_edit = RoundedLineEdit(self.target_path, theme=self.theme, parent=self)
         self.target_edit.setObjectName("pathEdit")
         self.target_edit.textChanged.connect(self._on_target_changed)
         tgt_row.addWidget(self.target_edit)          # 定宽见 _sync_path_widths
@@ -1293,7 +1320,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         world_row = QtWidgets.QHBoxLayout(world_card)
         world_row.setContentsMargins(0, 0, 0, 0)
         world_row.setSpacing(8)
-        self.world_edit = QtWidgets.QLineEdit(self.world_name)
+        self.world_edit = RoundedLineEdit(self.world_name, theme=self.theme, parent=self)
         self.world_edit.setObjectName("worldEdit")
         self.world_edit.setFixedWidth(230)
         self.world_edit.textChanged.connect(self._on_world_changed)

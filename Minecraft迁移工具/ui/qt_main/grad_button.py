@@ -18,6 +18,7 @@
 按同一条规则量:15 磅、emoji 记 28 逻辑像素、左右合计 18 物理像素。
 """
 import math
+import time
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -165,8 +166,14 @@ class GradientButton(QtWidgets.QPushButton):
 
     def __init__(self, text="", kind=None, theme=None, height=30, width=None,
                  font_pt=9.0, bold=True, icon_only=False, icon=None, parent=None,
-                 colors=None):
+                 colors=None, click_guard_ms=300):
         super().__init__("", parent)
+        # 防连点/误双击（同 Tk create_gradient_button 的 click_guard_ms，默认 300）：
+        # 一次点击生效后的这段时间里，新的按下直接忽略，免得「打开日志文件夹」
+        # 连开两个资源管理器、📌 连着建/拆浮标。传 0 关掉守卫。
+        self._click_guard_ms = max(0, int(click_guard_ms or 0))
+        self._click_at = -1e9
+        self.clicked.connect(self._mark_click)   # 在构造里第一个连：先记时间，再轮到别人的槽
         self._colors = tuple(colors) if colors else None   # 不传就按 kind 取
         self._text = str(text or "")
         self._kind = look.kind_for(kind) if kind else ""
@@ -315,12 +322,32 @@ class GradientButton(QtWidgets.QPushButton):
         self._anim(self._a, 0.0, 150, QtCore.QEasingCurve.OutCubic)
         super().leaveEvent(e)
 
+    def _mark_click(self, _checked=False):
+        self._click_at = time.perf_counter()
+
+    def _in_click_guard(self):
+        ms = self._click_guard_ms
+        return bool(ms) and (time.perf_counter() - self._click_at) * 1000.0 < ms
+
     def mousePressEvent(self, e):
+        # 守卫期内的按下整个吞掉：按钮不会进入 down 状态，松手也就不会再发 clicked；
+        # 也不播下沉动画（同 Tk：守卫在 on_press 之前就 return）。
+        # 只拦真实的鼠标按下；代码里直接 .click() 不走这里，不受影响。
+        if e.button() == QtCore.Qt.LeftButton and self._in_click_guard():
+            self._swallowed = True
+            e.accept()
+            return
+        self._swallowed = False
         # 按下 90ms 线性沉下去(同 Tk;不变暗)
         self._anim(self._pa, 1.0, 90, QtCore.QEasingCurve.Linear)
         super().mousePressEvent(e)
 
     def mouseReleaseEvent(self, e):
+        if getattr(self, "_swallowed", False):
+            # 对应的按下被守卫吞了：按钮没沉下去，也就没有"弹回"可播
+            self._swallowed = False
+            e.accept()
+            return
         # 松手 200ms OutBack 弹回静止
         self._anim(self._pa, 0.0, 200, QtCore.QEasingCurve.OutBack)
         super().mouseReleaseEvent(e)
