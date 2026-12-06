@@ -24,6 +24,9 @@ os.environ["MCTOOL_CONFIG"] = str(Path(_tmp.name) / "config.json")
 os.environ.setdefault("MCTOOL_LANG", "zh")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
 
+from _testcfg import install_qt_autorelease  # noqa: E402
+install_qt_autorelease()
+
 from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
 from ui.qt_main.list_progress import ListProgress  # noqa: E402

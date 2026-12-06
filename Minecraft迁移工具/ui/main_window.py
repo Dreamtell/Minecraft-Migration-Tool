@@ -199,6 +199,9 @@ class MigrationGUI(
         self.main_window_backend = str(self.config.get("main_window_backend", "tk") or "tk")
         if self.main_window_backend not in ("qt", "tk"):
             self.main_window_backend = "tk"
+        # 主窗口背景图（Qt 侧在用；Tk 不显示，但 save_config 是全量重建，这里不带上就会丢）
+        self.main_bg_image = str(self.config.get("main_bg_image", "") or "")
+        self.main_bg_offset = list(self.config.get("main_bg_offset") or [0, 0])
         # 总开关：关掉后主进程完全不加载/不使用 Qt（排查"Tk 与 Qt 同进程"用）
         self.qt_enabled = bool(self.config.get("qt_enabled", True))
         # 两个列表窗口统一为卡片视图；旧配置键仍读取为兼容字段，但实际固定为 cards。
@@ -786,6 +789,8 @@ class MigrationGUI(
             "big_view_backend": str(getattr(self, "big_view_backend", "qt")),
             "diff_backend": str(getattr(self, "diff_backend", "qt")),
             "main_window_backend": str(getattr(self, "main_window_backend", "tk")),
+            "main_bg_image": str(getattr(self, "main_bg_image", "") or ""),
+            "main_bg_offset": list(getattr(self, "main_bg_offset", [0, 0]) or [0, 0]),
             "qt_enabled": bool(getattr(self, "qt_enabled", True)),
             "big_view_view": str(getattr(self, "big_view_view", "table")),
             "diff_view": str(getattr(self, "diff_view", "table")),

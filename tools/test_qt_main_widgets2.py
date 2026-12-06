@@ -19,6 +19,8 @@ os.environ["MCTOOL_LANG"] = "zh"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
 
 from _testcfg import use_config as _use_config   # noqa: E402
+from _testcfg import install_qt_autorelease  # noqa: E402
+install_qt_autorelease()
 _CFG_PATH = os.environ["MCTOOL_CONFIG"]
 
 
@@ -375,8 +377,11 @@ class MainTabsTests(unittest.TestCase):
         self.assertAlmostEqual(t.bar.layout_items()[1][-1][1], self._pill_w(t, self.APPLY),
                                places=0)            # 回来时是自然宽,没留着压缩过的尺寸
 
+    # 长按阈值是产品写死的 1.0s；在用例里 patch 到 0.15s 免得每个用例干等一秒，
+    # press_progress()/_tick_press 都在调用时读这个全局，所以触发与进度一起缩。
+    @mock.patch("ui.qt_main.main_tabs.LONG_PRESS_S", 0.15)
     def test_long_press_still_fires_when_pill_is_compressed(self):
-        """压缩过的药丸照样点得中、按满 1 秒照样触发。"""
+        """压缩过的药丸照样点得中、按满阈值照样触发。"""
         t = self.make()
         fired = []
         t.add_tail("apply", "apply", self.APPLY, lambda: fired.append(1), priority=9)
@@ -390,9 +395,10 @@ class MainTabsTests(unittest.TestCase):
         self.assertEqual(t.bar._hit_tail(pos.x()), 0)
         QtTest = __import__("PySide6.QtTest", fromlist=["QTest"]).QTest
         QtTest.mousePress(t.bar, QtCore.Qt.LeftButton, pos=pos)
-        pump(300)
+        while t.bar.press_progress() < 0.3:   # 按进度取消；固定 pump 在 0.15s 阈值下只剩 90ms 余量
+            pump(5)
         self.assertEqual(fired, [])
-        pump(900)
+        pump(250)
         self.assertEqual(fired, [1])
         QtTest.mouseRelease(t.bar, QtCore.Qt.LeftButton, pos=pos)
         pump(40)
@@ -613,6 +619,7 @@ class MainTabsTests(unittest.TestCase):
         pump(40)
         self.assertEqual(fired, [1])                                   # 松手不会再触发一次
 
+    @mock.patch("ui.qt_main.main_tabs.LONG_PRESS_S", 0.15)
     def test_leaving_the_bar_cancels_long_press(self):
         t = self.make()
         fired = []
@@ -621,13 +628,15 @@ class MainTabsTests(unittest.TestCase):
         _, tails = t.bar.layout_items()
         pos = QtCore.QPoint(int(tails[0][0] + 10), 20)
         QtTest.mousePress(t.bar, QtCore.Qt.LeftButton, pos=pos)
-        pump(200)
+        while t.bar.press_progress() < 0.2:   # 按住到「确实在计时」再移出，别卡时间窗
+            pump(5)
         QtCore.QCoreApplication.sendEvent(t.bar, QtCore.QEvent(QtCore.QEvent.Leave))
-        pump(1000)
+        pump(300)
         self.assertEqual(fired, [])
 
+    @mock.patch("ui.qt_main.main_tabs.LONG_PRESS_S", 0.15)
     def test_releasing_halfway_cancels_long_press(self):
-        """按到一半松手:进度清零、之后不会自己数到 1 秒触发(上一条是移出,这一条是松手)。"""
+        """按到一半松手:进度清零、之后不会自己数满阈值触发(上一条是移出,这一条是松手)。"""
         t = self.make()
         fired = []
         t.add_tail("b", "apply", "🔁 应用", lambda: fired.append(1))
@@ -635,14 +644,16 @@ class MainTabsTests(unittest.TestCase):
         _, tails = t.bar.layout_items()
         pos = QtCore.QPoint(int(tails[0][0] + 10), 20)
         QtTest.mousePress(t.bar, QtCore.Qt.LeftButton, pos=pos)
-        pump(400)
+        while t.bar.press_progress() < 0.2:   # 按到一半就松手：按进度取中间态
+            pump(5)
         self.assertGreater(t.bar.press_progress(), 0.2)
         QtTest.mouseRelease(t.bar, QtCore.Qt.LeftButton, pos=pos)
         self.assertEqual(t.bar.press_progress(), 0.0)
         self.assertFalse(t.bar._press_timer.isActive())
-        pump(1200)
+        pump(300)
         self.assertEqual(fired, [])
 
+    @mock.patch("ui.qt_main.main_tabs.LONG_PRESS_S", 0.15)
     def test_disabled_tail_does_not_fire(self):
         t = self.make()
         fired = []
@@ -651,16 +662,17 @@ class MainTabsTests(unittest.TestCase):
         QtTest = __import__("PySide6.QtTest", fromlist=["QTest"]).QTest
         _, tails = t.bar.layout_items()
         pos = QtCore.QPoint(int(tails[0][0] + 10), 20)
-        # 第二道保险:就算按下被放过(状态在按住期间才变成禁用),走满 1 秒也不能触发
+        # 第二道保险:就算按下被放过(状态在按住期间才变成禁用),走满阈值也不能触发
         h.setEnabled(True)
         QtTest.mousePress(t.bar, QtCore.Qt.LeftButton, pos=pos)
-        pump(300)
+        while t.bar.press_progress() < 0.2:   # 按住中再禁用：按进度取中间态
+            pump(5)
         h.setEnabled(False)
-        pump(1200)
+        pump(250)
         QtTest.mouseRelease(t.bar, QtCore.Qt.LeftButton, pos=pos)
         self.assertEqual(fired, [])
         QtTest.mousePress(t.bar, QtCore.Qt.LeftButton, pos=pos)
-        pump(1200)
+        pump(250)
         QtTest.mouseRelease(t.bar, QtCore.Qt.LeftButton, pos=pos)
         self.assertEqual(fired, [])
         h.click()

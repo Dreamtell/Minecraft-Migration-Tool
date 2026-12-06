@@ -1,8 +1,10 @@
 # 崩溃分析模块（core/crash_analyser）集成说明
 
 > 来源：Crash Assistant（Java，仓库 `Crash-Assistant-app-common-config`）的业务逻辑移植。
-> 当前只落了**不碰 UI 的内核**；60 条崩溃规则、hs_err 解析、消息模板与按钮是下一批。
-> 更新：2026-11-28
+> 当前状态（2026-11-29）：core 内核 + hs_err 解析 + mod 快照 + 中英消息 + **Qt 诊断页**都已落地；
+> 规则集 60 条里 55 条已移植、5 条明确跳过。只剩动作按钮（`Finding.actions` 无 UI 落点）、
+> 脚本规则、Connector 外链三件没做（见 §6）。
+> 更新：2026-11-29（原 2026-11-28）
 
 ## 1. 为什么这样切
 
@@ -69,8 +71,15 @@ app：规则匹配 + mod 差分 ────────→  ├─ modlist.py  
 - 版本比较、modlist 解析/写出、日志对象与正则检查、运行上下文推断
 - **规则引擎**：`analyser.py`（catalog + overrides → Findings，按优先级去重排序）
 - **hs_err 解析**：`hs_err_parser.py`（Problematic frame / 页文件）
-- **规则集：60 条里 48 条已移植**，12 条明确跳过（原因见 `rules/__init__.py::NOT_PORTED`）
-- 测试：`tools/test_crash_core.py`（28 例）+ `tools/test_crash_rules.py`（17 例），
+- **Qt 诊断页**（2026-11-29）：`ui/qt_main/crash_page.py` 独立窗口
+  （顶栏「🩺 崩溃诊断」+ 源路径卡里的「诊断这个实例的崩溃 ›」，非模态单例）；
+  后台 QThread 跑 `load_mods` + `diff_and_update` + `from_instance_dir` +
+  `analyse(language=界面语言)` → 结论卡片（标题 / RichText 正文 / 相关日志）；
+  三种空状态分开提示，状态行如实写「K 条规则未启用」。
+- **规则集：60 条里 55 条已移植**，5 条明确跳过（原因见 `rules/__init__.py::NOT_PORTED`）
+- 测试：`tools/test_crash_core.py`（28 例）、`tools/test_crash_rules.py`（17 例）、
+  `tools/test_crash_mixin.py`（7 例）、`tools/test_crash_mods.py`（15 例）、
+  `tools/test_crash_i18n.py`（8 例）、`tools/test_qt_crash_page.py`（27 例），
   `python tools/run_all.py crash` 全过
 
 ### 规则怎么组织的
@@ -85,7 +94,7 @@ _dctest/_build_catalog.py  ──→  core/crash_analyser/rules/catalog.json
 
 - `catalog.json`：60 条规则的元数据；`patterns` 已做过 Java 字符串转义解码。
 - `messages_en.json`：规则引用的英文原文（含 `$LANG.x$` 嵌套引用，生成时一并带出）。
-- `overrides.py`：53 条有自定义 `matches` 的规则在这里逐条翻译；键是 Java 类名。
+- `overrides.py`：**51 条**有自定义 `matches` 的规则在这里逐条翻译；键是 Java 类名。
 - 引擎默认行为 = 用 `regex_compat.compile_java("|".join(patterns))` 搜全文，
   等价 Java 的 `RegexChecker`。
 
@@ -153,27 +162,20 @@ findings = analyse(ctx.logs, ctx, language="en")  # 显式指定
 - 默认语言 = `utils.i18n.language()`（配置里的 `language`）；拿不到时用英文。
 - `rules.MESSAGES` 是"跟随当前语言"的只读目录，规则实现里照常写 `MESSAGES.get(key)`；
   `analyse` 内部用 `contextvars` 设置语言作用域，`$LANG.x$` 嵌套模板也取同一种语言。
-- 缺键回退英文，再缺回退调用方给的默认值；`tests/test_crash_i18n.py` 会逐键检查中文是否齐全。
+- 缺键回退英文，再缺回退调用方给的默认值；`tools/test_crash_i18n.py` 会逐键检查中文是否齐全。
 
 ⚠ 消息里仍是 HTML（`<strong>`、`<span style=color>`）。Qt 的 `QLabel` 富文本可以直接吃；
 Tk 侧将来要用的话需要先剥标签（core 里暂不提供，避免把展示格式写死）。
 
 ## 6. 下一步
 
-1. ~~**Qt 诊断页**（Tk 只做修复/优化，按当前约定）：实例路径 + "诊断崩溃"按钮 →
-   后台线程跑 `load_mods` + `diff_and_update` + `analyse` → 结论卡片。~~
-   ✅ 已完成（2026-11-29）：`ui/qt_main/crash_page.py` 独立窗口
-   （顶栏「🩺 崩溃诊断」+ 源路径卡里的「诊断这个实例的崩溃 ›」，非模态单例）；
-   后台 QThread 跑 `load_mods` + `diff_and_update` + `from_instance_dir` +
-   `analyse(language=界面语言)` → 结论卡片（标题 / RichText 正文 / 相关日志）；
-   三种空状态分开提示，状态行如实写「K 条规则未启用」。
-   测试：`tools/test_qt_crash_page.py`。
-2. **动作按钮**：`Finding.actions` 的 `find_missing_class` / `search_mods`
+1. **动作按钮**：`Finding.actions` 的 `find_missing_class` / `search_mods`
    接到现有"依赖分析""在 mods 里搜索"能力上。
    ⚠ 目前 **Tk / Qt 两个界面都没有落点**：`crash_page.ACTION_HANDLERS` 为空时卡片
    不画按钮（不造假的按钮）。缺的能力是「按类名找 jar」和「按 mod 名搜索」；
    Qt 诊断页已留注册点 `kind -> handler(窗口, action_dict)`，接上哪个就长哪个按钮。
-3. **脚本规则**：`ScriptedAnalysis` 依赖 JEXL，单独决策（内嵌 JVM / 受限 AST / 不支持）。
-4. **Connector 替代品链接**：规则里现在只给替代品名字；后续接上 `LinksProvider` 的 URL
-   再变成可点击链接。
-5. **Tk 兼容（如果将来要做）**：加一个 `strip_html()` 供纯文本控件使用。
+2. **脚本规则**：`ScriptedAnalysis` 依赖 JEXL，单独决策（内嵌 JVM / 受限 AST / 不支持）。
+3. **Connector 替代品链接**：规则里现在只给替代品名字；后续接上 `LinksProvider` 的 URL
+   再变成可点击链接。占位符本身已经能读：`rules/__init__.py::LINK_LABELS` 把
+   `$LINK.X$` 换成可读名字（Adoptium JDK / Sinytra Connector …），**但仍不可点**。
+4. **Tk 兼容（如果将来要做）**：加一个 `strip_html()` 供纯文本控件使用。

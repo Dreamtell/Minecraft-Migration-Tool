@@ -7,22 +7,27 @@
 ## 跑起来
 
 ```bash
-# Qt 界面（推荐）
+# Qt 界面（推荐，支持深浅色切换）
 python demo_qt.py
-python demo_qt.py --scan "D:\你的\.minecraft\mods" --target 1.20.1 --loader forge
+python demo_qt.py --scan "D:\你的\.minecraft\mods" --target 1.20.1 --loader forge --theme dark
 
-# Tk 界面（第一版，逻辑完全相同，只是壳不同）
+# Tk 界面（卡片式布局，主题跟随产品配置：~/.minecraft_migrate_config.json 的 theme，
+# 读不到就看 Windows 的深浅色设置）
 python demo.py
-python demo.py --gui --scan "D:\你的\.minecraft\mods" --target 1.20.1 --loader fabric
+python demo.py --gui --scan "D:\你的\.minecraft\mods" --target 1.20.1 --loader fabric --theme light
 
 # 纯命令行（适合贴日志）
 python demo.py --scan "D:\mods" --target 1.20.1 --loader fabric
 
 # 不联网自检
 python demo.py --selftest
+
+# 界面自检（离屏渲染，不弹窗；断言行高、徽章不出界、能存 PNG）
+python check_ui.py --theme dark
 ```
 
-可选参数：`--target`（目标 MC 版本，默认 1.20.1）、`--loader`（fabric / forge / neoforge / quilt）。
+可选参数：`--target`（目标 MC 版本，默认 1.20.1）、`--loader`（fabric / forge / neoforge / quilt）、
+`--theme`（auto / light / dark，只影响界面）。
 
 `--loader` 只是**读不出加载器时的兜底**：每个 jar 会先看自己带的是 `fabric.mod.json`、
 `META-INF/mods.toml` 还是 `neoforge.mods.toml` 来判加载器，所以 Fabric 和 Forge 模组混在同一个

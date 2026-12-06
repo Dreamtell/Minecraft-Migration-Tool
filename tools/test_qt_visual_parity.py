@@ -25,6 +25,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from _testcfg import use_config as _use_config   # noqa: E402
+from _testcfg import install_qt_autorelease  # noqa: E402
+install_qt_autorelease()
 
 
 def setUpModule():
@@ -136,13 +138,16 @@ class MainActionRowTests(_Win):
 
         self.w._blur_list_texts()                 # 同一次事件分发内就检查
         self.assertAlmostEqual(prog.fraction(), frac, places=4)
-        # 只判「不塌」:缓动本来就会继续朝目标走,填充段可以变宽,绝不能变窄
-        self.assertGreaterEqual(prog.fill_width(), filled - 1.0)
+        # 只判「不塌」:缓动本来就会继续朝目标走,填充段可以变宽,绝不能变窄。
+        # 容差按填充宽度给 2%：绝对 1px 太紧，内容多一个字/折行差一行、缓动差一拍
+        # 就会假失败；这里要挡的是「闪到 0 再涨回来」，2% 足够。
+        容差 = max(2.0, filled * 0.02)
+        self.assertGreaterEqual(prog.fill_width(), filled - 容差)
         worst = prog.fill_width()
         for _ in range(24):                       # 再盯 120ms,不能中途塌下去
             pump(5)
             worst = min(worst, prog.fill_width())
-        self.assertGreaterEqual(worst, filled - 1.0, "进度条在失焦时塌过")
+        self.assertGreaterEqual(worst, filled - 容差, "进度条在失焦时塌过")
         self.assertAlmostEqual(prog.fraction(), frac, places=4)
         self.assertEqual(bar.value(), bar.maximum() // 2)
 
@@ -163,7 +168,9 @@ class MainActionRowTests(_Win):
         self.assertGreater(filled, 100.0)
 
         ed._restore(ed.toPlainText().replace("mod-299", "mod-299-x"))
-        self.assertGreaterEqual(prog.fill_width(), filled - 1.0, "撤销时进度条塌过")
+        # 同上：换内容后总高可能微变，比例该跟着微调；只挡「塌下去」。
+        self.assertGreaterEqual(prog.fill_width(), filled - max(2.0, filled * 0.02),
+                                "撤销时进度条塌过")
         self.assertAlmostEqual(prog.fraction(), bar.value() / max(1, bar.maximum()), places=3)
 
 
@@ -398,6 +405,12 @@ class MenuThemeTests(_Win):
 
         self.w._toggle_theme()
         pump(200)
+        # 产品在关闭后 0.35s 内拒绝重开（window 侧 just_closed(0.35)，重开拿到的是旧菜单）。
+        # 以前 pump(200) 在窗口泄漏时实际跑了 350ms+ 才碰巧过关，这里显式等它放行。
+        deadline = time.perf_counter() + 1.5
+        while menu.just_closed() and time.perf_counter() < deadline:
+            pump(20)
+        self.assertFalse(menu.just_closed(), "「＋ 常用目录」关闭后仍未放行重开")
         self.w._open_extra_preset_menu()
         pump(30)
         menu2 = self.w._preset_menu
@@ -425,19 +438,21 @@ class ThemeRevealTests(_Win):
             APP.processEvents()
 
     def test_reveal_overlay_cleans_up_and_never_masks_the_window(self):
+        def _overlays():
+            return [c for c in self.w.findChildren(QtWidgets.QWidget)
+                    if c.parent() is self.w and c is not self.w.centralWidget()
+                    and type(c).__name__ == "QWidget"]
+
         shot = self.w.grab()
         self.w._play_theme_reveal(shot)
         pump(30)
-        overlays = [c for c in self.w.findChildren(QtWidgets.QWidget)
-                    if c.parent() is self.w and c is not self.w.centralWidget()
-                    and type(c).__name__ == "QWidget"]
-        self.assertEqual(len(overlays), 1)                    # 动画期间有浮层
+        self.assertEqual(len(_overlays()), 1)                 # 动画期间有浮层
         self.assertTrue(self.w.mask().isEmpty())              # 但绝不能给窗口上遮罩
-        pump(900)                                             # 动画结束
-        overlays = [c for c in self.w.findChildren(QtWidgets.QWidget)
-                    if c.parent() is self.w and c is not self.w.centralWidget()
-                    and type(c).__name__ == "QWidget"]
-        self.assertEqual(overlays, [])                        # 浮层被删掉，不残留
+        # 揭示 600ms 走完后浮层才 deleteLater；轮询到它真的没了（不再盲等 900ms）
+        deadline = time.perf_counter() + 1.5
+        while _overlays() and time.perf_counter() < deadline:
+            pump(20)
+        self.assertEqual(_overlays(), [])                     # 浮层被删掉，不残留
 
     def test_partial_repaint_matches_a_full_repaint(self):
         """揭示浮层的任何一次局部重绘，结果都必须与整帧重绘完全一致。

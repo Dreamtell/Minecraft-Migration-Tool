@@ -23,7 +23,7 @@ from ui.qt_win import fit_window
 from utils.i18n import tr, trp  # noqa: E402
 from utils import history_store  # noqa: E402
 from ui.qt_main.dialog_style import apply_button_styles, set_button_kind, theme_for  # noqa: E402
-from ui.qt_main.smooth import StaticTextEdit  # noqa: E402
+from ui.qt_main.smooth import StaticTextEdit, _SmoothWheel  # noqa: E402
 from ui.qt_main.grad_button import GradientButton, tk  # noqa: E402
 
 # 回滚类别的中文标签(键见 core.migrator._RESTORE_PARTS)
@@ -341,7 +341,7 @@ class HistoryCardDelegate(QtWidgets.QStyledItemDelegate):
         painter.restore()
 
 
-class ArchiveListWidget(QtWidgets.QListWidget):
+class ArchiveListWidget(_SmoothWheel, QtWidgets.QListWidget):
     """档案卡列表:默认的列表行为(selectedRow / 键盘 / 滚轮)之外,只多记一个悬停行。
 
     悬停不靠 QSS(`::item:hover` 只能换整块底色,画不出圆角卡),改成把行号交给
@@ -354,6 +354,10 @@ class ArchiveListWidget(QtWidgets.QListWidget):
         self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
         # Tk 版是逐像素平滑滚动;按行跳在 92px 的卡片上看得出"跳格"
         self.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
+
+    def wheel_px(self) -> float:
+        # 一格 = 一张卡(92px)+ 卡缝(8px),与 delegate 的 sizeHint 同源
+        return float(CARD_H + CARD_GAP)
 
     def _sync_hover(self, pos):
         row = self.indexAt(pos).row() if pos.x() >= 0 else -1
@@ -573,6 +577,8 @@ class HistoryDialog(QtWidgets.QDialog):
         from ui.qt_main.window import LogEdit
         self.log_view = LogEdit()
         self.log_view.setReadOnly(True)
+        # 只读视图不要撤销栈:几千行的日志每行一次 insertText,记撤销要另存一份文档
+        self.log_view.setUndoRedoEnabled(False)
         self.log_view.setLineWrapMode(QtWidgets.QTextEdit.WidgetWidth)
         self.log_view.setObjectName("histLog")
         mono = self.log_view.font()
@@ -799,8 +805,6 @@ class HistoryDialog(QtWidgets.QDialog):
         (阶段/统计/提示/操作/通过,见 ui/log_kinds.py),ERROR 行铺 danger_bg 淡红底。
         """
         from core.history_view import log_lines
-        from PySide6 import QtGui
-        from ui import log_kinds as _lk
         self.log_view.clear()
         if not rec:
             self.log_count.setText("")
@@ -816,8 +820,31 @@ class HistoryDialog(QtWidgets.QDialog):
             lines, count = [("INFO", tr("（这份档案没有日志）"))], 1
         theme = self._theme()
         colors = self._level_colors()
+        # 几千行的档案一次灌完:插入期间关掉重绘,否则每行都可能触发滚动条/视口刷新
+        self.log_view.setUpdatesEnabled(False)
+        try:
+            self._fill_log(lines, theme, colors)
+        finally:
+            self.log_view.setUpdatesEnabled(True)
+        self.log_count.setText(trp("{0} 行", count))
+
+    def _fill_log(self, lines, theme, colors):
+        """按级别 / INFO 子类上色,把 lines 灌进 log_view,再钉行高、光标归位。"""
+        from PySide6 import QtGui
+        from ui import log_kinds as _lk
+        from ui.qt_main.grad_button import tk
         danger_bg = theme.get("danger_bg", "#ffc7c7")
+        # 行高:Tk 是 linespace + spacing1 + spacing3(=1+1)。QSS 没有 line-height,
+        # 只能钉成固定块高,否则中英文行高会随字形忽高忽低。
+        # 只给首个空块设一次:insertText("\n") 新开的块继承块格式,省掉「插完再整篇
+        # setBlockFormat」——那一步会让几千个块整体重排(实测 5000 行 74ms)。
+        h = QtGui.QFontMetrics(self.log_view.font()).lineSpacing() + int(round(tk(2)))
+        bf = QtGui.QTextBlockFormat()
+        bf.setLineHeight(float(h), QtGui.QTextBlockFormat.FixedHeight.value)
         cursor = self.log_view.textCursor()
+        cursor.setBlockFormat(bf)
+        # 几千行逐行 insertText,不并成一个编辑块的话每行都要重新排版一次文档
+        cursor.beginEditBlock()
         fmts = {}
         for level, text in lines:
             # INFO 的子类只看行内容(图标 + 中英文关键词);认不出来就保持 INFO 灰
@@ -842,17 +869,10 @@ class HistoryDialog(QtWidgets.QDialog):
                     fmt.setBackground(QtGui.QColor(danger_bg))
                 fmts[key] = fmt
             cursor.insertText(text + "\n", fmt)
-        # 行高:Tk 是 linespace + spacing1 + spacing3(=1+1)。QSS 没有 line-height,
-        # 只能逐块钉成固定高度,否则中英文行高会随字形忽高忽低。
-        from ui.qt_main.grad_button import tk
-        h = QtGui.QFontMetrics(self.log_view.font()).lineSpacing() + int(round(tk(2)))
-        cur = QtGui.QTextCursor(self.log_view.document())
-        cur.select(QtGui.QTextCursor.Document)
-        bf = cur.blockFormat()
-        bf.setLineHeight(float(h), QtGui.QTextBlockFormat.FixedHeight.value)
-        cur.setBlockFormat(bf)
-        self.log_view.moveCursor(QtGui.QTextCursor.Start)
-        self.log_count.setText(trp("{0} 行", count))
+        cursor.endEditBlock()
+        # 回到顶部:不用 moveCursor(Start) —— 它会让 QTextEdit 为「光标可见」把整篇
+        # 再排一遍(实测 5000 行 42ms);只读视图不需要光标位置,滚到 0 即可。
+        self.log_view.verticalScrollBar().setValue(0)
 
     def _toggle_zoom(self, _checked=False):
         """放大 / 还原日志:放大时藏起左边的列表和上面的概览,让日志占满窗口(同 Tk,不另开窗口)。

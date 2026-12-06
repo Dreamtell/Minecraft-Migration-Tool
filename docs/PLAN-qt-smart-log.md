@@ -4,6 +4,8 @@
 > 分支 `feature/qt-update-fixes`，HEAD 提交 `d4d8035 Qt 主界面对齐 Tk：动画帧率、平滑滚动、图标、迁移历史窗`。
 > **行号取自写这份文档时的工作区**（当时有大量未提交改动），不是 `d4d8035` 那份代码；
 > 代码一动就会漂移，**看代码时以函数名为锚点，行号只作定位参考**。
+> （2026-12 按当时工作区把全套行号重读过一遍：`window.py` 已涨到约 5300 行，
+> 原值整体偏小约 1000 行。）
 
 ---
 
@@ -43,11 +45,13 @@
 
 即「每个文件一行」，两处（复制成功、跳过）。
 
-### 3.2 上限正好 5000，且两侧一致
+### 3.2 上限 5000 → Qt 侧放宽到 6025 并按批裁剪
 
 - 内存环形缓冲：`utils/session_log.py:21` `self.lines = deque(maxlen=limit)`
-- 两侧都传 5000：`ui/mw_log.py:417`、`ui/qt_main/window.py:464`
-- Qt 文档块上限：`ui/qt_main/window.py:1151` `setMaximumBlockCount(5001)`
+- 两侧都传 5000：`ui/mw_log.py:417`、`ui/qt_main/window.py:597`（都是 `SessionLog(limit=5000)`）
+- Qt 文档块上限：`ui/qt_main/window.py:1501` `setMaximumBlockCount(_LOG_KEEP + _LOG_TRIM_BATCH)`
+  = 5001 + 1024 = **6025**（常量在 `:456`、`:461`；放大日志窗同样，`:4086`），
+  攒满 1024 行由 `_trim_log_head` 一次裁回 5001（`:5016`）；**不是** 5001
 
 ### 3.3 进度数据全都在，只是没接到日志区
 
@@ -62,19 +66,22 @@
 
 ### 3.4 现有渲染是「纯追加 + 逐行装饰」
 
-`ui/qt_main/window.py:3869 log()` 的实际动作序列：
+`ui/qt_main/window.py:4920 log()` 的实际动作序列（行号为 2026-12 读数，会继续漂，按符号名定位）：
 
-1. 脱敏 + i18n：`3877-3879`
-2. 写 `_session_log`（落盘，逐行）：`3881-3886`
-3. 按 level 取色，INFO 再按 `log_kinds.classify` 叠子类色：`3888-3911`
-4. `cursor.insertText(message + "\n", fmt)`：`3927`
-5. 逐块 `blk.setUserState(_LOG_LEVEL_CODES[level])`：`3931`（表在 `3687`）
-6. 逐块钉行高：`3934-3938`
-7. ERROR 时触发 `_mark_failed_from_log`：`3943-3944`
-8. 每行一次 180ms 淡入动画：`3949` → `_fade_log_block`（`3840-3866`）
-9. 同步到放大日志窗：`3950` → `_append_big_log`（`3335`）
+1. 脱敏 + i18n：`4927-4930`
+2. 写 `_session_log`（落盘，逐行）：`4931-4937`
+3. 按 level 取色，INFO 再按 `log_kinds.classify` 叠子类色：`4939-4962`
+4. `cursor.insertText(message + "\n", fmt)`：`4982`
+5. 逐块 `blk.setUserState(_LOG_LEVEL_CODES[level])`：`4986`（表在 `4560`）
+6. 逐块钉行高：`4987-4995`
+7. 超上限时**批量**裁旧行：`4999` → `_trim_log_head`（`5016`，一次 1024 行）
+8. ERROR 时触发 `_mark_failed_from_log`：`5000-5001`
+9. 淡入动画：`5013` → `_fade_log_block`（`4760`）；但**不是每行都淡入**——
+   `_LOG_FADE_BUDGET 3` / `_LOG_FADE_WINDOW 0.2`（`463-464`，判定在 `4724`）：
+   200ms 内超过 3 行就直接显示，避免刷屏时排队
+10. 同步到放大日志窗：`5014` → `_append_big_log`（`4180`）
 
-5000 行时，第 5/6/8 步都是「每行一次」的开销，本身就是卡顿来源之一。
+5000 行时，第 5/6/9 步都是「每行一次」的开销，本身就是卡顿来源之一。
 
 ---
 
@@ -96,7 +103,7 @@ core/migrator.py
   ├─ log_callback(message, level)
   │     └─ Qt MigrationWorker._log（qt_main/migration.py:37）
   │           └─ log_signal(str, str)
-  │                 └─ window.log()（qt_main/window.py:3869）
+  │                 └─ window.log()（qt_main/window.py:4920）
   │                       ├─ _session_log.append(...)   ← 磁盘逐行，保持原样
   │                       ├─ LogModel.feed(message, level)   ← 新增：分类 + 配对
   │                       └─ 渲染：逐行 / 折叠                ← 改：按模型渲染
@@ -138,9 +145,9 @@ Windows 文件名不允许含 `:`，路径里 `C:\` 后面也一定是 `\` 而�
 
 Qt ≥ 5.4 提供 `QTextBlock::setVisible(bool)`，PySide6 暴露。选它的三个理由：
 
-1. **块号不变** → `ui/qt_main/log_overview.py:145、282、289` 的 `findBlockByNumber` 映射不失效
-2. `_LOG_LEVEL_CODES`（`window.py:3687`）写在 `blk.setUserState()` 里的级别码不用重建 → 双击定位照旧
-3. `_refresh_big_log`（`window.py:3275` `box.setHtml(self.log_text.document().toHtml())`）仍能拿到全量文本
+1. **块号不变** → `ui/qt_main/log_overview.py:300、307` 的 `findBlockByNumber` 映射不失效
+2. `_LOG_LEVEL_CODES`（`window.py:4560`）写在 `blk.setUserState()` 里的级别码不用重建 → 双击定位照旧
+3. `_refresh_big_log`（`window.py:4113` `box.setHtml(self.log_text.document().toHtml())`）仍能拿到全量文本
 
 **这一条是「待验证」而不是「已知」（见 §8.1）**。退路是重建文档段，代价是要自己维护上面三处映射，工作量和回归风险都上一个台阶。
 
@@ -148,7 +155,11 @@ Qt ≥ 5.4 提供 `QTextBlock::setVisible(bool)`，PySide6 暴露。选它的三
 
 组首块文本改为 `▶ ✅ 已复制 317 个 · 最近 xxx.jar`，组内其余块 `setVisible(False)`。
 
-- 块总数不变 → `setMaximumBlockCount(5001)`（`window.py:1151`）的驱逐天然跟着组首走
+- 块总数不变 → 驱逐不会在两次裁剪之间主动发生，组首在裁剪前一直是组首
+- **但驱逐模型已经变了**：Qt 侧现在是 `_LOG_KEEP + _LOG_TRIM_BATCH` 的**批量裁剪**
+  （`setMaximumBlockCount(6025)`，`_trim_log_head` 一次删 1024 块，`window.py:4999`、`:5016`）。
+  裁剪瞬间整篇块号会**整体前移**，所以「驱逐天然跟着组首走」只在两次裁剪之间成立；
+  模型不能只按块号对账，要配合 `blockNumber()` 单调递增的起点或自建序号（见 §8.3）
 - 展开时用模型里的原文还原组首、恢复其余块的可见性
 - **不采用**「插入一条新摘要块」：那会让后续块号整体位移，overview 与 userState 的映射全要维护
 
@@ -195,24 +206,31 @@ Qt 的 `QTextEdit` 每改一次文档都会重排受影响的块；33 ms 改一�
 
 ### 8.2 单击展开 vs 双击定位
 
-`LogEdit(on_double_click=self._locate_from_log_line)`（`window.py:195、1147`）已经吃掉了双击；`ui/mw_log.py:134 _locate_from_log` 的逻辑里「只有 ERROR/WARNING 行才响应双击」（`147` 行注释）。
+`LogEdit(on_double_click=self._locate_from_log_line)`（`window.py:217` 类定义、`:1496` 实例化）已经吃掉了双击；`ui/mw_log.py:134 _locate_from_log` 的逻辑里「只有 ERROR/WARNING 行才响应双击」（`147` 行注释）。
 
 → 折叠摘要行只用**单击**，且只在「该块是组首且组已折叠」时吃掉事件，其余情况必须放行，否则会抢掉现有交互。
 
-### 8.3 `setMaximumBlockCount` 驱逐
+### 8.3 驱逐 / 批量裁剪时的对账
 
-块被驱逐时可能驱逐的是某个组的组首。模型必须同步丢记录（按块号或按序号对账），否则计数会越滚越假（显示「已复制 317 个」但实际上文档里只剩 12 个）。
+现在的驱逐不是「每插一行逐出最老块」，而是攒满 1024 行由 `_trim_log_head` 一次裁掉一批
+（`window.py:4999`、`:5016-5034`）。裁剪那一刻文档里所有块的块号**整体前移**，一次少掉的可能
+横跨好几个组，包括某个组的组首。
+
+模型必须同步丢记录，且不能只按块号对账 —— 用 `blockNumber()` 单调递增的起点，或干脆自建序号。
+否则计数会越滚越假（显示「已复制 317 个」但实际上文档里只剩 12 个）。
 
 ### 8.4 放大日志窗的语义（**需要你点头**）
 
-`_refresh_big_log` 走 `toHtml()`（`3275`），会带上被隐藏的行。两个选择：
+`_refresh_big_log` 走 `toHtml()`（`4113`），会带上被隐藏的行。两个选择：
 
 - **A（建议）**：大窗显示全量 —— 大窗是「完整证据」，主卡是「降噪视图」，分工清楚
 - **B**：大窗也折叠 —— 需要在大窗里复制同一套模型，成本翻倍
 
 ### 8.5 性能没有数字前不要下结论
 
-现在每行有 `insertText` + `setLineHeight` + 180ms 淡入（`3927、3934-3938、3949`）。折叠后隐藏块不参与布局，理论上能减轻，但没有基准数字。步 0 一起量：5000 块逐行插入的耗时、折叠后同规模的耗时。
+现在每行有 `insertText` + `setLineHeight` + 淡入（`4982、4987-4995、5013`；淡入已受
+`_LOG_FADE_BUDGET 3` / `_LOG_FADE_WINDOW 0.2` 节流，200ms 内超过 3 行就直接显示）。
+折叠后隐藏块不参与布局，理论上能减轻，但没有基准数字。步 0 一起量：5000 块逐行插入的耗时、折叠后同规模的耗时。
 
 ---
 
@@ -235,14 +253,14 @@ Qt 的 `QTextEdit` 每改一次文档都会重排受影响的块；33 ms 改一�
 | core 的日志与进度回调 | `core/migrator.py:993-996、1064-1066` |
 | 内存环形缓冲与落盘 | `utils/session_log.py:17-28、46-67` |
 | Tk 日志入口 | `ui/mw_log.py:466-480 log()` |
-| Qt 日志入口 | `ui/qt_main/window.py:3869-3950 log()` |
-| Qt 日志控件 | `window.py:195 LogEdit`、`1147-1158`（含 `setMaximumBlockCount(5001)`、`LogOverview` 挂载） |
-| Qt 放大日志窗 | `window.py:3233 _open_big_log_view`、`3270 _refresh_big_log`、`3275 toHtml()`、`3335 _append_big_log` |
-| Qt 级别码 | `window.py:3687 _LOG_LEVEL_CODES` |
-| Qt 逐行淡入 | `window.py:3839-3866 _fade_log_block`、`3824 _set_log_block_alpha` |
+| Qt 日志入口 | `ui/qt_main/window.py:4920 log()` |
+| Qt 日志控件 | `window.py:217 LogEdit`、`1496-1509`（含 `setMaximumBlockCount(_LOG_KEEP + _LOG_TRIM_BATCH)` = 6025、`LogOverview` 挂载） |
+| Qt 放大日志窗 | `window.py:4060 _open_big_log_view`、`4113 _refresh_big_log`、`4180 _append_big_log` |
+| Qt 级别码 | `window.py:4560 _LOG_LEVEL_CODES` |
+| Qt 淡入与批量裁剪 | `window.py:4760 _fade_log_block`、`4699 _set_log_block_alpha`、`463-464 _LOG_FADE_BUDGET / _LOG_FADE_WINDOW`、`5016 _trim_log_head` |
 | 子类分类（共用） | `ui/log_kinds.py:30-37 LINE_KINDS`、`64-79 classify` |
 | 双击定位 / 失败标红 | `ui/mw_log.py:126-147 _bind_log_locate/_locate_from_log`、`42-67 _mark_failed_from_log`（`476` 仅 ERROR 触发） |
-| Qt 缩略图 | `ui/qt_main/log_overview.py:145、282、289`（按块号取块） |
+| Qt 缩略图 | `ui/qt_main/log_overview.py:300、307`（按块号取块） |
 | 进度信号 | `ui/qt_main/migration.py:28 progress_signal`、`41-49 _progress` |
 | 进度窗已有的百分比算法 | `ui/dialogs.py:28-33、136-143` |
 | 计划里的总数 | `ui/mw_migration.py:1860` |

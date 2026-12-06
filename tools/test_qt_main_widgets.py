@@ -8,6 +8,8 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
 
+from _testcfg import install_qt_autorelease  # noqa: E402
+install_qt_autorelease()
 from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
 from ui.qt_main import flip_button as fb  # noqa: E402

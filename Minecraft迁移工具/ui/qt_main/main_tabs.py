@@ -21,6 +21,7 @@ import time
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ui.qt_frame_anim import FrameAnim
+from ui.qt_main import backdrop
 
 BAR_H = 44
 PILL_H = 34
@@ -319,7 +320,9 @@ class _Bar(QtWidgets.QWidget):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
         th = self._tabs.theme
-        p.fillRect(self.rect(), QtGui.QColor(th.get("bg", "#f0f0f0")))
+        # 有背景图时不上底色:铺了就把图盖住,用户看到的是「只有卡片缝隙透光」。
+        if not backdrop.is_active():
+            p.fillRect(self.rect(), QtGui.QColor(th.get("bg", "#f0f0f0")))
         base, hover, sel, sel_fg = self._tab_colors()
         tabs, tails = self.layout_items()
         font = self.font_()
@@ -417,7 +420,8 @@ class _SnapSlide(QtWidgets.QWidget):
         p = QtGui.QPainter(self)
         # WA_NoSystemBackground 下没人替我们铺底:位图比控件小(刚缩放/位图空)时,
         # 不填就是未初始化的黑块。先铺主题底色,再画位图。
-        p.fillRect(self.rect(), self._bg)
+        if not backdrop.is_active():
+            p.fillRect(self.rect(), self._bg)
         if self._pix is not None and not self._pix.isNull():
             p.drawPixmap(0, 0, self._pix)
         p.end()
@@ -465,7 +469,9 @@ class _Pages(QtWidgets.QWidget):
         # 快照滑动时控件下移 10px,顶上露出的那一条就是这里;页本身是透明的裸
         # QWidget,不铺底就透出未绘制的黑底。
         p = QtGui.QPainter(self)
-        p.fillRect(self.rect(), self._bg)
+        # 有背景图时留空,让图从页面上透出来(页本身是透明裸 QWidget)。
+        if not backdrop.is_active():
+            p.fillRect(self.rect(), self._bg)
         p.end()
 
     def _fit_all(self):

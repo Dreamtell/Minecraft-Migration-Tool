@@ -29,6 +29,8 @@ os.environ["MCTOOL_LANG"] = "zh"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
 
 from _testcfg import use_config as _use_config   # noqa: E402
+from _testcfg import install_qt_autorelease  # noqa: E402
+install_qt_autorelease()
 
 _CFG_PATH = os.environ["MCTOOL_CONFIG"]
 
@@ -168,6 +170,12 @@ class CardTests(_WinBase):
         menu.close()
         self.w._toggle_theme()
         pump(250)
+        # 关闭后 0.35s 内产品拒绝重开（just_closed(0.35)，重开拿到的是旧菜单）。
+        # 以前只是「toggle + pump(250) 碰巧跑够了 0.35s」，窗口泄漏修掉后就不够了。
+        deadline = time.perf_counter() + 1.5
+        while menu.just_closed() and time.perf_counter() < deadline:
+            pump(20)
+        self.assertFalse(menu.just_closed(), "弹窗关闭后仍未放行重开")
         menu2 = self.open_menu()
         self.assertNotEqual(menu2.card.name().lower(), dark_card)
 
@@ -287,7 +295,11 @@ class ToggleTests(_WinBase):
         menu = self.open_menu()
         self.w._open_extra_preset_menu()
         self.assertFalse(menu.alive())
-        time.sleep(0.4)
+        # 产品在关闭后 0.35s 内拒绝重开（just_closed(0.35)）：等它放行，别盲睡 0.4s
+        deadline = time.perf_counter() + 1.5
+        while menu.just_closed() and time.perf_counter() < deadline:
+            pump(20)
+        self.assertFalse(menu.just_closed(), "弹窗关闭后仍未放行重开")
         menu2 = self.open_menu()
         self.assertIsNot(menu2, menu)
         self.assertTrue(menu2.alive())

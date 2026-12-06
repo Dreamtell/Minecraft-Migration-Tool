@@ -53,7 +53,8 @@
 1. 跑测试：`python tools/run_all.py`（每文件独立进程，退出码可信）
 2. **提交**：别把半成品留在工作区——工作区是"没人管"的区域，下一个人一切换分支就没了
 3. **推送**：`git push origin <你的分支>`
-4. **写交接**：在 `docs/HANDOFF.md` / `docs/QT_MAIN_STATUS.md` 写清「做到哪、下一步、已知坑」
+4. **写交接**：在 `docs/HANDOFF.md`（总）/ `docs/HANDOFF-qt-main.md`（Qt 侧）写清「做到哪、下一步、已知坑」。
+   `docs/QT_MAIN_STATUS.md` 只是历史存档，**不要再往里写现状**。
 5. 收工前最后一条命令永远是 `git status --short`，应当是**空的**
 
 ### 接棒时（下一棒）

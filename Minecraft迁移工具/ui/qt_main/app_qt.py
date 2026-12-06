@@ -151,6 +151,11 @@ def run(icon_path=None):
     # 测试里直接建 QtMainWindow 不走这里，拿不到就退回"请手动重启"。
     win.restart_app = restart_app
 
+    # 主窗口背景图:铺在 central widget 最底下。卡片(look.SectionFrame)只画边线、
+    # 不填底色,所以图会从卡片内部透出来,而日志框/输入框各自不透明、可读性不受影响。
+    from ui.qt_main import backdrop as _backdrop
+    _backdrop.install(win)
+
     # 托盘:关窗不再退出,由 close_action 决定;没有系统托盘就退回"关窗即退出"
     tray = None
     if QtTray.available():

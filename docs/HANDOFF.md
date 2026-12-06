@@ -1,7 +1,7 @@
 # 会话交接（Hand-off）
 
 > 基线提交：**不写死**——分支和提交号常变，一律以 `git branch --show-current` 与 `git log -1` 为准
-> 最近更新：2026-11-28（v5.0.0 已发布；**v5 之后产品主线已是 Qt 主界面**，见下方「先读这里」
+> 最近更新：2026-12-05（v5.0.0 已发布；**v5 之后的开发主线是 Qt 主界面**，见下方「先读这里」
 > 与 `docs/HANDOFF-qt-main.md`；换机器上手看仓库根 `AGENTS.md`）
 > 这份文件是跨会话的记忆。新会话开工前先读它，能省掉一轮"你重新熟悉环境"。
 > 文中的路径与提交号都经过实测核对；与旧版记录冲突时**以本文为准**。
@@ -10,8 +10,10 @@
 
 ## 先读这里：Qt 主界面（v5 之后的主线）
 
-v5 之后**产品主界面是 Qt 版**（`Minecraft迁移工具/ui/qt_main/`，29 个模块），Tk 版仍在但只做
-修复与打磨。两套界面共用同一份 `core/` 与 `utils/`，也共用同一份配置 JSON。
+v5 之后**开发主线是 Qt 主界面**（`Minecraft迁移工具/ui/qt_main/`，37 个 `.py`：31 个正式模块
++ 3 个 `*_demo` 预览入口 + 1 个孤儿 `star_slider.py`，外加 `__init__` / `__main__`），但**运行
+缺省仍是 Tk 后端**；Tk 版仍在，做修复与打磨。两套界面共用同一份 `core/` 与 `utils/`，也共用
+同一份配置 JSON。
 
 - **入口分流**：`app.py:320-324` → `ui/qt_main/app_qt.run()`。`MCTOOL_MAIN=tk|qt` 强制覆盖，
   否则看配置 `main_window_backend`（**缺省仍是 `"tk"`**）。PySide6 缺失或被关掉时静默回落 Tk。
@@ -29,10 +31,10 @@ v5 之后**产品主界面是 Qt 版**（`Minecraft迁移工具/ui/qt_main/`，2
 | 项 | 值 |
 |---|---|
 | 仓库 | 放在哪个目录都行，产品在子目录 `Minecraft迁移工具\`（作者机器上是 `%USERPROFILE%\PycharmProjects\Minecraft-Migration-Tool`，2026-11-14 从 `Downloads\output` 搬来，**路径仅作示例**）；工作分支见 `git branch --show-current` |
-| 源码根 | `Minecraft迁移工具\`（Tk 主进程 + Qt 子进程） |
+| 源码根 | `Minecraft迁移工具\`（两套主界面共用 `core/` / `utils/`，进程模型见下方「架构」） |
 | Python | 3.12（`python -V` 自行确认；作者机器 3.12.4） |
 | 远端 | `https://github.com/Dreamtell/Minecraft-Migration-Tool.git` |
-| 依赖 | `pip install -r requirements.txt`（Pillow · PyInstaller · tkinterdnd2）；**PySide6 在仓库根 `_qt\`（约 211 MB，不进 git）**，新机器要 `pip install "PySide6==6.11.2" --target _qt` |
+| 依赖 | `pip install -r requirements.txt`（13 个包：必需 Pillow · tendo · winotify · comtypes；可选 tkinterdnd2 · matplotlib · numpy · pywin32 · pywinstyles；`core/mca` 另需 nbtlib · lz4 · xxhash；打包用 PyInstaller）；**PySide6 6.11.2 在 site-packages 或仓库根 `_qt\`（约 213 MB，不进 git）都行**，走 `_qt\` 要 `pip install "PySide6==6.11.2" --target _qt`（`requirements.txt` 注释里写的 6.12.0 没在本机验证过，按 6.11.2 装） |
 | 配置 | `~/.minecraft_migrate_config.json`；测试可用环境变量 `MCTOOL_CONFIG` 指向临时文件 |
 | 密钥 | `~/.minecraft_migrate_secret.json`（CurseForge Key，**永不提交**） |
 | 档案目录 | **`~/migration_history`**（= `Path(CONFIG_FILE).parent / "migration_history"`，见 `utils/history_store.py:_root()`） |
@@ -42,8 +44,16 @@ v5 之后**产品主界面是 Qt 版**（`Minecraft迁移工具/ui/qt_main/`，2
 > `%USERPROFILE%\migration_history`（当前有 6 份档案）—— 它跟着配置文件所在目录走，
 > 所以 `MCTOOL_CONFIG` 指向临时文件时档案也跟着搬走。
 
-**架构**：Tk 主进程 + PySide6 子进程（`app.py --qt-host` 画大视图/图表，避免 Tk/Qt GIL 冲突）。
-**主进程绝不 import Qt。** 两进程只交换 JSON 小文件，写盘前会剥掉密钥。
+**架构**：两套主界面共用 `core/` / `utils/` 和同一份配置，由 `main_window_backend`（缺省 `"tk"`）
+与 `MCTOOL_MAIN=tk|qt` 决定主进程跑哪套：
+
+- **Tk 后端（缺省）**：主进程是 Tk；放大查看 / 差异扫描要 Qt 时走 `python app.py --qt-host`
+  **子进程**，两个进程只交换 JSON 小文件，写盘前会剥掉密钥。**这个主进程绝不 import Qt。**
+- **Qt 后端**：主进程**就是** Qt 应用（`ui/qt_main/app_qt.run()` 起 QApplication + 托盘 +
+  事件循环），QApplication、放大查看、差异窗口全在**同一进程**内建，不加载 Tk。
+
+一个进程里绝不同时建 Tk 与 Qt 窗口（共享主线程 = GIL 致命错误）；Qt 后端中途失败时
+`app.py:238-261` 会重启成纯 Tk 进程。
 
 **约定**：
 
@@ -55,6 +65,11 @@ v5 之后**产品主界面是 Qt 版**（`Minecraft迁移工具/ui/qt_main/`，2
 - 目录结构、换机器时怎么装依赖（含 `_qt`），见仓库根 `AGENTS.md`；
 - 新增配置键**必须同时出现在 `ui/main_window.py` 的 `save_config()` 里**，
   否则用户下次改任何设置都会把它抹掉（`save_config()` 是整体重建字典）。
+- **Qt 侧还有第二条**：`ui/qt_main/window.py` 的 `save_config()` 走 `dict(self.config)` 合并，
+  只更新它自己编辑的那十几项、**不清理键**；`self.config` 是启动时的快照，所以外部手删的键
+  会被它下一次保存复活。要让新键在 Qt 侧落地，得同时进 `qt_main/settings.py` 与
+  `qt_main/window.py` 的键清单（`utils/config.py` 的 `save_raw_config()` 是读-改-写，会保留
+  没列出的键）。
 
 ---
 
@@ -96,7 +111,7 @@ v5 之后**产品主界面是 Qt 版**（`Minecraft迁移工具/ui/qt_main/`，2
 3. **列宽要固定**：名称列按最长条目量、徽章列固定宽，否则加完一项出现 ✓ 时说明文字
    会被挤短、整行跳一下。说明放不下用省略号截断（Tk 的 Label 不会自己省略，会硬切）。
 
-### 延迟图表 `ui/mw_pages.py`（1840 行）
+### 延迟图表 `ui/mw_pages.py`（1850 行）
 
 - Modrinth / CurseForge **两条线**，共用时间基准，PCHIP 插值，独立末端缓动
 - 面积填充（`antialiased=False`，否则 28fps）、顶部横排图例、悬停同时显示两边
@@ -118,27 +133,32 @@ v5 之后**产品主界面是 Qt 版**（`Minecraft迁移工具/ui/qt_main/`，2
 
 详细交接（任务来源、取舍、自测步骤）：`docs/HANDOFF-flip-button.md`
 
-- 只换了「开始迁移」这一个按钮（`mw_pages.py:687` 把 `create_gradient_button` 换成
-  `create_flip_button`）；其余 86 个按钮仍是 `helpers.py:1684` 的老工厂
+- 只换了「开始迁移」这一个按钮（`mw_pages.py:897` 把 `create_gradient_button` 换成
+  `create_flip_button`）；其余 93 处调用仍是 `utils/helpers.py:2086` 的老工厂
 - **视觉语言照抄 `特效2.py` 原型**（用户原话「我想要原特效文件一模一样的按钮，不要模仿
-  本程序」）：近黑暗面竖直渐变 + 左侧 4px 竖条 + 1.2px 细描边（内缩 0.8）+ 悬停白色斜
-  扫光 + 红背斜纹 / 底部进度条；没有副标题（38px 高放不下 SOLO QUEUE 那行，用户选的）
+  本程序」）：近黑暗面竖直渐变 + 左侧 3px 竖条（`_ACCENT_W 3.0`，内缩 4/6，做成胶囊而
+  不贴边）+ 1.2px 细描边（内缩 0.8）+ 悬停白色斜
+  扫光 + 红背斜纹 / 底部进度条；没有副标题（原 38px 高放不下 SOLO QUEUE 那行，用户选的；
+  后来三个按钮统一放大到 44px）
 - 像素级对齐证据：关掉原型 hover（`fx.hover_amt=0`，注意 `_prepare` 默认给的是 1.0，
   直接 `--shot` 截出来的原型图**是悬停态**）后同一取样点 face_top (25,39,30) /
   face_bot (12,21,15) / 左竖条 (61,86,71)=`#3d5647`；我的按钮 (25,39,29) / (12,21,15) /
   (56,79,66)
 - **真透视不是压扁**：四角 3D 旋转 → 相机透视 → `PIL Image.transform(PERSPECTIVE)` 贴面。
-  实测宽度几乎不变（128~132px）、高度 38→2→38，90° 时收成一条 2px 的 accent 亮线
+  实测宽度几乎不变（128~132px）、高度 38→2→38（当时按钮高 38，现在统一放大到 44），
+  90° 时收成一条 2px 的 accent 亮线
 - 三面语义：正面绿（🚀 开始迁移）/ 正面黄（🚀 模拟运行，`dry_run` 打开时）/ 背面红
   （⏳ 迁移中...）。禁用态是暗面 + 灰竖条 + 灰细描边（不是亮灰药丸）；翻转过程不切灰
   （否则前半程闪一下）；背面永不灰（否则「迁移中」只剩一块灰）
-- 点下去翻红、跑完翻回；入口 `mw_migration.py:1174 _flip_start_btn` 用 getattr 兜底，
+- 点下去翻红、跑完翻回；入口 `mw_migration.py:1431 _flip_start_btn` 用 getattr 兜底，
   按钮降级回老工厂时不报错
-- 手感三档（设置 → 🎨 外观与启动）：干脆 240ms / 标准 320ms / 沉 460ms，`over` 分别
-  1.30 / 0.90 / 0.55（配置键 `start_btn_feel`）；实测 246.5 / 328 / 473ms。
-  **现在手感由「特效强度」派生**（见第一节末尾），设置里不再单独给下拉
+- 手感三档（设置 → 🎨 外观与启动）：干脆 340ms / 标准 460ms / 沉 720ms，`over` 分别
+  1.20 / 0.85 / 0.45（`sink` 0.05 / 0.06 / 0.10，配置键 `start_btn_feel`）。
+  **手感由独立配置键 `start_btn_feel` 决定，不再随「特效强度」变化**（94d865a 起从
+  `fx` 里摘出来了，见第三节）；Tk 与 Qt 的 `PRESETS` 同值
 - hover 不再是 `hover_pair` 提亮，而是原型的 `lerp(edge, edge_hot, hv)` 换面 + 扫光；
-  淡入 90ms / 淡出 150ms，按 4 档量化（0/⅓/⅔/1）
+  淡入 90ms / 淡出 150ms，按 25 档量化（`_HV_LEVELS`，0 / 0.04 / … / 1.0；4 档时亮度只跳
+  4 下，看着就是高亮帧数太低）
 - 常驻动画由 `after(33ms)` 驱动（≤30fps），`_tick_wanted` 判定：只有 hover 未到位、
   扫光、背面斜纹/进度条在跑时才起表；离开 / 翻回 / 禁用都会停表（实测 idle false →
   hover true → leave false → 背面 true → 正面 false → 禁用 false，不空转）；
@@ -153,7 +173,8 @@ v5 之后**产品主界面是 Qt 版**（`Minecraft迁移工具/ui/qt_main/`，2
   系数；⑤ ease-out-back 取整会跳过 0.5，必须把最接近 0.5 的帧钉成 0.5 才有那条亮线；
   ⑥ 扫光半宽必须按比例取 `110/420=0.2619`（照抄绝对 110px 会把 110 宽的按钮整面刷白）；
   ⑦ 圆角取 8（原型的 12 是 96px 高上的值，按钮族既定值是 8）
-- 有意偏离原型的取舍：标题 16px（原型 30/96≈0.31，折算到 38px 只有 12px 太瘦）；
+- 有意偏离原型的取舍：标题字号按高度自适应 `round(h*0.42)` 夹 11–24（主界面 `btn_h=44`
+  → 约 18px；原型 30/96≈0.31，折算到 38px 只有 12px 太瘦）；
   圆角 8；无副标题；保留 emoji
 ### 其它
 
@@ -296,24 +317,78 @@ v5 之后**产品主界面是 Qt 版**（`Minecraft迁移工具/ui/qt_main/`，2
     `probe_minimap_act.py`（5000 行满额日志上的点击/拖动/滚轮/追加）。`ImageGrab` 抓的是
     屏幕像素，探针里要先把窗口 `-topmost` 再等一会儿，否则抓到别的窗口的内容
 
+### 崩溃诊断（Qt 独有，2026-11 接进界面）
+
+内核在 `core/crash_analyser/`（15 个 `.py`、3,328 行）：读实例的 `logs/`、`crash-reports/`、
+`hs_err_pid*.log` 和 `mods/` 元数据，按版本兼容层解析，再跑规则引擎得出 findings；
+`snapshots.py` 每次诊断往 `Path(CONFIG_FILE).parent / "crash_snapshots"` 写一份 mod 快照
+（第一次没有旧快照 → 差分为空，这是设计，不是 bug）。
+
+界面在 `ui/qt_main/crash_page.py`（805 行）：`CrashWindow`（非模态、单例）+ `CrashWorker`
+（`QObject` 放进 `QThread`，线程**不挂窗口**、登记在模块级 `_LIVE_THREADS`，所以分析途中
+关窗不会 abort 进程）+ `make_crash_link`。
+
+- 两个入口：顶栏 🩺 崩溃诊断（`window.py:1212` → `_open_crash_diag`，定义在 `window.py:1034`）；
+  源路径卡第二行「诊断这个实例的崩溃 ›」（`window.py:1284-1287`，工厂 `crash_page.py:187`）。
+- 规则命中后的动作按钮还没有落点：`ACTION_HANDLERS = {}`（`crash_page.py:57`）。
+- Tk 版**没有**这个入口。
+- 细节见 `docs/CRASH_ANALYSER_INTEGRATION.md`；回归 `tools/test_crash_*.py` 与
+  `tools/test_qt_crash_page.py`。
+
+### `core/mca`（存档区块读写，尚无界面入口）
+
+- 12 个模块、2,600 行，移植自 MCA Selector 的 `io/mca` / `selection` / `filter`：读写
+  `r.<x>.<z>.mca`（含 entities / poi 与外置 `.mcc`）、解析区块 NBT、过滤表达式
+  （Java 原样语义）、删除 / 导出 / 导入。
+- **产品代码零 import**：全仓消费者只有 `tools/test_mca_*.py`（5 个文件）和夹具
+  `tools/_mca_truth.py`；没有界面入口，ops 也没有进度回调 / 取消。
+- 依赖是「用到时才必需」：`nbtlib` + `numpy` 是 `nbtio.py` / `ops.py` 的顶层 import；`lz4` 与
+  `xxhash` 在 `lz4block.py` 里是 try/except 的可选 import（`xxhash` 缺了走纯 Python 后备）。
+  所以**哪天顶层 `import core.mca`，`nbtlib` / `numpy` 就从可选变硬依赖**，启动路径要重新量；
+  `lz4` 缺了不会优雅降级，而是读写 LZ4 区块时抛 `RuntimeError`（不是 `McaError`）。
+- 回归：`python tools/run_all.py mca` 只跑那 5 个测试文件。
+
+### Qt 主界面 2026-11~12 新增的模块
+
+| 模块 | 行数 | 做什么 |
+|---|---|---|
+| `boot_splash.py` | 58 | 启动闪屏时序 `start` / `finish`；正式入口 `app_qt.run` 与预览入口 `python -m ui.qt_main` 共用，真正的闪屏进程是 `ui/splash_qt.py` |
+| `list_progress.py` | 401 | 清单文本框下面的液态滚动进度条（Tk `LiquidProgress` 的 Qt 版） |
+| `preset_menu.py` | 779 | Qt 版「＋ 常用目录 ▾」分组卡片弹窗，对齐 `ui/preset_menu.py` |
+| `rounded_edit.py` | 129 | 按物理像素自绘的圆角单行输入框 `RoundedLineEdit`（见文末 2026-12-05 交接） |
+| `settings_bg.py` | 609 | 设置窗动态背景（星云 + 星空 + 软线，见第五节末） |
+
 ---
 
 ## 三、新增配置键
 
-`history_limit` · `pack_warning` · `float_edge_fx` · `start_btn_feel` ·
-`net_float_on` / `_x` / `_y` / `_size` / `_shadow` / `_dock` · `fx_level`
+`history_limit` · `pack_warning_collapsed` · `float_edge_fx` · `start_btn_feel` ·
+`scroll_speed` · `start_countdown` · `list_tab` · `toast_on` ·
+`net_float_on` / `_x` / `_y` / `_size` / `_shadow` / `_dock` · `fx_level` · `main_bg_image` · `main_bg_offset`
 
-`fx_level`（off / light / standard / full）= 设置里的「特效强度」，一口管四件事：
-启动动画、浮标贴边粒子、开始按钮手感、消息卡片（吐司）动画。派生值仍然写回
-`splash` / `float_edge_fx` / `start_btn_feel` 三个老键，所以**老配置不动、老代码不用改**；
+其中四个是 2026-11 之后加的：`scroll_speed` 是滚轮五档（1~5，默认 3 = 原速）、
+`start_countdown` 是开始前倒计时秒数（1~10）、`list_tab` 是上次停在三份清单的哪一页
+（0/1/2）、`toast_on` 是右下角吐司总开关（缺省开）。
+
+`fx_level`（off / light / standard / full）= 设置里的「特效强度」，一口管三件事：
+启动动画、浮标贴边粒子、消息卡片（吐司）动画。派生值仍然写回
+`splash` / `float_edge_fx` 两个老键，所以**老配置不动、老代码不用改**；
+**按钮翻面手感不在其中**（94d865a 起独立成 `start_btn_feel`，见第二节）。
 `utils/fx.py` 是唯一真理表（`PRESETS`），Qt 与 Tk 共用。注意读配置要走
 `fx.from_config(cfg)`（没有 `fx_level` 时原样返回），否则手改过的档位不会生效
+
+`main_bg_image` 是 Qt 主窗口的背景图路径（空串 = 纯色底），2026-12-06 加，只在设置里选本地图片。
+**Tk 侧不认也不画**，只在 `ui/main_window.py` 的 `save_config()` 里原样带走 —— 它若不在那份全量列表里，
+用户下一次在 Tk 界面改任何设置都会把这个键抹掉。Qt 侧写它时要同时改 `win.config` 快照（合并保存，见
+`docs/HANDOFF-qt-main.md` §11.1 / §17）。
+`main_bg_offset` 是背景图的取景位置 `[水平, 垂直]`，各 -100~100 的百分比，0 = 居中；
+同样由 Tk 侧原样带走，Qt 侧同样要同步 `win.config`。
 
 ---
 
 ## 四、踩坑记录（务必保留）
 
-### 浮标的六条命
+### 浮标的八条命
 
 1. **创建时 `withdraw()` 会让 `UpdateLayeredWindow` 永久失败** → 窗口只剩方块底色。
    隐藏必须用 `_park()`（挪到 -32000）。
@@ -321,14 +396,15 @@ v5 之后**产品主界面是 Qt 版**（`Minecraft迁移工具/ui/qt_main/`，2
 3. 拖动期间 **Enter/Leave 与提示变化绝不能重画图标**（6 倍超采样一次 20~30ms，就是"掉帧"）。
 4. `wm_frame()` 在窗口隐藏时返回子窗口 → 用 `_real_hwnd()` 向上找。
 5. `-topmost` 会压住别的程序 → 已去掉。
-7. **贴边悬停的展开/收缩不能用 `<Enter>`/`<Leave>` 判断**。展开会让窗口变大（右贴边时向左长），
-   Windows 在几何变化时会**再判一次 `<Leave>`** —— 假离开。据它收缩就进死循环：
-   收缩 → 光标落回小标签 → `<Enter>` → 展开 → 假 `<Leave>` → 收缩……
-   实测光标**完全静止**时 2.2 秒里换了 5 次形态、发起 2 次收缩（看着就是不停闪）。
-   原来靠 180ms 延迟只是把循环拖慢，没根治。现在的判据是 `_cursor_inside()`
-   （`GetCursorPos` + 窗口矩形）：`_on_leave` 里光标还在就忽略，`_collapse_now` 里再确认一次。
-   修完：静止 2.2 秒 0 次换形态；真实进出每次只换 1 次（进/出/进 = 3 次）。
-6. **`_blit` 里 ULW 的 `SourceConstantAlpha` 必须用 `self._alpha`**。曾经写死 255，
+6. **贴边悬停的展开/收缩不能用 `<Enter>`/`<Leave>` 判断**，只能用 `GetCursorPos` 轮询。
+   展开会让窗口变大（右贴边时向左长），Windows 在几何变化时会**再判一次 `<Leave>`** —— 假离开。
+   两头都会出事：信它 → 展开/收缩来回抖（光标**完全静止**时 2.2 秒里换了 5 次形态、发起 2 次
+   收缩，看着就是不停闪）；丢它 → 假事件被吃掉后，真的移开也不再有新事件，展开态永远收不回去。
+   原来靠 180ms 延迟只是把循环拖慢，没根治。现在的做法：`_hover_update()` 只按真实光标位置
+   判定（`_cursor_inside()` = `GetCursorPos` + 窗口矩形；`_on_leave` 里光标还在就忽略，
+   `_collapse_now` 里再确认一次），再加 `_poll_hover()` 每 120ms 自驱巡一次（实测人造卡死态
+   600ms 内自愈）。修完：静止 2.2 秒 0 次换形态；真实进出每次只换 1 次（进/出/进 = 3 次）。
+7. **`_blit` 里 ULW 的 `SourceConstantAlpha` 必须用 `self._alpha`**。曾经写死 255，
    于是 `_fade_to()` 只改 `_alpha` 却合成不出任何变化 —— 实测同一窗口
    alpha=255 / 0 / 128 的截屏像素**完全一致**，也就是说"溶解式换形态"一直是硬切，
    贴边收纳时看着就是闪一下。判断这类问题别读代码猜，**截屏比对**一次就定案。
@@ -337,11 +413,6 @@ v5 之后**产品主界面是 Qt 版**（`Minecraft迁移工具/ui/qt_main/`，2
    肉眼完全看不见（2026-11 修：常量固定 255，淡入淡出只走逐像素 alpha）。
    另外淡入淡出必须按真实时间 + 跟随刷新率排帧（`after(16)` + 固定帧数在真 mainloop 里
    一半的帧会滑到 31ms，45ms 的淡出只剩 2~3 帧还不均匀）。
-7. **贴边悬停的展开/收缩不能用 `<Enter>`/`<Leave>` 判断**，只能用 `GetCursorPos` 轮询。
-   展开会改窗口矩形，Windows 在几何变化时会再判一次 `<Leave>`（假离开）。两头都会出事：
-   信它 → 收到/展开来回抖（光标静止 2.2 秒换 5 次形态）；丢它 → 假事件被吃掉后，真的移开也不再
-   有新事件，展开态永远收不回去。现在的做法：`_hover_update()` 只按真实光标位置判定，
-   `_poll_hover()` 每 120ms 自驱巡一次（实测人造卡死态 600ms 内自愈）。
 8. **换形态必须交叉溶解，不能"淡出→换尺寸→淡入"**。后者会让浮标先彻底透明 45ms 再淡回来，
    就是"闪一下"。现在 `_redraw_faded()` 把两边的图按贴边锚点对到同一画布、逐帧 `Image.blend`，
    过渡期临时用较大窗口，结束落到目标尺寸（实测上传帧的最小内容不透明度 79，无空帧）。
@@ -466,8 +537,8 @@ v5 之后**产品主界面是 Qt 版**（`Minecraft迁移工具/ui/qt_main/`，2
 
 `time.get_clock_info("monotonic").resolution == 0.015625`（GetTickCount64）。4ms 排帧时
 **4 帧里有 3 帧 dt 算成 0**。算 dt 一律用 `time.perf_counter()`（分辨率 1e-7）。
-仓库里还剩 `hangwatch.py`（100ms 看门狗）和 `mw_log.py:448`（25ms 淡入节流）在用 monotonic，
-它们的量级远大于 15.6ms，**不需要改**。
+仓库里还剩 `utils/hangwatch.py`（100ms 看门狗）、`core/mod_search.py`（联网重试冷却时间戳）
+和 `ui/qt_big_view.py` 的帧计时在用 monotonic，它们的量级远大于 15.6ms，**不需要改**。
 
 ### 坑 3：`self._w` 是 tkinter 的控件路径名，不能拿去存东西
 
@@ -490,13 +561,16 @@ CoarseTimer 与 PreciseTimer 都能排到 4ms（p50 4.00 / 4.01）。选 Precise
 
 ### 坑 6：视图被 see() 硬拽时，平滑滚动必须让位
 
-日志这类会"自动跟到底"的控件，`see(tk.END)` 和平滑滚动是**两个驱动**：动画链的目标按
-像素算，视图被硬拽之后那条链还会按旧目标继续往底部顶（顶到"滚不动"才退出），表现就是
-"被拽一下又自己往前拱"。所以拽之前先 `sc.stop()`。
+日志这类会"自动跟到底"的控件，跟底和平滑滚动是**两个驱动**：动画链的目标按像素算，
+视图被硬拽之后那条链还会按旧目标继续往底部顶（顶到"滚不动"才退出），表现就是
+"被拽一下又自己往前拱"。所以拽之前先 `sc.stop()`。（以前跟底用 `see(tk.END)`，现在改成
+每个刷新周期一次 `yview_moveto(1.0)`，但"两个驱动"这条没变。）
 
-而且 `see()` 必须节流（现为 80ms）：`ui/mw_log.py` 的注释里曾写着"80ms 一次"，
-**代码里根本没有实现**，每行都拽一次 —— 实测日志涌入 170 行/秒时 `see` 也是 170 次/秒，
-节流后约 10 次/秒。**注释承诺的行为一定要去代码里核对**，这个仓库已经出现过两次这种偏差。
+自动跟底现在在 `ui/live_log.py` 的 `LiveLogView.refresh` / `_finish_update`：每个刷新周期一次
+`yview_moveto(1.0)`（`ui/live_log.py:223`、`:234`），`refresh` 由 `ui/mw_log.py` 的
+`_tick_log_views`（33ms）驱动 —— 已经不经过 `see()`，早先那个「`see()` 没有 80ms 节流」的
+问题随搬迁一起消失。`ui/mw_log.py` 里只剩一处无关的 `see()`（`:206`，点色点跳行用）。
+**注释承诺的行为一定要去代码里核对**，这个仓库已经出现过两次这种偏差。
 
 ### 实测成绩（作者机器，240Hz 屏；不同刷新率按比例变化属正常）
 
@@ -510,9 +584,11 @@ CoarseTimer 与 PreciseTimer 都能排到 4ms（p50 4.00 / 4.01）。选 Precise
 **速度不变性**是单独验过的：同样 600px，4 / 16 / 33ms 三档排帧的收敛时间是
 400.8 / 400.0 / 400.2ms。验收任何帧率改动时这两条要一起看：fps 上去了、收敛时间没变。
 
-**滚动速度用 `SmoothScroller.GLIDE_SCALE` 显式标定**（默认 1.25）。帧率从 62 提到
-229 之后，同样一格滚轮的总耗时从 97ms 掉到 76ms —— 速度不该由帧率隐式决定。实测（一格 39px、
-4ms 排帧）：1.0 → 72ms、1.25 → 92ms、1.4 → 101ms、1.6 → 112ms。觉得快/慢就调这一个数，
+**滚动速度用 `SmoothScroller.GLIDE_SCALE` 显式标定**（默认 1.0）。帧率从 62 提到
+229 之后，同样一格滚轮的总耗时从 97ms 掉到 76ms —— 速度不该由帧率隐式决定。设置里的
+`scroll_speed` 五档对应 `_SPEED_SCALES = (1.60, 1.30, 1.00, 0.85, 0.75)`（**默认第 3 档 =
+1.0**）。实测（一格 39px、4ms 排帧）：1.60 → 112ms、1.30 → 95ms、1.00 → 73ms、
+0.85 → 65ms、0.75 → 59ms。觉得快/慢就调档位（或这一个数），
 别去改 ease/accel。注意 Qt 大视图（WHEEL_FRAME_S）和迁移历史的 _SmoothText（_REST）各有
 自己的等价常量。
 
@@ -539,8 +615,9 @@ CoarseTimer 与 PreciseTimer 都能排到 4ms（p50 4.00 / 4.01）。选 Precise
   `QCursor.pos()` → `mapFromGlobal()` 再判是否在窗内。
 - **两只缓存**：星云 + 暗角烘进 `QPixmap`（0.35 s 重烘）；**星星必须每帧现画** ——
   放进缓存会变成 10Hz 跳帧，看起来在闪。换主题/换档位/跨屏缩放都必须作废缓存。
-- **透出方式**：分区卡 `#sectionBody` 底色用 `rgba(bg, 86%)`，页容器 `holder` 与其
-  viewport 设成透明 —— 否则不透明底色会把背景整块盖住（先试过只留四周边距，几乎看不见）。
+- **透出方式**：页容器 `holder` 与其 viewport 设成**全透明**（`background: transparent` +
+  `setAutoFillBackground(False)`），分区卡 `QFrame#sectionBody` 只留 1px 主色描边、**不铺
+  底色**（266f933）—— 否则不透明底色会把背景整块盖住（先试过只留四周边距，几乎看不见）。
 - 回归：`tools/test_qt_settings_bg.py`（档位数量、起停表、鼠标牵线、缓存作废、off 不画）。
 
 ## 六、待办
@@ -550,11 +627,11 @@ CoarseTimer 与 PreciseTimer 都能排到 4ms（p50 4.00 / 4.01）。选 Precise
 | **进行中** | 用户口述清单：已过「浮标」「迁移历史」。原定的下一条「迁移锁屏」**已作废**——功能 2026-10-31 整体移除（见第四节），下一条等用户口述 |
 | 中 | 打包验证（`--exclude-module numpy` 去掉后 matplotlib/TkAgg 未实跑）；**Qt 主界面成为默认后端后要重打一次**，确认 `_qt`/PySide6 只带一份、体积与启动时间可接受 |
 | 中 | MC百科接入（跳转链接零风险 → API 需申请） |
-| 低 | 浮标：Qt 版已实现在 `ui/qt_main/net_float.py`（见分册）；Tk 版 `ui/net_float.py` 是否继续跟进**待定** |
+| 低 | 浮标：Qt 版在 `ui/qt_main/net_float.py`（见分册）；Tk 版 `ui/net_float.py`（2292 行）2026-11 已跟进 19 条修复（见第四节），后续两边同步维护 |
 | 低 | 档案卡列表每帧 4.6ms 里 Tk 重绘占 3.6~4.4ms；要再降只能改画法（Tk 原生绘制/减图元） |
-| 低 | 未改动的动画仍是老节奏：曲线图 4fps、进度条 30fps、流动边 30fps、标签页滑动 12ms（本轮只做滚动） |
+| 低 | 未改动的动画仍是老节奏：曲线图 4fps、进度条 30fps、标签页滑动 12ms（本轮只做滚动）；流动边已随迁移锁屏在 2026-10-31 整体移除 |
 | 低 | 翻转按钮只接了「开始迁移」一颗；其余按钮要不要跟进（以及 hover 浮起/扫光）未定 |
-| 低 | Qt 侧遗留：`ui/mw_qt.py:118-179` 的 `_pump_qt`/`_flush_qt_deletes` 是「Tk 内 processEvents 驱动 Qt」时代产物，`_qt_views` 全仓无 append → 空转（静态结论，未运行验证）；`ui/qt_main/__init__.py:14-17` 列的 `paths.py`/`lists.py`/`log.py` 已不存在；`ui/qt_main/buttons.py:113` `ButtonPrefsDialog` 与 `window.py:1546` `_open_button_prefs` 全仓无调用点 |
+| 低 | Qt 侧遗留：`ui/mw_qt.py:118-179` 的 `_pump_qt`/`_flush_qt_deletes` 是「Tk 内 processEvents 驱动 Qt」时代产物，`_qt_views` 全仓无 append → 空转（静态结论，未运行验证）；`ui/qt_main/__init__.py:14-17` 列的 `paths.py`/`lists.py`/`log.py` 已不存在；`ui/qt_main/window.py:1959` 的 `_open_button_prefs` 全仓无调用点、也没有信号连过来，它内部的 `ButtonPrefsDialog`（`ui/qt_main/buttons.py:113`）因此永远不会弹出 ——「界面按钮」真正的入口在设置窗第 4 页 |
 
 ---
 
@@ -588,7 +665,9 @@ app.main()
   漏掉的。压测至少用满宽度 + 栈满 4 条。
 
 Qt 侧测试套路不同（`tools/run_all.py` 分进程、`QT_QPA_PLATFORM=offscreen`、`MCTOOL_CONFIG`
-隔离、21 个 `tools/test_qt_*.py` 的三组分工），见 `docs/HANDOFF-qt-main.md` §12。
+隔离、28 个 `tools/test_qt_*.py` 的分组分工），见 `docs/HANDOFF-qt-main.md` §12。
+全量测试**不要写死数字**，跑一次 `python tools/run_all.py` 自己数（当前 61 个测试文件、
+1,290 个 `def test_`，且 `tools/test_toast.py` 是冒烟脚本、不在 `def test_` 口径里）。
 
 ## 八、浮层与真透明（吐司踩过的四个坑）
 

@@ -17,6 +17,8 @@ import math
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ui.qt_main import backdrop
+
 # ---- 按钮配色(ui/mw_common.py 的 _BTN_*,以及顶栏两颗图标按钮的色) ----
 BTN_NEUTRAL = ("#1e88e5", "#42a5f5")      # 查看 / 检查 / 打开 / 浏览
 BTN_ADD = ("#43a047", "#66bb6a")          # 添加 / 导入 / 扫描
@@ -401,6 +403,15 @@ def build_qss(theme):
             /* 宽度与失焦态保持一致（1px），只换颜色 —— 理由同上一条。 */
             border: 1px solid {bd_focus};
         }}
+        /* 清单（三个列表）例外：聚焦时的蓝框要和路径编辑框一样厚。
+           RoundedLineEdit 按物理像素自绘 2px，这里用 QSS 的 2px（100% 缩放下等价）。
+           边框 +1px 的同时内边距 -1px，内容盒（border+padding）不变，聚焦不跳。 */
+        QTextEdit#modListEdit:focus,
+        QTextEdit#configListEdit:focus,
+        QTextEdit#extraListEdit:focus {{
+            border: 2px solid {bd_focus};
+            padding: 1px {AREA_RADIUS - 1}px {AREA_RADIUS - 1}px {AREA_RADIUS - 1}px;
+        }}
         /* QToolTip 是原生顶层窗口,窗口本身不透明:圆角处会露出窗口的白底矩形,
            看起来就是「外方内圆」的怪框(截图里主题按钮的提示框)。这里改直角 + 细边框。 */
         QToolTip {{
@@ -607,7 +618,7 @@ def draw_3d_border(painter, rect, bg, relief="groove", width=2):
 
 
 def draw_3d_border_physical(painter, widget, top_logical, bg, relief="groove", width=2,
-                            fill=None):
+                            fill=None, top_gap=None):
     """在控件上画 3D 边,每一圈都是**整数个物理像素**。
 
     Tk 的 2px 边在 125% / 150% 缩放下仍然是 2 个物理像素(一暗一亮)。Qt 6 在 125% 下
@@ -619,6 +630,8 @@ def draw_3d_border_physical(painter, widget, top_logical, bg, relief="groove", w
     top_logical 是边框顶线的逻辑 y(标题压在线上,所以不是 0)。
     起点向内取整(ceil / floor):控件的裁剪区从 12.5 这种小数开始,向外取整的那一像素会被
     裁掉(实测:最外圈暗线消失,只剩亮线)。fill 给了就先把边框内侧整块填上这个颜色。
+    top_gap 给了一段逻辑 x 区间(起, 止):上边线跳过这段不画。区段标题压在线上时用它
+    —— 比「铺一块底色把线盖住」安全,有背景图时也不会显出一块方板。
     """
     xf = painter.deviceTransform()
     sx = xf.m11() or 1.0
@@ -652,6 +665,11 @@ def draw_3d_border_physical(painter, widget, top_logical, bg, relief="groove", w
         painter.fillRect(QtCore.QRectF(lx(x0), ly(y0), lx(x1) - lx(x0), ly(y1) - ly(y0)),
                          QtGui.QColor(fill))
     fill_rect = painter.fillRect
+    gap_dev = None
+    if top_gap is not None:
+        g0 = xf.map(QtCore.QPointF(top_gap[0], top_logical)).x()
+        g1 = xf.map(QtCore.QPointF(top_gap[1], top_logical)).x()
+        gap_dev = (int(round(g0)), int(round(g1)))
     for ring in range(half * 2):
         tl, br = (outer_tl, outer_br) if ring < half else (inner_tl, inner_br)
         dl, dt_ = x0 + ring, y0 + ring               # 这一圈左 / 上线所在的设备像素
@@ -660,7 +678,13 @@ def draw_3d_border_physical(painter, widget, top_logical, bg, relief="groove", w
             break
         ctl, cbr = QtGui.QColor(tl), QtGui.QColor(br)
         wpx, hpx = 1.0 / sx, 1.0 / sy
-        fill_rect(QtCore.QRectF(lx(dl), ly(dt_), lx(dr + 1) - lx(dl), hpx), ctl)       # 上
+        segs = [(dl, dr + 1)]
+        if gap_dev is not None:
+            ga, gb = max(dl, gap_dev[0]), min(dr + 1, gap_dev[1])
+            segs = [(dl, ga), (gb, dr + 1)] if gb > ga else [(dl, dr + 1)]
+        for sa, sb in segs:                                                     # 上(可断开)
+            if sb > sa:
+                fill_rect(QtCore.QRectF(lx(sa), ly(dt_), lx(sb) - lx(sa), hpx), ctl)
         fill_rect(QtCore.QRectF(lx(dl), ly(dt_), wpx, ly(db + 1) - ly(dt_)), ctl)      # 左
         fill_rect(QtCore.QRectF(lx(dl + 1), ly(db), lx(dr + 1) - lx(dl + 1), hpx), cbr)  # 下
         fill_rect(QtCore.QRectF(lx(dr), ly(dt_ + 1), wpx, ly(db + 1) - ly(dt_ + 1)), cbr)  # 右
@@ -715,11 +739,17 @@ class SectionFrame(QtWidgets.QFrame):
         fg = self._theme.get("labelframe_fg", self._theme.get("fg", "#000000"))
         th = self._title_h()
         top = th // 2
-        draw_3d_border_physical(p, self, top, bg, "groove", 2)
+        tw = p.fontMetrics().horizontalAdvance(self._title) if self._title else 0
+        # 标题压在上边线上(Tk 的 LabelFrame 就是这规矩)。纯色底:画完边再铺一块底色把线擦掉。
+        # 有背景图时不能铺实色 —— 那块主题底色会在照片上显成一块方板
+        # (用户原话「文字背景有点问题」),所以改成画边时直接跳过这段。
+        gap = None
+        if self._title and backdrop.is_active():
+            gap = (self.TITLE_X - 3, self.TITLE_X - 3 + tw + 6)
+        draw_3d_border_physical(p, self, top, bg, "groove", 2, top_gap=gap)
         if self._title:
-            tw = p.fontMetrics().horizontalAdvance(self._title)
-            # 标题底下的那段边线擦掉(Tk 的 LabelFrame 标题是压在线上的)
-            p.fillRect(QtCore.QRect(self.TITLE_X - 3, top - 1, tw + 6, 4), QtGui.QColor(bg))
+            if gap is None:
+                p.fillRect(QtCore.QRect(self.TITLE_X - 3, top - 1, tw + 6, 4), QtGui.QColor(bg))
             p.setPen(QtGui.QColor(fg))
             p.drawText(QtCore.QRect(self.TITLE_X, 0, tw + 2, th),
                        QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, self._title)

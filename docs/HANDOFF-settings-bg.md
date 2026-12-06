@@ -1,7 +1,10 @@
 # 交接单：把「线段吸引」背景特效接进 Qt 设置窗
 
 > 这份文档是给下一个接手的人（或 agent）看的，自包含：路径、参数、坑、验收标准都在里面。
-> 现在的状态是**效果已经做完并在 demo 里调定**，剩下的只是「搬进真正的设置窗」。
+> 状态（2026-12 更新）：**已完成并上线**。`ui/qt_main/settings_bg.py`（609 行）由
+> `ui/qt_main/settings.py` 持有（`self._bg`，`showEvent` / `hideEvent` / `closeEvent` 起停表），
+> 回归 `tools/test_qt_settings_bg.py`。§4「要做的改动」**不要再执行**——
+> 现状以 `docs/HANDOFF.md` §「设置窗动态背景（2026-12）」为准；本文件保留为设计记录。
 
 ---
 
@@ -18,10 +21,10 @@ Qt 版设置窗（`Minecraft迁移工具/ui/qt_main/settings.py`）目前是纯�
 
 | 项 | 值 |
 |---|---|
-| 仓库 | `C:\Users\chenping\PycharmProjects\Minecraft-Migration-Tool` |
+| 仓库 | 本机路径（写文档那台机器的路径仅作存档） |
 | 产品目录 | `Minecraft迁移工具/` |
 | 分支 | `feature/qt-update-fixes`（与远端同步；`origin/main` 落后） |
-| Python / Qt | 3.12.10 / PySide6 **6.12.0**（site-packages，仓库根无 `_qt/`） |
+| Python / Qt | 3.12.10 / PySide6 **6.11.2**：site-packages 或仓库根 `_qt/` 便携版都支持（本机两份都在；打包脚本带 `--paths "%ROOT%_qt"`） |
 | 系统 | Windows 11，DPR 1.25，主屏 240Hz，可用区 2560×1540 |
 | 代码风格 | 产品源码 **CRLF**；`docs/*.md` 用 **LF**；中文注释 |
 
@@ -53,6 +56,9 @@ python -m ui.qt_main.settings_bg_demo --mode lines --shot out.png   # 离屏出�
 
 ### 3.3 已调定的参数（**照抄，不要重调**）
 
+> 本表与桌面版 `settings_bg.py` 对齐；`settings_bg_demo.py` 仍是旧的星云 0.30/0.12、暗角 120/22，
+> 不要回头改 demo —— 桌面版是按用户实机反馈调亮的。
+
 | 项 | 值 | 代码位置 |
 |---|---|---|
 | 线段数量 | 150 | `SettingsBgDemo._build_lines` |
@@ -68,8 +74,8 @@ python -m ui.qt_main.settings_bg_demo --mode lines --shot out.png   # 离屏出�
 | 抽丝动画 | 0.32 s 从线段端长到鼠标；0.14 s 淡入 | `_paint_lines` |
 | 沿线光点 | 0.9 s 跑一趟 | `_paint_lines` |
 | 星空 | 140 颗，90% 直径 0.4–2.0px、10% 2.2–3.0px | `_paint_stars` |
-| 星云 | 复用极光，`scale` 深色 0.30 / 浅色 0.12 | `_paint_aurora` |
-| 暗角 | 深色 alpha 120 / 浅色 22 | `_paint_vignette` |
+| 星云 | 复用极光，`scale` **深色 1.05 / 浅色 0.30**（demo 的 0.30/0.12 上机后按用户反馈调亮） | `_paint_aurora` |
+| 暗角 | **深色 alpha 64 / 浅色 14**（demo 是 120/22） | `_paint_vignette` |
 
 ### 3.4 性能现状（已优化，别退回去）
 
@@ -80,7 +86,7 @@ python -m ui.qt_main.settings_bg_demo --mode lines --shot out.png   # 离屏出�
 - 未吸附线段合并成一条 `QPainterPath`，互连线同样合并。
 - 实测：单帧绘制约 5ms（含 `grab()` 是 9.2ms），窗口约 100+ fps。
 
-## 4. 要做的改动
+## 4. 要做的改动（已落地，以下按现状记录）
 
 ### 4.1 画在哪
 
@@ -95,11 +101,14 @@ def paintEvent(self, ev):
 ```
 
 注意：设置窗布局是 `QVBoxLayout(_tabs, bar)`，`_tabs` 是 `QTabWidget` + 自绘 `_PillTabBar`。
-页签内容本身**不建议做成半透明**（改起来牵连大），可以：
-- 方案 A（推荐）：背景只透过**页签圆角与卡片缝隙**露出来 + 四周留白，内容区卡片保持不透明；
-- 方案 B：把每页的 `QWidget` 背景设成 `rgba(bg, 0.86)`，让背景更深地透出来。
+**实际落地的是「全透明」而不是半透明**：
 
-先按 A 做，效果不够再考虑 B。
+- `SettingsDialog.paintEvent()` 先画背景、再 `super().paintEvent(e)`；
+- 页容器 `holder` 与 `scroll.viewport()`：`background: transparent` + `setAutoFillBackground(False)`；
+- 分区卡 `QFrame#sectionBody`：只留 `border: 1px solid <分区色>`，**不铺底色**（266f933）；
+- 需要不透明底色的只有输入框 / 分段胶囊这类自带底色的控件。
+
+**不要再写 `rgba(bg, 0.86)`** —— 那会把动态背景盖成一片死灰。
 
 ### 4.2 受「特效强度」四档控制
 
@@ -152,7 +161,7 @@ fx.particle_scale() # particle 倍率：0 / 0.5 / 1.0 / 1.8
 5. **出生点不在领地中心**：线段和领地半径分别随机，开局一帧全被夹回圈边，看起来像"抖一下"。
 6. **QPixmap 要按 DPR 建**：`pix.setDevicePixelRatio(self.devicePixelRatioF())`，否则高分屏发虚。
 7. **`paintEvent` 里别 new 几百个 QColor/QPen**：每帧 GC 抖动。颜色常量提到模块级或实例上。
-8. **别整文件覆盖**：`ui/qt_main/settings.py` 最近被大改过（新增 `settings_widgets.py` 593 行），只做增量修改。
+8. **别整文件覆盖**：`ui/qt_main/settings.py` 最近被大改过（新增 `settings_widgets.py` 654 行），只做增量修改。
 
 ## 6. 验收标准
 
@@ -167,13 +176,19 @@ fx.particle_scale() # particle 倍率：0 / 0.5 / 1.0 / 1.8
 - [ ] 窗口最大化 / 最小化 / 跨屏拖动后背景不错位（DPR 变化要重建缓存）
 - [ ] `python tools/run_all.py` 全过（逐文件独立进程，退出码可信；**不要**用 `unittest discover` 当 CI 信号）
 
-## 7. 交付物
+## 7. 交付物（已完成）
 
-- 改 `Minecraft迁移工具/ui/qt_main/settings.py`（增量）
-- 如需抽公共代码，新建 `Minecraft迁移工具/ui/qt_main/settings_bg.py`，把 `SettingsBg` 做成一个
-  「按给定参数画一帧」的纯类（不吃 QWidget），`SettingsDialog` 只负责定时器与鼠标坐标
-- `docs/HANDOFF.md` 补一段「设置窗背景：受 fx 档位控制、不可见时停表」
-- 截图存 `_probe_shots/settings_bg_dark.png` / `settings_bg_light.png`
+- `Minecraft迁移工具/ui/qt_main/settings_bg.py`（609 行）：`SettingsBg` 不持有 QWidget，
+  接口 `set_theme` / `set_level` / `set_scale` / `invalidate` / `step` / `paint`
+  （`settings_bg.py:65` / `:73` / `:82` / `:91` / `:174` / `:354`）。
+- `Minecraft迁移工具/ui/qt_main/settings.py`：`self._bg`（`:407`）＋ 起停表
+  `_bg_start` / `_bg_stop` / `_bg_tick` / `_bg_mouse` / `_bg_refresh_interval`（`:444-536`）；
+  `showEvent` 起表、`hideEvent` / `closeEvent` 停表并作废缓存。
+- `docs/HANDOFF.md` §「设置窗动态背景（2026-12）」已补，**现状以它为准**。
+- 回归：`tools/test_qt_settings_bg.py`，覆盖点包括
+  起停表（`show` 起 / `hide` 停 / `close` 停）、`off` 档既不起表也不画、
+  档位改变线段与星星数量、`fx_level` 跟随设置项、鼠标靠近牵线 / 离开松开、
+  换主题作废缓存、`paint` 在 `standard` 下确实画了东西。
 
 ## 8. 参考
 

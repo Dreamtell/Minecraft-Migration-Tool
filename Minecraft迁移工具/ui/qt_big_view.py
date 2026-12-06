@@ -5064,7 +5064,13 @@ def ensure_app(theme: dict = None):
         pass
     if theme:
         try:
-            app.setStyle("Fusion")
+            # 只有当前还不是 Fusion 才 setStyle。Qt 的 setStyle 会重新给**每一个存活的
+            # 控件**发 polish 事件（连带重建它们的 style 缓存），窗口越多越慢；这个函数
+            # 每次切主题都会走一遍，无条件 setStyle 就是「多开几个窗口后切主题卡一下」的原因。
+            # 配色真正生效的是下面的 setPalette（很便宜，而且不依赖 style），
+            # 本文件所有外观都是控件级 setStyleSheet/自绘，不靠 setStyle 的副作用。
+            if app.style().objectName().lower() != "fusion":
+                app.setStyle("Fusion")
             pal = QtGui.QPalette()
             pal.setColor(QtGui.QPalette.Window, QtGui.QColor(theme.get("bg", "#202020")))
             pal.setColor(QtGui.QPalette.WindowText, QtGui.QColor(theme.get("fg", "#eeeeee")))

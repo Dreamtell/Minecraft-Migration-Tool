@@ -26,9 +26,9 @@
 
 | 文件 | 说明 |
 |---|---|
-| `Minecraft迁移工具/ui/flip_button.py`（新增，1234 行） | `FlipButton(tk.Canvas)` + `create_flip_button` 工厂；**纯 Tk + PIL，不 import Qt** |
-| `ui/mw_pages.py:687` | `create_gradient_button` → `create_flip_button`（只换这一颗，其余 86 颗不动） |
-| `ui/mw_migration.py:1174` | `_flip_start_btn`：点下去翻红、跑完翻回；`getattr` 兜底，降级回老工厂不报错 |
+| `Minecraft迁移工具/ui/flip_button.py`（1724 行） | `FlipButton(tk.Canvas)` + `create_flip_button` 工厂；纯 Tk + PIL，不 import Qt |
+| `ui/mw_pages.py:897` | `create_gradient_button` → `create_flip_button`（只换这一颗；其余按钮仍是 `create_gradient_button`，当前 95 处调用） |
+| `ui/mw_migration.py:1431` | `_flip_start_btn`：点下去翻红、跑完翻回；`getattr` 兜底，降级回老工厂不报错 |
 | `ui/mw_settings.py` | 「🎨 外观与启动」页的三档单选 + `_set_start_btn_feel` |
 | `ui/main_window.py` | 配置键 `start_btn_feel` 的默认值/非法值回落 + 进 `save_config()` |
 | `utils/i18n.py` | 新文案（开始迁移 / 模拟运行 / 迁移中... / 三档标签） |
@@ -40,16 +40,46 @@
   描边高亮 `#7ee0a8`、accent `#46cf8a`；背面 `#2c1a1a→#120a0a`、accent `#ff5a5a`）；
   `FACE_DRY`（模拟运行的琥珀面）是我按 IDLE 的明度关系推的，原型里没有这一面；
   `FACE_DISABLED` 是暗面 + 灰竖条 + 灰细描边
-- 几何/线宽：`_RADIUS 8`、`_ACCENT_W 4`（左竖条）、`_BORDER_W 1.2`、`_BORDER_INSET 0.8`、
+- 浅色主题另有一套实心面（`FACE_IDLE_L` / `FACE_SEARCH_L` / `FACE_DRY_L` / `FACE_DISABLED_L`）：
+  绿面 `#2fb36a→#1f8f52`、红背 `#e5534b→#c4302b`、琥珀 `#f6c046→#e3a21f`（配深字 `#3b2600`）、
+  禁用 `#f2f2f2→#e4e4e4`；面整体 `_LIGHT_FACE_OPACITY 0.86`（能看出底色透上来，白字对比度仍够读），
+  用哪套由 `_is_light_bg(底色)` 的亮度阈值 **0.62** 决定（白 / 浅灰 / 浅黄都算浅色）。
+  Qt 版同值（`ui/qt_main/flip_button.py`）
+- 几何/线宽：`_RADIUS 8`、`_ACCENT_W 3.0`（左竖条）+ `_ACCENT_INSET_X 4.0` / `_ACCENT_INSET_Y 6.0`
+  （竖条内缩成胶囊，不贴边）、`_BORDER_W 1.2`、`_BORDER_INSET 0.8`、
   `_SS 4`（4x 超采样）、`_CAM 900`
 - 动效：`_SWEEP_MS 780`、`_SWEEP_PEAK 80`、`_SWEEP_HALF_RATIO 110/420`（按比例，别用绝对像素）、
   斜纹 alpha 26 / 线宽 6 / 间距 28 / 55px·s⁻¹、进度条高 3、`_UI_MS 33`（≤30fps）、
-  `_HV_IN 0.09` / `_HV_OUT 0.15`（hover 淡入淡出）、`_HV_LEVELS (0,⅓,⅔,1)`（量化档）
-- 三档：`crisp 240ms/over 1.30`、`standard 320/0.90`、`heavy 460/0.55`（`sink` 0.05/0.05/0.08）
-- 文字：`text_px` 16（0.42 高），静止帧的文字交给 Tk text item（自带字体回退，emoji 正常），
-  只有翻转中间帧才把文字烤进 PIL
+  `_HV_IN 0.09` / `_HV_OUT 0.15`（hover 淡入淡出）。
+  hover 量化是 `_HV_LEVELS` = **25 档**（0, 0.04, …, 1.0）—— 4 档「看着就是高亮帧数低」，别改回去；
+  `_SWEEP_PHASES 96`、`_BACK_PHASES 180`
+- 帧表：`_TABLE_MS_MIN 4` / `_TABLE_MS_MAX 16`（按显示器刷新周期烤帧，144Hz → 7ms）、
+  `_MAX_FRAMES 900`（约 5.6MB）、`_PREWARM_MS_PER_TICK 0.006`、`_BAR_SUBPX 4`
+- 三档（`PRESETS`，Tk / Qt 同值）：`crisp 340ms / over 1.20 / sink 0.05`、
+  `standard 460 / 0.85 / 0.06`、`heavy 720 / 0.45 / 0.10`。
+  原来 240/320/460 已被用户要求放慢（见 `ui/flip_button.py` PRESETS 上方注释）
+- 文字：字号按高度自适应 `round(h*0.42)` 夹 11–24（主界面 `btn_h=44` → 约 18px）；
+  静止 / 悬停帧的文字由 Tk text item 画（自带字体回退，emoji 正常），
+  只有翻转到中间帧时才把文字烤进 PIL
+
+## Qt 版（`ui/qt_main/flip_button.py`）
+
+Qt 主界面用的是另一份实现（699 行），**参数与 Tk 同值、实现完全不同**：
+
+- `PRESETS` / `FEEL_LABELS` / `FEEL_KEY` 与 Tk 逐值一致，配置键同为 `start_btn_feel`。
+- 每帧现画（**没有帧表、没有预热**），`_TICK_MS = 8` 驱动。
+- 翻转用真透视：四角 3D 旋转 → 相机投影 → `QTransform.quadToQuad` 贴面。
+- 正面文字有**逐字波浪**（`_WAVE_MS 1400` / `_WAVE_STAGGER 0.14` / `_split_emoji_prefix`）；
+  从 266f933 起波浪**只作用正文**，整行按 DPR 出 `QPixmap`。
+- 主界面在 `window.py:1566-1570` 用 `FlipButton(...)` + `setMinimumWidth(120)`。
+
+⚠ **翻转按钮没有任何回归测试**（`ls tools/ | grep -i flip\|pulse` 为空）：改这个按钮只能靠实机验收，
+没有测试兜底。
 
 ## 验收数字（真主窗口，152×38，DPI 1.25）
+
+> ⚠ **旧参数下的历史测量（2026-10，152×38 / 240-320-460ms）**，留着只为记录方法。
+> 现行参数见上表（三档 340/460/720ms，按钮 `btn_h=44` + `extra_w=14`），**这批数字已不可复现，勿当基准**。
 
 - **与原型像素对齐**：把原型 hover 关掉（`fx.hover_amt=0`）后同一取样点
   面顶 `(25,39,30)` / 面底 `(12,21,15)` / 竖条 `(61,86,71)=#3d5647`；
@@ -62,7 +92,7 @@
 
 ## 拍板过的（用户明确说的，别改）
 
-- 只手这一颗按钮，其余 86 颗不动
+- 只手这一颗按钮，其余按钮不动（说话那天数下来是 86 颗，现在是 95 处 `create_gradient_button` 调用）
 - 文案换主程序的真实文案；「模拟运行」时正面黄
 - 翻的时机：点下去翻红、跑完翻回（不是 hover 就翻）
 - 手感设置放设置窗「🎨 外观与启动」
@@ -74,7 +104,8 @@
 1. 标题 16px —— 原型 30/96≈0.31 折算到 38px 只有 12px，太瘦
 2. 圆角 8 —— 原型的 12 是 96px 高上的值；按钮族既定值就是 8
 3. 琥珀面的具体色值（`FACE_DRY`）
-4. hover 的 4 档量化（不是连续曲线）—— 为了压住 tick 开销
+4. hover 量化而不是连续曲线 —— 为了压住 tick 开销（最初 4 档，后来发现「看着就是高亮帧数低」，
+   已改成 25 档，见上文 `_HV_LEVELS`）
 
 ## 环境与踩坑
 
@@ -110,4 +141,3 @@ python Minecraft迁移工具/app.py
 1. 用户在实机上过一眼，可能要微调标题字号 / 圆角 / 琥珀色值
 2. 想推广到别的按钮（回滚、查看历史）需要让 `create_flip_button` 支持自定义三面文案与
    配色 —— 现在文案硬编码在 `mw_pages.py` 的调用处
-3. `docs/HANDOFF.md` 有两个「## 六」小节（历史遗留，未修）

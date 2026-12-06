@@ -16,6 +16,9 @@ ROOT = Path(__file__).resolve().parents[1]
 PRODUCT = ROOT / "Minecraft迁移工具"
 sys.path.insert(0, str(PRODUCT))
 
+from _testcfg import install_qt_autorelease  # noqa: E402
+install_qt_autorelease()        # 本文件建 QApplication；以后加主窗用例也不会漏窗口
+
 from PySide6 import QtCore, QtWidgets  # noqa: E402
 
 from utils import fx  # noqa: E402

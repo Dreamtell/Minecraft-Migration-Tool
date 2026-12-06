@@ -10,7 +10,7 @@ have tuned for months.
 
 - 🆓 Free and open source (MIT) — no ads, no donations, no paid tier, **no telemetry**
 - 📴 The core job (migration) works fully offline
-- 🪟 Windows 10 / 11 · Python 3.12 + Tkinter
+- 🪟 Windows 10 / 11 · Python 3.12 · Tk main window (default) + optional PySide6 Qt main window
 - 🌐 Chinese / English UI — switch it in *Settings → Appearance & startup → Language*
 
 ---
@@ -30,7 +30,8 @@ have tuned for months.
   `config/`, `saves/` **plus every entry of your "Other files" list**. Entries that did not exist
   before are recorded in the manifest, so a rollback can delete what the migration created.
   Backups made by older versions (no extras section) still roll back.
-- **Migration history** per target instance, with rollback markers.
+- **Migration history** as one archive per migration under `~/migration_history/` (each entry
+  records source, target and rollback markers).
 
 ### 🧩 Mod diff scanning
 - Compares the source and target `mods` folders and classifies every jar:
@@ -43,7 +44,7 @@ have tuned for months.
 ### 📁 List management & big view
 - The three lists (mods / config / other files) share one tabbed area with live item counts.
 - Existence checks against the source directory, per-line colour feedback, duplicate detection.
-- A **big view** window (table or card layout) for searching, sorting, selecting and editing —
+- A **big view** window (card layout) for searching, sorting, selecting and editing —
   it follows changes made in the main window in real time.
 - Drag & drop files and folders into the lists; paste paths in the Qt big view.
 
@@ -51,8 +52,9 @@ have tuned for months.
 - Ships in Chinese and English. Switch it in **Settings → 🎨 Appearance & startup → Language**;
   the change applies the next time you start the app (the interface is built once at startup).
 - Coverage today: **the whole interface** — main window, settings, every Tk dialog and fallback
-  window, the Qt windows (big view, mod diff; they run in a child process with their own
-  translation layer), the execution log, and the system message boxes. Two independent checks
+  window, the Qt windows (big view, mod diff; rendered by the `--qt-host` child process under the
+  Tk main window and in-process under the Qt main window, through their own translation layer),
+  the execution log, and the system message boxes. Two independent checks
   report **zero** untranslated strings: a source scan over ~380 text-API literals, and a walk of
   the real widget tree in English mode.
 - The dictionary (`utils/i18n.py`, ~1,700 entries) is the only thing you touch to add a string, and
@@ -61,8 +63,8 @@ have tuned for months.
   the behaviour is byte-for-byte what it was before.
 
 ### 🎨 UI
-- Dark / light themes, applied consistently — including the Qt windows (which run in a separate
-  process, see *Architecture* below).
+- Dark / light themes, applied consistently — including the Qt windows (see *Architecture*
+  below for how they are hosted).
 - Customisable toolbar: hide the buttons you never use and reorder the rest.
 - System tray: closing the window can keep a running task alive in the background.
 - Animated splash screen that stays smooth (60 fps) while the main window is being built.
@@ -94,7 +96,9 @@ Two sources, both **read-only**:
 - Every request carries a **descriptive `User-Agent` with a contact URL**
   (`MinecraftMigrateTool/1.0 (+https://github.com/Dreamtell/Minecraft-Migration-Tool)`), so the
   API operator can always tell who is calling and reach the maintainer.
-- API data is **not cached on disk** — the 3rd-party API terms forbid saving or caching it.
+- Project **metadata** is **not cached on disk** — the 3rd-party API terms forbid saving or
+  caching it. Project **icon images** are the exception: each one is downloaded once and cached
+  under `~/.minecraft_migrate_icons/`.
   (Modrinth's public API is used the same way; its local cache only stores category *names*.)
 - Online lookup is optional and isolated: if it fails, or there is no network, the migration
   itself is unaffected.
@@ -147,9 +151,11 @@ Download the released `.exe` and run it. No Python installation required.
 
 ```bash
 cd Minecraft迁移工具
-pip install tendo winotify tkinterdnd2 pillow pywin32 pywinstyles matplotlib
+pip install tendo winotify comtypes tkinterdnd2 pillow pywin32 pywinstyles matplotlib numpy
 python app.py
 ```
+
+`requirements.txt` in the repository root is the authoritative list (`pip install -r requirements.txt`).
 
 Optional extras:
 
@@ -158,6 +164,9 @@ Optional extras:
 - `PySide6` — the big-view / diff windows, the out-of-process splash screen, and the
   **optional Qt main window** (without it the tool falls back to classic Tk windows automatically)
 - `matplotlib` — the network-latency chart (without it that window just shows no curve)
+- `numpy` — vectorised particle drawing in the network widget (pulled in by matplotlib anyway)
+- `comtypes` — **required**, not optional: native multi-select folder dialogs (already in the
+  command above)
 
 ---
 
@@ -195,8 +204,9 @@ per-row selection, notes, and the distribution bar on the right:
 
 ![Mod diff scan](docs/mod-diff.png)
 
-**Card view** — the big view and diff windows switch between table and card layouts; both share
-the same data, selection state and search:
+**Card view** — the big view and diff windows use the card layout; both share
+the same data, selection state and search (the table view remains only in the Tk fallback used
+when PySide6 is unavailable):
 
 ![Card view](docs/card-view.png)
 
@@ -213,12 +223,14 @@ set MCTOOL_CF_KEY=... && 打包_命令行.bat   :: developer-only: also bake in 
 打包_命令行.bat keyonly         :: only refresh the built-in key module
 ```
 
-It runs PyInstaller with `--onedir` and `--paths ..\_qt`:
+It runs PyInstaller with `--onedir` (plus `--paths ..\_qt` when PySide6 lives in the repo's
+portable `_qt` folder):
 
 - **`--onedir`, not `--onefile`** — the app relaunches itself for the splash screen; a onefile
   build would re-extract the whole archive every time and start noticeably slower.
-- **`--paths ..\_qt`** — PySide6 lives in this repository's `_qt` folder rather than
-  `site-packages`, so PyInstaller cannot find it otherwise.
+- **`--paths ..\_qt`** — only needed if PySide6 was installed into the repository's `_qt`
+  folder (the portable layout) instead of `site-packages`; the code searches both locations, so a
+  normal `pip install PySide6` works too.
 - The CurseForge key is injected at build time (see *API key handling*) and removed from the
   source tree again when the build finishes.
 
@@ -230,16 +242,23 @@ It runs PyInstaller with `--onedir` and `--paths ..\_qt`:
 Minecraft迁移工具/
 ├── app.py                 # entry point: single instance, splash, tray, close policy
 ├── core/                  # migrator (backup/rollback/history), scanner, Modrinth+CurseForge client
-├── ui/                    # main_window.py + mw_*.py mixins, Qt subprocess windows, dialogs
+├── ui/                    # Tk main window + mw_*.py mixins, Qt subprocess windows, dialogs
+│   └── qt_main/           # Qt main window (the v5 mainline; runs in-process)
 └── utils/                 # self-drawn widgets, theme, config, secrets (API key handling)
 ```
 
 ### Architecture note
 
 Tkinter and PySide6 cannot share one main thread in this application — doing so repeatedly caused
-fatal GIL errors, so **all Qt windows run in a child process** (`app.py --qt-host <request.json>`)
-and the main process never imports Qt. The two processes exchange small JSON files, and the
-request, command and result files are scrubbed of secrets before they are written.
+fatal GIL errors, so the two never run together in one process:
+
+- **Default (Tk) main window** — all Qt windows (big view, mod diff) run in a child process
+  (`app.py --qt-host <request.json>`) and the main process never imports Qt.
+- **Qt main window** (`main_window_backend=qt`, or `MCTOOL_MAIN=qt`) — the whole application
+  *is* the Qt process; the big view and diff windows are created in-process.
+
+In the child-process layout the two processes exchange small JSON files, and the request, command
+and result files are scrubbed of secrets before they are written.
 
 ---
 
@@ -251,11 +270,15 @@ Everything the tool writes stays on your machine:
 |---|---|
 | `~/.minecraft_migrate_config.json` | paths, lists, preferences (safe to share) |
 | `~/.minecraft_migrate_secret.json` | your CurseForge API key, if you set one |
-| `~/.minecraft_migrate_last_log.txt` | recent log lines (used for troubleshooting) |
+| `~/migration_logs/` | one log file per run (the newest 30 are kept) |
+| `~/.minecraft_migrate_hang.log` | main-thread stack dumps when the UI freezes |
 | `~/.minecraft_migrate_clicks.log` | UI click trace, used to diagnose crashes |
 | `~/.minecraft_migrate_tags.json` | cached Modrinth category names |
+| `~/.minecraft_migrate_icons/` | project icons downloaded by the online search |
+| `~/migration_history/` | one JSON archive per migration (includes the execution log, capped at 200k characters) |
+| `~/crash_snapshots/` | mod-list snapshots taken by the crash analyser |
 | `<target>/.migrate_backup/` | the backup taken before a migration |
-| `<target>/.migration_history.json` | migration history for that instance |
+| `<target>/.migration_history.json` | legacy per-instance history file (still written for older installs) |
 
 There is **no telemetry and no analytics**. The only network traffic is the optional Modrinth /
 CurseForge lookup you trigger yourself, plus opening links in your browser.
@@ -265,11 +288,13 @@ CurseForge lookup you trigger yourself, plus opening links in your browser.
 ## 📝 Changelog
 
 The detailed, up-to-date changelog is written in Chinese:
-[README.zh-CN.md](README.zh-CN.md). Recent highlights of the 4.0 line:
+[README.zh-CN.md](README.zh-CN.md). Current version: **5.0.0** — highlights of the 5.0 line
+(notification centre + toasts) are in the Chinese changelog. Earlier, the 4.0 line brought:
 
-- All Qt windows moved into a child process (root fix for the fatal GIL crashes)
+- All Qt windows moved into a child process (root fix for the fatal GIL crashes; since v5 the
+  optional Qt main window runs in-process)
 - "Other files" became the single source of truth for everything outside mods / config / saves
-- Backups and rollback now cover every entry of that list (manifest v3)
+- Backups and rollback now cover every entry of that list (manifest v4)
 - Self-drawn settings controls, pixel-smooth scrolling, liquid progress bars
 - Optional CurseForge source with metadata-only, no-cache, no-redistribution behaviour
 

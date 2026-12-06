@@ -24,6 +24,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from _testcfg import use_config as _use_config   # noqa: E402
+from _testcfg import install_qt_autorelease  # noqa: E402
+install_qt_autorelease()
 
 
 def setUpModule():
@@ -165,11 +167,14 @@ class MainWindowGuardTests(unittest.TestCase):
             pump(60)
         self.assertIsNot(self.w.theme, before, "第一下应当切了主题")
         after_burst = self.w.theme
-        pump(750)                                     # 守卫过期
+        # 真实的长守卫(>=650ms)由 test_theme_button_guard_outlasts_the_reveal_animation
+        # 断言；这里只验证"守卫过期后能再切"，把实例上的守卫缩短，免得真等 750ms。
+        self.w.theme_btn._click_guard_ms = 60
+        pump(80)                                      # 守卫过期
         QtTest.QTest.mouseClick(self.w.theme_btn, LEFT)
         pump(60)
         self.assertIsNot(self.w.theme, after_burst, "守卫过期后应当能再切回去")
-        pump(700)
+        pump(80)
 
 
 if __name__ == "__main__":

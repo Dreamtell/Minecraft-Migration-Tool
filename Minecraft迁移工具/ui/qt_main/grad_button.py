@@ -22,7 +22,7 @@ import time
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from ui.qt_main import look
+from ui.qt_main import backdrop, look
 from ui.qt_frame_anim import FrameAnim
 
 PADX, PADY = 1.5, 2.0        # Tk:面四周留白(物理像素)
@@ -250,6 +250,17 @@ class GradientButton(QtWidgets.QPushButton):
     def _corner_color(self):
         return self._corner_bg or _bg_of(self._theme)
 
+    def _corner_paint_color(self):
+        """四角那块预铺底色怎么画。
+
+        有背景图时给全透明:铺主题底色的话,圆角外会露出一圈不跟随圆角的深色方块
+        (纯色窗口上看不出来,窗口后面是照片时很明显)。禁用态的面色仍按
+        _corner_color() 算,不受这里影响 —— 那边要的是一个实色。
+        """
+        if backdrop.is_active():
+            return QtGui.QColor(0, 0, 0, 0)
+        return QtGui.QColor(self._corner_color())
+
     def set_icon(self, icon):
         self._icon = icon
         if self._explicit_w is None:
@@ -372,7 +383,7 @@ class GradientButton(QtWidgets.QPushButton):
         dpr = _dpr()
         # 四角:同 Tk 的 canvas bg —— 整块先铺容器底色,圆角外露出来的就是它。
         # 不铺的话露出的是 QSS QPushButton 的按钮灰(#e0e0e0),和卡片底色对不上。
-        p.fillRect(self.rect(), QtGui.QColor(self._corner_color()))
+        p.fillRect(self.rect(), self._corner_paint_color())
         enabled = self.isEnabled()
         t = max(0.0, min(1.18, self._t)) if enabled else 0.0
         press = max(0.0, min(1.0, self._press)) if enabled else 0.0

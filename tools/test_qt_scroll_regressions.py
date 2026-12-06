@@ -13,6 +13,8 @@ _temp=tempfile.TemporaryDirectory(prefix='mctool-qt-scroll-')
 os.environ['MCTOOL_CONFIG']=str(Path(_temp.name)/'config.json')
 
 from _testcfg import use_config as _use_config   # noqa: E402
+from _testcfg import install_qt_autorelease  # noqa: E402
+install_qt_autorelease()
 _CFG_PATH = os.environ["MCTOOL_CONFIG"]
 
 

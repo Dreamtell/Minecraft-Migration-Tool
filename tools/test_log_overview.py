@@ -21,11 +21,36 @@ from utils.theme import DARK_THEME, LIGHT_THEME            # noqa: E402
 from ui.log_overview import LogOverview                     # noqa: E402
 
 
-def _pump(root, ms=120):
-    end = time.perf_counter() + ms / 1000.0
-    while time.perf_counter() < end:
+def _pump_until(root, predicate, deadline=1.0):
+    """反复 update() 直到 predicate() 成立（或到 deadline），返回 predicate 的最终结果。"""
+    end = time.perf_counter() + deadline
+    while True:
         root.update()
+        if predicate():
+            return True
+        if time.perf_counter() >= end:
+            return False
         time.sleep(0.005)
+
+
+def _settle(root, read, deadline=2.0, interval=0.05, ready=None):
+    """轮询到 read() **连续两次相同** —— Tk 在后台量折行高度，总高要几百毫秒才收敛。
+
+    以前这是 setUp 里一段手写循环（每 100ms 读一次 `_total_px()`，连续两次不变就退出），
+    其余地方则是干睡 60~300ms。采样间隔不能太小：相隔 5ms 的两次读数相同说明不了收敛。
+    `ready` 用来排除"还没算出来"的占位值（比如总高 0）。
+    """
+    last = object()
+    end = time.perf_counter() + deadline
+    while True:
+        root.update()
+        cur = read()
+        if cur == last and (ready is None or ready(cur)):
+            return cur
+        last = cur
+        if time.perf_counter() >= end:
+            return cur
+        time.sleep(interval)
 
 
 class LogOverviewTests(unittest.TestCase):
@@ -46,7 +71,8 @@ class LogOverviewTests(unittest.TestCase):
         self.text.insert("end", "跳过一条\n", "WARNING")
         self.text.insert("end", "完成\n", "SUCCESS")
         self.text.configure(state="disabled")
-        _pump(self.root)
+        _pump_until(self.root, lambda: self.ov.winfo_height() > 1
+                    and self.ov._total_px() > 0, 1.0)
 
     def tearDown(self):
         try:
@@ -76,23 +102,24 @@ class LogOverviewTests(unittest.TestCase):
 
     def test_click_jumps(self):
         self.text.yview_moveto(0.0)
-        _pump(self.root, 60)
-        _pump(self.root, 120)
+        _pump_until(self.root, lambda: abs(self.text.yview()[0]) < 1e-9
+                    and self.ov.winfo_height() > 1, 1.0)
         h = max(1, self.ov.winfo_height())
         self.ov._on_press(type("E", (), {"y": int(h * 0.9)})())
-        _pump(self.root, 60)
+        _pump_until(self.root, lambda: self.text.yview()[0] > 0.5, 1.0)
         self.assertGreater(self.text.yview()[0], 0.5)
 
     def test_top_click_goes_back_to_top(self):
         self.text.yview_moveto(1.0)
-        _pump(self.root, 60)
+        _pump_until(self.root, lambda: self.text.yview()[0] > 0.5, 1.0)
         self.ov._on_press(type("E", (), {"y": 0})())
-        _pump(self.root, 60)
+        _pump_until(self.root, lambda: self.text.yview()[0] < 0.2, 1.0)
         self.assertLess(self.text.yview()[0], 0.2)
 
     def test_theme_switch_repaints(self):
         self.ov.set_theme(LIGHT_THEME)
-        _pump(self.root, 60)
+        _pump_until(self.root, lambda: self.ov.cget("bg") == LIGHT_THEME.get("bg")
+                    and len(self.ov.find_all()) > 0, 0.5)
         self.assertEqual(self.ov.cget("bg"), LIGHT_THEME.get("bg"))
         self.assertGreater(len(self.ov.find_all()), 0)
 
@@ -100,7 +127,7 @@ class LogOverviewTests(unittest.TestCase):
         空白 = tk.Text(self.root, height=3)
         ov2 = LogOverview(self.root, 空白, DARK_THEME, width=10)
         ov2.pack(side="right", fill="y")
-        _pump(self.root, 60)
+        _pump_until(self.root, lambda: ov2.winfo_height() > 1, 1.0)
         ov2._redraw(force=True)          # 不该抛
         ov2.destroy()
 
@@ -128,15 +155,8 @@ class LogOverviewWrapTests(unittest.TestCase):
                 # 前半段全是折行的长行，后半段全是短行：行号比例和像素比例差得很远
                 self.text.insert("end", "普通 %d %s\n" % (i, 长 if i < 200 else ""), "INFO")
         self.text.configure(state="disabled")
-        _pump(self.root, 300)
         # Tk 在后台量折行高度，总高要几百毫秒才收敛：等它稳住再测
-        上次 = -1
-        for _ in range(40):
-            _pump(self.root, 100)
-            cur = self.ov._total_px()
-            if cur == 上次:
-                break
-            上次 = cur
+        _settle(self.root, self.ov._total_px, deadline=3.0, ready=lambda v: v > 0)
         self.ov._redraw(force=True)
 
     def tearDown(self):
@@ -170,11 +190,12 @@ class LogOverviewWrapTests(unittest.TestCase):
             if tag != "ERROR":
                 continue
             self.text.yview_moveto(0.0)
-            _pump(self.root, 60)
+            self.root.update()
             self.ov._on_press(type("E", (), {"y": (y0 + y1) / 2.0})())
             self.ov._on_release(None)
-            _pump(self.root, 80)
             r = self.text.tag_ranges("ERROR")
+            _pump_until(self.root, lambda: any(self.text.dlineinfo(r[i]) is not None
+                                               for i in range(0, len(r), 2)), 0.8)
             if any(self.text.dlineinfo(r[i]) is not None for i in range(0, len(r), 2)):
                 命中 += 1
         self.assertEqual(命中, len(self.ERR))
@@ -182,26 +203,26 @@ class LogOverviewWrapTests(unittest.TestCase):
     def test_click_on_blank_centers_viewport(self):
         h = self.ov.winfo_height()
         self.text.yview_moveto(0.0)
-        _pump(self.root, 60)
+        self.root.update()
         self.ov._on_press(type("E", (), {"y": h * 0.5})())
         self.ov._on_release(None)
-        _pump(self.root, 80)
+        _settle(self.root, lambda: tuple(round(v, 4) for v in self.text.yview()), 1.0)
         a, b = self.text.yview()
         self.assertAlmostEqual((a + b) / 2.0, 0.5, delta=0.03)
 
     def test_drag_box_does_not_jump_on_press(self):
         """按在可见区框上只是"抓住"，不能一按就把视口挪到点击处。"""
         self.text.yview_moveto(0.4)
-        _pump(self.root, 120)
+        _settle(self.root, lambda: round(self.text.yview()[0], 4), 1.5)
         self.ov._redraw(force=True)
         self.assertIsNotNone(self.ov._box)
         y0, y1 = self.ov._box
         before = self.text.yview()[0]
         self.ov._on_press(type("E", (), {"y": (y0 + y1) / 2.0 + 1})())
-        _pump(self.root, 60)
+        self.root.update()
         self.assertAlmostEqual(self.text.yview()[0], before, delta=0.005)
         self.ov._on_drag(type("E", (), {"y": (y0 + y1) / 2.0 + 1 + 20})())
-        _pump(self.root, 60)
+        _pump_until(self.root, lambda: self.text.yview()[0] > before + 0.02, 1.0)
         self.assertGreater(self.text.yview()[0], before + 0.02)
         self.ov._on_release(None)
 
@@ -238,7 +259,7 @@ class LogOverviewTruncateTests(unittest.TestCase):
 
     def test_ticks_move_after_head_is_trimmed(self):
         self._fill(0, 2000)
-        _pump(self.root, 300)
+        _settle(self.root, self.ov._total_px, deadline=3.0, ready=lambda v: v > 0)
         self.ov._redraw(force=True)
         前 = self._ticks()
         self.assertTrue(前)
@@ -247,7 +268,7 @@ class LogOverviewTruncateTests(unittest.TestCase):
         self.text.configure(state="normal")
         self.text.delete("1.0", "151.0")
         self.text.configure(state="disabled")
-        _pump(self.root, 300)
+        _settle(self.root, self.ov._total_px, deadline=3.0, ready=lambda v: v > 0)
         self.ov._redraw()                 # 不 force：要靠签名自己发现变化
         后 = self._ticks()
         self.assertNotEqual(前, 后)
@@ -269,7 +290,7 @@ class LogOverviewScrollSyncTests(unittest.TestCase):
             self.text.insert("end", ("失败 %d\n" if i % 50 == 7 else "普通 %d\n") % i,
                              "ERROR" if i % 50 == 7 else "INFO")
         self.text.configure(state="disabled")
-        _pump(self.root, 300)
+        _settle(self.root, self.ov._total_px, deadline=3.0, ready=lambda v: v > 0)
         self.ov._redraw(force=True)
 
     def tearDown(self):
@@ -281,7 +302,7 @@ class LogOverviewScrollSyncTests(unittest.TestCase):
 
     def test_sync_box_moves_the_slider_immediately(self):
         self.text.yview_moveto(0.2)
-        _pump(self.root, 60)
+        _pump_until(self.root, lambda: self.ov._box is not None, 1.0)
         self.ov.sync_box()
         before = self.ov._box
         self.text.yview_moveto(0.6)
@@ -318,7 +339,7 @@ class LogOverviewScrollSyncTests(unittest.TestCase):
         for i in range(600, 700):
             self.text.insert("end", "失败 %d\n" % i, "ERROR")
         self.text.configure(state="disabled")
-        _pump(self.root, 150)
+        _settle(self.root, self.ov._total_px, deadline=2.0, ready=lambda v: v > 0)
         self.ov._redraw()
         self.assertNotEqual(self.ov._segs, segs)
 
@@ -327,7 +348,7 @@ class LogOverviewScrollSyncTests(unittest.TestCase):
         self.text.delete("1.0", "end")
         self.text.insert("end", "只有一行\n", "INFO")
         self.text.configure(state="disabled")
-        _pump(self.root, 150)
+        _settle(self.root, self.ov._total_px, deadline=2.0, ready=lambda v: v > 0)
         self.ov._redraw()
         self.assertIsNone(self.ov._box)
         self.assertIsNone(self.ov._box_items)

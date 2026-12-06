@@ -24,9 +24,9 @@
 |---|---|---|
 | `CARD_RADIUS` | `ui/qt_main/history.py:161` | 10 |
 | `RADIUS` | `ui/qt_main/history.py:381` | 14 |
-| `_RADIUS` | `ui/qt_main/flip_button.py:64` | 8.0 |
+| `_RADIUS` | `ui/qt_main/flip_button.py:65` | 8.0 |
 | `RADIUS` | `ui/qt_main/main_tabs.py:30` | 12 |
-| `_TAB_RADIUS` | `ui/qt_main/settings.py:232` | 12 |
+| `_TAB_RADIUS` | `ui/qt_main/settings.py:234` | 12 |
 | `BTN_RADIUS` | `ui/qt_main/look.py:44` | 8 |
 | `ENTRY_RADIUS` | `ui/qt_main/look.py:47` | 12 |
 | `AREA_RADIUS` | `ui/qt_main/look.py:48` | 8 |
@@ -35,26 +35,26 @@
 实际画圆角的调用点（换形状就是换这些）：
 
 - `ui/qt_main/history.py:293` —— `path.addRoundedRect(body, CARD_RADIUS, CARD_RADIUS)`（档案卡；:303 才是 `drawPath`）
-- `ui/qt_main/flip_button.py:441-446` —— `_face_path()` 里的 `addRoundedRect(..., _RADIUS, _RADIUS)`
-- `ui/qt_main/grad_button.py:383` —— `p.drawRoundedRect(r, radius, radius)`；:386-388 另用同一个半径做 `setClipPath` 给扫光裁边（**两处必须同源**，否则扫光会溢出圆角）
+- `ui/qt_main/flip_button.py:457` —— `_face_path()` 里的 `addRoundedRect(..., _RADIUS, _RADIUS)`
+- `ui/qt_main/grad_button.py:414` —— `p.drawRoundedRect(r, radius, radius)`；:415-418 另用同一个半径做 `setClipPath` 给扫光裁边（**两处必须同源**，否则扫光会溢出圆角）
 - `ui/qt_main/star_slider.py:79` —— 小工具 `addRoundedRect(rect, radius, radius)`
 - `ui/qt_main/toast.py`、`ui/qt_main/messages.py:349` —— 各自 `drawPath`
 
 ### 2.2 弹窗一共 8 个，都是 `QDialog`
 
-`PartPickerDialog`(`ui/qt_main/history.py:68`)、`HistoryDialog`(`history.py:474`)、`ButtonPrefsDialog`(`buttons.py:113`)、`_Card`(`precheck.py:115`)、`NetChartDialog`(`net_float.py:715`)、`ProgressDialog`(`migration.py:183`)、`SettingsDialog`(`settings.py:389`)、`FolderPickerDialog`(`folder_picker.py:43`)。样式统一入口在 `ui/qt_main/dialog_style.py`（`apply_button_styles` :29、`set_muted_label` :50）。
+`PartPickerDialog`(`ui/qt_main/history.py:68`)、`HistoryDialog`(`history.py:474`)、`ButtonPrefsDialog`(`buttons.py:113`)、`_Card`(`precheck.py:127`)、`NetChartDialog`(`net_float.py:977`)、`ProgressDialog`(`migration.py:183`)、`SettingsDialog`(`settings.py:391`)、`FolderPickerDialog`(`folder_picker.py:43`)。样式统一入口在 `ui/qt_main/dialog_style.py`（`apply_button_styles` :29、`set_muted_label` :50）。
 
 ### 2.3 动画/特效档位已经有一套，必须复用
 
-- `utils/fx.py:36-45` `PRESETS`：off / light / standard / full，字段 `anim` / `particle` / `splash` / `edge_fx` / `feel` / `toast`。
-- `utils/fx.py:105-110` `ms(base_ms, floor=1.0)`：**按档位缩放毫秒数，off 档直接给 floor**。所有新动画时长都该走它。
+- `utils/fx.py:37-48` `PRESETS`：off / light / standard / full，字段 `anim` / `particle` / `splash` / `edge_fx` / `toast`。**`feel` 已移除**（94d865a「特效强度只管纯装饰」）：按钮翻面手感走独立配置键 `start_btn_feel`，不再参与 fx 档位 —— 所以方案 B 说「并入 fx 档位」时，只能并进 `anim`。
+- `utils/fx.py:106` `ms(base_ms, floor=1.0)`：**按 anim 倍率缩放毫秒数，off 档直接给 floor**。所有新动画时长都该走它。
 - `utils/anim.py:200` `frame_ms(win)`：一帧隔多久，跟随刷新率并封顶 `FPS_CAP`。凡是自己跑定时器的地方必须用它，不能写死 16。
-- `ui/qt_frame_anim.py` `FrameAnim`：QVariantAnimation 子集，全仓 13 处实例化，例如 `grad_button.py:194`、`main_tabs.py:77`、`messages.py:491`、`window.py:4193`。
+- `ui/qt_frame_anim.py` `FrameAnim`：QVariantAnimation 子集，**全仓 22 处实例化**（含定义共 24 个 `FrameAnim(` 命中），例如 `grad_button.py:201`、`main_tabs.py:74`、`messages.py:491`、`window.py:4159`。
 
 ### 2.4 两条已经踩过的雷，本方案不得碰
 
 - `ui/qt_main/winstyle.py:7-8`：窗口一旦 layered（半透明/无边框），DWM 会跳过自己的弹出/关闭/最小化动画。所以方案里**不许**用 `WA_TranslucentBackground` 做整窗玻璃。
-- `ui/qt_main/window.py:4184` `_fade_log_block`：日志卡已有 180ms 逐行淡入（`window.py:4169` `_set_log_block_alpha`、:4294 调用），所以「新字淡入」类效果对本项目没有新增价值。
+- `ui/qt_main/window.py:4760` `_fade_log_block`：日志卡已有淡入（`window.py:4699` `_set_log_block_alpha`），且 `_LOG_FADE_BUDGET` / `_LOG_FADE_WINDOW` 会节流，所以「新字淡入」类效果对本项目没有新增价值。
 
 ## 3. 方案 A：苹果圆角（squircle）
 
@@ -91,10 +91,16 @@ def squircle_rect(rect, radius, *, scale=1.0, exponent=2.0)  # 便捷：直接�
 | 位置 | 改法 | 风险 |
 |---|---|---|
 | `history.py:293` | 换成 `squircle_path(body, CARD_RADIUS)` | 低：卡片是整块填充 + 裁剪色条（:297 `setClipPath`），形状换掉后色条自动跟随 |
-| `flip_button.py:441-446` | `_face_path` 返回 squircle 路径 | 中：翻转按钮有 3D 变换与描边，圆角变化会在翻转过程中被看见，需要动图复核 |
-| `grad_button.py:383` + `:386-388` | 两处用同一个 path（`fillPath` / `setClipPath`） | 中：`drawRoundedRect` 要改成 `fillPath`，笔刷/渐变不变 |
+| `flip_button.py:457` | `_face_path` 返回 squircle 路径 | 中：翻转按钮有 3D 变换与描边，圆角变化会在翻转过程中被看见，需要动图复核 |
+| `grad_button.py:414` + `:415-418` | 两处用同一个 path（`fillPath` / `setClipPath`） | 中：`drawRoundedRect` 要改成 `fillPath`，笔刷/渐变不变 |
 | `star_slider.py:79` | 走同一个 helper | 低：独立预览控件 |
+| `rounded_edit.py`（`RoundedLineEdit`，圆角 12，按物理像素自绘） | 换成 squircle 路径 | 低：单控件、独立自绘；注意它按 DPR 手算描边，换 path 后要复核物理像素对齐 |
+| `list_progress.py`、`preset_menu.py` | 各自的圆角卡 / 轨道走同一 helper | 低：独立控件 |
 | `toast.py` / `messages.py:349` | 可选 | 低 |
+
+> 2026-11~12 新落地的一批自绘控件同样是候选落点：`rounded_edit.py`、`list_progress.py`、
+> `preset_menu.py`、`boot_splash.py`、`pulse_demo.py`。它们都是 `paintEvent` 自绘，
+> 接新形状不需要动 QSS。
 
 **不接入**：`look.py:44-48` 的按钮/输入框圆角（8-12px 的小控件上曲率差看不出，白白多一次路径构造）、任何「正圆」和「胶囊」形态、以及 ≤4px 的细角 —— 与 Woodfish 自己的规则一致（正圆/胶囊/1-4px 保持原样）。
 
@@ -114,7 +120,7 @@ def squircle_rect(rect, radius, *, scale=1.0, exponent=2.0)  # 便捷：直接�
 def pop_in(widget, *, dy=8, base_ms=160)   # 位置下移 dy 淡入到原位
 ```
 
-实现：`QPropertyAnimation(widget, b"pos")` + 一个 `QGraphicsOpacityEffect` 做内容淡入；时长 `fx.ms(base_ms)`（`utils/fx.py:105-110`，off 档返回 1ms，等于不动画）。**不用** `windowOpacity`：它是窗口级属性，遇到无边框/透明窗口会静默失效（§2.4 第一条），而 `QDialog` 在我们这边既有原生框也有自绘卡。
+实现：`QPropertyAnimation(widget, b"pos")` + 一个 `QGraphicsOpacityEffect` 做内容淡入；时长 `fx.ms(base_ms)`（`utils/fx.py:106`，off 档返回 1ms，等于不动画）。**不用** `windowOpacity`：它是窗口级属性，遇到无边框/透明窗口会静默失效（§2.4 第一条），而 `QDialog` 在我们这边既有原生框也有自绘卡。
 
 ### 4.2 接入点
 
@@ -141,17 +147,17 @@ def pop_in(widget, *, dy=8, base_ms=160)   # 位置下移 dy 淡入到原位
 
 | 效果 | 为什么不做 |
 |---|---|
-| 输入框光标 / 光标拖尾 / 吐字光标 / 打字粒子 / 新字淡入 / 回复正文彩虹 | 全是聊天编辑器上下文（由「AI 流式吐字」驱动）。我们的文本面只有路径框、存档名、日志卡；日志卡已有 180ms 逐行淡入（`window.py:4184`） |
+| 输入框光标 / 光标拖尾 / 吐字光标 / 打字粒子 / 新字淡入 / 回复正文彩虹 | 全是聊天编辑器上下文（由「AI 流式吐字」驱动）。我们的文本面只有路径框、存档名、日志卡；日志卡已有淡入（`window.py:4760`） |
 | 浮层毛玻璃 | Qt 只有两条路：`QGraphicsBlurEffect` 整块模糊（多卡片界面太贵），或 DWM layered（`winstyle.py:7-8` 明确记过后果：系统动画全被跳过） |
 | 代码渐变 | Diff 视图靠红/绿承载语义，再叠 OKLCH 渐变会糊掉语义 |
-| 整窗背景图 | 需要所有面板半透明，我们 13 个文件在写 `setStyleSheet`，改动面太大；真要做不如把现成的 `star_slider.py:112` 星空轨道做成独立背景层 |
-| effect.json 式参数化 schema | 我们是 4 档 PRESETS（`utils/fx.py:36-45`），给参数会让设置页爆炸；AGENTS.md 的 YAGNI |
+| 整窗背景图 | 需要所有面板半透明，我们 **18 个文件**在写 `setStyleSheet`，改动面太大；真要做不如把现成的 `star_slider.py:112` 星空轨道做成独立背景层 |
+| effect.json 式参数化 schema | 我们是 4 档 PRESETS（`utils/fx.py:37-48`），给参数会让设置页爆炸；AGENTS.md 的 YAGNI |
 
 ## 7. 与既有契约的关系
 
 - **只做 Qt 侧**。Tk 的 `ui/mw_*.py`、`ui/main_window.py` 一行不改（用户既定方向：Tk 只优化和修复）。
 - **不新增配置键** —— 避开「`ui/main_window.py` `save_config()` 全量重建 + Qt 侧合并保存复活旧值」那个坑（见 `docs/HANDOFF-qt-main.md` §11）。
-- 所有时长走 `utils/fx.py:105` `fx.ms()`，所有自驱定时器走 `utils/anim.py:200` `frame_ms()`。
+- 所有时长走 `utils/fx.py:106` `fx.ms()`，所有自驱定时器走 `utils/anim.py:200` `frame_ms()`。
 - Qt 进程不 import tkinter，也不 import 顶层 import tkinter 的模块（`docs/HANDOFF-qt-main.md` §13 第 1 条）。
 
 ## 8. 实施顺序（每步可独立发布）
@@ -159,7 +165,7 @@ def pop_in(widget, *, dy=8, base_ms=160)   # 位置下移 dy 淡入到原位
 0. **探针** `_dctest/probe_squircle.py`（不进产品代码）：画 5 种指数的圆角矩形 + 一张卡片，离屏截图看曲率；同一次跑测「构造 1000 个 92px 卡片路径」的耗时，确认缓存前/后差别。
 1. `ui/qt_main/squircle.py` + `tools/test_qt_squircle.py`（纯几何，不接线）。
 2. 接 `history.py:293` 一处，跑 `python tools/run_all.py qt_main`，截图对照。
-3. 接 `flip_button.py:441`、`grad_button.py:383/386`，重点看翻转与扫光。
+3. 接 `flip_button.py:457`、`grad_button.py:414/415`，重点看翻转与扫光。
 4. `ui/qt_main/popup_anim.py` + 两个弹窗试水，确认 §4.3 的三条风险。
 5. 静态流光（`history.py` 选中态）。
 6. 全量 `python tools/run_all.py`。

@@ -26,6 +26,8 @@ os.environ["MCTOOL_LANG"] = "zh"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
 
 from _testcfg import use_config as _use_config   # noqa: E402
+from _testcfg import install_qt_autorelease  # noqa: E402
+install_qt_autorelease()
 _CFG_PATH = os.environ["MCTOOL_CONFIG"]
 
 
@@ -127,6 +129,17 @@ class BigLogTests(_WinBase):
 
 
 class PillLongPressTests(unittest.TestCase):
+    # 产品把长按阈值写死成 LONG_PRESS_S=1.0（ui/qt_main/main_tabs.py）；除
+    # test_held_button_still_fires_after_one_second（用原值跑）外，其余用例
+    # patch 到 0.15s，别每个都干等一秒。press_progress()/_tick_press 都在调用时
+    # 读这个全局，所以触发阈值和进度比例会一起缩。
+    HOLD_S = 0.15
+
+    def setUp(self):
+        self._lp = mock.patch("ui.qt_main.main_tabs.LONG_PRESS_S", self.HOLD_S)
+        self._lp.start()
+        self.addCleanup(self._lp.stop)
+
     def make(self):
         from ui.qt_main.main_tabs import MainTabs
         t = MainTabs(DARK_THEME)
@@ -138,12 +151,20 @@ class PillLongPressTests(unittest.TestCase):
         self.addCleanup(t.deleteLater)
         return t
 
-    def press(self, t):
+    def press(self, t, hold_ms=None):
+        """按下并等到「确实在计时」再返回。
+
+        阈值在 setUp 里被缩到 0.15s，原来固定 pump(40) 只剩 110ms 余量；并行跑时
+        pump 一旦多跑 90ms，长按就先触发了，取消类用例会假失败。改成按进度推：
+        进度 0.15 约 22ms，离触发点仍很远，机器再慢也只在「还没触发」的状态里返回。
+        """
         QtTest = __import__("PySide6.QtTest", fromlist=["QTest"]).QTest
         _, tails = t.bar.layout_items()
         pos = QtCore.QPoint(int(tails[0][0] + 10), 20)
         QtTest.mousePress(t.bar, QtCore.Qt.LeftButton, pos=pos)
-        pump(200)
+        end = time.perf_counter() + (hold_ms / 1000.0 if hold_ms else 0.5)
+        while t.bar.press_progress() < 0.15 and time.perf_counter() < end:
+            pump(5)
         self.assertGreater(t.bar.press_progress(), 0.05)
         return QtTest, pos
 
@@ -155,7 +176,7 @@ class PillLongPressTests(unittest.TestCase):
         self.press(t)
         QtCore.QCoreApplication.sendEvent(t.bar, QtCore.QEvent(QtCore.QEvent.UngrabMouse))
         self.assertEqual(t.bar.press_progress(), 0.0)
-        pump(1100)
+        pump(300)
         self.assertEqual(fired, [])
 
     def test_window_deactivate_cancels_the_long_press(self):
@@ -164,7 +185,7 @@ class PillLongPressTests(unittest.TestCase):
         t.add_tail("b", "apply", "🔁 应用", lambda: fired.append(1))
         self.press(t)
         QtCore.QCoreApplication.sendEvent(t.bar, QtCore.QEvent(QtCore.QEvent.WindowDeactivate))
-        pump(1100)
+        pump(300)
         self.assertEqual(fired, [])
 
     def test_released_button_without_event_cancels_the_long_press(self):
@@ -175,18 +196,20 @@ class PillLongPressTests(unittest.TestCase):
         QtTest, pos = self.press(t)
         with mock.patch.object(QtGui.QGuiApplication, "mouseButtons",
                                return_value=QtCore.Qt.NoButton):
-            pump(60)
+            pump(40)
         self.assertEqual(t.bar.press_progress(), 0.0)
-        pump(1100)
+        pump(300)
         self.assertEqual(fired, [])
 
     def test_held_button_still_fires_after_one_second(self):
-        t = self.make()
-        fired = []
-        t.add_tail("b", "apply", "🔁 应用", lambda: fired.append(1))
-        self.press(t)
-        pump(1100)
-        self.assertEqual(fired, [1])
+        """这一个用**产品原值 1.0s** 跑：其余用例把阈值缩短了，这里证明默认值没被改。"""
+        with mock.patch("ui.qt_main.main_tabs.LONG_PRESS_S", 1.0):
+            t = self.make()
+            fired = []
+            t.add_tail("b", "apply", "🔁 应用", lambda: fired.append(1))
+            self.press(t, hold_ms=250)
+            pump(1000)
+            self.assertEqual(fired, [1])
 
 
 class TabGeometryTests(unittest.TestCase):

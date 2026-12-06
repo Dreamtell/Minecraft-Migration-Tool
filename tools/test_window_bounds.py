@@ -32,6 +32,20 @@ def _parse(geo):
     return int(w), int(h), int(x), int(y)
 
 
+def _wait_until(root, predicate, tries=60):
+    """反复 update() 直到 predicate() 成立，最多 tries 次（命中就 break）。
+
+    窗口几何是异步生效的（要先过一次 Windows 的消息队列），以前是干睡 20×10ms。
+    """
+    for _ in range(tries):
+        root.update()
+        if predicate():
+            return True
+        time.sleep(0.005)
+    root.update()
+    return predicate()
+
+
 class WindowBoundsTests(unittest.TestCase):
     def setUp(self):
         self.wa = work_area()
@@ -70,13 +84,12 @@ class WindowBoundsTests(unittest.TestCase):
         ax, ay, aw, ah = self.wa
         self.root.deiconify()
         self.root.geometry("600x%d+%d+%d" % (ah + 120, ax + 40, ay + 40))
-        for _ in range(20):
-            self.root.update()
-            time.sleep(0.01)
+        # 等到窗口真的越出工作区底边（几何生效是异步的），再叫兜底函数收回来
+        _wait_until(self.root, lambda: (self.root.winfo_rooty() + self.root.winfo_height()
+                                        > ay + ah))
         ensure_on_screen(self.root)
-        for _ in range(20):
-            self.root.update()
-            time.sleep(0.01)
+        _wait_until(self.root, lambda: (self.root.winfo_rooty() + self.root.winfo_height()
+                                        <= ay + ah))
         bottom = self.root.winfo_rooty() + self.root.winfo_height()
         self.assertLessEqual(bottom, ay + ah)
         self.assertLessEqual(self.root.winfo_rooty(), ay + ah)

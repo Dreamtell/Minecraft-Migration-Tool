@@ -20,7 +20,7 @@
 """
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from ui.qt_main import look
+from ui.qt_main import backdrop, look
 
 
 class RoundedLineEdit(QtWidgets.QLineEdit):
@@ -84,11 +84,22 @@ class RoundedLineEdit(QtWidgets.QLineEdit):
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
         # 圆角外面露出的是容器底色（同 Tk 的 set_corner_bg）
         p.setPen(QtCore.Qt.NoPen)
-        p.setBrush(QtGui.QColor(corner))
-        p.drawRect(self.rect())
-        # 输入框自己的圆角底
-        p.setBrush(QtGui.QColor(bg))
-        p.drawRoundedRect(QtCore.QRectF(self.rect()), radius, radius)
+        # 有主窗口背景图时两笔都不画:圆角外的底色和圆角内的底色都会把图盖掉
+        # （用户看到的就是「输入框还是实心的」）。留空后 QSS 的 roundedEdit 规则
+        # 本身就是透明底,图从框里透出来。
+        if not backdrop.is_active():
+            p.setBrush(QtGui.QColor(corner))
+            p.drawRect(self.rect())
+            # 输入框自己的圆角底
+            p.setBrush(QtGui.QColor(bg))
+            p.drawRoundedRect(QtCore.QRectF(self.rect()), radius, radius)
+        else:
+            # 有主窗口背景图:圆角外留空(露出图),圆角内铺主题底色的半透明层,
+            # 和图拉开一点层次,又不至于把图完全挡死。
+            glass = QtGui.QColor(bg)
+            glass.setAlpha(backdrop.PANEL_ALPHA)
+            p.setBrush(glass)
+            p.drawRoundedRect(QtCore.QRectF(self.rect()), radius, radius)
         p.end()
 
         super().paintEvent(e)                   # 文本 / 选区 / 光标

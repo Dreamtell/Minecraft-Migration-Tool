@@ -75,6 +75,59 @@ def _apply(path):
     return path
 
 
+def flush_deferred_deletes():
+    """把 `deleteLater()` 排下的 DeferredDelete 事件真正送达。
+
+    为什么必须显式冲刷：
+        Qt 的 `processEvents()` **不会**处理 `QEvent.DeferredDelete`，它由事件循环
+        在返回控制权时投递。测试里 `w.deleteLater(); pump(30)` 中的 pump 只调用
+        `processEvents()`，于是窗口一个也没销毁。每个 QtMainWindow 都在
+        `ui/qt_main/window.py` 里装了**应用级**事件过滤器，主题切换会
+        `app.setStyle("Fusion")` 重新 polish 所有存活窗口 —— 存活窗口越多越慢，
+        在 `test_qt_main_input_parity.py` 里表现为平方级膨胀（113 个用例 126s，
+        其中 4 个主题用例占 95s）。冲刷之后窗口真的释放，代价立刻消失。
+
+    返回实际冲刷是否执行（没有 QApplication 时是空操作）。
+    """
+    try:
+        from PySide6 import QtCore, QtWidgets
+    except Exception:
+        return False
+    app = QtWidgets.QApplication.instance()
+    if app is None:
+        return False
+    try:
+        app.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
+        # 限时 50ms：万一有遗留的 0ms 自重启定时器，别让收尾冲刷把整个用例挂住。
+        app.processEvents(QtCore.QEventLoop.AllEvents, 50)
+    except Exception:
+        pass
+    return True
+
+
+def install_qt_autorelease():
+    """每个用例结束后自动 `flush_deferred_deletes()`。
+
+    Qt 测试文件在导入 PySide6 之前调用一次即可（重复调用是空操作）。它包装
+    `unittest.TestCase.run`，在 finally 里冲刷，所以 tearDown 里写没写
+    `deleteLater()` 都不会把窗口留到下一个用例。
+    """
+    import unittest
+
+    if getattr(unittest.TestCase, "_mctool_autorelease", False):
+        return
+    _原始run = unittest.TestCase.run
+
+    def run(self, result=None):
+        try:
+            return _原始run(self, result)
+        finally:
+            flush_deferred_deletes()
+
+    unittest.TestCase.run = run
+    unittest.TestCase._mctool_autorelease = True
+
+
 def reset_tk_default_root():
     """把 tkinter 的 default root 清掉。
 

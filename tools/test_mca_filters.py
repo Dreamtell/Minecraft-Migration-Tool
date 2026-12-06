@@ -163,6 +163,68 @@ class NumberFieldTests(unittest.TestCase):
             self.assertFalse(matches(expr, d), expr)
 
 
+class ExtraFieldTests(unittest.TestCase):
+    """#ProtoEntities 与 LightPopulated：各自三种落点、缺失、非法值。"""
+
+    # ---- #ProtoEntities -------------------------------------------------
+
+    def test_proto_entities_counts_root_list(self):
+        entries = tag.List[tag.Compound](
+            [tag.Compound({"id": tag.String("minecraft:item")}) for _ in range(3)])
+        d = chunk_data(nbtlib.File({"DataVersion": tag.Int(3465),
+                                    "entities": entries}, root_name=""))
+        self.assertTrue(matches("#ProtoEntities = 3", d))
+        self.assertTrue(matches("#ProtoEntities >= 2", d))
+        self.assertFalse(matches("#ProtoEntities > 3", d))
+
+    def test_proto_entities_missing_is_zero(self):
+        self.assertTrue(matches("#ProtoEntities = 0", chunk_data(modern_chunk())))
+
+    def test_proto_entities_ignores_level_entities(self):
+        """1.12 及更早的 Level.entities 是正式实体，不算 proto。"""
+        legacy = legacy_chunk()
+        legacy["Level"]["Entities"] = tag.List[tag.Compound](
+            [tag.Compound({"id": tag.String("minecraft:pig")}) for _ in range(2)])
+        d = chunk_data(legacy)
+        self.assertTrue(matches("#ProtoEntities = 0", d))
+
+    # ---- LightPopulated --------------------------------------------------
+
+    def test_light_populated_modern_root(self):
+        root = modern_chunk().root
+        root["isLightOn"] = tag.Byte(1)
+        d = chunk_data(nbtlib.File(root, root_name=""))
+        self.assertTrue(matches("LightPopulated = 1", d))
+        self.assertFalse(matches("LightPopulated = 0", d))
+
+    def test_light_populated_flattened_level(self):
+        root = flattened_chunk().root
+        root["Level"]["isLightOn"] = tag.Byte(0)
+        d = chunk_data(nbtlib.File(root, root_name=""))
+        self.assertTrue(matches("LightPopulated = 0", d))
+        self.assertTrue(matches("LightPopulated != 1", d))
+
+    def test_light_populated_old_name(self):
+        root = legacy_chunk().root
+        root["Level"]["LightPopulated"] = tag.Byte(1)
+        d = chunk_data(nbtlib.File(root, root_name=""))
+        self.assertTrue(matches("LightPopulated = 1", d))
+
+    def test_light_populated_missing_never_matches(self):
+        d = chunk_data(modern_chunk())
+        self.assertFalse(matches("LightPopulated = 0", d))
+        self.assertFalse(matches("LightPopulated = 1", d))
+
+    def test_light_populated_rejects_other_values(self):
+        for raw in ("2", "-1", "true"):
+            with self.assertRaises(FilterError, msg=raw):
+                parse("LightPopulated = " + raw)
+
+    def test_new_fields_round_trip_through_query(self):
+        for expr in ("LightPopulated = 1", "#ProtoEntities > 2"):
+            self.assertEqual(parse(expr).to_query(), expr)
+
+
 class TextFieldTests(unittest.TestCase):
     def test_status(self):
         d = chunk_data(modern_chunk(status="minecraft:features"))

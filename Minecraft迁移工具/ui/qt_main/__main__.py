@@ -47,6 +47,8 @@ def main():
     # 起来的窗口永远看不到启动动画。
     splash, splash_t0 = boot_splash.start()
     win = QtMainWindow()
+    from ui.qt_main import backdrop as _backdrop
+    _backdrop.install(win)
     boot_splash.finish(splash, splash_t0)
     win.show()
     return app.exec()

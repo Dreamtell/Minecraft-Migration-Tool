@@ -18,6 +18,8 @@ os.environ["MCTOOL_LANG"] = "zh"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
 
 from _testcfg import use_config as _use_config   # noqa: E402
+from _testcfg import install_qt_autorelease  # noqa: E402
+install_qt_autorelease()
 _CFG_PATH = os.environ["MCTOOL_CONFIG"]
 
 
@@ -92,7 +94,10 @@ class PackWarningTests(unittest.TestCase):
         self.assertIn(r"旧实例目录：C:\packs\Old Pack 1.0", text)
         self.assertIn(r"新实例目录：C:\packs\New Pack 2.0", text)
         self.assertEqual(w.pack_warning_bar._copy_label.text(), "已复制 ✓")
-        pump(1700)
+        # 恢复是写死 1600ms 的定时器：轮询到恢复为止，别整段干等（最长 3s）。
+        end = time.perf_counter() + 3.0
+        while time.perf_counter() < end and w.pack_warning_bar._copy_label.text() != "复制 AI 提示词":
+            pump(20)
         self.assertEqual(w.pack_warning_bar._copy_label.text(), "复制 AI 提示词")
 
     def test_prompt_without_paths_says_not_selected(self):

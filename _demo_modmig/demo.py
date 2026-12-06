@@ -500,95 +500,432 @@ def selftest():
 
 # ---------------------------------------------------------------- 图形界面
 
-def run_gui(pre_scan="", pre_target="1.20.1", pre_loader="fabric"):
+def _product_theme():
+    """读产品配置里的主题；读不到就问 Windows。"""
+    try:
+        path = os.path.join(os.path.expanduser("~"), ".minecraft_migrate_config.json")
+        with open(path, "r", encoding="utf-8") as fh:
+            value = str(json.load(fh).get("theme", "")).lower()
+        if "dark" in value or "深" in value:
+            return "dark"
+        if "light" in value or "浅" in value:
+            return "light"
+    except Exception:
+        pass
+    try:
+        import winreg
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                             r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        light = winreg.QueryValueEx(key, "AppsUseLightTheme")[0]
+        return "light" if light else "dark"
+    except Exception:
+        return "light"
+
+
+TK_PALETTES = {
+    "light": {
+        "page": "#f4f6fa", "card": "#ffffff", "border": "#e2e7ef",
+        "text": "#1a2029", "sub": "#6b7280", "accent": "#2f7fd1",
+        "accent_fg": "#ffffff", "chip": "#f1f4f9", "track": "#e6ebf2",
+        "sel": "#d7e7f8", "up": "#1a7f37", "same": "#5b6472",
+        "warn": "#9a6700", "bad": "#cf222e", "hover": "#f6f9fd",
+        "field": "#f8fafc",
+    },
+    "dark": {
+        "page": "#12161c", "card": "#1a1f27", "border": "#2a3240",
+        "text": "#e7ecf3", "sub": "#9aa5b4", "accent": "#4a9eff",
+        "accent_fg": "#08131f", "chip": "#222a35", "track": "#242c38",
+        "sel": "#24405e", "up": "#4ade80", "same": "#94a3b8",
+        "warn": "#fbbf24", "bad": "#f87171", "hover": "#202733",
+        "field": "#151a21",
+    },
+}
+
+
+def run_gui(pre_scan="", pre_target="1.20.1", pre_loader="fabric", theme="auto"):
     import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
+    from tkinter import filedialog, font as tkfont, messagebox, ttk
+
+    palette = theme if theme in TK_PALETTES else _product_theme()
+    pal = TK_PALETTES[palette]
 
     root = tk.Tk()
     root.title("模组跨版本迁移 · 演示")
-    root.geometry("980x640")
-    root.minsize(760, 480)
+    root.geometry("1120x700")
+    root.minsize(900, 560)
+    root.configure(bg=pal["page"])
 
     font = ("Microsoft YaHei UI", 9)
-    for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
-        try:
-            root.option_add("*%s" % name, font)
-        except tk.TclError:
-            pass
+    bold = ("Microsoft YaHei UI", 9, "bold")
+    title_font = ("Microsoft YaHei UI", 15, "bold")
+
     style = ttk.Style(root)
     try:
-        style.theme_use("vista")
+        style.theme_use("clam")
     except tk.TclError:
         pass
+    style.configure("TProgressbar", troughcolor=pal["track"], background=pal["accent"],
+                    bordercolor=pal["track"], lightcolor=pal["accent"],
+                    darkcolor=pal["accent"], thickness=8)
+    style.configure("Vertical.TScrollbar", background=pal["chip"], troughcolor=pal["page"],
+                    bordercolor=pal["page"], arrowcolor=pal["sub"], width=10)
+    style.configure("Treeview", background=pal["card"], fieldbackground=pal["card"],
+                    foreground=pal["text"], borderwidth=0, rowheight=30, font=font,
+                    bordercolor=pal["card"], lightcolor=pal["card"],
+                    darkcolor=pal["card"])
+    style.configure("Treeview.Heading", background=pal["chip"], foreground=pal["sub"],
+                    relief="flat", borderwidth=0, font=bold, padding=(8, 7),
+                    lightcolor=pal["chip"], darkcolor=pal["chip"])
+    style.map("Treeview.Heading",
+              background=[("active", pal["chip"]), ("!active", pal["chip"])],
+              foreground=[("active", pal["sub"])],
+              relief=[("active", "flat")])
+    style.map("Treeview", background=[("selected", pal["sel"])],
+              foreground=[("selected", pal["text"])])
 
-    top = ttk.Frame(root, padding=(12, 10, 12, 4))
-    top.pack(fill="x")
+    try:
+        from PIL import Image, ImageDraw, ImageTk
+    except Exception:                                  # 没装 Pillow 就退回方角
+        Image = None
 
-    ttk.Label(top, text="mods 目录").grid(row=0, column=0, sticky="w")
+    def _round_image(w, h, radius, fill, outline, bg):
+        """4 倍超采样再缩回去，圆角边缘才不会有锯齿。"""
+        scale = 4
+        im = Image.new("RGB", (w * scale, h * scale), bg)
+        draw = ImageDraw.Draw(im)
+        draw.rounded_rectangle([0, 0, w * scale - 1, h * scale - 1],
+                               radius=radius * scale, fill=fill,
+                               outline=outline, width=scale)
+        im = im.resize((w, h), Image.LANCZOS)
+        return ImageTk.PhotoImage(im)
+
+    def card(parent, pad=14, radius=12, **pack):
+        box = tk.Frame(parent, bg=pal["page"])
+        if Image is None:
+            inner = tk.Frame(box, bg=pal["card"])
+            inner.pack(fill="both", expand=True, padx=pad, pady=pad)
+            box.pack(**pack)
+            return inner
+
+        backdrop = tk.Label(box, bd=0, highlightthickness=0, bg=pal["page"])
+        backdrop.place(x=0, y=0, relwidth=1, relheight=1)
+        inner = tk.Frame(box, bg=pal["card"])
+        inner.pack(fill="both", expand=True, padx=pad, pady=pad)
+        state = {"job": None, "img": None}
+
+        def redraw():
+            w, h = box.winfo_width(), box.winfo_height()
+            if w < 8 or h < 8:
+                return
+            state["img"] = _round_image(w, h, radius, pal["card"],
+                                        pal["border"], pal["page"])
+            backdrop.configure(image=state["img"])
+
+        def schedule(_event=None):
+            if state["job"]:
+                box.after_cancel(state["job"])
+            state["job"] = box.after(30, redraw)
+
+        box.bind("<Configure>", schedule)
+        box.pack(**pack)
+        return inner
+
+    def ease_out(k):
+        return 1 - (1 - k) ** 3
+
+    def _rgb(color):
+        color = color.lstrip("#")
+        return tuple(int(color[i:i + 2], 16) for i in (0, 2, 4))
+
+    def _mix(a, b, k):
+        ra, ga, ba = _rgb(a)
+        rb, gb, bb = _rgb(b)
+        return "#%02x%02x%02x" % (round(ra + (rb - ra) * k),
+                                  round(ga + (gb - ga) * k),
+                                  round(ba + (bb - ba) * k))
+
+    def animate(ms, on_frame, step=16):
+        """按真实时间推进的补间；on_frame 收 0..1（已缓动）。"""
+        t0 = time.perf_counter()
+
+        def tick():
+            k = min(1.0, (time.perf_counter() - t0) * 1000.0 / max(1, ms))
+            on_frame(ease_out(k))
+            if k < 1.0:
+                root.after(step, tick)
+
+        tick()
+
+    def _round_points(x1, y1, x2, y2, r):
+        return [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+                x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+                x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+
+    def pill(parent, text, bg=None, command=None, primary=False,
+             padx=14, pady=5, fill=None, fg=None, radius=8):
+        """画在 Canvas 上的圆角小按钮/标签：Tk 原生控件没有圆角。"""
+        bg = bg or pal["card"]
+        fill = fill or (pal["accent"] if primary else pal["card"])
+        fg = fg or (pal["accent_fg"] if primary else pal["text"])
+        font_use = bold if primary else font
+        canvas = tk.Canvas(parent, bg=bg, highlightthickness=0, bd=0,
+                           cursor="hand2" if command else "")
+        state = {"text": text, "enabled": True, "k": 0.0, "job": None}
+        hover_color = _mix(pal["accent"], "#ffffff", 0.10) if primary else pal["hover"]
+
+        def draw():
+            f = tkfont.Font(font=font_use)
+            w = f.measure(state["text"]) + padx * 2
+            h = f.metrics("linespace") + pady * 2
+            canvas.configure(width=w, height=h)
+            canvas.delete("all")
+            base, ink = fill, fg
+            if not state["enabled"]:
+                base, ink = pal["chip"], pal["sub"]
+            elif state["k"]:
+                base = _mix(fill, hover_color, state["k"])
+            canvas.create_polygon(
+                _round_points(1, 1, w - 1, h - 1, radius), smooth=True,
+                fill=base, outline=pal["border"] if not primary else base)
+            canvas.create_text(w / 2 + 0.5, h / 2 + 0.5, text=state["text"],
+                               fill=ink, font=font_use)
+
+        def hover_to(target):
+            if not command or not state["enabled"]:
+                return
+            start, t0 = state["k"], time.perf_counter()
+
+            def tick():
+                span = 120.0
+                k = min(1.0, (time.perf_counter() - t0) * 1000.0 / span)
+                state["k"] = start + (target - start) * (1 - (1 - k) ** 3)
+                draw()
+                if k < 1.0:
+                    state["job"] = canvas.after(16, tick)
+                else:
+                    state["job"] = None
+
+            if state["job"]:
+                canvas.after_cancel(state["job"])
+            tick()
+
+        def on_enter(_e):
+            hover_to(1.0)
+
+        def on_leave(_e):
+            hover_to(0.0)
+
+        def on_click(_e):
+            if command and state["enabled"]:
+                command()
+
+        def set_text(value):
+            state["text"] = value
+            draw()
+
+        def set_enabled(value):
+            state["enabled"] = bool(value)
+            state["k"] = 0.0
+            draw()
+
+        canvas.set_text = set_text
+        canvas.set_enabled = set_enabled
+        canvas.bind("<Enter>", on_enter)
+        canvas.bind("<Leave>", on_leave)
+        canvas.bind("<Button-1>", on_click)
+        draw()
+        return canvas
+
+    def label(parent, text, **kw):
+        kw.setdefault("bg", pal["card"])
+        kw.setdefault("fg", pal["text"])
+        kw.setdefault("font", font)
+        return tk.Label(parent, text=text, **kw)
+
+    def round_entry(parent, textvar, chars=12, padx=10, pady=5):
+        """圆角输入框：Canvas 画圆角底 + Entry 嵌在上面（Entry 自己不透明）。"""
+        f = tkfont.Font(font=font)
+        line = f.metrics("linespace")
+        h = line + pady * 2
+        canvas = tk.Canvas(parent, bg=pal["card"], highlightthickness=0, bd=0,
+                           height=h, width=(f.measure("0") * chars + padx * 2
+                                            if chars else 200))
+        box = tk.Entry(canvas, textvariable=textvar, bg=pal["field"], fg=pal["text"],
+                       insertbackground=pal["text"], relief="flat", bd=0,
+                       highlightthickness=0, font=font)
+        item = canvas.create_window(padx, pady, anchor="nw", window=box,
+                                    width=max(40, f.measure("0") * chars),
+                                    height=line)
+        state = {"border": pal["border"]}
+
+        def redraw(_event=None):
+            w, hh = canvas.winfo_width(), canvas.winfo_height()
+            canvas.delete("bg")
+            canvas.create_polygon(
+                _round_points(1, 1, w - 1, hh - 1, 8), smooth=True,
+                fill=pal["field"], outline=state["border"], tags="bg")
+            canvas.tag_lower("bg")
+            canvas.itemconfigure(item, width=max(20, w - padx * 2))
+
+        canvas.bind("<Configure>", redraw)
+        box.bind("<FocusIn>", lambda _e: (state.update(border=pal["accent"]), redraw()))
+        box.bind("<FocusOut>", lambda _e: (state.update(border=pal["border"]), redraw()))
+        canvas.entry = box
+        return canvas
+
+    def entry(parent, textvar, **kw):
+        return tk.Entry(parent, textvariable=textvar, bg=pal["card"], fg=pal["text"],
+                        insertbackground=pal["text"], relief="flat", bd=0,
+                        highlightthickness=1, highlightbackground=pal["border"],
+                        highlightcolor=pal["accent"], font=font, **kw)
+
+    def button(parent, text, command, primary=False):
+        bg = pal["accent"] if primary else pal["card"]
+        fg = pal["accent_fg"] if primary else pal["text"]
+        active = pal["accent"] if primary else pal["hover"]
+        btn = tk.Button(parent, text=text, command=command, bg=bg, fg=fg,
+                        activebackground=active, activeforeground=fg,
+                        relief="flat", bd=0, highlightthickness=1,
+                        highlightbackground=pal["accent"] if primary else pal["border"],
+                        font=bold if primary else font, cursor="hand2",
+                        padx=14, pady=5 if not primary else 6)
+        return btn
+
+    # ---- 头部
+    head = card(root, pad=16, fill="x", padx=16, pady=(14, 0))
+    left = tk.Frame(head, bg=pal["card"])
+    left.pack(side="left", anchor="w")
+    label(left, "模组跨版本迁移", bg=pal["card"], fg=pal["text"],
+          font=title_font).pack(anchor="w")
+    label(left, "读 mods 目录 → 认模组 → 查目标版本。演示只读：不下载、不改动任何文件。",
+          bg=pal["card"], fg=pal["sub"]).pack(anchor="w", pady=(3, 0))
+    right = tk.Frame(head, bg=pal["card"])
+    right.pack(side="right")
+    chip = pill(right, "只读演示", bg=pal["card"], fill=pal["chip"],
+                fg=pal["sub"], padx=12, pady=4)
+    chip.pack(side="left", padx=(0, 8))
+
+    # ---- 控制
+    ctl = card(root, pad=14, fill="x", padx=16, pady=10)
+    ctl.columnconfigure(1, weight=1)
+    label(ctl, "mods 目录").grid(row=0, column=0, sticky="w")
     dir_var = tk.StringVar()
     guess = pre_scan or os.path.join(os.environ.get("APPDATA", ""), ".minecraft", "mods")
     if os.path.isdir(guess):
         dir_var.set(guess)
-    dir_entry = ttk.Entry(top, textvariable=dir_var)
-    dir_entry.grid(row=0, column=1, sticky="ew", padx=(8, 6))
+    dir_entry = round_entry(ctl, dir_var, chars=0)
+    dir_entry.grid(row=0, column=1, sticky="ew", padx=(10, 8))
 
     def browse():
         path = filedialog.askdirectory(title="选择 mods 目录")
         if path:
-            dir_var.set(path)
+            dir_var.set(os.path.normpath(path))
 
-    ttk.Button(top, text="浏览…", command=browse, width=8).grid(row=0, column=2)
+    pill(ctl, "浏览…", command=browse).grid(row=0, column=2, sticky="e")
 
-    ttk.Label(top, text="目标版本").grid(row=1, column=0, sticky="w", pady=(8, 0))
+    label(ctl, "目标版本").grid(row=1, column=0, sticky="w", pady=(10, 0))
     target_var = tk.StringVar(value=pre_target or "1.20.1")
-    ttk.Entry(top, textvariable=target_var, width=12).grid(
-        row=1, column=1, sticky="w", padx=(8, 6), pady=(8, 0))
+    target_entry = round_entry(ctl, target_var, chars=12)
+    target_entry.grid(row=1, column=1, sticky="w", padx=(10, 8), pady=(10, 0))
 
-    ttk.Label(top, text="加载器").grid(row=1, column=2, sticky="e", pady=(8, 0))
+    label(ctl, "兜底加载器").grid(row=1, column=2, sticky="e", pady=(10, 0), padx=(0, 8))
     loader_var = tk.StringVar(value=pre_loader or "fabric")
-    loader_box = ttk.Combobox(top, textvariable=loader_var, values=LOADERS,
-                              state="readonly", width=10)
-    loader_box.grid(row=1, column=3, sticky="w", padx=(6, 0), pady=(8, 0))
+    loader_box = tk.OptionMenu(ctl, loader_var, *LOADERS)
+    loader_box.configure(bg=pal["card"], fg=pal["text"], activebackground=pal["hover"],
+                         relief="flat", bd=0, highlightthickness=1,
+                         highlightbackground=pal["border"], font=font, width=8)
+    loader_box["menu"].configure(bg=pal["card"], fg=pal["text"], font=font,
+                                 activebackground=pal["hover"])
+    loader_box.grid(row=1, column=3, sticky="e", pady=(10, 0))
+    ctl.columnconfigure(3, weight=0)
 
-    run_btn = ttk.Button(top, text="开始分析", width=12)
-    run_btn.grid(row=0, column=3, rowspan=1, sticky="e", padx=(10, 0))
-    top.columnconfigure(1, weight=1)
+    run_cmd = {"fn": lambda: None}
+    run_btn = pill(ctl, "开始分析", command=lambda: run_cmd["fn"](),
+                   primary=True, padx=18, pady=6)
+    run_btn.grid(row=1, column=4, sticky="e", padx=(12, 0), pady=(10, 0))
 
-    table_box = ttk.Frame(root, padding=(12, 4, 12, 0))
-    table_box.pack(fill="both", expand=True)
+    # ---- 统计
+    stats_row = tk.Frame(root, bg=pal["page"])
+    stats_row.pack(fill="x", padx=16, pady=(2, 8))
+    chips = {}
+    for key, text in (("up", "可升级"), ("same", "已最新"),
+                      ("warn", "需处理"), ("bad", "未识别")):
+        box = pill(stats_row, "—  " + text, bg=pal["page"], fill=pal["chip"],
+                   fg=pal["sub"], padx=10, pady=4)
+        box.pack(side="left", padx=(0, 8))
+        chips[key] = (box, text)
+
+    def set_chip(key, value, animate_it=True):
+        box, text = chips[key]
+        if not animate_it:
+            box.set_text("%s  %d" % (text, value))
+            return
+        animate(420, lambda k: box.set_text("%s  %d" % (text, int(round(value * k)))))
+
+    # ---- 表格
+    holder = card(root, pad=14, fill="both", expand=True,
+                  padx=16, pady=(0, 10))
     cols = ("file", "loader", "modid", "cur", "arrow", "new", "src", "status")
-    tree = ttk.Treeview(table_box, columns=cols, show="headings", selectmode="browse")
-    heads = {"file": ("文件", 230), "loader": ("加载器", 70),
-             "modid": ("modid", 130), "cur": ("当前版本", 120),
-             "arrow": ("", 24), "new": ("目标文件", 230), "src": ("来源", 80),
-             "status": ("状态", 100)}
+    tree = ttk.Treeview(holder, columns=cols, show="headings", selectmode="browse")
+    heads = {"file": ("文件", 230), "loader": ("加载器", 74),
+             "modid": ("modid", 140), "cur": ("当前版本", 120),
+             "arrow": ("→", 26), "new": ("目标文件", 240), "src": ("来源", 86),
+             "status": ("状态", 110)}
     for key, (text, width) in heads.items():
         tree.heading(key, text=text)
         tree.column(key, width=width, anchor="w" if key != "arrow" else "center",
                     stretch=key in ("file", "new"))
-    yscroll = ttk.Scrollbar(table_box, orient="vertical", command=tree.yview)
+    yscroll = ttk.Scrollbar(holder, orient="vertical", command=tree.yview)
     tree.configure(yscrollcommand=yscroll.set)
     tree.pack(side="left", fill="both", expand=True)
     yscroll.pack(side="right", fill="y")
 
-    bar_box = ttk.Frame(root, padding=(12, 8, 12, 0))
-    bar_box.pack(fill="x")
-    bar = ttk.Progressbar(bar_box, mode="determinate", maximum=100)
+    for tag, color in (("up", pal["up"]), ("same", pal["same"]),
+                       ("name", pal["warn"]), ("none", pal["warn"]),
+                       ("unknown", pal["bad"])):
+        tree.tag_configure(tag, foreground=color)
+
+    empty = tk.Label(holder, text="选好 mods 目录，点「开始分析」", bg=pal["card"],
+                     fg=pal["sub"], font=("Microsoft YaHei UI", 11))
+    empty.place(relx=0.5, rely=0.45, anchor="center")
+
+    # ---- 底栏
+    foot = tk.Frame(root, bg=pal["page"])
+    foot.pack(fill="x", padx=16, pady=(0, 12))
+    bar = ttk.Progressbar(foot, mode="determinate", maximum=100)
     bar.pack(fill="x")
-    status_var = tk.StringVar(value="选好目录，点「开始分析」。演示只读：不下载、不改文件。")
-    ttk.Label(bar_box, textvariable=status_var, anchor="w").pack(fill="x", pady=(3, 0))
+    bar_state = {"v": 0.0, "target": 0.0, "job": None}
 
-    tree.tag_configure("up", foreground="#1a7f37")
-    tree.tag_configure("same", foreground="#57606a")
-    tree.tag_configure("name", foreground="#9a6700")
-    tree.tag_configure("none", foreground="#9a6700")
-    tree.tag_configure("unknown", foreground="#cf222e")
+    def bar_pump():
+        cur, want = bar_state["v"], bar_state["target"]
+        if abs(want - cur) < 0.2:
+            bar_state["v"] = want
+            bar["value"] = want
+            bar_state["job"] = None
+            return
+        bar_state["v"] = cur + (want - cur) * 0.32
+        bar["value"] = bar_state["v"]
+        bar_state["job"] = root.after(16, bar_pump)
 
-    bottom = ttk.Frame(root, padding=(12, 8, 12, 10))
-    bottom.pack(fill="x")
+    def bar_set(target):
+        bar_state["target"] = float(target)
+        if not bar_state["job"]:
+            bar_pump()
+    status_row = tk.Frame(foot, bg=pal["page"])
+    status_row.pack(fill="x", pady=(6, 0))
+    status_var = tk.StringVar(value="选好目录，点「开始分析」。")
+    tk.Label(status_row, textvariable=status_var, bg=pal["page"], fg=pal["sub"],
+             font=font, anchor="w").pack(side="left")
     summary_var = tk.StringVar(value="")
-    ttk.Label(bottom, textvariable=summary_var, anchor="w").pack(side="left")
+    tk.Label(status_row, textvariable=summary_var, bg=pal["page"], fg=pal["sub"],
+             font=font, anchor="e").pack(side="right")
+    copy_fn = {"fn": lambda: None}
+    copy_btn = pill(status_row, "复制清单", bg=pal["page"],
+                    command=lambda: copy_fn["fn"]())
+    copy_btn.pack(side="right", padx=(0, 10))
+
     rows_holder = {}
+    ui_queue = queue.Queue()
 
     def copy_list():
         rows = rows_holder.get("rows", [])
@@ -602,11 +939,7 @@ def run_gui(pre_scan="", pre_target="1.20.1", pre_loader="fabric"):
         root.clipboard_append("\n".join(lines))
         status_var.set("清单已复制到剪贴板（可直接贴进表格）")
 
-    ttk.Button(bottom, text="复制清单", command=copy_list, width=10).pack(side="right")
-    ttk.Label(bottom, text="双击一行打开 Modrinth 项目页",
-              foreground="#57606a").pack(side="right", padx=(0, 12))
-
-    ui_queue = queue.Queue()
+    copy_fn["fn"] = copy_list
 
     def pump():
         try:
@@ -614,30 +947,43 @@ def run_gui(pre_scan="", pre_target="1.20.1", pre_loader="fabric"):
                 kind, payload = ui_queue.get_nowait()
                 if kind == "progress":
                     done, total, text = payload
-                    bar["value"] = (done / total * 100) if total else 0
+                    bar_set((done / total * 100) if total else 0)
                     status_var.set(text)
                 elif kind == "row":
                     r = payload
-                    tag = {STATUS_UPGRADE: "up", STATUS_SAME: "same", STATUS_NAME: "name",
-                           STATUS_NONE: "none", STATUS_UNKNOWN: "unknown",
+                    if empty.winfo_exists() and empty.winfo_ismapped():
+                        empty.place_forget()
+                    tag = {STATUS_UPGRADE: "up", STATUS_SAME: "same",
+                           STATUS_NAME: "name", STATUS_NONE: "none",
+                           STATUS_UNKNOWN: "unknown",
                            STATUS_ERROR: "unknown"}.get(r["status"], "")
-                    tree.insert("", "end", values=(r["file"],
-                                                   r.get("loader", ""),
-                                                   r.get("modid", ""),
-                                                   r.get("cur_name") or r.get("version", ""),
-                                                   "→", r.get("new_name", ""),
-                                                   r.get("source", ""), r["status"]),
-                                tags=(tag,))
+                    tree.insert("", "end", values=(
+                        r["file"], r.get("loader", ""), r.get("modid", ""),
+                        r.get("cur_name") or r.get("version", ""), "→",
+                        r.get("new_name", "") or "—", r.get("source", ""),
+                        r["status"]), tags=(tag,))
                     rows_holder.setdefault("rows", []).append(r)
                 elif kind == "done":
                     stats = payload
-                    bar["value"] = 100
-                    summary_var.set("共 %d 个：" % sum(stats.values()) +
-                                    "  ".join("%s %d" % (k, v) for k, v in stats.items() if v))
+                    bar_set(100)
+                    up = stats.get(STATUS_UPGRADE, 0)
+                    same = stats.get(STATUS_SAME, 0)
+                    warn = stats.get(STATUS_NAME, 0) + stats.get(STATUS_NONE, 0)
+                    bad = stats.get(STATUS_UNKNOWN, 0) + stats.get(STATUS_ERROR, 0)
+                    for key, value in (("up", up), ("same", same),
+                                       ("warn", warn), ("bad", bad)):
+                        set_chip(key, value)
+                    loaders = {}
+                    for r in rows_holder.get("rows", []):
+                        loaders[r.get("loader") or "?"] = loaders.get(r.get("loader") or "?", 0) + 1
+                    parts = "  ".join("%s %d" % (k, v) for k, v in sorted(loaders.items()))
+                    summary_var.set("共 %d 个　｜　%s" % (sum(stats.values()), parts))
                     status_var.set("分析完成。演示只读——没有下载，也没有改动任何文件。")
-                    run_btn.configure(state="normal")
+                    run_btn.set_enabled(True)
+                    run_btn.set_text("开始分析")
                 elif kind == "error":
-                    run_btn.configure(state="normal")
+                    run_btn.set_enabled(True)
+                    run_btn.set_text("开始分析")
                     status_var.set("出错了：%s" % payload)
                     messagebox.showerror("分析失败", payload)
         except queue.Empty:
@@ -659,10 +1005,19 @@ def run_gui(pre_scan="", pre_target="1.20.1", pre_loader="fabric"):
         if not paths:
             messagebox.showinfo("没有模组", "这个目录里没有 .jar 文件。")
             return
+
         tree.delete(*tree.get_children())
         rows_holder["rows"] = []
         summary_var.set("")
-        run_btn.configure(state="disabled")
+        status_var.set("扫描 %d 个 jar…" % len(paths))
+        bar_state["v"] = bar_state["target"] = 0.0
+        bar["value"] = 0
+        for key, (_box, text) in chips.items():
+            _box.set_text("—  " + text)
+        empty.configure(text="正在分析，请稍候…")
+        empty.place(relx=0.5, rely=0.45, anchor="center")
+        run_btn.set_enabled(False)
+        run_btn.set_text("分析中…")
 
         def worker():
             try:
@@ -676,7 +1031,7 @@ def run_gui(pre_scan="", pre_target="1.20.1", pre_loader="fabric"):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    run_btn.configure(command=start)
+    run_cmd["fn"] = start
 
     def open_project(_event):
         item = tree.focus()
@@ -688,6 +1043,19 @@ def run_gui(pre_scan="", pre_target="1.20.1", pre_loader="fabric"):
             webbrowser.open("https://modrinth.com/project/%s" % rows[idx]["project_id"])
 
     tree.bind("<Double-1>", open_project)
+    # 开窗淡入：Tk 只能整窗 alpha，但 220ms 足够把"啪一下出现"抹掉
+    try:
+        root.attributes("-alpha", 0.0)
+
+        def _fade(_k):
+            try:
+                root.attributes("-alpha", 0.06 + 0.94 * _k)
+            except tk.TclError:
+                pass
+
+        root.after(30, lambda: animate(220, _fade))
+    except tk.TclError:
+        pass
     if pre_scan:
         root.after(400, start)
     root.after(60, pump)
@@ -709,7 +1077,8 @@ def main(argv):
     loader = _arg(argv, "--loader", "fabric")
     if scan and "--gui" not in argv:
         return run_cli(scan, target, loader)
-    return run_gui(scan, target, loader)
+    theme = _arg(argv, "--theme", "auto")
+    return run_gui(scan, target, loader, theme)
 
 
 if __name__ == "__main__":

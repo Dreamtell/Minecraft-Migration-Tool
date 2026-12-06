@@ -3,6 +3,7 @@
 > ⚠ **历史存档（2026-11-28 起）**：这是 Qt 主界面**第一阶段**的开发日志，记录的是当时的
 > 计划与"第二批/第六批"之类的迭代顺序，**不是现状**。里面「第二阶段(已写完,待用户统一检查)」
 > 之后的安排（含"第七批"提案）都已经过去，代码也早已超出它的描述。
+> **归档于 2026-11-29（最后一次改动 `67342ab`），之后不再更新。**
 > 现状请看 `docs/HANDOFF.md`（总入口）与 `docs/HANDOFF-qt-main.md`（Qt 分册）。
 > 本文件保留只为解释"为什么当初这么写"，改动请勿同步到这里。
 
@@ -490,7 +491,7 @@ Qt主窗口本身就是纯Qt进程(没有Tk),qt_diff_view/qt_big_view 直接在�
 
 回归覆盖位于 `tools/test_qt_main_completion.py`、`tools/test_qt_main_overview.py`、
 `tools/test_qt_main_settings_parity.py` 与 `tools/test_qt_main_history_parity.py`。
-完整分进程行为验证已运行: `python tools/run_all.py qt_main` 共 13 个文件、445 个用例,全部通过。
+完整分进程行为验证已运行: `python tools/run_all.py qt_main` 共 14 个文件、472 个用例,全部通过。
 
 检查时补看(**真桌面、125% 缩放**):
 69. 路径区下面没有「实例环境」那一行了
@@ -573,7 +574,7 @@ Tk 没有全局字体,全靠控件显式指定;Qt 这边按钮/标签/输入框�
 - `tools/test_qt_main_input_parity.py`:「覆盖/跳过」的 5 条断言改成对 `SegmentedControl` 取值;
   「选中那段看得出区别」改成按整条像素比对(原来按某一点取色,换实现后取到的是字号像素)。
 - `tools/test_qt_main_history_parity.py`:放大按钮不再是语义色按钮;空档案计数「1 行」。
-- 全量 `python tools/run_all.py`:**41 个文件全过**。
+- 全量 `python tools/run_all.py`:**61 个文件全过**。
 
 **还没做 / 待验收**
 
@@ -724,7 +725,11 @@ Tk 是组合(`SmoothScroller.for_xxx` 一行挂上),Qt 只能继承混入。新�
 - Qt版关闭时把控件内容写回配置
 - Tk版照常读写,互不干扰
 
-## 下一步
+## 下一步（已作废）
+
+> 本节写于第一阶段，**已经作废**，不要照着做。现状与真正的待办见 `docs/HANDOFF.md` §「六、待办」。
+> 本文件的排期停在第十八批；「第七批（Tk 设置窗改用 Qt 渲染）」至今仍是提案、没有落地 ——
+> `ui/qt_host.py` 只支持 `diff` / `bigview` 两种 kind。
 
 Task #3 ~ #7 逐个完成后,Qt骨架就能跑通「选路径→扫描差异→迁移」主流程。
 设置窗/按钮自定义/消息中心/网络浮标等在第二阶段补齐(均已补齐,见第六批)。

@@ -31,11 +31,30 @@ from utils.helpers import _tone                            # noqa: E402
 from utils.theme import DARK_THEME, LIGHT_THEME            # noqa: E402
 
 
-def _pump(root, sec=1.2):
-    end = time.perf_counter() + sec
-    while time.perf_counter() < end:
+def _pump_until(root, predicate, deadline=1.5):
+    """反复 update() 直到 predicate() 成立（或到 deadline），返回 predicate 的最终结果。
+
+    以前是"睡固定时长"（15 处合计约 9.4s）：界面几十毫秒就稳了，剩下都在空转。
+    """
+    end = time.perf_counter() + deadline
+    while True:
         root.update()
+        if predicate():
+            return True
+        if time.perf_counter() >= end:
+            return False
         time.sleep(0.003)
+
+
+def _wait_theme(root, gui, name):
+    """等主题揭示动画跑完、并且真的落到 name 主题。
+
+    `toggle_theme()` 里 600ms 的揭示动画（ui/mw_theme.py 的 `_theme_animating`）期间，
+    再调 toggle_theme() 会直接返回，所以不能只等 `current_theme` 变了 —— 那个在动画
+    一开始就变了；必须等 `_theme_animating` 落下来。
+    """
+    return _pump_until(root, lambda: not getattr(gui, "_theme_animating", False)
+                       and gui.current_theme == name, 1.5)
 
 
 def _lin(c):
@@ -76,7 +95,8 @@ def _build(theme, config=None):
     root = tk.Tk()
     gui = MW.MigrationGUI(root)
     root.geometry("1040x1128+40+20")
-    _pump(root, 1.5)
+    _pump_until(root, lambda: root.winfo_ismapped()
+                and not getattr(gui, "_theme_animating", False), 2.0)   # 等窗口真的被布局（不是干睡）
     return root, gui
 
 
@@ -89,7 +109,7 @@ def _set_theme(name):
     root, gui = _app()
     if gui.current_theme != name:
         gui.toggle_theme()
-        _pump(root, 1.0)
+        _wait_theme(root, gui, name)
 
 
 def setUpModule():                     # 全量跑时各模块各用各的临时配置
@@ -99,6 +119,15 @@ def setUpModule():                     # 全量跑时各模块各用各的临时
 
 def tearDownModule():
     root = _APP.get("root")
+    # 先关会话日志再拆窗口：不然临时目录在解释器退出时清理会撞上仍打开的
+    # migration_logs\*.txt（WinError 32），把 green run 弄出一段吓人的 traceback。
+    gui = _APP.get("gui")
+    store = getattr(gui, "_session_log", None) if gui is not None else None
+    if store is not None:
+        try:
+            store.close()
+        except Exception:
+            pass
     if root is not None:
         try:
             root.destroy()
@@ -204,10 +233,11 @@ class SwitchKeepStateTests(unittest.TestCase):
         gui = self.gui
         gui.dry_run_sw.set(True)
         gui.overwrite_sw.set(False)
-        _pump(self.root, 0.3)
+        # set() 不带 animate 时是同步重画的，update() 只是把排队的绘制做完
+        self.root.update()
         开_before, 关_before = self._track(gui.dry_run_sw), self._track(gui.overwrite_sw)
         gui._set_edit_lock(True)
-        _pump(self.root, 0.5)
+        self.root.update()
         try:
             self.assertFalse(gui.dry_run_sw.get_enabled())
             self.assertFalse(gui.overwrite_sw.get_enabled())
@@ -220,38 +250,38 @@ class SwitchKeepStateTests(unittest.TestCase):
                              DARK_THEME["fg"])
         finally:
             gui._set_edit_lock(False)
-            _pump(self.root, 0.4)
+            self.root.update()
 
     def test_locked_switches_cannot_be_toggled(self):
         gui = self.gui
         gui._set_edit_lock(True)
-        _pump(self.root, 0.3)
+        self.root.update()
         try:
             before = (gui.dry_run_sw.get(), gui.overwrite_sw.get())
             gui.dry_run_sw.toggle()
             gui.overwrite_sw.toggle()
-            _pump(self.root, 0.2)
+            self.root.update()
             self.assertEqual((gui.dry_run_sw.get(), gui.overwrite_sw.get()), before)
         finally:
             gui._set_edit_lock(False)
-            _pump(self.root, 0.3)
+            self.root.update()
 
     def test_other_switches_still_grey_out_when_disabled(self):
         """默认行为不变：没传 keep_state_when_disabled 的开关禁用时整条灰掉（如"主界面编辑"）。"""
         sw = self.gui.edit_switch
         强调 = self._track(sw)
         sw.set(True)
-        _pump(self.root, 0.3)
+        self.root.update()
         开 = self._track(sw)
         sw.set_enabled(False)
-        _pump(self.root, 0.3)
+        self.root.update()
         try:
             self.assertNotEqual(self._track(sw), 开)          # 变灰了
             self.assertEqual(sw.itemcget(sw._title_id, "fill"), DARK_THEME["muted_fg"])
         finally:
             sw.set_enabled(True)
             sw.set(False)
-            _pump(self.root, 0.3)
+            self.root.update()
         self.assertTrue(强调)
 
 
@@ -314,11 +344,11 @@ class LightWindowTests(unittest.TestCase):
         before = str(self.gui.net_status.cget("fg")).lower()
         self.assertEqual(before, LIGHT_THEME["log_success_fg"].lower())
         self.gui.toggle_theme()                 # 浅 → 深
-        _pump(self.root, 1.0)
+        _wait_theme(self.root, self.gui, "dark")
         self.assertEqual(str(self.gui.net_status.cget("fg")).lower(),
                          DARK_THEME["log_success_fg"].lower())
         self.gui.toggle_theme()                 # 深 → 浅，留给后面的用例
-        _pump(self.root, 1.0)
+        _wait_theme(self.root, self.gui, "light")
 
     def test_disabled_button_recolors_when_switching_theme(self):
         """切主题后禁用面/字色按新容器底色重出：浅色是比底更暗的灰，深色是比底更亮的灰。"""
@@ -327,12 +357,12 @@ class LightWindowTests(unittest.TestCase):
         浅面 = _face_pixel(btn)
         self.assertLess(_lum(浅面), _lum(_hex(LIGHT_THEME["bg"])), 浅面)       # 比浅底更暗
         self.gui.toggle_theme()
-        _pump(self.root, 1.0)
+        _wait_theme(self.root, self.gui, "dark")
         深面 = _face_pixel(btn)
         self.assertGreater(_lum(深面), _lum(_hex(DARK_THEME["bg"])), 深面)     # 比深底更亮
         self.assertLess(_lum(深面), _lum(_hex("#9e9e9e")), 深面)
         self.gui.toggle_theme()
-        _pump(self.root, 1.0)
+        _wait_theme(self.root, self.gui, "light")
 
 
 

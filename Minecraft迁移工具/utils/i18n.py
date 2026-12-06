@@ -207,6 +207,16 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
 
     # ---------- 设置：分区与页面 ----------
     "🎨 外观与启动": "🎨 Appearance",
+    # 设置 → 外观与启动 → 主窗口背景图
+    "主窗口背景图：": "Window background:",
+    "选择图片…": "Choose image…",
+    "未设置（用纯色底）": "Not set (plain colour)",
+    "选择背景图": "Choose a background image",
+    "水平取景：": "Horizontal framing:",
+    "垂直取景：": "Vertical framing:",
+    "居中": "Centre",
+    "0 = 居中；负值取左/上，正值取右/下（松手生效）":
+        "0 = centred; negative shows the left/top, positive the right/bottom (applied on release)",
     "🚚 迁移与分类": "🚚 Migration",
     "🗂 放大查看": "🗂 Big view",
     "🔘 界面按钮": "🔘 Buttons",

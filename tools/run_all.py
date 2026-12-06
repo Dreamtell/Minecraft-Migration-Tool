@@ -1,28 +1,89 @@
 # -*- coding: utf-8 -*-
-"""全量测试跑法：**每个测试文件开一个独立进程**。
+"""全量测试跑法：**每个测试文件开一个独立进程**，最多 N 个文件同时跑。
 
 为什么不用 `python -m unittest discover` 一把梭：
     好几个 Qt 测试文件各自建 `QApplication`、各建主窗，还 monkeypatch 全局模块
     （`utils.sfx`、`utils.config`、`ui.qt_main.window` 的类属性）。同进程里跑，
     前一个文件留下的窗口/timer/补丁会漏到后面，表现是"单跑通过、全量随机挂"，
     而且每次挂的用例都不太一样。这类问题逐个修要改测试架构，收益不大；
-    分进程跑既隔离又简单，CI 上也就是多几百毫秒。
+    分进程跑既隔离又简单。
+
+    并行只发生在**进程之间**：一个测试文件 = 一个 subprocess，绝不把两个模块塞进
+    同一个解释器。`-j` 开的线程池只是同时挂几个子进程，进程内部的隔离不受影响。
 
 用法（仓库根目录）：
-    python tools/run_all.py            # 跑全部
-    python tools/run_all.py qt_main   # 只跑文件名里带 qt_main 的
-退出码：全过 0，否则 1（CI 直接看这个）。
+    python tools/run_all.py              # 跑全部，默认 4 路并发
+    python tools/run_all.py qt_main      # 只跑文件名里带 qt_main 的
+    python tools/run_all.py -j 1         # 串行（顺序仍按历史耗时，与旧版的字母序不同）
+    python tools/run_all.py mca -j2      # 参数顺序随意；-j4 / --jobs=8 也认
+退出码：全过 0，有失败 1，没匹配到文件 1，参数错误 2，Ctrl-C 中断 130。
+
+调度：
+    提交顺序按**历史耗时从长到短**，历史来自 `%TEMP%\\mct_run_all_times.json`
+    （不进仓库，缺失/新文件回落到字母序）。每次跑完把本次实测耗时写回，越用越准。
+    最慢的 test_qt_main_input_parity 因此最先开跑；本机有缓存时约省 2s，
+    全新 CI（无缓存）退化成字母序，只影响先后、不影响结果。
+
+    "按墙上时间断言动画进度"的那批文件另有一道 `threading.Semaphore(2)` 门控：
+    它们看的是真实时钟（timer 有没有按时到、帧有没有按点出），机器一忙就会误判
+    成失败。名单见 `动画敏感`。
+
+超时：
+    单个文件 300s，超时只 kill 那一个 PID（`Popen.kill()`），
+    **绝不按镜像名杀进程**（`taskkill /IM python.exe` 会连测试进程一起杀掉）。
 """
 
+import json
 import os
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 根 = Path(__file__).resolve().parent.parent
 测试目录 = 根 / "tools"
 超时 = 300          # 单个文件最多跑这么久（秒）
+默认并发 = 4
+最大并发 = 8
+
+# "按墙上时间断言动画/滚动进度"的测试：它们盯的是真实时钟（QTimer 有没有按时到、
+# 帧有没有按点出），并行度一高 CPU 就被别的子进程抢走，定时器晚到直接被判成回归。
+# 所以这些文件即使总并发开到 8，也只允许**同时 2 个**在跑（更小的门控更稳，
+# 但 2 是"串行太慢、再高就不稳"的经验折中）。
+动画敏感 = frozenset({
+    "test_animation_regressions",
+    "test_log_minimap",
+    "test_log_overview",
+    "test_qt_frames_and_scroll",
+    "test_qt_list_progress",
+    "test_qt_main_widgets",
+    "test_qt_main_widgets2",
+    "test_qt_scroll_regressions",     # 真的进 QEventLoop.exec() 数定时器，靠墙上时钟
+    "test_qt_star_slider",
+    "test_qt_update_fixes",
+    "test_qt_visual_parity",
+    "test_tk_polish",
+})
+动画门控 = threading.Semaphore(2)
+
+# 除了「动画敏感」，还有一条**绝对耗时**断言：test_log_minimap 要求单次
+# `_place_slider` 平均 < 1ms（实测约 0.014ms）。它看的是本进程拿到的时间片，
+# 旁边多跑一个测试进程就可能把均值顶过线，所以这个文件单独串行。
+串行敏感 = frozenset({"test_log_minimap"})
+串行门控 = threading.Semaphore(1)
+
+_停止 = threading.Event()        # Ctrl-C 后置位，拦住还在排队/刚起来的子进程
+
+耗时缓存 = Path(tempfile.gettempdir()) / "mct_run_all_times.json"
+
+_锁 = threading.Lock()
+_在跑 = set()           # 本次运行的 Popen 对象，Ctrl-C 时只杀这些
+_临时根 = None          # 本次运行的临时目录根（每进程一份子目录放配置）
 
 
 def 收集(关键字=None):
@@ -34,70 +95,271 @@ def 收集(关键字=None):
     return 结果
 
 
-def 跑一个(路径):
-    模块 = 路径.stem
+class _要看帮助(Exception):
+    """`-h/--help` 不是错误，main 里单独打印用法并返回 0。"""
+
+
+def 解析参数(argv):
+    """解析 `[-j N] [文件名关键字]`，返回 (关键字, 并发数)。
+
+    `-j` / `--jobs` 后面跟值，`-jN`、`--jobs=N` 也认；位置随意（`mca -j2` 和
+    `-j2 mca` 等价）。`-j4` 明确按选项解析，不会被当成文件名过滤词。
+    """
+    关键字 = None
+    并发 = 默认并发
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-j", "--jobs"):
+            i += 1
+            if i >= len(argv):
+                raise ValueError(f"{a} 后面要跟一个数字")
+            try:
+                并发 = int(argv[i])
+            except ValueError:
+                raise ValueError(f"{a} 后面要一个 1..{最大并发} 的数字，收到 {argv[i]!r}")
+        elif a.startswith("--jobs="):
+            try:
+                并发 = int(a.split("=", 1)[1])
+            except ValueError:
+                raise ValueError(f"--jobs= 后面要一个 1..{最大并发} 的数字")
+        elif a.startswith("-j") and len(a) > 2:
+            try:
+                并发 = int(a[2:])
+            except ValueError:
+                raise ValueError(f"-j 后面要一个 1..{最大并发} 的数字，收到 {a[2:]!r}")
+        elif a in ("-h", "--help"):
+            raise _要看帮助()
+        elif a.startswith("-") and a != "-":
+            raise ValueError(f"不认识的选项：{a}")
+        elif 关键字 is None:
+            关键字 = a
+        else:
+            raise ValueError(f"只能给一个文件名过滤词（多出来的是：{a}）")
+        i += 1
+    if not (1 <= 并发 <= 最大并发):
+        raise ValueError(f"并发数要在 1..{最大并发} 之间，收到 {并发}")
+    return 关键字, 并发
+
+
+def 读历史():
+    try:
+        数据 = json.loads(耗时缓存.read_text(encoding="utf-8"))
+        return {str(k): float(v) for k, v in 数据.items()}
+    except Exception:                 # 文件不存在 / 半截 / 被手动改坏，都不影响跑
+        return {}
+
+
+def 写历史(结果, 历史):
+    # 先重读：另一个 run_all 实例可能刚写过，拿启动时的快照合并会把它的新值抹掉。
+    新 = dict(读历史())
+    for r in 结果:
+        新[r["模块"]] = round(r["耗时"], 3)
+    try:
+        耗时缓存.parent.mkdir(parents=True, exist_ok=True)
+        # write_text 是「先截断再写」，两个实例同时收尾会留下半截 JSON，下次静默清零。
+        # 同卷 os.replace 是原子的。
+        临时 = 耗时缓存.with_name(耗时缓存.name + ".tmp")
+        临时.write_text(
+            json.dumps(新, ensure_ascii=False, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        os.replace(临时, 耗时缓存)
+    except Exception as e:
+        print(f"（耗时缓存写入失败：{e}）", flush=True)
+
+
+def 按历史排序(文件, 历史):
+    """耗时长（历史）的在前；没历史的排最后、按字母序。"""
+    def 键(p):
+        t = 历史.get(p.stem)
+        if t is not None and t > 0:
+            return (0, -t, p.name)
+        return (1, 0.0, p.name)
+    return sorted(文件, key=键)
+
+
+def 建环境(模块):
+    """每个子进程自己一份环境：不吃开发者本机的配置和密钥。"""
     环境 = dict(os.environ)
     环境["PYTHONIOENCODING"] = "utf-8"
-    环境.setdefault("MCTOOL_LANG", "zh")
+    # 显式 zh，不用 setdefault：i18n 里环境变量优先于配置文件，开发机若设了
+    # MCTOOL_LANG=en 会把下面预置的 {"language":"zh"} 悄悄盖掉。要 en 的测试自己设。
+    环境["MCTOOL_LANG"] = "zh"
+    # 不给 QT_QPA_PLATFORM：各测试自己设（有的要 offscreen，有的要真窗口）。
+    # 不给 MCTOOL_UI_SCALE：继承来的就继承，没设就按测试自己的逻辑。
+    目录 = _临时根 / 模块
+    目录.mkdir(parents=True, exist_ok=True)
+    配置 = 目录 / "config.json"
+    配置.write_text('{"language": "zh"}', encoding="utf-8")
+    环境["MCTOOL_CONFIG"] = str(配置)
+    环境["MCTOOL_SECRET_FILE"] = str(目录 / "secret.json")   # 不创建，读不到即空
+    环境.pop("MCTOOL_MAIN", None)              # 别把开发者的 Qt/Tk 选择带进去
+    环境.pop("MCTOOL_CURSEFORGE_KEY", None)    # 密钥绝不外泄给子进程
+    环境.pop("MCTOOL_CF_KEY", None)            # 打包脚本用的同性质 key，一并清掉
+    return 环境
+
+
+def 跑一个(路径):
+    模块 = 路径.stem
     # 老式冒烟脚本（比如 test_toast.py）没有 unittest.TestCase，直接当脚本跑
     是脚本 = "TestCase" not in 路径.read_text(encoding="utf-8", errors="replace")
     命令 = [sys.executable, str(路径)] if 是脚本 else [sys.executable, "-m", "unittest", 模块]
-    t0 = time.time()
+    环境 = 建环境(模块)
+    需要动画 = 模块 in 动画敏感
+    需要串行 = 模块 in 串行敏感
+    # 门控用带超时的方式等：Ctrl-C 后 _停止 置位，排队的 worker 要能立刻放手，
+    # 而不是等持有者跑完再起一个新子进程（那会让 shutdown 继续等满 300s）。
+    while True:
+        if 需要动画 and not 动画门控.acquire(timeout=0.1):
+            if _停止.is_set():
+                return _中断结果(模块)
+            continue
+        if 需要串行 and not 串行门控.acquire(timeout=0.1):
+            if 需要动画:
+                动画门控.release()
+            if _停止.is_set():
+                return _中断结果(模块)
+            continue
+        break
     try:
-        cp = subprocess.run(
-            命令,
-            cwd=str(测试目录), env=环境, capture_output=True,
-            text=True, encoding="utf-8", errors="replace", timeout=超时,
-        )
-        耗时 = time.time() - t0
-        输出 = (cp.stdout or "") + (cp.stderr or "")
-        通过 = cp.returncode == 0
-    except subprocess.TimeoutExpired:
-        耗时 = time.time() - t0
-        输出 = f"超时（>{超时}s）"
+        t0 = time.time()
+        输出 = ""
         通过 = False
-    # 摘出用例数
-    用例 = ""
-    for 行 in 输出.splitlines():
-        if 行.startswith("Ran "):
-            用例 = 行.replace("Ran ", "").replace(" tests in", " /").split(" in")[0].strip()
-            break
+        try:
+            # 判停与登记放进同一把锁：否则 Ctrl-C 的「一次性快照」会漏掉刚起、还没登记的进程。
+            with _锁:
+                if _停止.is_set():
+                    return _中断结果(模块)
+                proc = subprocess.Popen(
+                    命令,
+                    cwd=str(测试目录), env=环境,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, encoding="utf-8", errors="replace",
+                )
+                _在跑.add(proc)
+        except OSError as e:                     # 起不来也算这个文件失败
+            return {"模块": 模块, "通过": False, "耗时": time.time() - t0,
+                    "输出": f"启动失败：{e}", "失败": [str(e)], "用例": ""}
+        try:
+            try:
+                输出 = proc.communicate(timeout=超时)[0] or ""
+                通过 = proc.returncode == 0
+            except subprocess.TimeoutExpired:
+                # 只杀这一个 PID；按镜像名杀会把别的测试进程一起带走
+                proc.kill()
+                # 不能再无参 communicate()：孙子进程若还持有 stdout 管道就永远不返回，
+                # 「防挂死」的超时路径本身会挂死。
+                try:
+                    残留 = proc.communicate(timeout=15)[0] or ""
+                except subprocess.TimeoutExpired:
+                    if proc.stdout:
+                        proc.stdout.close()
+                    残留 = "（输出管道被遗留子进程占用，已放弃读取）\n"
+                输出 = 残留 + f"\n超时（>{超时}s）"
+                通过 = False
+        finally:
+            with _锁:
+                _在跑.discard(proc)
+        耗时 = time.time() - t0
+    finally:
+        if 需要串行:
+            串行门控.release()
+        if 需要动画:
+            动画门控.release()
+    # 摘出用例数：只认 `Ran 126 tests in ...`，别把 "in 126.123s" 粘进来
+    m = re.search(r"^Ran (\d+) tests? in", 输出, re.M)
+    用例 = m.group(1) if m else ""               # 冒烟脚本没有这行，留空
     失败 = [l.strip() for l in 输出.splitlines()
             if l.startswith(("FAIL:", "ERROR:"))]
     return {"模块": 模块, "通过": 通过, "耗时": 耗时, "输出": 输出, "失败": 失败, "用例": 用例}
 
 
+def _中断结果(模块):
+    """已经按了 Ctrl-C：还没开跑的文件直接返回，别再起子进程。"""
+    return {"模块": 模块, "通过": False, "耗时": 0.0,
+            "输出": "已中断", "失败": [], "用例": ""}
+
+
+def 杀掉本次子进程():
+    """只杀本进程启动的那些 Popen；不是 taskkill /IM，不碰别人的解释器。"""
+    with _锁:
+        快照 = list(_在跑)
+    for proc in 快照:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
 def main(argv):
-    关键字 = argv[1] if len(argv) > 1 else None
+    global _临时根
+    if "-h" in argv[1:] or "--help" in argv[1:]:
+        print("用法：python tools/run_all.py [-j N] [文件名关键字]")
+        return 0
+    try:
+        关键字, 并发 = 解析参数(argv)
+    except ValueError as e:
+        print(f"参数错误：{e}", flush=True)
+        return 2
+
     文件 = 收集(关键字)
     if not 文件:
-        print("没找到匹配的测试文件")
+        print("没找到匹配的测试文件", flush=True)
         return 1
 
-    print(f"共 {len(文件)} 个测试文件，逐个独立进程跑……\n")
+    历史 = 读历史()
+    文件 = 按历史排序(文件, 历史)
+    _临时根 = Path(tempfile.mkdtemp(prefix="mct-run-all-"))
+
     结果 = []
     t0 = time.time()
-    for p in 文件:
-        r = 跑一个(p)
-        结果.append(r)
-        标记 = "PASS" if r["通过"] else "FAIL"
-        print(f"  [{标记}] {r['模块']:<34} {r['用例']:>8}  {r['耗时']:.1f}s")
-        if not r["通过"]:
-            for 行 in r["失败"][:6]:
-                print(f"         {行}")
-            if len(r["失败"]) > 6:
-                print(f"         …… 还有 {len(r['失败']) - 6} 条")
+    print(f"共 {len(文件)} 个测试文件，最多 {并发} 个独立进程并行……\n", flush=True)
+    池 = ThreadPoolExecutor(max_workers=并发)
+    try:
+        try:
+            待办 = {池.submit(跑一个, p): p for p in 文件}
+            for fut in as_completed(待办):
+                try:
+                    r = fut.result()
+                except Exception as e:       # 运行器自身出错也算这个文件失败，别让整轮崩
+                    p = 待办[fut]
+                    r = {"模块": p.stem, "通过": False, "耗时": 0.0,
+                         "输出": f"运行器异常：{e!r}", "失败": [repr(e)], "用例": ""}
+                结果.append(r)
+                标记 = "PASS" if r["通过"] else "FAIL"
+                # 只有主线程打印，完成顺序即提交完成顺序（并行时可以乱）
+                print(f"  [{标记}] {r['模块']:<34} {r['用例']:>8}  {r['耗时']:.1f}s",
+                      flush=True)
+                if not r["通过"]:
+                    for 行 in r["失败"][:6]:
+                        print(f"         {行}", flush=True)
+                    if len(r["失败"]) > 6:
+                        print(f"         …… 还有 {len(r['失败']) - 6} 条", flush=True)
+        except KeyboardInterrupt:
+            _停止.set()                 # 先拦住排队/等门控的 worker，别再起子进程
+            杀掉本次子进程()
+            池.shutdown(wait=True, cancel_futures=True)
+            print("\n已中断（只杀了本次启动的子进程）", flush=True)
+            return 130
+        池.shutdown(wait=True)
+    finally:
+        shutil.rmtree(_临时根, ignore_errors=True)
+        _临时根 = None
+
+    总耗时 = time.time() - t0
+    写历史(结果, 历史)
 
     失败数 = sum(1 for r in 结果 if not r["通过"])
     print(f"\n合计 {len(结果)} 个文件，{len(结果) - 失败数} 通过，{失败数} 失败，"
-          f"用时 {time.time() - t0:.1f}s")
+          f"用时 {总耗时:.1f}s", flush=True)
 
     if 失败数:
-        print("\n失败详情（只打印失败文件的前 40 行）：")
+        print("\n失败详情（只打印失败文件的最后 40 行）：", flush=True)
         for r in 结果:
             if not r["通过"]:
-                print(f"\n===== {r['模块']} =====")
-                print("\n".join(r["输出"].splitlines()[-40:]))
+                print(f"\n===== {r['模块']} =====", flush=True)
+                print("\n".join(r["输出"].splitlines()[-40:]), flush=True)
         return 1
     return 0
 

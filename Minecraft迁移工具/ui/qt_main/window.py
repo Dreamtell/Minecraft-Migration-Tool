@@ -5214,12 +5214,20 @@ class QtMainWindow(QtWidgets.QMainWindow):
     def request_quit(self):
         """真正退出:存盘 → 撤托盘 → 关会话日志 → 退出事件循环。"""
         self._quitting = True
-        self.save_config()
-        tray = getattr(self, "_tray", None)
-        if tray is not None:
-            tray.hide()
-        self._close_session_log()
-        QtWidgets.QApplication.instance().quit()
+        try:
+            self.save_config()
+            tray = getattr(self, "_tray", None)
+            if tray is not None:
+                try:
+                    tray.hide()
+                except Exception:
+                    pass
+            self._close_session_log()
+        finally:
+            # 放在这里而不是 closeEvent 的 exit 分支：托盘菜单退出（_tray_exit）不经过
+            # closeEvent；_quitting 已置位，窗口不再需要全进程事件。重复摘除是安全的。
+            self._detach_app_event_filter()
+            QtWidgets.QApplication.instance().quit()
 
     def _close_session_log(self):
         """同 Tk 版 _close_execution_log:退出前把会话日志文件关掉(Windows 下开着的文件删不掉)。"""
@@ -5230,9 +5238,25 @@ class QtMainWindow(QtWidgets.QMainWindow):
             except Exception:
                 pass
 
+    def _detach_app_event_filter(self):
+        """把构造时装到 QApplication 上的应用级事件过滤器摘掉(见 __init__ 里的 installEventFilter)。
+
+        那个过滤器让本窗口收到进程内的**每一个**事件;窗口已经关闭/退出却还挂着它,
+        Qt 就继续把事件分发给一个本该销毁的对象 —— 多开、反复开关窗口时是真实的泄漏
+        (测试里每个用例都会漏一个窗口,几十个存活窗口叠起来就明显变慢)。
+        重复摘除是安全的,仍然兜一层异常,别让关闭流程因为这里失败。
+        """
+        try:
+            app = QtWidgets.QApplication.instance()
+            if app is not None:
+                app.removeEventFilter(self)
+        except Exception:
+            pass
+
     def closeEvent(self, event):
         """点 ❌:任务进行中只能收进托盘或取消;否则按 close_action 处理。"""
         if getattr(self, "_quitting", False):
+            self._detach_app_event_filter()
             event.accept()
             return
         tray = getattr(self, "_tray", None)
@@ -5256,6 +5280,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         if tray is None:
             self.save_config()
             self._close_session_log()
+            self._detach_app_event_filter()
             event.accept()
             return
 
@@ -5272,4 +5297,4 @@ class QtMainWindow(QtWidgets.QMainWindow):
         if action == "tray":
             self.hide_to_tray()
         else:
-            self.request_quit()
+            self.request_quit()          # 摘过滤器在 request_quit 里，托盘退出也走同一条

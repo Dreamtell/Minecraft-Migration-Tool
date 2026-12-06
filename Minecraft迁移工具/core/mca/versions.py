@@ -116,6 +116,23 @@ class Access:
             return 0
         return len(_list(_root_or_level(entities_nbt, "Entities")))
 
+    def proto_entity_count(self, nbt):
+        """还没搬进 entities 文件、仍留在区块里的实体。
+
+        与 Java 的 ProtoEntityAmountFilter 一致：只认根上的 entities 列表，
+        不回退到 Level.entities——那边是 1.12 及更早的正式实体，语义不同。
+        """
+        if nbt is None:
+            return 0
+        return len(_list(nbt.get("entities")))
+
+    def light_populated(self, nbt):
+        """1.14+ 用 isLightOn，1.9–1.13 用 Level.LightPopulated；更早没有这个概念。"""
+        value = _root_or_level(nbt, "isLightOn")
+        if value is None:
+            value = _root_or_level(nbt, "LightPopulated")
+        return _int_or_none(value)
+
     # 与版本有关的字段 -------------------------------------------------------
 
     def block_names(self, nbt):

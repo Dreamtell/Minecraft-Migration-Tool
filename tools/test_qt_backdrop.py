@@ -1,0 +1,339 @@
+# -*- coding: utf-8 -*-
+"""主窗口背景图（ui/qt_main/backdrop.py）的回归测试。
+
+钉的是「接进主窗口之后」的行为，不是美术效果：
+  · 挂上真的图 → is_active() 为真，图从卡片内部透出来（卡片不填底色）
+  · 清掉图 → 回到纯色底，is_active() 为假
+  · 有图时自绘按钮的四角不再铺主题底色（铺了就是圆角外的深色方块）；
+    禁用态的面色仍按实色算，不能被这条改动带坏
+  · 换图会写进配置，并同步主窗口的 self.config 快照
+    （主窗口 save_config 是「快照合并」，不同步的话下一次保存会把旧值写回去）
+"""
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("MCTOOL_UI_SCALE", "1.0")
+_tmp = tempfile.TemporaryDirectory(prefix="mctool-qt-backdrop-")
+CFG = Path(_tmp.name) / "config.json"
+CFG.write_text('{"language":"zh","theme":"dark","net_float_on":false,"fx_level":"off"}',
+               encoding="utf-8")
+os.environ["MCTOOL_CONFIG"] = str(CFG)
+os.environ["MCTOOL_SECRET_FILE"] = str(Path(_tmp.name) / "secret.json")
+os.environ["MCTOOL_LANG"] = "zh"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
+
+from _testcfg import use_config as _use_config   # noqa: E402
+from _testcfg import install_qt_autorelease      # noqa: E402
+install_qt_autorelease()
+
+
+def setUpModule():
+    _use_config(str(CFG))
+
+
+from PySide6 import QtCore, QtGui, QtWidgets   # noqa: E402
+from utils import config as _cfg               # noqa: E402
+from utils.theme import DARK_THEME             # noqa: E402
+
+_cfg.CONFIG_FILE = CFG
+APP = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+
+def pump(ms=40):
+    end = time.perf_counter() + ms / 1000.0
+    while time.perf_counter() < end:
+        APP.processEvents(QtCore.QEventLoop.AllEvents, 5)
+        time.sleep(0.002)
+
+
+def _red_image(path):
+    im = QtGui.QImage(240, 180, QtGui.QImage.Format_RGB32)
+    im.fill(QtGui.QColor("#ff0000"))
+    im.save(str(path))
+    return str(path)
+
+
+def _grid(img, step=17):
+    """整屏稀疏采样：布局随字体/离屏平台变，钉死坐标不可靠。"""
+    out = []
+    for y in range(5, img.height() - 5, step):
+        for x in range(5, img.width() - 5, step):
+            out.append(img.pixelColor(x, y))
+    return out
+
+
+def _reddish(colors):
+    return sum(1 for c in colors if c.red() > c.blue() + 12)
+
+
+class BackdropTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from ui.qt_main import backdrop
+        cls.bd = backdrop
+        cls.win = cls._make_window()
+
+    def setUp(self):
+        self.bd.apply_to_all("")      # 每个用例从「没有图」开始
+        pump(60)
+        self.plain = self.win.grab().toImage()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.bd.uninstall(cls.win)
+        try:
+            cls.win._close_session_log()
+        except Exception:
+            pass
+        cls.win.hide()
+        cls.win.deleteLater()
+        pump(60)
+
+    @staticmethod
+    def _make_window():
+        from ui.qt_main.window import QtMainWindow
+        w = QtMainWindow()
+        w.setAttribute(QtCore.Qt.WA_DontShowOnScreen, True)
+        w.show()
+        pump(120)
+        return w
+
+    def test_01_shows_through_cards(self):
+        pw = Path(_tmp.name) / "red.png"
+        bd = self.bd.install(self.win, _red_image(pw))
+        pump(80)
+        self.assertIsNotNone(bd)
+        self.assertTrue(bd.has_image())
+        self.assertTrue(self.bd.is_active())
+        # central widget 的第一层子控件，铺满、且压在兄弟控件最下面
+        self.assertIs(bd.parent(), self.win.centralWidget())
+        self.assertEqual(bd.geometry(), self.win.centralWidget().rect())
+        # 图是纯红的：挂上之后应该有相当一片像素偏红，纯色底时几乎没有
+        img = self.win.grab().toImage()
+        after, before = _reddish(_grid(img)), _reddish(_grid(self.plain))
+        self.assertGreater(after, before + 50, "背景图没有透出来（before=%d after=%d）" % (before, after))
+
+    def test_02_corner_transparent_only_with_image(self):
+        from ui.qt_main.grad_button import GradientButton
+        pw = Path(_tmp.name) / "red_b.png"
+        self.bd.apply_to_all(_red_image(pw))
+        pump(60)
+        btn = GradientButton("测试", theme=DARK_THEME)
+        self.assertEqual(btn._corner_paint_color().alpha(), 0)      # 有图 → 不铺
+        self.assertEqual(QtGui.QColor(btn._corner_color()).alpha(), 255)   # 禁用态仍要实色
+        self.bd.apply_to_all("")
+        pump(60)
+        self.assertFalse(self.bd.is_active())
+        self.assertEqual(btn._corner_paint_color().alpha(), 255)    # 无图 → 照旧铺
+        btn.deleteLater()
+
+    def test_03_clear_restores_plain_background(self):
+        self.assertFalse(self.bd.is_active())
+        img = self.win.grab().toImage()
+        same = sum(1 for a, b in zip(_grid(img), _grid(self.plain)) if a.name() == b.name())
+        self.assertGreater(same, len(_grid(img)) * 0.97, "清掉图后没有回到纯色底")
+
+    def test_05_large_editors_see_through(self):
+        """清单编辑器与日志框要透出图 —— 不透的话用户看到的就是「没做到半透明」。"""
+        eds = {n: self.win.findChild(QtWidgets.QTextEdit, n) for n in
+               ("modListEdit", "configListEdit", "extraListEdit", "logEdit")}
+        self.assertTrue(all(eds.values()), "主窗口里没找齐四个大文本区")
+        pw = Path(_tmp.name) / "red_c.png"
+        self.bd.apply_to_all(_red_image(pw))
+        pump(80)
+        for name, ed in eds.items():
+            # 面板底色画在一块垫在 viewport 底下的子控件上(_GlassLayer):viewport 只留透明,
+            # 底色带圆角、连 QSS padding 那一圈一起盖住。
+            self.assertEqual(ed.viewport().styleSheet(), "background: transparent;", name)
+            self.assertFalse(ed.viewport().autoFillBackground(), name)
+            layer = ed.findChild(QtWidgets.QWidget, "_bdGlassLayer")
+            self.assertIsNotNone(layer, "%s 没有面板底子控件" % name)
+            # 从边框内侧开始铺 —— 从 viewport 起点(9,3)铺的话 padding 那圈会露底图
+            g = layer.geometry()
+            self.assertEqual((g.left(), g.top()), (1, 1), name)
+            self.assertGreaterEqual(g.width(), max(0, ed.rect().width() - 2), name)
+        on = _reddish(_grid(self.win.grab().toImage()))
+        self.bd._set_panels(self.win, False)      # 临时还原成不透明
+        pump(80)
+        off = _reddish(_grid(self.win.grab().toImage()))
+        self.assertGreater(on, off + 30, "面板透明之后屏幕上看不出差别（on=%d off=%d）" % (on, off))
+        self.bd.apply_to_all("")
+        pump(60)
+        for name, ed in eds.items():
+            self.assertEqual(ed.styleSheet(), "", name)
+
+    def test_06_every_input_and_view_goes_transparent(self):
+        """按类扫：路径框 / 存档名 / 三个清单 / 日志都要透。
+
+        只写死四个 objectName 的时候，用户看到的还是「只改了执行日志区域」——
+        所以这里断言的是「窗口里所有 QLineEdit/QTextEdit/... 都被处理过」。
+        """
+        kinds = (QtWidgets.QLineEdit, QtWidgets.QTextEdit,
+                 QtWidgets.QPlainTextEdit, QtWidgets.QListWidget, QtWidgets.QTreeWidget)
+        found = []
+        for cls in kinds:
+            found.extend(w for w in self.win.findChildren(cls) if w.window() is self.win)
+        self.assertTrue(found, "主窗口里没扫到任何输入框/列表")
+        pw = Path(_tmp.name) / "red_g.png"
+        self.bd.apply_to_all(_red_image(pw))
+        pump(80)
+        for wdg in found:
+            if bool(wdg.property("roundedEdit")):
+                # 自绘输入框(RoundedLineEdit)不走样式表,透明度在 paintEvent 里画
+                self.assertEqual(wdg.styleSheet(), "", type(wdg).__name__)
+                continue
+            if hasattr(wdg, "viewport"):
+                self.assertEqual(wdg.viewport().styleSheet(), "background: transparent;",
+                                 type(wdg).__name__)
+                self.assertIsNotNone(wdg.findChild(QtWidgets.QWidget, "_bdGlassLayer"),
+                                     type(wdg).__name__)
+            else:
+                # 没有 viewport 的(输入框):底色带圆角直接设在控件样式表上
+                self.assertIn("rgba(", wdg.styleSheet(), type(wdg).__name__)
+        self.bd.apply_to_all("")
+        pump(60)
+        for wdg in found:
+            self.assertEqual(wdg.styleSheet(), "", type(wdg).__name__)
+            if hasattr(wdg, "viewport"):
+                self.assertEqual(wdg.viewport().styleSheet(), "", type(wdg).__name__)
+                self.assertIsNone(wdg.findChild(QtWidgets.QWidget, "_bdGlassLayer"),
+                                  type(wdg).__name__)
+
+    def test_07_section_title_line_is_skipped_not_covered(self):
+        """区段标题压着的那截上边线：有图时「不画」，而不是铺一块主题底色盖住。
+
+        铺色的版本在照片上就是一块方板（用户原话「文字背景有点问题」）。像素层面两种做法
+        渲染进 QImage 长得一样（都不画线），差别只在底下透出来的是照片还是实色，所以这里钉
+        契约：有图时 SectionFrame 把 top_gap 交给 draw_3d_border_physical（少画那截线），
+        没图时不传（维持 Tk 那种「底色盖线」）。
+        """
+        from ui.qt_main import look
+        calls = []
+        real = look.draw_3d_border_physical
+
+        def spy(*a, **kw):
+            calls.append(kw.get("top_gap", "missing"))
+            return real(*a, **kw)
+
+        box = look.SectionFrame("标题行", DARK_THEME)
+        box.resize(320, 90)
+        img = QtGui.QImage(box.size(), QtGui.QImage.Format_ARGB32)
+        img.fill(QtGui.QColor(DARK_THEME.get("bg")))
+        look.draw_3d_border_physical = spy
+        try:
+            box.render(img)
+            self.assertEqual(calls, [None], "纯色底不该给 top_gap")
+            calls.clear()
+            self.bd.apply_to_all(_red_image(Path(_tmp.name) / "red3.png"))
+            pump(60)
+            box.render(img)
+        finally:
+            look.draw_3d_border_physical = real
+        self.assertTrue(calls and calls[0], "有背景图时必须给 top_gap")
+        gaps = [c for c in calls if isinstance(c, tuple)]
+        self.assertTrue(gaps, "有背景图时必须给出 top_gap: %r" % (calls,))
+        self.assertEqual(len(gaps[0]), 2)
+        self.assertLess(gaps[0][0], gaps[0][1])
+        self.bd.apply_to_all("")
+        pump(60)
+
+    def test_04_writes_config_and_keeps_snapshot_in_sync(self):
+        pw = Path(_tmp.name) / "red2.png"
+        path = _red_image(pw)
+        self.bd.apply_to_all(path)
+        pump(60)
+        self.assertEqual(str(_cfg.load_raw_config().get("main_bg_image") or ""), path)
+        self.assertEqual(str(self.win.config.get("main_bg_image") or ""), path)
+        self.bd.apply_to_all("")
+        pump(60)
+        self.assertEqual(str(_cfg.load_raw_config().get("main_bg_image") or ""), "")
+        self.assertEqual(str(self.win.config.get("main_bg_image") or ""), "")
+
+    def _half_image(self, path, w=2400, h=1200, a="#ff0000", b="#0000ff"):
+        im = QtGui.QImage(w, h, QtGui.QImage.Format_RGB32)
+        im.fill(QtGui.QColor(a))
+        p = QtGui.QPainter(im)
+        p.fillRect(w // 2, 0, w // 2, h, QtGui.QColor(b))
+        p.end()
+        im.save(str(path))
+        return str(path)
+
+    def test_08_framing_offset_pans_the_image(self):
+        """取景位置：-100 = 露图的左/上边，0 = 居中，100 = 右/下边。"""
+        path = self._half_image(Path(_tmp.name) / "half.png")
+        bd = self.bd.install(self.win, path)
+        pump(80)
+        self.assertIsNotNone(bd)
+        bd.sync_from_window()
+        pm = bd._scaled()
+        self.assertFalse(pm.isNull())
+        dpr = float(pm.devicePixelRatio() or 1.0)
+        over_w = pm.width() / dpr - bd.width()
+        over_h = pm.height() / dpr - bd.height()
+        self.assertGreater(over_w, 0, "2400x1200 的图在 1000 宽的窗口上应该横向有富余")
+
+        bd.set_offset(-100, 0)
+        self.assertAlmostEqual(bd._draw_pos(pm).x(), 0.0, 2)
+        bd.set_offset(0, 0)
+        self.assertAlmostEqual(bd._draw_pos(pm).x(), -over_w / 2.0, 2)
+        bd.set_offset(100, 0)
+        self.assertAlmostEqual(bd._draw_pos(pm).x(), -over_w, 2)
+        bd.set_offset(0, -100)
+        self.assertAlmostEqual(bd._draw_pos(pm).y(), 0.0, 2)
+
+        # 写配置 + 同步快照（主窗口 merge 保存，不同步就会被写回旧值）
+        self.bd.apply_offset(30, -40)
+        pump(60)
+        self.assertEqual(bd.offset(), (30, -40))
+        self.assertEqual(list(_cfg.load_raw_config().get("main_bg_offset") or []), [30, -40])
+        self.assertEqual(list(self.win.config.get("main_bg_offset") or []), [30, -40])
+        # 超范围要夹住，不能画出负数/越界的取景
+        self.bd.set_offset_all(999, -999)
+        self.assertEqual(bd.offset(), (100, -100))
+
+        self.bd.apply_offset(0, 0)
+        self.bd.apply_to_all("")
+        pump(60)
+
+    def test_09_settings_sliders_move_the_backdrop(self):
+        """设置页的两个滑杆：有图才可用，松手写配置，居中按钮复位。"""
+        from ui.qt_main.settings import SettingsDialog
+        path = self._half_image(Path(_tmp.name) / "half2.png")
+        self.bd.apply_to_all(path)
+        self.win.config["main_bg_image"] = path
+        pump(60)
+        bd = self.bd.install(self.win, path)
+        pump(60)
+
+        dlg = SettingsDialog(self.win, dict(self.win.config))
+        try:
+            dlg.show()
+            pump(80)
+            self.assertTrue(dlg.bg_off_x.isEnabled(), "有图时水平滑杆要可用")
+            self.assertTrue(dlg.bg_center_btn.isEnabled())
+            dlg.bg_off_x.setValue(-60)
+            dlg.bg_off_y.setValue(35)
+            dlg._on_bg_offset()
+            pump(60)
+            self.assertEqual(bd.offset(), (-60, 35))
+            self.assertEqual(list(_cfg.load_raw_config().get("main_bg_offset") or []), [-60, 35])
+            dlg._center_bg()
+            pump(60)
+            self.assertEqual((dlg.bg_off_x.value(), dlg.bg_off_y.value()), (0, 0))
+            self.assertEqual(bd.offset(), (0, 0))
+            self.assertEqual(list(_cfg.load_raw_config().get("main_bg_offset") or []), [0, 0])
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+        self.bd.apply_offset(0, 0)
+        self.bd.apply_to_all("")
+        pump(60)
+
+
+if __name__ == "__main__":
+    unittest.main()

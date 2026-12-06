@@ -23,6 +23,8 @@
     Timestamp       数值（区域文件头里的时间戳）
     #Entities       数值
     #TileEntities   数值
+    #ProtoEntities  数值（仍留在区块里、还没搬进 entities 文件的实体）
+    LightPopulated  数值，只接受 0 / 1（1.14+ 读 isLightOn，1.9–1.13 读 Level.LightPopulated）
     Compression     = / !=（gzip、zlib、uncompressed、lz4、none、custom）
     Status          = / !=
     Palette         contains / !contains / intersects / !intersects / = / !=
@@ -225,6 +227,27 @@ class TileEntityAmountField(NumberField):
         return versions.access_for_chunk(data.region).tile_entity_count(data.region)
 
 
+class ProtoEntityAmountField(NumberField):
+    name = "#ProtoEntities"
+
+    def read(self, data):
+        return versions.access_for_chunk(data.region).proto_entity_count(data.region)
+
+
+class LightPopulatedField(NumberField):
+    name = "LightPopulated"
+
+    def parse_value(self, raw):
+        value = _parse_int(raw)
+        # Java 版只接受 0 / 1，其它数字算表达式写错
+        if value not in (0, 1):
+            raise FilterError("LightPopulated 只能是 0 或 1：%r" % (raw,))
+        return value
+
+    def read(self, data):
+        return versions.access_for_chunk(data.region).light_populated(data.region)
+
+
 class CompressionField(Field):
     name = "Compression"
     comparators = ("=", "!=")
@@ -318,6 +341,7 @@ class EntitiesField(_NameSetField):
 _FIELDS = {f.name: f for f in (
     DataVersionField(), InhabitedTimeField(), XPosField(), YPosField(), ZPosField(),
     LastUpdateField(), TimestampField(), EntityAmountField(), TileEntityAmountField(),
+    ProtoEntityAmountField(), LightPopulatedField(),
     CompressionField(), StatusField(), PaletteField(), BiomeField(), EntitiesField(),
 )}
 

@@ -1,19 +1,36 @@
 # 本仓库的智能体说明
 
-产品本体在 `Minecraft迁移工具/`（Tk 主进程 + PySide6 子进程画大视图/图表）；
-**主进程绝不 import Qt**。根目录的 `特效2.py`、`特效测试.py`、`特效2*.py` 是原型脚本，不是产品代码。
+产品本体在 `Minecraft迁移工具/`。两套主界面共用 `core/`、`utils/` 和同一份配置：
+
+- **Tk 后端**（配置缺省 `tk`）：主进程是 Tk；放大查看 / 差异扫描的 Qt 窗口走
+  `python app.py --qt-host <request.json>` 子进程。
+- **Qt 后端**（`main_window_backend="qt"`，`MCTOOL_MAIN=qt|tk` 可临时覆盖）：主进程本身就是
+  Qt 应用（`ui/qt_main/app_qt.run()`），不加载 Tk。
+
+一个进程里绝不同时建 Tk 与 Qt 窗口——共享主线程会触发 GIL 致命崩溃。根目录的 `特效2.py`、
+`特效测试.py`、`特效2*.py` 是原型脚本，不是产品代码。
 
 ## 目录速查
 
-- `Minecraft迁移工具/app.py` —— 入口，`python app.py` 起主界面
-- `Minecraft迁移工具/core/` —— 迁移、自检、联网搜索（不碰 UI）
+- `Minecraft迁移工具/app.py` —— 入口，`python app.py` 起主界面；`--qt-host` / `--splash-child`
+  是内部子进程入口，在模块导入期就分流
+- `Minecraft迁移工具/core/` —— 迁移、自检、联网搜索、存档区块读写（`core/mca/`）、
+  崩溃分析（`core/crash_analyser/`）；不碰 UI
 - `Minecraft迁移工具/ui/` —— Tk 界面（`mw_*.py` 按功能分模块）；`ui/qt_main/` 是 Qt 主界面
-  （含设置/托盘/浮标/历史/翻转按钮/星空滑块），`ui/qt_host.py` 是 Tk 主进程叫起 Qt 窗口的子进程宿主
+  （入口 `app_qt.py`；含设置、托盘、浮标、历史、翻转按钮、崩溃诊断窗 `crash_page.py`、闪屏
+  `boot_splash.py`；`star_slider.py` 是未接线的孤儿控件），`ui/qt_host.py` 是 Tk 主进程叫起
+  Qt 窗口的子进程宿主
 - `Minecraft迁移工具/utils/` —— i18n、动画、DPI、音效、国旗等基础设施
+- `tools/` —— 测试与工具：`run_all.py`（每个测试文件独立进程）、`test_*.py`、`_testcfg.py`
 - `docs/HANDOFF.md` —— 架构、约定、踩坑（最权威，先看它）
 - `docs/AGENT_COLLAB.md` —— **多个 agent 协作与接手**：分支归属、交接动作、危险命令、
   故障速查、检查表（换机器 / 多人并行的纪律，出事前先读它）
+- `docs/HANDOFF-qt-main.md` —— **Qt 主界面分册**：模块地图、线程契约、13 条坑
 - `docs/HANDOFF-flip-button.md` —— 「开始迁移」3D 翻转按钮的交接
+- `docs/HANDOFF-settings-bg.md` —— 设置窗动态背景（设计记录 + 现状）
+- `docs/CRASH_ANALYSER_INTEGRATION.md` —— 崩溃分析接入
+- `docs/MCA_MODULE.md` —— `core/mca` 存档区块库（无界面入口）
+- `docs/QT_MAIN_STATUS.md` —— 第一阶段开发日志，**只作历史存档**
 - `docs/RELEASE_v5.0.0_body.md` —— 发布正文模板
 - `打包_命令行.bat` —— 打包入口（在仓库根，不在产品目录）
 - `legacy/` —— v4 之前的**单文件版本**（`Minecraft存档迁移工具.py`，2941 行），只存档、不参与
@@ -28,8 +45,9 @@
    ```
 
 2. **Python 3.12**（`python -V` 确认；打包产物也是 3.12 的）。
-3. **装依赖**：`pip install -r requirements.txt`（Pillow / tkinterdnd2 / tendo / winotify /
-   matplotlib / PyInstaller）。
+3. **装依赖**：`pip install -r requirements.txt`（必需 Pillow / tendo / winotify / comtypes；
+   可选 tkinterdnd2 / matplotlib / numpy / pywin32 / pywinstyles；`core/mca` 用 nbtlib / lz4 /
+   xxhash；打包用 PyInstaller）。
 4. **PySide6**（只在用 Qt 大视图、Qt 主界面时需要）—— 两种放法都支持：
 
    - **推荐：装进 site-packages**
@@ -48,10 +66,10 @@
    与仓库根 `_qt/` 加进 `sys.path`，再 `find_spec("PySide6")`；都没有就在设置页提示
    “装好 PySide6 后可切到 Qt 版窗口”。所以 **site-packages 里有一份就够**。
 
-   ⚠️ `打包_命令行.bat` 里写着 `--paths "%ROOT%_qt"`：说明这台机器用的是**便携版**方案
-   （实测 `_qt/` 有 215 MB）。原因见脚本第 6-8 行注释：`--target` 装出来的包 PyInstaller
-   看不见，必须显式传 `--paths`。若改用 site-packages 方案，打包会不会重复带一份
-   PySide6 **尚未验证**——先跑一次打包，看 `dist/app` 的体积和下文的验证步骤再说。
+   ⚠️ `打包_命令行.bat` 里写着 `--paths "%ROOT%_qt"`：本机两套并存（site-packages 与
+   `_qt/` 各一份 6.11.2；`_qt/` 约 213 MB，不进 git）。原因见脚本第 6-8 行注释：`--target`
+   装出来的包 PyInstaller 看不见，必须显式传 `--paths`。这样打包会不会把 PySide6 打进
+   两份**尚未验证**——跑一次打包看 `dist/app` 体积。
 
 5. **配置和密钥不随仓库走**，在新机器上要么手动拷、要么重新设置：
 
@@ -85,11 +103,22 @@ python app.py                        # 跑源码
 python -m compileall -q .            # 语法自检
 
 cd ..                                # 测试与打包
-python tools/run_all.py              # 全量测试：每个测试文件独立进程跑（CI 用这个，退出码可信）
+python tools/run_all.py              # 全量测试：每个测试文件独立进程跑，默认 4 路并发（CI 用这个，退出码可信）
 python tools/run_all.py qt_main      # 只跑文件名带 qt_main 的
+python tools/run_all.py -j 1         # 串行（排障时用；默认并发会按历史耗时从长到短调度）
 
 cmd //c 打包_命令行.bat nopause       # 打包（产物在 dist/app）
 ```
+
+常用环境变量（排查、探针都要用）：
+
+| 变量 | 作用 |
+|---|---|
+| `MCTOOL_CONFIG` | 配置根目录；迁移档案、会话日志、消息存档一并跟到它旁边 |
+| `MCTOOL_MAIN` | `tk` / `qt`，临时覆盖配置里的 `main_window_backend` |
+| `MCTOOL_LANG` | `zh` / `en`，优先于配置里的语言 |
+| `MCTOOL_UI_SCALE` | 强制界面缩放（测试按固定缩放断言时用） |
+| `MCTOOL_SECRET_FILE` / `MCTOOL_CURSEFORGE_KEY` | 密钥文件路径 / 运行时 key |
 
 > `python -m unittest discover -s tools` 仍可用，但**不要拿它当 CI 信号**：
 > 所有测试挤在一个进程里时，Qt 窗口/定时器/全局补丁会互相漏，偶发随机失败。
@@ -131,12 +160,15 @@ cmd //c 打包_命令行.bat nopause       # 打包（产物在 dist/app）
 ### 接力（最容易出事的地方）
 
 - **交接前（上一棒）**：跑 `python tools/run_all.py` 通过 → 把改动**提交**（别留半成品在
-  工作区）→ 在 `docs/HANDOFF.md` / `docs/QT_MAIN_STATUS.md` 写清"做到哪、下一步、已知坑"。
+  工作区）→ 在 `docs/HANDOFF.md`（总）/ `docs/HANDOFF-qt-main.md`（Qt 侧）写清
+  "做到哪、下一步、已知坑"；`docs/QT_MAIN_STATUS.md` 只是历史存档，不要再往里写现状。
 - **接手时（下一棒）**：`git status --short` 应当是**干净**的；`git log --oneline -5` 看
   上一棒改了什么；先读交接文档再动手。看到 `M` 文件但没人说在改 → **先问**，别猜着改。
 - **写作用域按目录分**：
-  - Qt 侧：`ui/qt_main/`、`ui/qt_big_view.py`、`ui/qt_win.py`、`ui/qt_host.py`
-  - Tk 侧：`ui/mw_*.py`、`ui/main_window.py`、`ui/dialogs.py`
+  - Qt 侧：`ui/qt_main/`、`ui/qt_big_view.py`、`ui/qt_diff_view.py`、`ui/qt_frame_anim.py`、
+    `ui/qt_win.py`、`ui/qt_host.py`、`ui/splash_qt.py`
+  - Tk 侧：`ui/mw_*.py`、`ui/main_window.py`、`ui/dialogs.py`，以及 `ui/net_float.py`、
+    `ui/preset_menu.py`、`ui/message_center.py`、`ui/toast.py` 等 Tk 专属控件
   - 公共层：`core/`、`utils/`、`tools/`、`docs/` —— 两边都要碰，改之前先打招呼
 - **跨界改动**（例如 Qt 侧要读 Tk 侧新增的配置键）：只加不删，改完在 HANDOFF 记一句，
   让下一个人知道这个键两边都在用。

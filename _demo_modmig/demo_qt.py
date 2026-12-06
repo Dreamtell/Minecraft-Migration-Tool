@@ -19,7 +19,8 @@ for _cand in (_HERE.parent / "_qt", _HERE.parent / "Minecraft迁移工具" / "_q
     if _cand.is_dir() and str(_cand) not in sys.path:
         sys.path.insert(0, str(_cand))
 
-from PySide6.QtCore import Qt, QThread, Signal, QTimer, QPropertyAnimation, QRectF, QUrl
+from PySide6.QtCore import (Qt, QThread, Signal, QTimer, QPropertyAnimation,
+                            QRectF, QUrl, QEasingCurve, QVariantAnimation)
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QPainter
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QFrame, QGraphicsDropShadowEffect,
@@ -75,6 +76,7 @@ def build_qss(p):
         background: {chip}; color: {sub}; border-radius: 9px;
         padding: 3px 10px;
     }}
+    QLabel#empty {{ color: {sub}; font-size: 11pt; }}
     QLineEdit, QComboBox {{
         background: transparent; border: 1px solid {border};
         border-radius: 8px; padding: 6px 10px; min-height: 20px;
@@ -144,7 +146,7 @@ class StatusDelegate(QStyledItemDelegate):
         color = QColor(self.colors.get(text, "#6b7280"))
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing)
-        rect = QRectF(option.rect).adjusted(8, 7, -8, -7)
+        rect = QRectF(option.rect).adjusted(6, 7, -6, -7)
         bg = QColor(color)
         bg.setAlpha(30)
         painter.setPen(Qt.NoPen)
@@ -154,7 +156,11 @@ class StatusDelegate(QStyledItemDelegate):
         font.setBold(True)
         painter.setFont(font)
         painter.setPen(color)
-        painter.drawText(rect, Qt.AlignCenter, text)
+        text_rect = rect.adjusted(6, 0, -6, 0)
+        painter.drawText(text_rect,
+                         Qt.AlignCenter | Qt.TextSingleLine,
+                         option.fontMetrics.elidedText(text, Qt.ElideRight,
+                                                       int(text_rect.width())))
         painter.restore()
 
 
@@ -252,6 +258,7 @@ class DemoWindow(QWidget):
         self.scan_edit.setPlaceholderText("选一个 mods 文件夹，例如 D:\\.minecraft\\mods")
         line1.addWidget(self.scan_edit, 1)
         browse = QPushButton("浏览…")
+        self.browse_btn = browse
         browse.setCursor(Qt.PointingHandCursor)
         browse.clicked.connect(self.pick_dir)
         line1.addWidget(browse)
@@ -283,6 +290,7 @@ class DemoWindow(QWidget):
         row = QHBoxLayout()
         row.setSpacing(8)
         self.chips = {}
+        self.chip_labels = {}
         for key, text in (("up", "可升级"), ("same", "已最新"),
                           ("warn", "需处理"), ("bad", "未识别")):
             chip = QLabel("—  %s" % text)
@@ -290,6 +298,7 @@ class DemoWindow(QWidget):
             chip.setAlignment(Qt.AlignCenter)
             chip.setMinimumHeight(30)
             self.chips[key] = chip
+            self.chip_labels[key] = text
             row.addWidget(chip)
         row.addStretch(1)
         return row
@@ -303,6 +312,8 @@ class DemoWindow(QWidget):
         self.table = QTableWidget(0, len(COLUMNS))
         self.table.setHorizontalHeaderLabels(COLUMNS)
         self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(34)
+        self.table.verticalHeader().setMinimumSectionSize(34)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.SingleSelection)
@@ -316,32 +327,45 @@ class DemoWindow(QWidget):
         head.setHighlightSections(False)
         head.setFixedHeight(38)
         for i in range(len(COLUMNS)):
+            if i == len(COLUMNS) - 1:
+                head.setSectionResizeMode(i, QHeaderView.Fixed)
+                self.table.setColumnWidth(i, 128)
+                continue
             head.setSectionResizeMode(
                 i, QHeaderView.Stretch if i in STRETCH else QHeaderView.Interactive)
             if i not in STRETCH:
                 self.table.setColumnWidth(i, {1: 92, 2: 150, 3: 140, 4: 30,
-                                              6: 92, 7: 116}[i])
+                                              6: 96}[i])
         self.table.cellDoubleClicked.connect(self.open_row)
         lay.addWidget(self.table, 1)
 
+        self.empty = QLabel("选好目录，点开始分析", self.table.viewport())
+        self.empty.setObjectName("empty")
+        self.empty.setAlignment(Qt.AlignCenter)
+        self.empty.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._place_empty()
+
         bar_row = QHBoxLayout()
         bar_row.setContentsMargins(10, 0, 10, 0)
-        bar_row.setSpacing(10)
         self.bar = QProgressBar()
         self.bar.setRange(0, 100)
         self.bar.setValue(0)
         self.bar.setTextVisible(False)
         self.bar.setFixedHeight(8)
-        self.bar.setMinimumWidth(220)
-        bar_row.addWidget(self.bar, 2)
+        bar_row.addWidget(self.bar)
+        lay.addLayout(bar_row)
+
+        foot = QHBoxLayout()
+        foot.setContentsMargins(10, 6, 10, 0)
         self.status = QLabel("选好目录，点「开始分析」。")
         self.status.setObjectName("sub")
-        bar_row.addWidget(self.status, 3)
+        foot.addWidget(self.status, 1)
         copy_btn = QPushButton("复制清单")
+        self.copy_btn = copy_btn
         copy_btn.setCursor(Qt.PointingHandCursor)
         copy_btn.clicked.connect(self.copy_list)
-        bar_row.addWidget(copy_btn)
-        lay.addLayout(bar_row)
+        foot.addWidget(copy_btn)
+        lay.addLayout(foot)
         return card
 
     # ---------------------------------------------------------------- 主题
@@ -360,6 +384,17 @@ class DemoWindow(QWidget):
         self.loader_badge.setText("只读演示")
         self.theme_btn.setText("切换浅色" if self.dark else "切换深色")
 
+    def _place_empty(self):
+        """空状态提示跟着表格视口走，有数据时隐藏。"""
+        if getattr(self, "empty", None) is None:
+            return
+        self.empty.setGeometry(self.table.viewport().rect())
+        self.empty.setVisible(not self.rows)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._place_empty()
+
     def toggle_theme(self):
         self.dark = not self.dark
         self.pal = THEMES["dark" if self.dark else "light"]
@@ -367,12 +402,19 @@ class DemoWindow(QWidget):
         self.table.setItemDelegateForColumn(
             len(COLUMNS) - 1, StatusDelegate(self._status_colors()))
         for idx, r in enumerate(self.rows):
-            color = QColor(self.pal["text"])
             for col in range(len(COLUMNS) - 1):
                 item = self.table.item(idx, col)
                 if item:
-                    item.setForeground(color)
+                    color = self.pal["sub"] if col in (1, 6) else self.pal["text"]
+                    item.setForeground(QColor(color))
         self._refresh_badges()
+
+    def _set_running(self, running):
+        self.run_btn.setEnabled(not running)
+        self.run_btn.setText("分析中…" if running else "开始分析")
+        for widget in (self.browse_btn, self.scan_edit, self.target_edit,
+                       self.loader_box, self.copy_btn):
+            widget.setEnabled(not running)
 
     # ---------------------------------------------------------------- 动作
     def pick_dir(self):
@@ -398,12 +440,15 @@ class DemoWindow(QWidget):
 
         self.rows.clear()
         self.table.setRowCount(0)
+        self._place_empty()
+        anim = getattr(self, "_bar_anim", None)
+        if anim is not None:
+            anim.stop()
         self.bar.setValue(0)
-        for chip in self.chips.values():
-            chip.setText("—  " + chip.text().split("  ", 1)[-1])
+        for key, chip in self.chips.items():
+            chip.setText("—  " + self.chip_labels[key])
         self.status.setText("扫描 %d 个 jar…" % len(paths))
-        self.run_btn.setEnabled(False)
-        self.run_btn.setText("分析中…")
+        self._set_running(True)
 
         self.worker = Worker(paths, self.target_edit.text().strip(),
                              self.loader_box.currentText(), self)
@@ -413,9 +458,40 @@ class DemoWindow(QWidget):
         self.worker.failed.connect(self.on_failed)
         self.worker.start()
 
+    # ---------------------------------------------------------------- 动画
+    def _bar_set(self, value):
+        """进度条补间：查询是跳着报进度的，直接 setValue 会一顿一顿。"""
+        anim = getattr(self, "_bar_anim", None)
+        if anim is None:
+            anim = QPropertyAnimation(self.bar, b"value", self)
+            anim.setDuration(220)
+            anim.setEasingCurve(QEasingCurve.OutCubic)
+            self._bar_anim = anim
+        anim.stop()
+        anim.setStartValue(self.bar.value())
+        anim.setEndValue(int(value))
+        anim.start()
+
+    def _chips_animate(self, values):
+        """统计数字从 0 滚上去，结果出现时不是硬切。"""
+        anim = QVariantAnimation(self)
+        anim.setDuration(420)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+
+        def on_value(k):
+            for key, value in values.items():
+                self.chips[key].setText("%s  %d" % (self.chip_labels[key],
+                                                    round(value * k)))
+
+        anim.valueChanged.connect(on_value)
+        self._chip_anim = anim
+        anim.start()
+
     # ---------------------------------------------------------------- 回调
     def on_progress(self, done, total, text):
-        self.bar.setValue(int(done / total * 100) if total else 0)
+        self._bar_set(int(done / total * 100) if total else 0)
         self.status.setText(text)
 
     def on_row(self, r):
@@ -439,19 +515,16 @@ class DemoWindow(QWidget):
             if col in (1, 6):
                 item.setForeground(QColor(self.pal["sub"]))
             self.table.setItem(idx, col, item)
+        self._place_empty()
 
     def on_done(self, stats):
-        self.bar.setValue(100)
-        self.run_btn.setEnabled(True)
-        self.run_btn.setText("开始分析")
+        self._bar_set(100)
+        self._set_running(False)
         up = stats.get(demo.STATUS_UPGRADE, 0)
         same = stats.get(demo.STATUS_SAME, 0)
         warn = stats.get(demo.STATUS_NAME, 0) + stats.get(demo.STATUS_NONE, 0)
         bad = stats.get(demo.STATUS_UNKNOWN, 0) + stats.get(demo.STATUS_ERROR, 0)
-        self.chips["up"].setText("可升级  %d" % up)
-        self.chips["same"].setText("已最新  %d" % same)
-        self.chips["warn"].setText("需处理  %d" % warn)
-        self.chips["bad"].setText("未识别  %d" % bad)
+        self._chips_animate({"up": up, "same": same, "warn": warn, "bad": bad})
 
         by_loader = {}
         for r in self.rows:
@@ -463,8 +536,7 @@ class DemoWindow(QWidget):
 
     def on_failed(self, msg):
         self.bar.setValue(0)
-        self.run_btn.setEnabled(True)
-        self.run_btn.setText("开始分析")
+        self._set_running(False)
         self.status.setText("出错了：%s" % msg)
         QMessageBox.critical(self, "分析失败", msg)
 

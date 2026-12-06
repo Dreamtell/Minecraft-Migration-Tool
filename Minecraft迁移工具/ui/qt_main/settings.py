@@ -684,6 +684,55 @@ class SettingsDialog(QtWidgets.QDialog):
         finally:
             self._applying = False
 
+    # ---------- 主窗口背景图 ----------
+    def _sync_bg_row(self):
+        from ui.qt_main import backdrop as _backdrop
+        # 配置里有就用配置的;没有就问一下 backdrop(图可能是别处/上次装的)
+        path = str(self._cfg.get("main_bg_image") or _backdrop.current_path() or "")
+        self.bg_name.setText(Path(path).name if path else tr("未设置（用纯色底）"))
+        self.bg_clear_btn.setEnabled(bool(path))
+        if not hasattr(self, "bg_off_x"):
+            return
+        off = self._cfg.get("main_bg_offset") or [0, 0]
+        try:
+            x, y = int(off[0]), int(off[1])
+        except Exception:
+            x, y = 0, 0
+        self.bg_off_x.setValue(x)      # SliderRow.setValue 默认不回调,不会把配置又写一遍
+        self.bg_off_y.setValue(y)
+        for sl in (self.bg_off_x, self.bg_off_y):
+            sl.setEnabled(bool(path))
+        self.bg_center_btn.setEnabled(bool(path))
+
+    def _on_bg_offset(self, _v=0):
+        """滑杆松手才走到这里(SliderRow 同 Tk):写配置 + 立刻挪图,不用重启。"""
+        from ui.qt_main import backdrop as _backdrop
+        x = int(self.bg_off_x.value())
+        y = int(self.bg_off_y.value())
+        self._cfg["main_bg_offset"] = [x, y]
+        _backdrop.apply_offset(x, y)
+
+    def _center_bg(self):
+        if not self._cfg.get("main_bg_image"):
+            return
+        self.bg_off_x.setValue(0)
+        self.bg_off_y.setValue(0)
+        self._on_bg_offset()
+
+    def _pick_background(self):
+        from ui.qt_main import backdrop as _backdrop
+        path = _backdrop.pick_file(self)
+        if path:
+            self._set_background(path)
+
+    def _set_background(self, path):
+        """换图:写配置 + 已装上的背景图立刻换(不重启)。"""
+        from ui.qt_main import backdrop as _backdrop
+        path = str(path or "")
+        self._cfg["main_bg_image"] = path          # 本窗 OK 时会整份写回,这里要同步
+        _backdrop.apply_to_all(path)
+        self._sync_bg_row()
+
     def _muted(self, sec, text, spacing=0):
         lab = MutedLabel(text, self._theme)
         sec.add(lab, spacing)
@@ -744,6 +793,47 @@ class SettingsDialog(QtWidgets.QDialog):
         self.theme_seg.valueChanged.connect(lambda v: self._live({"theme": v}))
         row, _ = make_row(tr("主题："), self.theme_seg, self._theme)
         sec.add(row)
+
+        # 主窗口背景图:键 main_bg_image,和 Tk 侧共用(那边只负责保存时不丢)。
+        # 选完立刻换图,不用重启。
+        bg_row = QtWidgets.QWidget()
+        bgl = QtWidgets.QHBoxLayout(bg_row)
+        bgl.setContentsMargins(0, 0, 0, 0)
+        bgl.setSpacing(8)
+        self.bg_pick_btn = QtWidgets.QPushButton(tr("选择图片…"))
+        set_button_kind(self.bg_pick_btn, "neutral")
+        self.bg_pick_btn.clicked.connect(self._pick_background)
+        self.bg_clear_btn = QtWidgets.QPushButton(tr("清除"))
+        set_button_kind(self.bg_clear_btn, "neutral")
+        self.bg_clear_btn.clicked.connect(lambda: self._set_background(""))
+        self.bg_center_btn = QtWidgets.QPushButton(tr("居中"))
+        set_button_kind(self.bg_center_btn, "neutral")
+        self.bg_center_btn.clicked.connect(self._center_bg)
+        bgl.addWidget(self.bg_pick_btn)
+        bgl.addWidget(self.bg_clear_btn)
+        bgl.addWidget(self.bg_center_btn)
+        self.bg_name = MutedLabel("", self._theme)
+        bgl.addWidget(self.bg_name, 1)
+        row, _ = make_row(tr("主窗口背景图："), bg_row, self._theme)
+        sec.add(row, spacing=6)
+
+        # 取景位置:两个滑杆(-100..100 的百分比)。图是 cover 铺满的,所以「能挪的」
+        # 只在图比窗口多出来的那一截上;某一轴刚好等宽时那一轴挪不动,属正常。
+        off = self._cfg.get("main_bg_offset") or [0, 0]
+        try:
+            off_x, off_y = int(off[0]), int(off[1])
+        except Exception:
+            off_x, off_y = 0, 0
+        self.bg_off_x = SliderRow(-100, 100, off_x, self._theme, width_hint=300)
+        self.bg_off_x.valueChanged.connect(self._on_bg_offset)
+        row, _ = make_row(tr("水平取景："), self.bg_off_x, self._theme)
+        sec.add(row, spacing=2)
+        self.bg_off_y = SliderRow(-100, 100, off_y, self._theme, width_hint=300)
+        self.bg_off_y.valueChanged.connect(self._on_bg_offset)
+        row, _ = make_row(tr("垂直取景："), self.bg_off_y, self._theme)
+        sec.add(row, spacing=2)
+        self._muted(sec, tr("0 = 居中；负值取左/上，正值取右/下（松手生效）"))
+        self._sync_bg_row()
 
         self.fx_seg = SegmentedControl(
             [(tr(fx.LABELS[lv]), lv) for lv in fx.LEVELS],

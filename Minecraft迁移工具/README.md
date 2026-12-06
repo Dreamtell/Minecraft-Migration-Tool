@@ -2,7 +2,7 @@
 
 一款用于在不同 Minecraft 整合包实例之间迁移 **模组、配置文件、存档和设置** 的图形化工具。
 
-纯 Python + Tkinter 实现，**完全免费、开源、纯中文界面**，无需联网即可完成核心迁移（模组联网搜索为可选用途）。
+纯 Python 实现，默认 Tkinter 主界面，也可在设置里切到 PySide6 的 Qt 主界面（配置键 `main_window_backend`，总开关 `qt_enabled`，缺省仍是 tk）；**完全免费、开源、内置中文 / English 双语界面**，无需联网即可完成核心迁移（模组联网搜索为可选用途）。
 
 ---
 
@@ -335,7 +335,7 @@
 2. 安装依赖：
 
    ```bash
-   pip install tendo winotify tkinterdnd2 pillow pywin32 pywinstyles matplotlib
+   pip install tendo winotify comtypes tkinterdnd2 pillow pywin32 pywinstyles matplotlib numpy
    ```
 
 3. 运行：
@@ -346,7 +346,8 @@
 
 > **提示**：`winotify` 用于 Windows 通知，`tkinterdnd2` 用于文件拖拽，
 > `pillow` 用于主题切换时的圆形过渡（需要截取窗口画面），`pywin32` 用于系统托盘
-> （关窗口后挂在后台）。若打包后拖拽失效，通常就是漏了 `tkinterdnd2`；
+> （关窗口后挂在后台），`comtypes` 用于原生多选文件夹对话框（顶层 import，缺了起不来）。
+> 若打包后拖拽失效，通常就是漏了 `tkinterdnd2`；
 > 若关窗口直接退出、没有托盘图标，通常就是漏了 `pywin32`。
 > `matplotlib` 用于「网络延迟」曲线窗口（没装时那个窗口不画曲线）；
 > 想要 **Qt 版主界面**还要装 `PySide6`，否则设置里切过去会退回经典 Tk 界面。
@@ -467,12 +468,20 @@ Minecraft迁移工具/
 │   ├── __init__.py
 │   ├── config.py               # 配置文件路径（~/.minecraft_migrate_config.json）
 │   ├── theme.py                # 深/浅主题颜色定义与应用
-│   └── helpers.py              # 通用辅助（渐变按钮、图标、工具提示）
+│   ├── helpers.py              # 通用辅助（渐变按钮、图标、工具提示）
+│   ├── i18n.py                 # 中文 / English 双语词条与翻译入口
+│   ├── secrets.py              # CurseForge Key 的读取、掩码与日志脱敏
+│   ├── fx.py                   # 「特效强度」四档与派生键
+│   ├── session_log.py          # 每次启动一份运行日志（~/migration_logs/，保留 30 份）
+│   ├── anim.py                 # 逐帧动画时钟（跟着显示器刷新率走）
+│   └── layered.py              # 真透明分层窗口（吐司的圆角与抗锯齿边）
 ├── core/                       # ⚙️ 核心逻辑
 │   ├── __init__.py
 │   ├── migrator.py             # 迁移、备份、回滚、历史（含磁盘空间/安全校验）
 │   ├── scanner.py              # 模组元数据解析、差异扫描
-│   └── mod_search.py           # Modrinth 联网搜索（最新版/下载链接）
+│   ├── mod_search.py           # Modrinth 联网搜索（最新版/下载链接）
+│   ├── mca/                    # 存档区块读写（r.<x>.<z>.mca + 区块 NBT，移植自 MCA Selector；暂无界面入口）
+│   └── crash_analyser/         # 崩溃分析（hs_err 解析 + 规则引擎，供 Qt「🩺 崩溃诊断」用）
 └── ui/                         # 🖥️ 界面模块
     ├── __init__.py
     ├── main_window.py          # 主窗口 MigrationGUI：核心生命周期 + 配置读写 + mixin 组装
@@ -487,15 +496,34 @@ Minecraft迁移工具/
     ├── mw_lists.py             # ├ 清单增删改、拖入粘贴、存在性检查、撤销、徽章
     ├── mw_edit.py              # ├ 编辑模式与编辑锁
     ├── mw_migration.py         # ├ 迁移流程、统计、历史、回滚、差异扫描
-    ├── mw_lock.py              # ├ 锁屏遮罩（流动边框）
+    ├── mw_lock.py              # ├ 迁移期间按钮禁用 / 输入只读（锁屏遮罩已移除）
     ├── mw_big_view.py          # └ 放大查看（Tk 版）+ 日志大窗口
+    ├── mw_net.py               # 网络状态灯 + 延迟曲线数据（只探测 443 连通性，不调 API）
+    ├── qt_main/                # Qt 主界面（可选后端，整包 37 个模块：window / settings / history / messages / net_float / crash_page …）
     ├── qt_host.py              # Qt 窗口的子进程宿主入口
     ├── qt_big_view.py          # 放大查看（PySide6 版）
     ├── qt_diff_view.py         # 差异窗口（PySide6 版）
+    ├── qt_frame_anim.py        # Qt 逐帧动画（QVariantAnimation 子集）
+    ├── qt_tabs.py              # Qt 页签栏
+    ├── qt_win.py               # Qt 窗口尺寸的统一入口（最小尺寸 + 初始尺寸）
     ├── diff_window.py          # 差异列表窗口（Tk 版）
     ├── virtual_table.py        # 自绘表格（像素级滚动）
     ├── card_list.py            # 卡片列表
     ├── rounded_tabs.py         # 圆角页签栏
+    ├── flip_button.py          # 「开始迁移」3D 翻转按钮（纯 Tk + PIL，不 import Qt）
+    ├── live_log.py             # 执行日志的实时视图（LiveLogView，暂停时保留阅读位置）
+    ├── log_kinds.py            # 日志里「普通信息」行的细分上色（按内容再分色）
+    ├── log_minimap.py          # 放大日志右侧的缩略图（按原样缩小画，可点可拖）
+    ├── log_overview.py         # 执行日志右侧的总览条（错误/警告留色点，点一下跳过去）
+    ├── message_center.py       # 消息中心抽屉（铃铛 + 未读徽标）
+    ├── toast.py                # 右下角吐司
+    ├── net_float.py            # 网络浮标（贴边吸附、拖动、边缘特效）
+    ├── pack_warning.py         # 整合包更新警示条（三个清单页共用，只能收起）
+    ├── precheck_dialog.py      # 迁移前自检弹窗（圆角卡片 + 逐条清单 + 药丸按钮）
+    ├── preset_menu.py          # 「＋ 常用目录」分组卡片弹窗
+    ├── rollback_pick.py        # 回滚时选「还原哪些东西」的小对话框
+    ├── slider_row.py           # 滑杆控件（轨道 + 圆点手柄 + 右侧数值）
+    ├── lang_picker.py          # 首次启动的语言选择框
     ├── dialogs.py              # 进度窗口、模组详情（含联网搜索）、关闭方式选择
     ├── splash.py               # 启动闪屏（Tk 版：旋转立方体）
     ├── splash_qt.py            # 启动闪屏（PySide6 子进程版）
@@ -542,20 +570,26 @@ Minecraft迁移工具/
 
    ```bash
    # 在项目根目录（app.py 所在处）执行；_qt 换成 PySide6 所在目录
-   pyinstaller --noconfirm --onedir --windowed --uac-admin \
+   pyinstaller --noconfirm --onedir --windowed \
      --icon 1.ico --add-data "1.ico;." \
+     --add-data "assets\sfx;assets\sfx" \
      --additional-hooks-dir . --hidden-import tkinterdnd2 \
+     --hidden-import matplotlib.backends.backend_tkagg \
+     --exclude-module cv2 \
      --paths ..\_qt \
      app.py
    ```
 
+   > 不要加 `--uac-admin`：迁移只写用户自己的实例目录，不需要管理员权限；带上它会让普通
+   > 双击弹 UAC，快捷启动器 / 脚本 / 自动化测试这类非提权进程也根本拉不起来。
+
    > 嫌麻烦就直接双击仓库根目录的 **`打包_命令行.bat`** —— 它做的就是这件事
    > （`--paths ..\_qt`、`--onedir`、产物出到 `dist\app\`），加 `nopause` 参数可在脚本里调用。
    > 注意这个 bat 必须保持 **UTF-8(无 BOM) + CRLF**，否则 cmd 会把里面的中文目录名读成乱码。
-   > bat 里还带了两条 `--exclude-module`（`numpy` / `cv2`）：numpy 是系统里
-   > `opencv-python` 的依赖，被某个库的可选 `import numpy` 连带收进了包（`numpy` +
-   > `numpy.libs` 共 26.5MB），项目本身一次都没用到。排掉后实测 **147MB → 118MB**，
-   > 启动、闪屏、拖拽都正常。
+   > bat 里只带一条 `--exclude-module cv2`，并显式加了
+   > `--hidden-import matplotlib.backends.backend_tkagg`。**不能排除 numpy**：
+   > 网络延迟图改用 matplotlib 的 TkAgg 后端，它依赖 numpy，排掉后打包版打开延迟曲线
+   > 会 import 失败；代价是产物大约多 20MB。
 
    实测：产出目录 **147MB**，启动时能拉起 `app.exe --splash-child` 子进程，闪屏在整个
    构建期间连续刷新（连拍 15/15 帧都在变），Qt 放大查看窗口也能正常打开。
@@ -574,10 +608,16 @@ Minecraft迁移工具/
 | `tkinterdnd2` | 文件拖拽进窗口 | ✅（打包需附带） |
 | `tendo` | 单实例运行 | ✅ |
 | `winotify` | Windows 通知（任务完成、收进托盘提示） | ✅（建议） |
+| `comtypes` | 原生文件对话框（多选文件夹 / IFileOpenDialog） | ✅（`utils/native_dialog.py` 顶层 import，缺了起不来） |
 | `pillow` | 主题切换的圆形过渡、闪屏立方体渲染 | ✅（打包会被 PyInstaller 自动收集） |
 | `pywin32` | 系统托盘（关窗口后挂在后台继续跑） | ⭕（装了才有托盘，没装则关窗口即退出） |
 | `pywinstyles` | 标题栏颜色跟随主题 + Win11 原生圆角 | ⭕（没装就退回系统默认标题栏，功能不受影响） |
-| `PySide6` | 放大查看的「试点窗口」（圆角/阴影/原生动画）+ 独立进程启动动画 | ⭕（没装就自动回落：放大查看用经典 Tk 窗口、启动动画用进程内 Tk 闪屏；`pip install PySide6`） |
+| `matplotlib` | 网络延迟曲线（TkAgg 后端） | ⭕（没装时延迟窗口不画曲线） |
+| `numpy` | 浮标粒子 / 边缘光带的向量化绘制 | ⭕（没装退化成慢速循环；matplotlib 的 TkAgg 也依赖它） |
+| `nbtlib` | `core/mca` 的区块 NBT 读写 | ⭕（只有 `core/mca` 用；暂无界面入口 import 它） |
+| `lz4` | `core/mca` 的 LZ4Block 区块解压 | ⭕（遇到 LZ4 压缩的区块时必须，缺了读写这种区块会报错） |
+| `xxhash` | `core/mca` 的 LZ4 块校验和加速 | ⭕（缺了退到纯 Python XXH32，慢约 700 倍） |
+| `PySide6` | 放大查看的「试点窗口」（圆角/阴影/原生动画）+ 独立进程启动动画 + Qt 主界面 | ⭕（没装就自动回落：放大查看用经典 Tk 窗口、启动动画用进程内 Tk 闪屏、主界面用 Tk；`pip install PySide6`） |
 
 ---
 
@@ -641,7 +681,7 @@ Minecraft迁移工具/
   而且存的是 **XOR + base64 的 BLOB**
   而非明文：`strings 你的exe` 搜不到 key（**不是加密** —— 算法和盐都在
   `utils/secrets.py` 里公开着，只挡"搜一下就完事"那一档）。
-  同时把"主动泄露"的路一条条堵上：日志（主界面 / 锁屏 / `~/.minecraft_migrate_last_log.txt`）、
+  同时把"主动泄露"的路一条条堵上：日志（主界面 / `~/migration_logs/`）、
   点击轨迹日志、报错与异常文字、Qt 子进程那份**落在临时目录的明文**请求 / 命令 / 结果 JSON
   （`scrub_obj` 递归兜底）、命令行参数；请求走 `x-api-key` 请求头而**不放 URL**（URL 会进代理
   日志和浏览器历史）。界面上掩码显示、粘完即清空，日志里只写"末 4 位 + 指纹 + 来源"。
@@ -652,13 +692,13 @@ Minecraft迁移工具/
   （`MinecraftMigrateTool/1.0 (+https://github.com/Dreamtell/Minecraft-Migration-Tool)`）：
   审核指南要求 UA 里能看出"谁在调、出问题找谁"，原来那个 `contact: local` 是占位符。
   验证：`_dctest/验证Key不泄露.py`（假 Key 走一圈 + 真跑一次打包脚本的注入路径）72/72
-- **主窗口拆细：`ui/main_window.py` 8134 行 → 348 行**（拆出 13 个模块）。
+- **主窗口拆细：`ui/main_window.py` 8134 行 → 348 行**（拆出 13 个模块；这里是拆分提交时的行数，该文件现在 823 行）。
   `MigrationGUI` 现在由 **12 个 mixin** 组装而成，另有 `mw_common.py` 装常量、模块级
   辅助函数和第三方导入：
   · `mw_log`（日志/定位）、`mw_theme`（主题）、`mw_buttons`（按钮布局）、
     `mw_settings`（设置窗口）、`mw_qt`（Qt 子进程宿主）、`mw_paths`（路径校验）、
     `mw_pages`（界面搭建）、`mw_lists`（清单）、`mw_edit`（编辑锁）、
-    `mw_migration`（迁移/历史/回滚/扫描）、`mw_lock`（锁屏遮罩）、
+    `mw_migration`（迁移/历史/回滚/扫描）、`mw_lock`（迁移期间按钮禁用 / 输入只读）、
     `mw_big_view`（放大查看 Tk 版 —— 它原本是**单个 1095 行的方法**，里面 45 个闭包）
   · **一个方法都没改**：拆分脚本按方法名分桶、源码原样搬移，校验脚本再逐字比对
     （223 个方法/类属性全部一致）。唯一动过的是 `_start_migration_locked` 里两处依赖，

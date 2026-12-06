@@ -14,6 +14,8 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
 
+from _testcfg import install_qt_autorelease  # noqa: E402
+install_qt_autorelease()
 from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
 from ui.qt_main import star_slider as ss  # noqa: E402
@@ -26,6 +28,20 @@ def pump(ms):
     while time.perf_counter() < end:
         APP.processEvents(QtCore.QEventLoop.AllEvents, 5)
         time.sleep(0.002)
+
+
+def wait_until(pred, timeout=1.5, step=20):
+    """等动画收敛：断言条件成立就立刻返回，最多等 timeout 秒。
+
+    以前是「盲等固定毫秒数」，机器一慢就变成偶发失败，机器一快又白等；
+    这些动画的时长是产品自己算的，只有条件才是真正要等的东西。
+    """
+    end = time.perf_counter() + timeout
+    while time.perf_counter() < end:
+        if pred():
+            return True
+        pump(step)
+    return pred()
 
 
 def grab(widget):
@@ -139,11 +155,11 @@ class StarSliderTests(unittest.TestCase):
                                 (1.0, QtCore.Qt.Key_Right)):     # 到头不动
                 s.keyPressEvent(QtGui.QKeyEvent(QtCore.QEvent.KeyPress, key,
                                                 QtCore.Qt.NoModifier))
-                pump(300)
+                wait_until(lambda: abs(s.value() - expect) < 1e-9)
                 self.assertAlmostEqual(s.value(), expect, places=3)
             s.keyPressEvent(QtGui.QKeyEvent(QtCore.QEvent.KeyPress, QtCore.Qt.Key_Left,
                                             QtCore.Qt.NoModifier))
-            pump(300)
+            wait_until(lambda: abs(s.value() - 2 / 3.0) < 1e-9)
             self.assertAlmostEqual(s.value(), 2 / 3.0, places=3)
         finally:
             s.close()
@@ -299,7 +315,7 @@ class StarSliderTests(unittest.TestCase):
         s.show()
         try:
             s.setValue(1.0)
-            pump(600)                # 等 Ultra 特效淡入
+            wait_until(lambda: s._fx > 0.95)      # 等 Ultra 特效淡入
             self.assertGreater(s._fx, 0.95)
             self.assertLess(s._node_alpha(), 0.1)      # 拉满时节点隐藏
             tr = s._track_rect()
@@ -323,9 +339,14 @@ class StarSliderTests(unittest.TestCase):
             y = tr.center().y()
             x = tr.left() + tr.width() * 0.55
             a = rgb(grab(s), x, y)
-            pump(320)
-            b = rgb(grab(s), x, y)
-            self.assertGreater(sum(abs(i - j) for i, j in zip(a, b)), 8, (a, b))
+            b = {"px": a}                          # 轮询到颜色真的变了（不再盲等 320ms）
+
+            def _moved():
+                b["px"] = rgb(grab(s), x, y)
+                return sum(abs(i - j) for i, j in zip(a, b["px"])) > 8
+
+            wait_until(_moved)
+            self.assertGreater(sum(abs(i - j) for i, j in zip(a, b["px"])), 8, (a, b["px"]))
         finally:
             s.close()
             s.deleteLater()
@@ -376,19 +397,19 @@ class StarSliderTests(unittest.TestCase):
         ev = QtGui.QKeyEvent(QtCore.QEvent.KeyPress, QtCore.Qt.Key_Left,
                              QtCore.Qt.NoModifier)
         self.s.keyPressEvent(ev)
-        pump(260)                                   # 让动画收敛
+        wait_until(lambda: self.s.value() < before)  # 让动画收敛
         self.assertLess(self.s.value(), before)
         ev = QtGui.QKeyEvent(QtCore.QEvent.KeyPress, QtCore.Qt.Key_End,
                              QtCore.Qt.NoModifier)
         self.s.keyPressEvent(ev)
-        pump(260)
+        wait_until(lambda: abs(self.s.value() - 1.0) < 1e-9)
         self.assertAlmostEqual(self.s.value(), 1.0, places=3)
         we = QtGui.QWheelEvent(QtCore.QPointF(150, 19), QtCore.QPointF(150, 19),
                                QtCore.QPoint(0, 0), QtCore.QPoint(0, -120),
                                QtCore.Qt.NoButton, QtCore.Qt.NoModifier,
                                QtCore.Qt.NoScrollPhase, False)
         self.s.wheelEvent(we)
-        pump(260)
+        wait_until(lambda: self.s.value() < 1.0)
         self.assertLess(self.s.value(), 1.0)
 
     def test_timer_stops_when_hidden_and_when_idle(self):
@@ -464,11 +485,11 @@ class CardAndDemoTests(unittest.TestCase):
             self.assertAlmostEqual(demo.card.value(), 0.0, places=3)
             self.assertEqual(demo.card.title(), "Low")
             demo._cycle()                      # 已是最低档 → 回到最高档
-            pump(300)
+            wait_until(lambda: abs(demo.card.value() - 1.0) < 1e-9)
             self.assertAlmostEqual(demo.card.value(), 1.0, places=3)
             self.assertEqual(demo.card.title(), "Ultra")
             demo._cycle()                      # 降一档
-            pump(300)
+            wait_until(lambda: abs(demo.card.value() - 2 / 3.0) < 1e-9)
             self.assertAlmostEqual(demo.card.value(), 2 / 3.0, places=3)
             self.assertEqual(demo.card.title(), "High")
         finally:

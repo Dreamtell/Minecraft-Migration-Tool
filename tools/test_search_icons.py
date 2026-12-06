@@ -21,6 +21,9 @@ _产品 = Path(__file__).resolve().parent.parent / "Minecraft迁移工具"
 if str(_产品) not in sys.path:
     sys.path.insert(0, str(_产品))
 
+from _testcfg import install_qt_autorelease  # noqa: E402
+install_qt_autorelease()        # 本文件建 QApplication；以后加主窗用例也不会漏窗口
+
 from core import mod_search  # noqa: E402
 
 
