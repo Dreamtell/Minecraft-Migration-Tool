@@ -624,6 +624,7 @@ CoarseTimer 与 PreciseTimer 都能排到 4ms（p50 4.00 / 4.01）。选 Precise
 
 | 优先级 | 事项 |
 |---|---|
+| **阻塞** | **全量测试是红的**（`82629eb` 之后）：`python tools/run_all.py` = 62 个文件 61 过，唯一失败 `tools/test_mca_filters.py`（54 个用例 4 个 error）。错误原文 `core.mca.filters.ParseError: 字段 LightPopulated 的值有问题：LightPopulated 只能是 0 或 1：'2'`，抛错点在 `core/mca/filters.py:559`（`_parse_filter` 的包装处）。这批 `core/mca/filters.py` / `core/mca/versions.py` 是并行会话的在途改动，2026-12-06 按用户要求随其它改动一起提交推送了 —— **上游跑 CI 会失败**。收尾二选一：等那边改完，或按 nbtlib 的实际解析行为修 `_parse_filter` 的值校验 |
 | **进行中** | 用户口述清单：已过「浮标」「迁移历史」。原定的下一条「迁移锁屏」**已作废**——功能 2026-10-31 整体移除（见第四节），下一条等用户口述 |
 | 中 | 打包验证（`--exclude-module numpy` 去掉后 matplotlib/TkAgg 未实跑）；**Qt 主界面成为默认后端后要重打一次**，确认 `_qt`/PySide6 只带一份、体积与启动时间可接受 |
 | 中 | MC百科接入（跳转链接零风险 → API 需申请） |
