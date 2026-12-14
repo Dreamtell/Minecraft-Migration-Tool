@@ -875,27 +875,48 @@ def do_restore(target_path, log_func=None, backup_dir=None, parts=None):
 _MODID_CACHE = {}          # {路径: (mtime, size, modid)} 进程内缓存，同一文件只解压一次
 
 
-def _modid_of(jar_path):
-    """读 jar 的 modid；读不到（坏包/占位符/非模组文件）返回 None。"""
-    try:
-        jar_path = Path(jar_path)
-        st = jar_path.stat()
-        key = str(jar_path)
-        hit = _MODID_CACHE.get(key)
-        if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
-            return hit[2]
-        from core.scanner import get_mod_metadata
-        modid = get_mod_metadata(jar_path)[0]
-        modid = (modid or "").strip().lower()
+def _modids_for(paths, check_cancel=None):
+    """按路径收集 modid；只把未命中的 JAR 交给批量解析器，命中时不启进程。"""
+    from core.scanner import iter_mod_metadata
+
+    ids, pending = {}, {}
+    for path in paths:
+        _check_cancel(check_cancel)
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        stamp = (st.st_mtime_ns, st.st_size)
+        hit = _MODID_CACHE.get(str(path))
+        if hit and hit[:2] == stamp:
+            ids[path] = hit[2]
+        else:
+            pending[path] = stamp
+
+    for (path, stamp), metadata in zip(pending.items(), iter_mod_metadata(pending), strict=True):
+        _check_cancel(check_cancel)
+        raw = metadata[0]
+        modid = raw.strip().lower() if isinstance(raw, str) else None
         if not modid or modid in ("未知", "unknown", "?", "无"):
             modid = None
-        _MODID_CACHE[key] = (st.st_mtime_ns, st.st_size, modid)
-        return modid
-    except Exception:
-        return None
+        # 批量等待期间文件可能被替换；不能据过期 ID 清理目标里的旧版。
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        if (st.st_mtime_ns, st.st_size) == stamp:
+            ids[path] = modid
+            _MODID_CACHE[str(path)] = (*stamp, modid)
+    return ids
 
 
-def index_modids(mods_dir):
+def _modid_of(jar_path):
+    """安装前仍按当前指纹核对单个源文件，不沿用计划阶段的过期 ID。"""
+    path = Path(jar_path)
+    return _modids_for([path]).get(path)
+
+
+def index_modids(mods_dir, check_cancel=None):
     """把 mods 目录里的 jar 按 modid 建索引：{modid: [Path, ...]}。
 
     解析不出 modid 的会被跳过——这类文件绝不参与"旧版本清理"：
@@ -903,12 +924,14 @@ def index_modids(mods_dir):
     """
     index = {}
     try:
-        for jar in sorted(Path(mods_dir).glob("*.jar")):
-            modid = _modid_of(jar)
-            if modid:
-                index.setdefault(modid, []).append(jar)
-    except Exception:
-        pass
+        jars = sorted(Path(mods_dir).glob("*.jar"))
+    except OSError:
+        return index
+    ids = _modids_for(jars, check_cancel)
+    for jar in jars:
+        modid = ids.get(jar)
+        if modid:
+            index.setdefault(modid, []).append(jar)
     return index
 
 
@@ -1022,7 +1045,7 @@ def run_migration(src_path, tgt_path, world_name, modlist, configlist, dry_run,
             log(resolution["message"], "WARNING" if resolution["reason"] in
                 ("unknown", "equal_version") else "INFO")
 
-        index = index_modids(tgt_path / "mods") if not dry_run else {}
+        index = index_modids(tgt_path / "mods", check_cancel) if not dry_run else {}
         for category in ("mods", "saves", "config", "extra"):
             log(trp("【复制阶段】{0}", category), "INFO")
             for item in plan["dirs"]:

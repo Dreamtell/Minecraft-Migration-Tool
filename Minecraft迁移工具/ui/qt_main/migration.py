@@ -3,18 +3,64 @@
 
 与Tk版(mw_migration.py)的区别:
   - Tk版用 root.after 队列泵把worker线程的日志/进度送回主线程
-  - Qt版用 Signal:worker在子线程emit,Qt按AutoConnection自动队列到主线程
-    (这是Qt线程安全的标准做法,不能在worker线程里直接碰控件)
+  - Qt版用信号唤醒主线程，分时派发日志和进度（worker 不碰控件）
 
 调用的core业务层和Tk版完全一致:
   do_backup → prune_legacy_backup → run_migration
 """
 import threading
+import time
+from collections import deque
 from pathlib import Path
 
 from PySide6 import QtWidgets, QtCore, QtGui
 from ui.qt_win import fit_window
 from utils.i18n import tr, trp
+
+
+class _MigrationUpdates(QtCore.QObject):
+    """留在主线程。只排一次唤醒，不把每个文件都变成两个 Qt 队列事件。"""
+
+    _ready = QtCore.Signal()
+
+    def __init__(self):
+        super().__init__()
+        self._lock = threading.Lock()
+        self._pending = deque()
+        self._progress = None
+        self._scheduled = False
+        self._ready.connect(self._drain, QtCore.Qt.QueuedConnection)
+
+    def post(self, signal, *args, progress=False):
+        with self._lock:
+            if progress:
+                self._progress = (signal, args)  # 累计值，只需最新一条
+            else:
+                self._pending.append((signal, args))  # 日志和完成通知严格保序
+            if self._scheduled:
+                return
+            self._scheduled = True
+        self._ready.emit()
+
+    @QtCore.Slot()
+    def _drain(self):
+        # QTextEdit 的排版/写盘耗时并不恒定。留时间给视频、按钮、取消点击，
+        # 不用 processEvents 嵌套事件循环，也不持锁执行界面槽。
+        deadline = time.perf_counter() + 0.003
+        for _ in range(32):
+            with self._lock:
+                if self._progress is not None:
+                    signal, args = self._progress
+                    self._progress = None
+                elif self._pending:
+                    signal, args = self._pending.popleft()
+                else:
+                    self._scheduled = False
+                    return
+            signal.emit(*args)
+            if time.perf_counter() >= deadline:
+                break
+        QtCore.QTimer.singleShot(1, self._drain)
 
 
 class MigrationWorker(QtCore.QObject):
@@ -33,10 +79,11 @@ class MigrationWorker(QtCore.QObject):
         super().__init__()
         self.params = params
         self.cancel_event = params.get("cancel_event") or threading.Event()
+        # 主窗口先构造 worker 再 moveToThread。不能把派发器设成 worker 的子对象。
+        self._updates = _MigrationUpdates()
 
     def _log(self, message, level="INFO"):
-        """给core当log_callback:在worker线程里被调,emit信号送回主线程。"""
-        self.log_signal.emit(str(message), str(level))
+        self._updates.post(self.log_signal, str(message), str(level))
 
     def _progress(self, index, filename, size, step=None):
         """给core当progress_callback。
@@ -45,8 +92,8 @@ class MigrationWorker(QtCore.QObject):
         step 默认值兜住3参调用;index=None 的收尾不emit(进度窗由finished_signal关)。
         """
         if index is not None:
-            self.progress_signal.emit(int(index), str(filename or ""),
-                                      float(size or 0), str(step or ""))
+            self._updates.post(self.progress_signal, int(index), str(filename or ""),
+                               float(size or 0), str(step or ""), progress=True)
 
     @QtCore.Slot()
     def run(self):
@@ -78,7 +125,7 @@ class MigrationWorker(QtCore.QObject):
             error_message = str(error)
             self._log(trp("❌ 迁移任务失败:{0}", error), "ERROR")
         finally:
-            self.finished_signal.emit(bool(success), error_message or "")
+            self._updates.post(self.finished_signal, bool(success), error_message or "")
 
     def cancel(self):
         """请求取消(主线程调,worker通过check_cancel看到)。"""

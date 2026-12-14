@@ -8,7 +8,6 @@ import threading
 import tempfile
 import tomllib
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # 界面语言：备注/来源这类拼出来才显示的文案走 trp 模板
 from utils.i18n import trp
@@ -363,14 +362,39 @@ def get_full_mod_metadata(jar_path):
     return info
 
 
-# 并发解析 jar 元数据的线程数。取多少是量出来的（`_dctest/基准_扫描线程.py`，
-# 450 个真 jar / 108MB）：
-#     线程数        1     2     3     4     6     8    12
-#     扫描耗时   0.40  0.42  0.42  0.41  0.43  0.43  0.43 秒   ← 基本不变
-#     界面最坏延迟 13   13    13    14    15    17    17  ms  ← 线程越多界面越挤
-# 解析是"解 zip + 解 JSON"的 Python 活，**卡在 GIL 上**，多开线程换不来速度；
-# 却会让界面线程在 GIL 上排队。3 和 Qt 那侧调好的并发数一致（见 ui/qt_big_view.py）。
-SCAN_WORKERS = 3
+# zipfile 用 Python 遍历整个 JAR 中央目录。多个解析线程轮流占 GIL，会让
+# GUI 和后台视频解码线程同时饿死。只把成批的冷解析移出进程，缓存和进度留在父进程。
+_PROCESS_MIN_JARS = 16
+_PARSE_BATCH = 8
+
+
+def _parse_batch(paths):
+    return [get_mod_metadata(path) for path in paths]
+
+
+def iter_mod_metadata(paths):
+    """按输入顺序返回元数据。一次只发一小批，取消后无需等整个整合包读完。"""
+    paths = list(paths)
+    done = 0
+    if len(paths) >= _PROCESS_MIN_JARS and threading.current_thread() is not threading.main_thread():
+        import multiprocessing as mp
+        from concurrent.futures import ProcessPoolExecutor
+
+        # 与区块扫描一样用 spawn，绝不从 GUI 进程 fork Qt 的线程和锁。
+        if not mp.current_process().daemon:
+            try:
+                with ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn")) as pool:
+                    while done < len(paths):
+                        batch = paths[done:done + _PARSE_BATCH]
+                        results = pool.submit(_parse_batch, batch).result()
+                        done += len(batch)
+                        yield from results
+            except (OSError, RuntimeError):
+                # 进程不可用或中途退出：只补未交付的部分，不重复发进度。
+                pass
+    for path in paths[done:]:
+        yield get_mod_metadata(path)
+
 
 # Old parser results may have mistaken a dependency ID for the mod's own ID.
 _METADATA_CACHE_VERSION = 2
@@ -432,80 +456,55 @@ def scan_mod_differences(src_path, tgt_path, progress_queue=None, total=0):
     src_cache = {}
     tgt_cache = {}
 
-    src_files = {}
-    tgt_files = {}
-
     src_paths = list(src_mods.glob("*.jar"))
     tgt_paths = list(tgt_mods.glob("*.jar"))
-    total_files = len(src_paths) + len(tgt_paths)
-    if total == 0:
-        total = total_files
-
-    def parse_jar(file_path, is_source):
-        stat = file_path.stat()
-        fingerprint = f"{stat.st_mtime_ns}_{stat.st_size}"
-        cache = src_cached_metadata if is_source else tgt_cached_metadata
-        cached = cache.get(file_path.name)
-        metadata_keys = ("modid", "version", "mod_type")
-        if (isinstance(cached, dict)
-                and cached.get("parser_version") == _METADATA_CACHE_VERSION
-                and cached.get("fingerprint") == fingerprint
-                and all(key in cached and (cached[key] is None or
-                                          isinstance(cached[key], str))
-                        for key in metadata_keys)):
-            modid, version, mod_type = (cached[key] for key in metadata_keys)
-        else:
-            modid, version, mod_type = get_mod_metadata(file_path)
-            final_stat = file_path.stat()
-            if (final_stat.st_mtime_ns, final_stat.st_size) != (stat.st_mtime_ns, stat.st_size):
-                # Do not associate metadata with a file that changed during parsing.
-                fingerprint = None
-            stat = final_stat
-        return {
-            "name": file_path.name,
-            "path": file_path,
-            "size": stat.st_size,
-            "mtime": stat.st_mtime,
-            "fingerprint": fingerprint,
-            "norm": normalize_mod_name(file_path.name),
-            "modid": modid,
-            "version": version,
-            "mod_type": mod_type
-        }
-
+    # 先按目录顺序占位：缓存命中项先返回，不能因此改变差异列表和同 ID 匹配顺序。
+    src_files = dict.fromkeys(path.name for path in src_paths)
+    tgt_files = dict.fromkeys(path.name for path in tgt_paths)
     current = 0
-    lock = threading.Lock()
 
-    def 收一条(result, 是源):
-        """一条解析完了：写进对应容器 + 缓存 + 报进度（都在锁里）。
-
-        注意：这里**只碰普通对象和队列**，不碰 Tk —— 这个方法在 worker 线程上跑。
-        """
+    def collect(path, stat, is_source, fingerprint, metadata):
         nonlocal current
         current += 1
-        files = src_files if 是源 else tgt_files
-        cache = src_cache if 是源 else tgt_cache
-        files[result["name"]] = result
-        if result["fingerprint"] is not None:
-            cache[result["name"]] = {
-                "parser_version": _METADATA_CACHE_VERSION,
-                "fingerprint": result["fingerprint"],
-                "modid": result["modid"],
-                "version": result["version"],
-                "mod_type": result["mod_type"],
+        files = src_files if is_source else tgt_files
+        cache = src_cache if is_source else tgt_cache
+        modid, version, mod_type = metadata
+        files[path.name] = {
+            "name": path.name, "path": path, "size": stat.st_size, "mtime": stat.st_mtime,
+            "norm": normalize_mod_name(path.name), "modid": modid, "version": version,
+            "mod_type": mod_type,
+        }
+        if fingerprint is not None:
+            cache[path.name] = {
+                "parser_version": _METADATA_CACHE_VERSION, "fingerprint": fingerprint,
+                "modid": modid, "version": version, "mod_type": mod_type,
             }
         if progress_queue:
-            progress_queue.put((current, result["name"]))
+            progress_queue.put((current, path.name))
 
-    # 源和目标分两批跑（实测合成一个池没有收益，见 SCAN_WORKERS 上面的对照表）
-    for 是源, 路径们, 缓存文件 in ((True, src_paths, src_cache_file),
-                                  (False, tgt_paths, tgt_cache_file)):
-        with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as executor:
-            future_to_path = {executor.submit(parse_jar, p, 是源): p for p in 路径们}
-            for future in as_completed(future_to_path):
-                with lock:
-                    收一条(future.result(), 是源)
-        save_cache(缓存文件, src_cache if 是源 else tgt_cache)
+    pending = []
+    keys = ("modid", "version", "mod_type")
+    for is_source, paths, cache in ((True, src_paths, src_cached_metadata),
+                                    (False, tgt_paths, tgt_cached_metadata)):
+        for path in paths:
+            stat = path.stat()
+            fingerprint = f"{stat.st_mtime_ns}_{stat.st_size}"
+            hit = cache.get(path.name)
+            if (isinstance(hit, dict) and hit.get("parser_version") == _METADATA_CACHE_VERSION
+                    and hit.get("fingerprint") == fingerprint
+                    and all(k in hit and (hit[k] is None or isinstance(hit[k], str)) for k in keys)):
+                collect(path, stat, is_source, fingerprint, (hit[k] for k in keys))
+            else:
+                pending.append((path, fingerprint, is_source))
+
+    # 两边的未命中项共用一次子进程；文件在解析期间变过则不能写进缓存。
+    parsed = iter_mod_metadata(path for path, _, _ in pending)
+    for (path, before, is_source), metadata in zip(pending, parsed, strict=True):
+        stat = path.stat()
+        fingerprint = f"{stat.st_mtime_ns}_{stat.st_size}"
+        collect(path, stat, is_source, before if before == fingerprint else None, metadata)
+    save_cache(src_cache_file, src_cache)
+    save_cache(tgt_cache_file, tgt_cache)
 
     src_by_modid = {info["modid"]: name for name,
                     info in src_files.items() if info["modid"]}

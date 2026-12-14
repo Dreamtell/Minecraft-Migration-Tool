@@ -3,7 +3,7 @@ import os
 import stat
 from pathlib import Path
 from core.migrator import (_checked_path, _check_cancel, _is_safe_world_name,
-                           _modid_of, _is_safe_path, match_mod)
+                           _modids_for, _is_safe_path, match_mod)
 from core.scanner import compare_versions, get_mod_metadata
 from utils.i18n import trp
 
@@ -198,13 +198,17 @@ def build_migration_plan(src, tgt, world, mods, configs, extras=None,
         add_entry(rel, "extra", extra_overwrite)
 
     # Resolve all jars installed in mods/, including files selected via Extras.
-    selected_ids = {}
+    jars = []
     for item in plan["files"]:
         _check_cancel(check_cancel)
         if item["dst"].parent == target / "mods" and item["dst"].suffix.lower() == ".jar":
-            modid = _modid_of(item["src"])
-            if modid:
-                selected_ids.setdefault(modid, []).append(item)
+            jars.append(item)
+    ids = _modids_for((item["src"] for item in jars), check_cancel)
+    selected_ids = {}
+    for item in jars:
+        modid = ids.get(item["src"])
+        if modid:
+            selected_ids.setdefault(modid, []).append(item)
     excluded = set()
     for modid, items in selected_ids.items():
         if len(items) < 2:
