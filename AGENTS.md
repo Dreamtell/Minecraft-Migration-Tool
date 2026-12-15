@@ -107,15 +107,18 @@
 
    ```bash
    cd Minecraft迁移工具 && python app.py      # 窗口能起来
-   cd .. && python tools/run_all.py           # 全量测试：全过即可（清单由脚本现收集，别写死数字）
+   cd .. && python tools/run_all.py qt        # Qt 版全量测试（清单由脚本现收集，别写死数字）
    ```
 
 ## 测试范围
+
+**本仓库日常开发中，“全量测试”默认指 Qt 版全量测试**，运行 `python tools/run_all.py qt`。脚本按文件名筛选，`qt_main` 只覆盖 Qt 主界面子集。用户明确要求全仓测试或需要验证全仓联动时，运行 `python tools/run_all.py`。
 
 每次改动后，AI 先根据影响范围、出错后果和现有测试覆盖情况，判断全量测试能否发现针对性验证容易漏掉的问题。**低风险小改动默认跳过全量测试。**
 
 - 纯文档、注释等改动，复核差异和相关引用即可。调整窗口尺寸、间距、颜色等局部 UI 时，优先查看实际效果，检查受影响的布局和交互。
 - 局部逻辑修复，优先运行相关测试文件或用例，可用 `python tools/run_all.py <文件名关键词>` 筛选。缺少对应测试时，直接验证修改涉及的场景。
+- 按改动补测 Qt 文件名筛选范围之外的相关用例。例如差异扫描见 `test_migration_regressions.py`，搜索图标见 `test_search_icons.py`，特效见 `test_fx_level.py`。涉及共享层或 Tk 时也按影响范围补测。
 - 涉及共享逻辑、迁移读写、配置兼容、跨模块联动，或影响范围难以界定时，优先考虑全量测试。即使只改一行，也要评估实际风险。用户明确要求全量时按要求执行。
 
 提交、交接、合并时沿用上述判断。同一版本已有足够验证时可复用结果。收工时简述实际验证范围和结果。
@@ -128,9 +131,10 @@ python app.py                        # 跑源码
 python -m compileall -q .            # 语法自检
 
 cd ..                                # 测试与打包
-python tools/run_all.py              # 全量测试：每个测试文件独立进程跑，默认 4 路并发（CI 用这个，退出码可信）
+python tools/run_all.py qt           # 默认全量测试（Qt 版）
+python tools/run_all.py              # 全仓测试（CI）：每个测试文件独立进程跑，默认 4 路并发
 python tools/run_all.py qt_main      # 只跑文件名带 qt_main 的
-python tools/run_all.py -j 1         # 串行（排障时用；默认并发会按历史耗时从长到短调度）
+python tools/run_all.py qt -j 1      # Qt 版串行排障
 
 cmd //c 打包_命令行.bat nopause       # 打包（产物在 dist/app）
 ```

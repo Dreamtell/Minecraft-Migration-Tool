@@ -73,7 +73,7 @@ python tools/agent_board.py prune                                    # 清理 2 
 
 ### 交棒前（上一棒）
 
-1. 按 [AGENTS.md 的测试范围](../AGENTS.md#测试范围) 评估风险并完成验证。低风险小改动默认跳过全量测试。
+1. 按 [AGENTS.md 的测试范围](../AGENTS.md#测试范围) 评估风险并完成验证。低风险小改动默认跳过全量测试。需要全量时默认跑 Qt 版（`python tools/run_all.py qt`）。
 2. **提交**：别把半成品留在工作区——工作区是"没人管"的区域，下一个人一切换分支就没了
 3. **推送**：`git push origin <你的分支>`
 4. **写交接**：在 `docs/HANDOFF.md`（总）/ `docs/HANDOFF-qt-main.md`（Qt 侧）写清「做到哪、下一步、已知坑」。
@@ -170,7 +170,7 @@ git push origin main
 | `git status` 突然一片「全部被修改」 | 两台机器的行尾规则不一致 | 两边都确认已拉到含 `.gitattributes` 的提交；别手改行尾 |
 | 工作区的改动不见了 | 别人跑了 `checkout -- .` / `reset --hard` / `stash` | 查 `git reflog`、`git stash list`；以后逐文件操作 |
 | 合并冲突 | 两人改了同一段 | 只解冲突区，跑测试后再 commit；拿不准就问用户 |
-| 测试单跑全过、全量挂 | Qt 窗口/定时器互相干扰 | 用 `python tools/run_all.py`（每文件独立进程） |
+| 测试单跑全过、Qt 全量挂 | Qt 窗口/定时器互相干扰 | 用 `python tools/run_all.py qt -j 1` 串行排查（每文件独立进程） |
 
 ---
 
