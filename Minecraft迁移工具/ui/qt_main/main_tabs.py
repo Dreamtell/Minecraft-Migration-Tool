@@ -427,6 +427,29 @@ class _SnapSlide(QtWidgets.QWidget):
         p.end()
 
 
+class _LegendCache(QtWidgets.QGraphicsEffect):
+    """仅缓存图例自身的透明小图，不把下面的视频或上面的编辑器一起定格。"""
+
+    def __init__(self, label):
+        super().__init__(label)
+        self._key = None
+        self._pix = None
+
+    def draw(self, painter):
+        # QLabel 的文字、QSS 和调色板都可能在页隐藏时更新，不能只在首次显示时拍。
+        label = self.parent()
+        key = (label.text(), label.size(), label.devicePixelRatioF(), label.font(),
+               label.palette().cacheKey(), label.styleSheet(), label.isEnabled())
+        if key != self._key:
+            pix = self.sourcePixmap(QtCore.Qt.LogicalCoordinates, None,
+                                    QtWidgets.QGraphicsEffect.NoPad)
+            if pix.isNull():
+                self.drawSource(painter)
+                return
+            self._pix, self._key = pix, key
+        painter.drawPixmap(0, 0, self._pix)
+
+
 class _Pages(QtWidgets.QWidget):
     """页面容器:只显示当前页,切换时新页从下方 10px 滑到位。
 
@@ -453,11 +476,26 @@ class _Pages(QtWidgets.QWidget):
         self._prewarm_timer.setInterval(0)
         self._prewarm_timer.timeout.connect(self._prewarm_step)
         self._prewarm_idx = 0
+        self._first_show = True
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._first_show:
+            # 不等第一次点 config 才排版、栅格化图例；从托盘恢复时不重复预热。
+            self._first_show = False
+            self.prewarm()
 
     def add(self, page):
         page.setParent(self)
         page.hide()
         page.setGeometry(0, 0, self.width(), self.height())
+        # config 页底部的单行图例含粗体 emoji，Windows 下随视频逐帧排字会拖慢整窗。
+        # 只缓存这个页面直属的单行标签，跳过换行说明、编辑器内的提示和已有特效的控件。
+        direct = QtCore.Qt.FindDirectChildrenOnly
+        if page.findChild(QtWidgets.QTextEdit, "configListEdit", direct) is not None:
+            for label in page.findChildren(QtWidgets.QLabel, options=direct):
+                if label.text() and not label.wordWrap() and label.graphicsEffect() is None:
+                    label.setGraphicsEffect(_LegendCache(label))
         self._pages.append(page)
 
     def set_bg(self, color):
@@ -489,7 +527,7 @@ class _Pages(QtWidgets.QWidget):
 
     # ---- 快照预热 ----
     def prewarm(self, delay_ms=180):
-        """空闲时按顺序把每一页先拍一遍(位图直接丢掉),只为了把冷启动成本挪开。
+        """空闲时按顺序拍一遍隐藏页(位图直接丢掉)，当前页已经随窗口绘制过。
 
         第一次 `_snapshot` 要现做这页的布局和字体栅格:真窗口 1000x1080 实测
         冷 10~14ms、再拍 2~3ms。这 10ms 正好落在「点击 → 药丸第一帧」之间,
@@ -502,18 +540,18 @@ class _Pages(QtWidgets.QWidget):
             self._prewarm_timer.start(max(0, int(delay_ms)))
 
     def _prewarm_step(self):
-        if self._prewarm_idx >= len(self._pages):
+        if not self.isVisible() or self._prewarm_idx >= len(self._pages):
             self._prewarm_timer.stop()
             return
         if self._sliding:
             # 正在滑动:别在这时候拍(拍出来也是这一瞬间的样子),更不该挤进这几帧里。
-            # 定时器是 0ms 的,先停掉再隔 200ms 重来 —— 否则会在这里空转
+            # delay_ms 可以是 0，改为隔 200ms 重试，避免空转。
             self._prewarm_timer.stop()
             self._prewarm_timer.start(200)
             return
         page = self._pages[self._prewarm_idx]
         self._prewarm_idx += 1
-        if page.width() > 0 and page.height() > 0:
+        if page is not self._cur_page and page.width() > 0 and page.height() > 0:
             self._snapshot(page)              # 结果不要:要的是它把布局/字体栅格做热
         if self._prewarm_idx >= len(self._pages):
             self._prewarm_timer.stop()
@@ -825,7 +863,7 @@ class MainTabs(QtWidgets.QWidget):
         self.pages.update()
 
     def prewarm_snapshots(self, delay_ms=180):
-        """把三页的快照先热一遍(见 _Pages.prewarm)。主窗口在迁移结束时调一次。"""
+        """预热隐藏页的快照(见 _Pages.prewarm)。迁移开始和结束时可再调。"""
         self.pages.prewarm(delay_ms)
 
     def _bg_color(self):

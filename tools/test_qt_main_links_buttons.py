@@ -336,6 +336,80 @@ class SmallListPageTests(unittest.TestCase):
         for st, chip in self.w._check_legend.items():
             self.assertIn(QtGui.QColor(self.w._check_mark_colors()[st]).name(), chip.styleSheet())
 
+    def test_first_show_prewarms_hidden_pages_once_without_switching(self):
+        from ui.qt_main.main_tabs import MainTabs
+        tabs = MainTabs(self.w.theme)
+        self.addCleanup(tabs.deleteLater)
+        self.addCleanup(tabs.hide)
+        tabs.addTab(QtWidgets.QWidget(), "mods")
+        config = QtWidgets.QWidget()
+        tabs.addTab(config, "config")
+        tabs.resize(500, 280)
+        pages = tabs.pages
+        with mock.patch.object(pages, "_snapshot") as snapshot:
+            tabs.show()
+            self.assertTrue(pages._prewarm_timer.isActive())
+            snapshot.assert_not_called()
+            for _ in range(tabs.count()):
+                pages._prewarm_step()
+            snapshot.assert_called_once_with(config)
+            self.assertEqual(tabs.currentIndex(), 0)
+            self.assertTrue(config.isHidden())
+            tabs.hide()
+            tabs.show()
+            self.assertFalse(pages._prewarm_timer.isActive())
+
+    def test_config_video_repaints_reuse_legend_but_not_editor(self):
+        # 视频在底层刷新会让整页重画。只复用静态图例，清单视口仍须实时绘制。
+        self.w.resize(1024, 1080)
+        tabs = self.w.tabs
+        tabs.setCurrentIndex(self.w._config_tab_index, animate=False)
+        page = tabs.widget(tabs.currentIndex())
+        viewport = self.w.config_text.viewport()
+        chips = list(self.w._check_legend.values())
+        paints = []
+
+        class Watch(QtCore.QObject):
+            def eventFilter(self, obj, ev):
+                if ev.type() == QtCore.QEvent.Paint:
+                    paints.append(obj)
+                return False
+
+        watch = Watch()
+        for widget in chips + [viewport]:
+            widget.installEventFilter(watch)
+        self.assertIsNotNone(tabs.pages._snapshot(page))
+        paints.clear()
+        for _ in range(4):
+            self.assertIsNotNone(tabs.pages._snapshot(page))
+        self.assertGreaterEqual(paints.count(viewport), 4)
+        self.assertFalse(any(chip in paints for chip in chips))
+        chips[0].setText("✅ 正常")
+        self.assertIsNotNone(tabs.pages._snapshot(page))
+        self.assertIn(chips[0], paints)
+
+    def test_config_legend_refreshes_after_theme_change_while_hidden(self):
+        from ui.qt_main import window as win
+        self.w.resize(1024, 1080)
+        tabs = self.w.tabs
+        tabs.setCurrentIndex(self.w._mod_tab_index, animate=False)
+        page = tabs.widget(self.w._config_tab_index)
+        chip = self.w._check_legend["missing"]
+
+        def image():
+            pix = tabs.pages._snapshot(page)
+            self.assertIsNotNone(pix)
+            self.assertFalse(chip.geometry().isEmpty())
+            scale = QtGui.QTransform.fromScale(pix.devicePixelRatio(), pix.devicePixelRatio())
+            return pix.copy(scale.mapRect(chip.geometry())).toImage()
+
+        dark = image()
+        self.assertEqual(image(), dark)
+        self.w.theme = win.LIGHT_THEME
+        self.w._repaint_list_labels()
+        light = image()
+        self.assertNotEqual(light, dark)
+
     def test_countdown_closes_titled_children_but_not_frameless(self):
         child = QtWidgets.QWidget(self.w, QtCore.Qt.Window)
         child.setWindowTitle("diff")
