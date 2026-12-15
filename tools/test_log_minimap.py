@@ -43,8 +43,11 @@ def _pump_until(root, predicate, deadline=1.0):
         time.sleep(0.005)
 
 
-def _settle(root, read, deadline=2.0, interval=0.005, ready=None):
-    """轮询到 read() **连续两次相同** —— Tk 在后台量折行高度，总高要几百毫秒才收敛。"""
+def _settle(root, read, deadline=2.0, interval=0.05, ready=None):
+    """轮询到 read() **连续两次相同** —— Tk 在后台量折行高度，总高要几百毫秒才收敛。
+
+    采样间隔不能太小：相隔 5ms 的两次读数相同说明不了收敛（同 test_log_overview.py）。
+    """
     last = object()
     end = time.perf_counter() + deadline
     while True:

@@ -470,15 +470,32 @@ class SettingsDialog(QtWidgets.QDialog):
         self._bg_timer.stop()
         self._bg_last = 0.0
 
+    def _is_scrolling(self):
+        """当前页的平滑滚动区（或页内平滑列表/树）是否正在滚轮缓动。"""
+        try:
+            page = self._tabs.currentWidget()
+        except Exception:
+            page = None
+        if page is not None and getattr(page, "_sw_active", False):
+            return True
+        if getattr(self, "btn_tree", None) is not None and getattr(self.btn_tree, "_sw_active", False):
+            return True
+        return False
+
     def _bg_tick(self):
         """一帧：推进物理 + 请求重绘。不可见时立刻停表（设置窗是 WO_DeleteOnClose 的单例，最容易漏停）。"""
         if not self.isVisible() or self._bg.is_off():
             self._bg_timer.stop()
             return
+        # 滚轮缓动期间让出主线程与重绘带宽：不每 4ms 整窗 update()，
+        # 而是缓存上一帧背景画面让 paintEvent 直接贴图，保证平滑滚动跑满高刷。
+        if self._is_scrolling():
+            return
         now = time.perf_counter()
         dt = 0.0 if not self._bg_last else min(0.05, now - self._bg_last)
         self._bg_last = now
         self._bg.step(dt, self._bg_mouse(), self.width(), self.height())
+        self._bg_frame_dirty = True
         self.update()
 
     def _bg_mouse(self):
@@ -517,21 +534,49 @@ class SettingsDialog(QtWidgets.QDialog):
         self._bg_stop()
         if getattr(self, "_bg", None) is not None:
             self._bg.invalidate()          # 下次打开按新尺寸/主题重烘
+        self._bg_frame_pm = None
         super().hideEvent(e)
 
     def closeEvent(self, e):
         self._bg_stop()
         if getattr(self, "_bg", None) is not None:
             self._bg.invalidate()
+        self._bg_frame_pm = None
         super().closeEvent(e)
 
     def paintEvent(self, e):
         """先画动态背景，再让对话框/子控件照常画 —— 只有页签圆角与卡片缝隙会透出它。"""
         bg = getattr(self, "_bg", None)
         if bg is not None and not bg.is_off():
+            w, h = self.width(), self.height()
+            dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+            pw, ph = max(1, int(round(w * dpr))), max(1, int(round(h * dpr)))
+            pm = getattr(self, "_bg_frame_pm", None)
+            need_bake = (
+                pm is None
+                or pm.width() != pw
+                or pm.height() != ph
+                or getattr(self, "_bg_frame_dirty", True)
+                or not self._is_scrolling()
+            )
+            if need_bake and not (self._is_scrolling() and pm is not None and pm.width() == pw and pm.height() == ph):
+                # 只有在非滚动或缓存尺寸失效时才重绘星空线段，滚动中直接贴缓存位图（14.7ms -> 4.5ms）
+                if pm is None or pm.width() != pw or pm.height() != ph:
+                    pm = QtGui.QPixmap(pw, ph)
+                    pm.setDevicePixelRatio(dpr)
+                pm.fill(QtGui.QColor(self._theme.get("bg") or "#2e2e2e"))
+                bp = QtGui.QPainter(pm)
+                bp.setRenderHint(QtGui.QPainter.Antialiasing, True)
+                bg.paint(bp, w, h)
+                bp.end()
+                self._bg_frame_pm = pm
+                self._bg_frame_dirty = False
             p = QtGui.QPainter(self)
-            p.setRenderHint(QtGui.QPainter.Antialiasing, True)
-            bg.paint(p, self.width(), self.height())
+            if pm is not None:
+                p.drawPixmap(0, 0, pm)
+            else:
+                p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+                bg.paint(p, w, h)
             p.end()
         super().paintEvent(e)
 
@@ -575,6 +620,8 @@ class SettingsDialog(QtWidgets.QDialog):
         self._theme = th
         if getattr(self, "_bg", None) is not None:
             self._bg.set_theme(th)        # 缓存里带颜色，内部会作废重烘
+        self._bg_frame_pm = None
+        self._bg_frame_dirty = True
         # 1) 对话框级 QSS（语义按钮 / 调色板）——这一步也会把子控件重新 polish 一遍
         apply_button_styles(self, th)
         # 2) 药丸页签条（自绘，缓存了颜色）
@@ -673,14 +720,19 @@ class SettingsDialog(QtWidgets.QDialog):
             if "theme" in values:
                 # 从本窗切主题（主窗口那边也会回调 set_theme，这里兜底一次，幂等）
                 self.set_theme(str(values.get("theme") or "light"))
-            if "fx_level" in values and getattr(self, "_bg", None) is not None:
-                # 四档要立刻看得出区别：off 停表，其余按新档位重建线段/星星
-                self._bg.set_level(fx.normalize(values.get("fx_level")))
-                if self.isVisible():
-                    self._bg_start()
-                else:
-                    self._bg_stop()
-                self.update()
+            if "fx_level" in values:
+                from ui.qt_main import backdrop as _backdrop
+                _backdrop.sync_fx_all()
+                if getattr(self, "_bg", None) is not None:
+                    # 四档要立刻看得出区别：off 停表，其余按新档位重建线段/星星
+                    self._bg.set_level(fx.normalize(values.get("fx_level")))
+                    self._bg_frame_pm = None
+                    self._bg_frame_dirty = True
+                    if self.isVisible():
+                        self._bg_start()
+                    else:
+                        self._bg_stop()
+                    self.update()
         finally:
             self._applying = False
 
@@ -726,9 +778,23 @@ class SettingsDialog(QtWidgets.QDialog):
             self._set_background(path)
 
     def _set_background(self, path):
-        """换图:写配置 + 已装上的背景图立刻换(不重启)。"""
+        """换背景(静态图/动图/视频):写配置 + 已装上的背景立刻换(不重启)。"""
         from ui.qt_main import backdrop as _backdrop
         path = str(path or "")
+        if path and not _backdrop.can_load(path):
+            # 文件选择框收图片与视频,但文件损坏、扩展名标错、或者当前 Qt 构建
+            # 缺对应格式/多媒体插件时都读不出来。不拦的话配置照写、界面照显示
+            # 文件名,主窗口却一点变化都没有,下次启动也还是纯色底 —— 用户只会
+            # 觉得「选了没用」。这里直接拒绝,保持原来的背景。
+            toast = getattr(self._parent_win, "toast", None)
+            if callable(toast):
+                if _backdrop.is_video_path(path) and not _backdrop.has_multimedia():
+                    toast(tr("当前环境缺少视频解码组件，无法加载动态视频背景"), "warn")
+                elif _backdrop.is_video_path(path):
+                    toast(tr("这个视频读不出来，换一个试试"), "warn")
+                else:
+                    toast(tr("这张图读不出来，换一张试试"), "warn")
+            return
         self._cfg["main_bg_image"] = path          # 本窗 OK 时会整份写回,这里要同步
         _backdrop.apply_to_all(path)
         self._sync_bg_row()
@@ -800,7 +866,8 @@ class SettingsDialog(QtWidgets.QDialog):
         bgl = QtWidgets.QHBoxLayout(bg_row)
         bgl.setContentsMargins(0, 0, 0, 0)
         bgl.setSpacing(8)
-        self.bg_pick_btn = QtWidgets.QPushButton(tr("选择图片…"))
+        self.bg_pick_btn = QtWidgets.QPushButton(tr("选择文件…"))
+        self.bg_pick_btn.setToolTip(tr("支持 PNG / JPG / GIF / WebP 与 MP4 / WebM / MOV 等动态视频"))
         set_button_kind(self.bg_pick_btn, "neutral")
         self.bg_pick_btn.clicked.connect(self._pick_background)
         self.bg_clear_btn = QtWidgets.QPushButton(tr("清除"))

@@ -87,7 +87,9 @@ class RoundedLineEdit(QtWidgets.QLineEdit):
         # 有主窗口背景图时两笔都不画:圆角外的底色和圆角内的底色都会把图盖掉
         # （用户看到的就是「输入框还是实心的」）。留空后 QSS 的 roundedEdit 规则
         # 本身就是透明底,图从框里透出来。
-        if not backdrop.is_active():
+        # 只看**本窗口**有没有图：全局 is_active() 在别的窗口装了图时会误判，
+        # 让这个输入框在没有图的窗口里也画成半透明。
+        if not backdrop.is_active_for(self.window()):
             p.setBrush(QtGui.QColor(corner))
             p.drawRect(self.rect())
             # 输入框自己的圆角底

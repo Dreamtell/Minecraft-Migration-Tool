@@ -120,6 +120,12 @@ class _MessageDelegate(QtWidgets.QStyledItemDelegate):
         self.f_meta = fonts.role_font(_MSG_META_PT)
         self.f_chip = fonts.role_font(_MSG_META_PT, True)
         self.f_icon = fonts.role_font(_MSG_BODY_PT, True)
+        # 预建字体度量：240Hz 平滑滚动每帧都会 paint 所有可见卡片，别在 paint 里反复建 QFontMetrics
+        self._fm_title = QtGui.QFontMetrics(self.f_title)
+        self._fm_title_bold = QtGui.QFontMetrics(self.f_title_bold)
+        self._fm_body = QtGui.QFontMetrics(self.f_body)
+        self._fm_meta = QtGui.QFontMetrics(self.f_meta)
+        self._fm_chip = QtGui.QFontMetrics(self.f_chip)
         self._wrap_cache = {}
 
     def clear_cache(self):
@@ -166,8 +172,7 @@ class _MessageDelegate(QtWidgets.QStyledItemDelegate):
         row = self._row(index) or {}
         text = (str(row.get("text") or "")
                 .replace("\r", " ").replace("\n", "  "))
-        fm = QtGui.QFontMetrics(self.f_body)
-        line_h = max(1, fm.lineSpacing())
+        line_h = max(1, self._fm_body.lineSpacing())
         max_lines = _正文行上限
         lines = self._measure_lines(text, width)
         if lines > max_lines:
@@ -187,7 +192,7 @@ class _MessageDelegate(QtWidgets.QStyledItemDelegate):
 
     def _metrics(self, index, width):
         pad = _u(_内边)
-        title_h = max(QtGui.QFontMetrics(self.f_title).height(), _u(16))
+        title_h = max(self._fm_title.height(), _u(16))
         _text, lines, line_h = self._body(index, width - 2 * pad - _u(_图标列))
         body_h = lines * line_h
         return pad, title_h, body_h
@@ -255,7 +260,7 @@ class _MessageDelegate(QtWidgets.QStyledItemDelegate):
             when = time.strftime("%H:%M", time.localtime(float(row.get("t") or 0)))
         except Exception:
             pass
-        meta_fm = QtGui.QFontMetrics(self.f_meta)
+        meta_fm = self._fm_meta
         right = card.right() - pad
         time_w = meta_fm.horizontalAdvance(when)
         painter.setFont(self.f_meta)
@@ -266,8 +271,9 @@ class _MessageDelegate(QtWidgets.QStyledItemDelegate):
         # 标题行：图标列右边是级别名（未读加粗）+ 上次运行 + ×N
         x = card.left() + pad + _u(_图标列)
         avail = max(20.0, right - time_w - _u(10) - x)
-        title_font = self.f_title_bold if row.get("未读") else self.f_title
-        title_fm = QtGui.QFontMetrics(title_font)
+        unread = bool(row.get("未读"))
+        title_font = self.f_title_bold if unread else self.f_title
+        title_fm = self._fm_title_bold if unread else self._fm_title
         name = tr(级别名.get(level, ""))
         name = title_fm.elidedText(name, QtCore.Qt.ElideRight, int(avail))
         painter.setFont(title_font)
@@ -288,7 +294,7 @@ class _MessageDelegate(QtWidgets.QStyledItemDelegate):
         count = int(row.get("n") or 1)
         if count > 1:
             chip_text = "×%d" % count
-            chip_fm = QtGui.QFontMetrics(self.f_chip)
+            chip_fm = self._fm_chip
             chip_w = chip_fm.horizontalAdvance(chip_text) + _u(12)
             chip_h = _u(16)
             chip_x = x + _u(8)

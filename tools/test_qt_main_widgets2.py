@@ -801,6 +801,39 @@ class BottomBarTests(unittest.TestCase):
         QtTest.mouseDClick(b.spark, QtCore.Qt.LeftButton, pos=QtCore.QPoint(10, 8))
         self.assertEqual(seen, [1])
 
+    def test_bottom_bar_and_spark_let_backdrop_show_through(self):
+        """有背景图时底栏与折线全透明，直接透出底层背景图（不能压出黑带/补丁）。"""
+        from ui.qt_main import backdrop
+        host = QtWidgets.QWidget()
+        host.resize(600, 60)
+        # 放一块纯红底层模拟背景图，上面叠 BottomBar
+        host.setStyleSheet("background: #ff0000;")
+        lay = QtWidgets.QVBoxLayout(host)
+        lay.setContentsMargins(0, 10, 0, 10)
+        from ui.qt_main.bottom_bar import BottomBar
+        b = BottomBar(DARK_THEME, "声明", host)
+        lay.addWidget(b)
+        host.show()
+        pump(30)
+        self.addCleanup(host.deleteLater)
+
+        # 无背景图：底栏和折线都是纯 bottom_bg（不透红）；x=220 避开居中在 x=300 的声明文字
+        plain = grab(host)
+        bar_y = b.geometry().y() + b.height() // 2
+        self.assertEqual(px(plain, 220, bar_y), DARK_THEME["bottom_bg"])
+
+        # 有背景图：底栏和折线全透明，直接透出底层纯红 #ff0000
+        with mock.patch.object(backdrop, "is_active_for", lambda w: w is host):
+            b.update()
+            b.spark.update()
+            pump(20)
+            img = grab(host)
+        self.assertEqual(px(img, 220, bar_y), "#ff0000",
+                         "有背景图时底栏应全透明直接透出底图")
+        spark_x = b.geometry().x() + b.spark.geometry().x() + 4
+        self.assertEqual(px(img, spark_x, bar_y), "#ff0000",
+                         "有背景图时折线应全透明直接透出底图")
+
 
 # ====================================================================
 # 主窗口接线:文案 / 顺序 / 底栏 / 开关 / 页签

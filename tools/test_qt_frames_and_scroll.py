@@ -256,6 +256,27 @@ class SmoothScrollBehaviourTests(unittest.TestCase):
         seen = self._settle(t)
         self.assertGreater(len(set(seen)), 3, "树应当分几帧走完,实际 %r" % seen[:8])
 
+    def test_smooth_scroll_does_not_promote_child_to_native_window(self):
+        """子控件滚轮启动定时器时，绝不能因为 anim.frame_ms(self) 触发 winId() 而升级成原生 HWND。"""
+        from ui.qt_main.smooth import SmoothScrollArea
+        host = QtWidgets.QMainWindow()
+        sa = SmoothScrollArea(host)
+        inner = QtWidgets.QWidget()
+        inner.setMinimumHeight(2000)
+        sa.setWidget(inner)
+        host.setCentralWidget(sa)
+        host.resize(300, 200)
+        host.show()
+        pump(40)
+        self.assertFalse(sa.testAttribute(QtCore.Qt.WA_NativeWindow))
+        self._wheel(sa.viewport())
+        pump(30)
+        self.assertFalse(sa.testAttribute(QtCore.Qt.WA_NativeWindow),
+                         "滚轮启动动画把子控件逼成了原生 HWND，会严重拉低高刷重绘帧率")
+        host.close()
+        host.deleteLater()
+        pump(20)
+
 
 class SliderWheelTests(unittest.TestCase):
     def test_wheel_does_not_change_the_value(self):

@@ -190,6 +190,10 @@ class GradientButton(QtWidgets.QPushButton):
         self._t = 0.0                     # 悬停进度(OutBack 会过冲到 1 出头)
         self._press = 0.0
         self._sweep = -1.0
+        # 静态外观位图缓存：动态视频壁纸 60fps 刷整窗时，静止态的十几个按钮不再每帧
+        # 重算 QLinearGradient / 3 层投影 / QFontMetrics / drawText，单帧绘制可快 10 倍。
+        self._face_cache = None
+        self._face_cache_key = None
         f = QtGui.QFont(self.font())
         f.setPointSizeF(self._font_pt)
         f.setBold(self._bold)
@@ -253,11 +257,17 @@ class GradientButton(QtWidgets.QPushButton):
     def _corner_paint_color(self):
         """四角那块预铺底色怎么画。
 
-        有背景图时给全透明:铺主题底色的话,圆角外会露出一圈不跟随圆角的深色方块
-        (纯色窗口上看不出来,窗口后面是照片时很明显)。禁用态的面色仍按
-        _corner_color() 算,不受这里影响 —— 那边要的是一个实色。
+        所在窗口有图片背景或动态背景（如设置窗的星空线段背景，或者显式传了 transparent）时给全透明：
+        铺实色底的话，圆角外会露出一圈不跟随圆角的矩形方块（纯色窗口上看不出来，后面是照片或星空时很明显）。
+        禁用态的面色仍按 _corner_color() 算，不受这里影响 —— 那边要的是一个实色。
         """
-        if backdrop.is_active():
+        if self._corner_bg == "transparent":
+            return QtGui.QColor(0, 0, 0, 0)
+        win = self.window()
+        if backdrop.is_active_for(win):
+            return QtGui.QColor(0, 0, 0, 0)
+        bg_fx = getattr(win, "_bg", None)
+        if bg_fx is not None and hasattr(bg_fx, "is_off") and not bg_fx.is_off():
             return QtGui.QColor(0, 0, 0, 0)
         return QtGui.QColor(self._corner_color())
 
@@ -377,16 +387,11 @@ class GradientButton(QtWidgets.QPushButton):
         self.update()
 
     # ---- 绘制 ----
-    def paintEvent(self, _e):
-        p = QtGui.QPainter(self)
-        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
-        dpr = _dpr()
+    def _render_face(self, p, dpr, enabled, t, press, corner_color):
         # 四角:同 Tk 的 canvas bg —— 整块先铺容器底色,圆角外露出来的就是它。
         # 不铺的话露出的是 QSS QPushButton 的按钮灰(#e0e0e0),和卡片底色对不上。
-        p.fillRect(self.rect(), self._corner_paint_color())
-        enabled = self.isEnabled()
-        t = max(0.0, min(1.18, self._t)) if enabled else 0.0
-        press = max(0.0, min(1.0, self._press)) if enabled else 0.0
+        if corner_color.alpha() > 0:
+            p.fillRect(self.rect(), corner_color)
         # 浮起 1.6px、按下沉 1.4px(按下时浮起量收掉一半,像真被按下去)
         lift = (-tk(1.6) * min(1.0, t) * (1.0 - press * 0.5) + tk(1.4) * press)
         padx, pady = tk(PADX), tk(PADY)
@@ -439,9 +444,47 @@ class GradientButton(QtWidgets.QPushButton):
             icon_rect = QtCore.QRectF(r.center().x() - size / 2, r.center().y() - size / 2,
                                       size, size)
             _IconPainter.paint(self._icon, p, icon_rect, fg)
-            p.end()
             return
         self._paint_text(p, r, fg, dpr)
+
+    def paintEvent(self, _e):
+        dpr = _dpr()
+        enabled = self.isEnabled()
+        t = max(0.0, min(1.18, self._t)) if enabled else 0.0
+        press = max(0.0, min(1.0, self._press)) if enabled else 0.0
+        corner = self._corner_paint_color()
+        # 静止态（无悬停/按下/扫光动画）走高分屏位图缓存，避免动态壁纸 60fps 时
+        # 几十个按钮每帧都重画渐变、三层投影和文字。
+        if t == 0.0 and press == 0.0 and self._sweep < 0.0 and self.width() > 0 and self.height() > 0:
+            wdpr = float(self.devicePixelRatioF() or 1.0)
+            key = (
+                self.width(), self.height(), round(wdpr, 3), round(dpr, 3),
+                enabled, self._text, self._kind, self._colors, self._icon,
+                self._icon_only, self._h, self._font_pt, self._bold,
+                corner.rgba(), self._corner_color(),
+                self._theme.get("bg"), self._theme.get("fg"),
+                self._theme.get("is_dark"),
+            )
+            pm = self._face_cache
+            if pm is None or key != self._face_cache_key:
+                pw = max(1, int(math.ceil(self.width() * wdpr)))
+                ph = max(1, int(math.ceil(self.height() * wdpr)))
+                pm = QtGui.QPixmap(pw, ph)
+                pm.setDevicePixelRatio(wdpr)
+                pm.fill(QtCore.Qt.transparent)
+                cp = QtGui.QPainter(pm)
+                cp.setRenderHint(QtGui.QPainter.Antialiasing, True)
+                self._render_face(cp, dpr, enabled, 0.0, 0.0, corner)
+                cp.end()
+                self._face_cache = pm
+                self._face_cache_key = key
+            p = QtGui.QPainter(self)
+            p.drawPixmap(0, 0, pm)
+            p.end()
+            return
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        self._render_face(p, dpr, enabled, t, press, corner)
         p.end()
 
     def _paint_text(self, p, r, fg, dpr):

@@ -1259,8 +1259,16 @@ class TableModel(QtCore.QAbstractTableModel):
 SW_TIMER_TYPE = QtCore.Qt.PreciseTimer
 
 
+_ACTIVE_SCROLL_COUNT = 0
+
+
+def active_scroll_count() -> int:
+    """当前正在进行平滑滚动动画的控件数量（供动态壁纸在滚动瞬间暂缓全窗重绘）。"""
+    return _ACTIVE_SCROLL_COUNT
+
+
 class _PrecHold:
-    """一次 anim.hold() 的占用。
+    """一次 anim.hold() 的占用（同时维护全局活跃平滑滚动计数）。
 
     为什么单独一个对象、而不是在控件上放个标志位：控件销毁时的 `destroyed` 信号
     **只会调用 lambda / 模块级函数，绑定方法（self.method）不会被调用**（本机实测：
@@ -1273,13 +1281,17 @@ class _PrecHold:
         self.held = False
 
     def acquire(self):
+        global _ACTIVE_SCROLL_COUNT
         if not self.held:
             self.held = True
+            _ACTIVE_SCROLL_COUNT += 1
             anim.hold()
 
     def release(self):
+        global _ACTIVE_SCROLL_COUNT
         if self.held:
             self.held = False
+            _ACTIVE_SCROLL_COUNT = max(0, _ACTIVE_SCROLL_COUNT - 1)
             anim.release()
 
 
@@ -1433,7 +1445,10 @@ class _SmoothWheel:
     def _sw_ensure_timer(self):
         """滚轮动画**自驱动**：收到滚轮就起一个跟随刷新率的 QTimer，走完自己停。
 
-        间隔每次启动都重新问 `anim.frame_ms(self)`：窗口被拖到另一块屏就不一样了。
+        间隔每次启动都重新问 `anim.frame_ms(self.window())`：窗口被拖到另一块屏就不一样了。
+        ⚠ 必须传顶层窗口 `self.window()` 而不是 `self`：`anim.frame_ms` 内部会调 `winId()`，
+        对子控件调 `winId()` 会把控件强制升级成 Windows 原生 HWND（`WA_NativeWindow`），
+        破坏 Qt 轻量合成与透明叠加，并显著拉低滚动重绘帧率。
         """
         timer = getattr(self, "_sw_timer", None)
         if timer is None:
@@ -1441,7 +1456,8 @@ class _SmoothWheel:
             timer.setTimerType(SW_TIMER_TYPE)
             timer.timeout.connect(self._sw_step)
             self._sw_timer = timer
-        ms = anim.frame_ms(self)          # 本机 4ms（240Hz -> 约 228fps）
+        win = self.window() if hasattr(self, "window") else self
+        ms = anim.frame_ms(win)           # 本机 4ms（240Hz -> 约 228fps）
         if timer.interval() != ms:
             timer.setInterval(ms)
         self._sw_hold()                   # 只有动画期间才占高精度定时器

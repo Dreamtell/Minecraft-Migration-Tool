@@ -321,7 +321,8 @@ class _Bar(QtWidgets.QWidget):
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
         th = self._tabs.theme
         # 有背景图时不上底色:铺了就把图盖住,用户看到的是「只有卡片缝隙透光」。
-        if not backdrop.is_active():
+        # 只看**本窗口**有没有图:全局 is_active() 在别的窗口装了图时会误判。
+        if not backdrop.is_active_for(self.window()):
             p.fillRect(self.rect(), QtGui.QColor(th.get("bg", "#f0f0f0")))
         base, hover, sel, sel_fg = self._tab_colors()
         tabs, tails = self.layout_items()
@@ -420,7 +421,7 @@ class _SnapSlide(QtWidgets.QWidget):
         p = QtGui.QPainter(self)
         # WA_NoSystemBackground 下没人替我们铺底:位图比控件小(刚缩放/位图空)时,
         # 不填就是未初始化的黑块。先铺主题底色,再画位图。
-        if not backdrop.is_active():
+        if not backdrop.is_active_for(self.window()):
             p.fillRect(self.rect(), self._bg)
         if self._pix is not None and not self._pix.isNull():
             p.drawPixmap(0, 0, self._pix)
@@ -508,7 +509,8 @@ class _Pages(QtWidgets.QWidget):
         # QWidget,不铺底就透出未绘制的黑底。
         p = QtGui.QPainter(self)
         # 有背景图时留空,让图从页面上透出来(页本身是透明裸 QWidget)。
-        if not backdrop.is_active():
+        # 同 _Bar.paintEvent:只认本窗口的图。
+        if not backdrop.is_active_for(self.window()):
             p.fillRect(self.rect(), self._bg)
         p.end()
 
@@ -616,7 +618,11 @@ class _Pages(QtWidgets.QWidget):
             pix = QtGui.QPixmap(max(1, round(page.width() * dpr)),
                                 max(1, round(page.height() * dpr)))
             pix.setDevicePixelRatio(dpr)
-            pix.fill(self._bg)
+            # 有背景图时必须拍成**透明底**:这张图在滑动期间盖住整块页区域,
+            # 填主题底色就等于把背景图糊掉 150ms(用户看到的就是「切页时图变成一块死灰」)。
+            # _SnapSlide 那边已经配合成「有图时不再铺底色」,两边要一致。
+            pix.fill(QtCore.Qt.transparent
+                     if backdrop.is_active_for(page.window()) else self._bg)
             # 不带 DrawWindowBackground:否则 Qt 会拿页自己的 palette 窗口色把刚填好的
             # 主题底整个盖掉(裸 QWidget 的 palette 是系统默认浅色,深色主题下会亮一圈)。
             page.render(pix, QtCore.QPoint(), QtGui.QRegion(),

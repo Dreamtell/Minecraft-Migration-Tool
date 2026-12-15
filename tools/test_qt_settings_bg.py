@@ -182,6 +182,33 @@ class SettingsBgTests(unittest.TestCase):
         self.assertEqual(img.pixel(10, 10), img.pixel(150, 100))
         self.assertEqual(QtGui.QColor(img.pixel(10, 10)).alpha(), 255)
 
+    def test_link_buttons_transparent_corner_over_dynamic_bg(self):
+        """设置窗开动态背景时，快捷链接渐变按钮四角必须透明，不能露出黑方块；关掉背景后退回实色角底。"""
+        btn = self.d.link_buttons["minecraft"]
+        self.assertEqual(btn._corner_paint_color().alpha(), 0)
+        self.d._live({"fx_level": "off"})
+        pump(20)
+        self.assertEqual(btn._corner_paint_color().alpha(), 255)
+        self.d._live({"fx_level": "standard"})
+        pump(20)
+        self.assertEqual(btn._corner_paint_color().alpha(), 0)
+
+    def test_bg_yields_and_caches_frame_while_page_scrolling(self):
+        """设置页平滑滚动期间，动态背景必须让路并复用缓存帧，防止每 4ms 整窗重绘把滚动拖到 60fps。"""
+        self.d.resize(760, 620)
+        self.d.show()
+        pump(60)
+        scroll = self.d._tabs.widget(0)
+        scroll._sw_active = True
+        try:
+            self.assertTrue(self.d._is_scrolling())
+            before_t = self.d._bg._t
+            self.d._bg_tick()
+            self.assertEqual(self.d._bg._t, before_t, "滚动期间 _bg_tick 应当让路不推物理")
+        finally:
+            scroll._sw_active = False
+        self.assertFalse(self.d._is_scrolling())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

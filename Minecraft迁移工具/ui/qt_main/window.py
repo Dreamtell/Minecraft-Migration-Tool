@@ -604,6 +604,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         # 清单默认只读(「主界面编辑」没开);点空白处失焦靠应用级事件过滤器
         self._update_text_states()
         QtWidgets.QApplication.instance().installEventFilter(self)
+        self._app_filter_on = True
 
         # 启动时主动检测一次实例环境(构造函数setText不触发textChanged,
         # 所以从配置载入的源路径不会自动触发检测,这里补一次)
@@ -653,6 +654,9 @@ class QtMainWindow(QtWidgets.QMainWindow):
 
     def showEvent(self, e):
         super().showEvent(e)
+        # 退出时摘掉的应用级过滤器,窗口若被叫回来(托盘、二次启动)要装回去,
+        # 否则按音和「点空白处让清单失焦」会静默失效。
+        self._attach_app_event_filter()
         if not getattr(self, "_titlebar_done", False):
             self._titlebar_done = True          # 第一次显示时 HWND 才稳定;之后切主题再刷
             self._style_titlebar()
@@ -5238,6 +5242,23 @@ class QtMainWindow(QtWidgets.QMainWindow):
             except Exception:
                 pass
 
+    def _attach_app_event_filter(self):
+        """把应用级事件过滤器装回 QApplication（showEvent 用）。
+
+        摘除是单向的：request_quit 之后如果事件循环没结束、窗口又被叫回来
+        （托盘、二次启动叫回），不装回去的话按音和「点空白处让清单失焦」就静默失效。
+        重复调用是安全的，用 _app_filter_on 挡住。
+        """
+        if getattr(self, "_app_filter_on", False):
+            return
+        try:
+            app = QtWidgets.QApplication.instance()
+            if app is not None:
+                app.installEventFilter(self)
+                self._app_filter_on = True
+        except Exception:
+            pass
+
     def _detach_app_event_filter(self):
         """把构造时装到 QApplication 上的应用级事件过滤器摘掉(见 __init__ 里的 installEventFilter)。
 
@@ -5252,6 +5273,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 app.removeEventFilter(self)
         except Exception:
             pass
+        self._app_filter_on = False
 
     def closeEvent(self, event):
         """点 ❌:任务进行中只能收进托盘或取消;否则按 close_action 处理。"""

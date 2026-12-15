@@ -41,6 +41,45 @@ def _frame_ms(widget):
         return 16
 
 
+_ACTIVE_ANIM_COUNT = 0
+
+
+def active_count() -> int:
+    """当前正在运行的 FrameAnim 数量（供动态壁纸卡片缓存决定是否直通重绘）。"""
+    return _ACTIVE_ANIM_COUNT
+
+
+class _AnimHold:
+    """FrameAnim 专用的高精度定时器计数守卫，保证停下或销毁时成对 release()。"""
+    __slots__ = ("held",)
+
+    def __init__(self):
+        self.held = False
+
+    def acquire(self):
+        global _ACTIVE_ANIM_COUNT
+        if not self.held:
+            self.held = True
+            _ACTIVE_ANIM_COUNT += 1
+            try:
+                from utils import anim
+                anim.hold()
+            except Exception:
+                self.held = False
+                _ACTIVE_ANIM_COUNT = max(0, _ACTIVE_ANIM_COUNT - 1)
+
+    def release(self):
+        global _ACTIVE_ANIM_COUNT
+        if self.held:
+            self.held = False
+            _ACTIVE_ANIM_COUNT = max(0, _ACTIVE_ANIM_COUNT - 1)
+            try:
+                from utils import anim
+                anim.release()
+            except Exception:
+                pass
+
+
 class FrameAnim(QtCore.QObject):
     """按真实时间排帧的补间。用法同 QVariantAnimation 的子集。"""
 
@@ -56,6 +95,8 @@ class FrameAnim(QtCore.QObject):
         self._timer.setTimerType(QtCore.Qt.PreciseTimer)
         self._timer.timeout.connect(self._step)
         self._t0 = 0.0
+        self._prec = _AnimHold()
+        self.destroyed.connect(lambda *_, _p=self._prec: _p.release())
 
     # ---- 与 QVariantAnimation 同名的接口 ----
     def setDuration(self, ms):
@@ -88,12 +129,14 @@ class FrameAnim(QtCore.QObject):
     def stop(self):
         """停下，但**保留当前值**：调用方常拿 currentValue() 当下一段的起点。"""
         self._timer.stop()
+        self._prec.release()
 
     def start(self, _delete_policy=None):
         """开始。参数只为兼容旧的 `start(DeleteWhenStopped)` 调用，一律忽略。"""
         self._calc.setCurrentTime(0)
         self._timer.setInterval(_frame_ms(self._w))
         self._t0 = time.perf_counter()
+        self._prec.acquire()
         self._timer.start()
         self._step()                 # 第一帧立刻出，不留一帧的空窗
 
@@ -106,4 +149,5 @@ class FrameAnim(QtCore.QObject):
         if not done:
             return
         self._timer.stop()           # 定时器只在动画期间存在
+        self._prec.release()
         self.finished.emit()         # setCurrentTime 不会发 finished，自己发

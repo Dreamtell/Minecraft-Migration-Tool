@@ -155,6 +155,37 @@ class QssTests(unittest.TestCase):
                 self.assertIn("1px", body)
                 self.assertNotIn("2px", body)
 
+    def test_list_edit_border_width_is_the_same_in_both_states(self):
+        """三个清单的描边宽度必须常态/聚焦一致 —— 只许换颜色。
+
+        聚焦时把宽度 +1px 会让框的内沿往里让 1 逻辑像素；125% 缩放下取整成
+        1~2 个设备像素，半透明面板内侧的分界跟着挪，看起来像「整个框向右移了
+        一点」（见 look.build_qss 里那段注释）。
+        """
+        import re
+        from ui.qt_main import look
+        from utils.theme import DARK_THEME, LIGHT_THEME
+        for theme in (DARK_THEME, LIGHT_THEME):
+            qss = look.build_qss(theme)
+            # 同一组选择器在 QSS 里可能出现多次（字体、描边…），只取带 border 的那条
+            def border_rule(selector_re):
+                for m in re.finditer(selector_re + r"\s*\{([^}]*)\}", qss):
+                    hit = re.search(r"border:\s*(\d+)px", m.group(1))
+                    if hit:
+                        return hit.group(1), m.group(1)
+                return None, None
+            w_normal, body_normal = border_rule(
+                r"(?m)^\s*QTextEdit#modListEdit,\s*QTextEdit#configListEdit,"
+                r"\s*QTextEdit#extraListEdit")
+            w_focus, body_focus = border_rule(
+                r"(?m)^\s*QTextEdit#modListEdit:focus,\s*QTextEdit#configListEdit:focus,"
+                r"\s*QTextEdit#extraListEdit:focus")
+            self.assertIsNotNone(w_normal, "缺少三个清单的常态描边规则")
+            self.assertIsNotNone(w_focus, "缺少三个清单的聚焦描边规则")
+            self.assertEqual(w_normal, w_focus, "聚焦不许改描边宽度")
+            self.assertNotIn("padding", body_focus,
+                             "聚焦规则不该再动 padding（那会改内容盒）")
+
     def test_disabled_rule_comes_after_hover(self):
         """禁用必须排在悬停后面,否则灰按钮被鼠标一碰就亮起来。"""
         from ui.qt_main import look

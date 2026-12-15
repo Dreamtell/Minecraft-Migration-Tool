@@ -22,6 +22,7 @@ from PySide6 import QtGui, QtWidgets, QtCore  # noqa: E402
 from ui.qt_win import fit_window
 from utils.i18n import tr, trp  # noqa: E402
 from utils import history_store  # noqa: E402
+from ui.qt_frame_anim import FrameAnim  # noqa: E402
 from ui.qt_main.dialog_style import apply_button_styles, set_button_kind, theme_for  # noqa: E402
 from ui.qt_main.smooth import StaticTextEdit, _SmoothWheel  # noqa: E402
 from ui.qt_main.grad_button import GradientButton, tk  # noqa: E402
@@ -238,13 +239,17 @@ class HistoryCardDelegate(QtWidgets.QStyledItemDelegate):
         super().__init__(parent)
         self._theme = theme_getter
         self.hover_row = -1
-        # 字体只建一次:每次 paint 都 new QFont 会让滚动时的绘制变慢
+        # 字体与 FontMetrics 只建一次：平滑滚动时 240Hz 触发 paint，每卡 4 次 new QFontMetrics 会拖掉一半帧率
         self._f_time = QtGui.QFont("Microsoft YaHei", 10)
         self._f_time.setBold(True)
         self._f_body = QtGui.QFont("Microsoft YaHei", 9)
         self._f_mode = QtGui.QFont("Microsoft YaHei", 9)
         self._f_mode.setBold(True)
         self._f_small = QtGui.QFont("Microsoft YaHei", 8)
+        self._fm_time = QtGui.QFontMetrics(self._f_time)
+        self._fm_body = QtGui.QFontMetrics(self._f_body)
+        self._fm_mode = QtGui.QFontMetrics(self._f_mode)
+        self._fm_small = QtGui.QFontMetrics(self._f_small)
 
     def sizeHint(self, option, index):
         # 行高 = 卡片 92 + 卡缝 8(list.setSpacing(0),缝隙在行内,同 Tk 的 y 步进 CARD_H+GAP)
@@ -304,21 +309,19 @@ class HistoryCardDelegate(QtWidgets.QStyledItemDelegate):
 
         inner = card.adjusted(16, 0, -14, 0)        # 文字区(卡内左右留白,同 Tk 20/24 的观感)
         mode_text = tr("模拟") if rec.get("mode") == "dry" else tr("实际")
-        fm_mode = QtGui.QFontMetrics(self._f_mode)
-        mode_w = fm_mode.horizontalAdvance(mode_text) + 2
+        mode_w = self._fm_mode.horizontalAdvance(mode_text) + 2
         self._draw_line(painter,
                         QtCore.QRect(inner.right() - mode_w, inner.top(), mode_w, inner.height()),
                         CARD_TEXT_DY[0], mode_text, self._f_mode, bar,
                         QtCore.Qt.AlignRight)
 
-        fm_time = QtGui.QFontMetrics(self._f_time)
-        time_text = fm_time.elidedText(str(rec.get("time") or "?"), QtCore.Qt.ElideRight,
-                                       max(24, inner.width() - mode_w - 12))
+        time_text = self._fm_time.elidedText(str(rec.get("time") or "?"), QtCore.Qt.ElideRight,
+                                             max(24, inner.width() - mode_w - 12))
         self._draw_line(painter, inner, CARD_TEXT_DY[0], time_text, self._f_time, fg)
 
         route = "%s → %s" % (_card_name(rec.get("source")), _card_name(rec.get("target")))
         self._draw_line(painter, inner, CARD_TEXT_DY[1],
-                        QtGui.QFontMetrics(self._f_body).elidedText(
+                        self._fm_body.elidedText(
                             route, QtCore.Qt.ElideRight, inner.width()),
                         self._f_body, muted)
 
@@ -326,7 +329,7 @@ class HistoryCardDelegate(QtWidgets.QStyledItemDelegate):
                     _card_count(rec, "mods"), _card_count(rec, "config"),
                     _card_count(rec, "extra"))
         self._draw_line(painter, inner, CARD_TEXT_DY[2],
-                        QtGui.QFontMetrics(self._f_body).elidedText(
+                        self._fm_body.elidedText(
                             stats, QtCore.Qt.ElideRight, inner.width()),
                         self._f_body, muted)
 
@@ -335,7 +338,7 @@ class HistoryCardDelegate(QtWidgets.QStyledItemDelegate):
                    "?" if duration in (None, "") else duration,
                    rec.get("result") or "—")
         self._draw_line(painter, inner, CARD_TEXT_DY[3],
-                        QtGui.QFontMetrics(self._f_small).elidedText(
+                        self._fm_small.elidedText(
                             tail, QtCore.Qt.ElideRight, inner.width()),
                         self._f_small, muted)
         painter.restore()
@@ -412,13 +415,46 @@ class _RoundPanel(QtWidgets.QWidget):
         p.end()
 
 
+class _SlideSnapshot(QtWidgets.QWidget):
+    """右栏滑入期间盖在顶上的位图快照（不藏掉真正的 _child，而是用不透明窗口底色盖住，
+    让 _child 留在原地不动、既避免每帧重绘几千行 QTextEdit，又保持子控件 isVisible() 语义不变）。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._pix = None
+        self._bg = QtGui.QColor("#2e2e2e")
+        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(QtCore.Qt.WA_NoSystemBackground, True)
+        self.hide()
+
+    def set_snapshot(self, pix, bg_color, dx=0.0):
+        self._pix = pix
+        self._bg = QtGui.QColor(bg_color)
+        self._dx = float(dx)
+        self.update()
+
+    def set_dx(self, dx):
+        self._dx = float(dx)
+        self.update()
+
+    def paintEvent(self, _e):
+        p = QtGui.QPainter(self)
+        # 整块先铺对话框底色遮住底下静止的 _child，再在偏移 _dx 处画快照（滑出的空白边就是底色）
+        p.fillRect(self.rect(), self._bg)
+        if self._pix is not None and not self._pix.isNull():
+            p.drawPixmap(int(round(getattr(self, "_dx", 0.0))), 0, self._pix)
+        p.end()
+
+
 class _SlideHost(QtWidgets.QWidget):
     """右栏的裁剪容器:面板整块横移时超出的部分被裁掉(Tk 是把详情画在 Canvas 里)。
 
     Tk 的「放大/还原」和「切档案」都只让详情内容滑一下(30px、OutCubic、160ms),
     左栏宽度的收/放是瞬间切换的 —— 逐帧改宽度要重渲所有卡片,150ms 排不出几帧。
-    Qt 这边同理:直接把 layout 里的控件 move 走,下一轮重排又会拽回去,所以让容器
-    在 resizeEvent 里按 _dx 摆子控件的位置,动画只改 _dx。
+    高刷屏优化：
+      · 补间走 FrameAnim（按屏幕刷新率排帧，240Hz 约 4ms 一帧；原来 QPropertyAnimation 固定 16ms 只有 9 帧）；
+      · 滑动期间先给 right_panel 拍一张位图快照并只挪快照，真正的 _child 保持在 (0, 0) 原位不动、
+        避免 240Hz 下每帧让几千行的 QTextEdit 重算布局与重绘导致卡顿掉帧，动画结束后收起快照。
     """
 
     SLIDE_PX = 30.0
@@ -429,14 +465,28 @@ class _SlideHost(QtWidgets.QWidget):
         self._child = child
         child.setParent(self)
         self._dx = 0.0
-        self._anim = None
+        self._sliding = False
+        self._on_done_cb = None
+        self._snap = _SlideSnapshot(self)
+        self._anim = FrameAnim(self)
+        self._anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
+        self._anim.valueChanged.connect(self._on_anim)
+        self._anim.finished.connect(self._finish_slide)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if self._sliding:
+            self._finish_slide()
+            return
         self._place()
 
     def _place(self):
-        self._child.setGeometry(int(round(self._dx)), 0, self.width(), self.height())
+        w, h = self.width(), self.height()
+        if self._sliding:
+            self._snap.setGeometry(0, 0, w, h)
+            self._snap.set_dx(self._dx)
+        else:
+            self._child.setGeometry(int(round(self._dx)), 0, w, h)
 
     def _get_dx(self):
         return self._dx
@@ -447,32 +497,83 @@ class _SlideHost(QtWidgets.QWidget):
 
     dx = QtCore.Property(float, _get_dx, _set_dx)
 
-    def slide_in(self, direction=1, duration=None):
+    def _on_anim(self, value):
+        self._set_dx(float(value))
+
+    def _capture_child(self):
+        """按当前尺寸把右栏拍成透明底位图（含 DPR），拍不出返回 None 退回直接挪子控件。"""
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return None
+        try:
+            self._child.setGeometry(0, 0, w, h)
+            lay = self._child.layout()
+            if lay is not None:
+                lay.activate()
+            dpr = float(self.devicePixelRatioF() or 1.0)
+            pix = QtGui.QPixmap(max(1, round(w * dpr)), max(1, round(h * dpr)))
+            pix.setDevicePixelRatio(dpr)
+            pix.fill(QtCore.Qt.transparent)
+            self._child.render(pix, QtCore.QPoint(), QtGui.QRegion(),
+                               QtWidgets.QWidget.RenderFlag.DrawWindowBackground
+                               | QtWidgets.QWidget.RenderFlag.DrawChildren)
+            return None if pix.isNull() else pix
+        except Exception:
+            return None
+
+    def slide_in(self, direction=1, duration=None, on_done=None):
         """从 direction*30px 滑回原位(+1 从右、-1 从左),OutCubic 同 Tk 的 `_滑内容`。"""
+        self._anim.stop()
+        self._finish_slide(run_cb=False)
+        self._on_done_cb = on_done
+        try:
+            from utils import fx
+            scale = float(fx.anim_scale())
+        except Exception:
+            scale = 1.0
+        if scale <= 0.0:
+            self._finish_slide(run_cb=True)
+            return
         try:
             from ui.qt_main.grad_button import tk
             offset = float(tk(self.SLIDE_PX))
         except Exception:
             offset = self.SLIDE_PX
-        old = self._anim
-        if old is not None:
-            try:
-                old.stop()
-                old.deleteLater()
-            except Exception:
-                pass
-        anim = QtCore.QPropertyAnimation(self, b"dx", self)
-        anim.setDuration(int(duration or self.SLIDE_MS))
-        anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
-        anim.setStartValue(offset * float(direction))
-        anim.setEndValue(0.0)
-        anim.finished.connect(self._finish_slide)
-        self._anim = anim
-        anim.start()
+        start_dx = offset * float(direction)
+        pix = self._capture_child()
+        if pix is not None:
+            self._sliding = True
+            self._dx = start_dx
+            win = self.window()
+            bg_col = (win.palette().color(QtGui.QPalette.Window)
+                      if win is not None else QtGui.QColor("#2e2e2e"))
+            self._snap.setGeometry(0, 0, self.width(), self.height())
+            self._snap.set_snapshot(pix, bg_col, start_dx)
+            self._snap.show()
+            self._snap.raise_()
+        else:
+            self._sliding = False
+            self._dx = start_dx
+            self._place()
+        self._anim.setDuration(max(1, int(round((duration or self.SLIDE_MS) * scale))))
+        self._anim.setStartValue(start_dx)
+        self._anim.setEndValue(0.0)
+        self._anim.start()
 
-    def _finish_slide(self):
+    def _finish_slide(self, run_cb=True):
+        was_sliding = self._sliding
+        cb = self._on_done_cb
+        self._on_done_cb = None
+        self._sliding = False
         self._dx = 0.0
-        self._place()
+        self._snap.hide()
+        self._snap.set_snapshot(None, QtGui.QColor(0, 0, 0, 0), 0.0)
+        if was_sliding:
+            self._child.setGeometry(0, 0, self.width(), self.height())
+        else:
+            self._place()
+        if run_cb and callable(cb):
+            cb()
 
 
 class HistoryDialog(QtWidgets.QDialog):
@@ -731,6 +832,9 @@ class HistoryDialog(QtWidgets.QDialog):
         except Exception:
             self.records = []
         self.card_delegate.hover_row = -1        # 重建后旧行号已经没意义
+        # 先停掉滚轮缓动：否则 clear() 把 value 归零之后，还在跑的那段动画
+        # 会把旧目标值重新 setValue 回去，用户点「删除」后列表自己跳回刚才的位置。
+        self.list_widget._sw_cancel()
         self.list_widget.blockSignals(True)
         self.list_widget.clear()
         for rec in self.records:
@@ -772,16 +876,29 @@ class HistoryDialog(QtWidgets.QDialog):
             return self.records[row]
         return None
 
+    # 首屏快速渲染上限：先铺够满屏可见行让滑入动画 0 阻塞起跑，剩余长日志在动画落位后再续填
+    _LOG_FIRST_CHUNK = 120
+
     def _on_select(self, row):
+        self._log_gen = getattr(self, "_log_gen", 0) + 1
+        self._pending_log_rest = None
+        self._defer_log_rest = bool(self.isVisible())
         rec = self.records[row] if 0 <= row < len(self.records) else None
         self.detail.setHtml(self._detail_html(rec))
         self._fit_overview()
-        self._show_log(rec)
+        try:
+            self._show_log(rec)
+        finally:
+            self._defer_log_rest = False
+        rest_task = self._pending_log_rest
+        self._pending_log_rest = None
         self._set_buttons_for(rec)
         if self.isVisible():
             # 切档案时详情从右边滑进来(同 Tk 的 _滑入,160ms OutCubic);窗口还没显示时
             # (构造 / 刷新)不跑动画,免得白起一堆定时器
-            self.right_host.slide_in(+1)
+            self.right_host.slide_in(+1, on_done=rest_task)
+        elif callable(rest_task):
+            rest_task()
 
     # ---------- 日志(按级别上色) ----------
     def _theme(self):
@@ -803,9 +920,15 @@ class HistoryDialog(QtWidgets.QDialog):
         列表页拿到的记录不带 log(太大),所以这里按 id 再读一次完整档案。
         上色规则与主界面 window.log 同一套:级别给底色,INFO 行再按内容叠子类色
         (阶段/统计/提示/操作/通过,见 ui/log_kinds.py),ERROR 行铺 danger_bg 淡红底。
+        长日志（> _LOG_FIRST_CHUNK 行）且正在播切档动画时，先填首屏让动画立刻满帧起跑，
+        剩余行通过 self._pending_log_rest 在动画落位后补全（期间如果又切了别的档案则按 gen 自动作废）。
         """
         from core.history_view import log_lines
+        # 同上：切换档案前停掉日志框的滚轮缓动，否则新日志会被旧动画带到
+        # 上一个档案的滚动位置（末尾那句 setValue(0) 顶不过下一次 tick）。
+        self.log_view._sw_cancel()
         self.log_view.clear()
+        self._pending_log_rest = None
         if not rec:
             self.log_count.setText("")
             return
@@ -820,29 +943,61 @@ class HistoryDialog(QtWidgets.QDialog):
             lines, count = [("INFO", tr("（这份档案没有日志）"))], 1
         theme = self._theme()
         colors = self._level_colors()
+        self.log_count.setText(trp("{0} 行", count))
+
+        defer_rest = bool(getattr(self, "_defer_log_rest", False))
+        gen = getattr(self, "_log_gen", 0)
+        if defer_rest and len(lines) > self._LOG_FIRST_CHUNK:
+            first = lines[:self._LOG_FIRST_CHUNK]
+            rest = lines[self._LOG_FIRST_CHUNK:]
+            self.log_view.setUpdatesEnabled(False)
+            try:
+                self._fill_log(first, theme, colors, append=False)
+            finally:
+                self.log_view.setUpdatesEnabled(True)
+
+            def _fill_rest():
+                if getattr(self, "_log_gen", None) != gen:
+                    return
+                if not self.isVisible():
+                    return
+                bar = self.log_view.verticalScrollBar()
+                keep_pos = bar.value()
+                self.log_view.setUpdatesEnabled(False)
+                try:
+                    self._fill_log(rest, theme, colors, append=True)
+                    bar.setValue(keep_pos)
+                finally:
+                    self.log_view.setUpdatesEnabled(True)
+
+            self._pending_log_rest = _fill_rest
+            return
+
         # 几千行的档案一次灌完:插入期间关掉重绘,否则每行都可能触发滚动条/视口刷新
         self.log_view.setUpdatesEnabled(False)
         try:
-            self._fill_log(lines, theme, colors)
+            self._fill_log(lines, theme, colors, append=False)
         finally:
             self.log_view.setUpdatesEnabled(True)
-        self.log_count.setText(trp("{0} 行", count))
 
-    def _fill_log(self, lines, theme, colors):
+    def _fill_log(self, lines, theme, colors, append=False):
         """按级别 / INFO 子类上色,把 lines 灌进 log_view,再钉行高、光标归位。"""
         from PySide6 import QtGui
         from ui import log_kinds as _lk
         from ui.qt_main.grad_button import tk
         danger_bg = theme.get("danger_bg", "#ffc7c7")
-        # 行高:Tk 是 linespace + spacing1 + spacing3(=1+1)。QSS 没有 line-height,
-        # 只能钉成固定块高,否则中英文行高会随字形忽高忽低。
-        # 只给首个空块设一次:insertText("\n") 新开的块继承块格式,省掉「插完再整篇
-        # setBlockFormat」——那一步会让几千个块整体重排(实测 5000 行 74ms)。
-        h = QtGui.QFontMetrics(self.log_view.font()).lineSpacing() + int(round(tk(2)))
-        bf = QtGui.QTextBlockFormat()
-        bf.setLineHeight(float(h), QtGui.QTextBlockFormat.FixedHeight.value)
         cursor = self.log_view.textCursor()
-        cursor.setBlockFormat(bf)
+        if append:
+            cursor.movePosition(QtGui.QTextCursor.End)
+        else:
+            # 行高:Tk 是 linespace + spacing1 + spacing3(=1+1)。QSS 没有 line-height,
+            # 只能钉成固定块高,否则中英文行高会随字形忽高忽低。
+            # 只给首个空块设一次:insertText("\n") 新开的块继承块格式,省掉「插完再整篇
+            # setBlockFormat」——那一步会让几千个块整体重排(实测 5000 行 74ms)。
+            h = QtGui.QFontMetrics(self.log_view.font()).lineSpacing() + int(round(tk(2)))
+            bf = QtGui.QTextBlockFormat()
+            bf.setLineHeight(float(h), QtGui.QTextBlockFormat.FixedHeight.value)
+            cursor.setBlockFormat(bf)
         # 几千行逐行 insertText,不并成一个编辑块的话每行都要重新排版一次文档
         cursor.beginEditBlock()
         fmts = {}
@@ -870,9 +1025,10 @@ class HistoryDialog(QtWidgets.QDialog):
                 fmts[key] = fmt
             cursor.insertText(text + "\n", fmt)
         cursor.endEditBlock()
-        # 回到顶部:不用 moveCursor(Start) —— 它会让 QTextEdit 为「光标可见」把整篇
-        # 再排一遍(实测 5000 行 42ms);只读视图不需要光标位置,滚到 0 即可。
-        self.log_view.verticalScrollBar().setValue(0)
+        if not append:
+            # 回到顶部:不用 moveCursor(Start) —— 它会让 QTextEdit 为「光标可见」把整篇
+            # 再排一遍(实测 5000 行 42ms);只读视图不需要光标位置,滚到 0 即可。
+            self.log_view.verticalScrollBar().setValue(0)
 
     def _toggle_zoom(self, _checked=False):
         """放大 / 还原日志:放大时藏起左边的列表和上面的概览,让日志占满窗口(同 Tk,不另开窗口)。
@@ -914,38 +1070,62 @@ class HistoryDialog(QtWidgets.QDialog):
         def span(color, text):
             return "<span style='color:%s'>%s</span>" % (color, esc(text))
 
+        # 外层统一为 2 列满宽表（标签列定宽 + 内容列占满剩余宽度），确保源目录/目标目录长路径
+        # 绝不会被统计列挤成多行；统计行在内容列内用固定列宽的 3 列小表，既舒展排开又四行垂直对齐。
+        unit_text = tr(" 个").strip()
+        skip_label = tr("跳过")
+        fail_label = tr("失败")
+
         rows = []
 
         def add(label, value_html):
             # Tk 每行 Label 自带 2px 边距 + 行间 pady 3 → 行距约 24 逻辑(文字只有 16)
-            rows.append("<tr><td style='color:%s;padding-right:12px;padding-bottom:8px;"
-                        "vertical-align:top'>%s</td><td style='padding-bottom:8px'>%s</td></tr>"
-                        % (muted, esc(label), value_html))
+            rows.append(
+                "<tr>"
+                "<td width='74' style='color:%s;padding-right:16px;padding-bottom:8px;"
+                "vertical-align:top;white-space:nowrap'>%s</td>"
+                "<td style='padding-bottom:8px'>%s</td>"
+                "</tr>"
+                % (muted, esc(label), value_html)
+            )
+
+        def add_stat(label, success, skipped, failed, *, empty_mode=False):
+            c_skip = muted if empty_mode else (warn if skipped else muted)
+            c_fail = muted if empty_mode else (bad if failed else ok)
+            c1 = "%s&nbsp;%s" % (span(num, success), span(muted, unit_text))
+            c2 = ("%s&nbsp;&nbsp;%s" % (span(muted, skip_label), span(c_skip, skipped))
+                  if skipped is not None else "")
+            c3 = "%s&nbsp;&nbsp;%s" % (span(muted, fail_label), span(c_fail, failed))
+            inner = (
+                "<table style='border-collapse:collapse'><tr>"
+                "<td width='105' style='padding-right:16px;white-space:nowrap'>%s</td>"
+                "<td width='105' style='padding-right:16px;white-space:nowrap'>%s</td>"
+                "<td style='white-space:nowrap'>%s</td>"
+                "</tr></table>"
+                % (c1, c2, c3)
+            )
+            add(label, inner)
 
         if not rec:
             # Tk mw_migration.py:747-756 的「没有档案」骨架:标题 + 源/目标/统计/耗时/失败全是 — 或 0
             data = t.get("data_fg", "#1565c0")
-            head = ("<div style='font-size:13pt;font-weight:bold;margin-bottom:3px'>%s</div>"
-                    "<div style='font-size:9pt'>&nbsp;</div>" % esc(tr("没有档案")))
+            head = ("<div style='font-size:13pt;font-weight:bold;margin-bottom:4px'>%s</div>"
+                    "<div style='font-size:9pt;margin-bottom:6px'>&nbsp;</div>" % esc(tr("没有档案")))
             add(tr("源目录"), span(data, "—"))
             add(tr("目标目录"), span(data, "—"))
             for name, success, skipped, failed in stat_rows({}):
-                parts = [span(num, success), span(muted, tr(" 个"))]
-                if skipped is not None:
-                    parts += [span(muted, tr("　跳过 ")), span(muted, skipped)]
-                parts += [span(muted, tr("　失败 ")), span(muted, failed)]
-                add(tr(name), "".join(parts))
+                add_stat(tr(name), success, skipped, failed, empty_mode=True)
             add(tr("耗时"), span(num, "—"))
             add(tr("失败"), span(muted, "—"))
-            table = "<table style='border-collapse:collapse'>%s</table>" % "".join(rows)
+            table = "<table width='100%%' style='border-collapse:collapse'>%s</table>" % "".join(rows)
             return "<div style='font-size:9pt'>%s%s</div>" % (head, table)
 
         mode = tr("模拟运行") if rec.get("mode") == "dry" else tr("实际迁移")
         result = rec.get("result") or ""
         kind_color = {"ok": ok, "warn": warn, "fail": bad}[result_kind(rec)]
         title = trp("{0}　·　{1}", rec.get("time", "?"), mode)
-        head = ("<div style='font-size:13pt;font-weight:bold;margin-bottom:3px'>%s</div>"
-                "<div style='font-size:9pt;color:%s'>%s</div>"
+        head = ("<div style='font-size:13pt;font-weight:bold;margin-bottom:4px'>%s</div>"
+                "<div style='font-size:9pt;color:%s;margin-bottom:6px'>%s</div>"
                 % (esc(title), kind_color, esc(tr(result) if result else "—")))
         if rec.get("rolled_back"):
             add(tr("已回滚"), esc(rec.get("rollback_time") or tr("是")))
@@ -953,17 +1133,13 @@ class HistoryDialog(QtWidgets.QDialog):
         add(tr("源目录"), span(data, rec.get("source") or "—"))
         add(tr("目标目录"), span(data, rec.get("target") or "—"))
         for name, success, skipped, failed in stat_rows(rec):
-            parts = [span(num, success), span(muted, tr(" 个"))]
-            if skipped is not None:
-                parts += [span(muted, tr("　跳过 ")), span(warn if skipped else muted, skipped)]
-            parts += [span(muted, tr("　失败 ")), span(bad if failed else ok, failed)]
-            add(tr(name), "".join(parts))
+            add_stat(tr(name), success, skipped, failed, empty_mode=False)
         duration = rec.get("duration")
         add(tr("耗时"), span(num, trp("{0} 秒", duration if duration is not None else "—")))
         nfail = failed_count(rec)
         add(tr("失败"), span(bad, trp("{0} 条（详见日志）", nfail)) if nfail else span(ok, tr("无")))
 
-        table = "<table style='border-collapse:collapse'>%s</table>" % "".join(rows)
+        table = "<table width='100%%' style='border-collapse:collapse'>%s</table>" % "".join(rows)
         return "<div style='font-size:9pt'>%s%s</div>" % (head, table)
 
     def _head_html(self, rec):

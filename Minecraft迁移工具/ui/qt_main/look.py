@@ -403,14 +403,21 @@ def build_qss(theme):
             /* 宽度与失焦态保持一致（1px），只换颜色 —— 理由同上一条。 */
             border: 1px solid {bd_focus};
         }}
-        /* 清单（三个列表）例外：聚焦时的蓝框要和路径编辑框一样厚。
-           RoundedLineEdit 按物理像素自绘 2px，这里用 QSS 的 2px（100% 缩放下等价）。
-           边框 +1px 的同时内边距 -1px，内容盒（border+padding）不变，聚焦不跳。 */
+        /* 清单（三个列表）的描边**常态就按 2px 画**，聚焦只换颜色。
+           为什么不能只在聚焦时 +1px：QSS 的 border 画在控件内部，聚焦时把 1px 改成
+           2px 会让框的内沿往里让 1px。125% 缩放下这 1 逻辑像素取整成 1~2 设备像素，
+           半透明面板内侧那条交界跟着挪 —— 看起来就像「整个框连同里面的图一起向右
+           移动了一点」（Windows 125% 笔记本上肉眼可见，100% 的两公分屏看不出来）。
+           常态 2px + 聚焦只换色：两种状态边框盒完全一致，任何缩放下都不跳。
+           上/左内边距同步 −1px，内容盒（border+padding）与通用 QTextEdit 规则一致。 */
+        QTextEdit#modListEdit, QTextEdit#configListEdit, QTextEdit#extraListEdit {{
+            border: 2px solid {bd};
+            padding: 1px {AREA_RADIUS - 1}px {AREA_RADIUS - 1}px {AREA_RADIUS - 1}px;
+        }}
         QTextEdit#modListEdit:focus,
         QTextEdit#configListEdit:focus,
         QTextEdit#extraListEdit:focus {{
             border: 2px solid {bd_focus};
-            padding: 1px {AREA_RADIUS - 1}px {AREA_RADIUS - 1}px {AREA_RADIUS - 1}px;
         }}
         /* QToolTip 是原生顶层窗口,窗口本身不透明:圆角处会露出窗口的白底矩形,
            看起来就是「外方内圆」的怪框(截图里主题按钮的提示框)。这里改直角 + 细边框。 */
@@ -744,7 +751,8 @@ class SectionFrame(QtWidgets.QFrame):
         # 有背景图时不能铺实色 —— 那块主题底色会在照片上显成一块方板
         # (用户原话「文字背景有点问题」),所以改成画边时直接跳过这段。
         gap = None
-        if self._title and backdrop.is_active():
+        # 按本窗口判断:全局 is_active() 表示「任意窗口有图」,设置窗等别的窗口会误判。
+        if self._title and backdrop.is_active_for(self.window()):
             gap = (self.TITLE_X - 3, self.TITLE_X - 3 + tw + 6)
         draw_3d_border_physical(p, self, top, bg, "groove", 2, top_gap=gap)
         if self._title:

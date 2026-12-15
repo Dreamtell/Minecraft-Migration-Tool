@@ -497,6 +497,83 @@ class HistoryDialogLogTests(_WinBase):
         self.assertNotEqual(dark, light)
 
 
+class HistoryDialogScrollResetTests(_WinBase):
+    """切档案 / 刷新列表时必须停掉滚轮缓动。
+
+    缓动是控件自驱动的 QTimer：clear() 把滚动条归零之后，还在跑的那段动画会把
+    旧目标值重新 setValue 回去 —— 新日志从上一个档案的位置开始、删档案后列表
+    跳回原位。这两条都是真机上报过的症状，这里用「动画在跑 → 换档案/刷新 →
+    等 80ms（足够跑十几帧）」来钉住。
+    """
+
+    def _shown_dialog(self):
+        """没 show() 就没有布局：滚动条上限恒为 0，这个文件测的东西全都动不了。"""
+        d = self.dialog()
+        d.resize(900, 700)
+        d.show()
+        pump(40)
+        return d
+
+    def _scroll_to(self, view, target):
+        view._sw_setup()
+        view._sw_active = True
+        view._sw_cur = float(view.verticalScrollBar().value())
+        view._sw_target = float(target)
+        view._sw_ensure_timer()
+
+    def test_switching_records_stops_the_log_scroll(self):
+        long = [["INFO", "第 %d 行" % i] for i in range(300)]
+        history_store.save_record(rec(id="a", epoch=1.0, log_lines=long))
+        history_store.save_record(rec(id="b", epoch=2.0, log_lines=long))
+        d = self._shown_dialog()                           # 倒序:b 在第 0 行
+        self.assertGreater(d.log_view.verticalScrollBar().maximum(), 60)
+        self._scroll_to(d.log_view, 60)
+        d.list_widget.setCurrentRow(1)                     # 换到 a
+        pump(80)
+        self.assertFalse(getattr(d.log_view, "_sw_active", False), "切档案后缓动还在跑")
+        self.assertEqual(d.log_view.verticalScrollBar().value(), 0, "新日志没有回到顶部")
+
+    def test_refresh_stops_the_list_scroll(self):
+        for i in range(20):
+            history_store.save_record(rec(id="r%d" % i, epoch=float(i)))
+        d = self._shown_dialog()
+        self.assertGreater(d.list_widget.verticalScrollBar().maximum(), 60)
+        self._scroll_to(d.list_widget, 60)
+        d._refresh(keep_row=0)
+        pump(80)
+        self.assertFalse(getattr(d.list_widget, "_sw_active", False), "刷新后缓动还在跑")
+        self.assertEqual(d.list_widget.verticalScrollBar().value(), 0, "刷新后列表跳回旧位置")
+
+    def test_slide_uses_frame_anim_and_defers_tail_log_until_slide_done(self):
+        """长日志切档案时先铺首屏让滑入动画满帧起跑，滑入落位后再把剩余日志补全，连续切换不串台。"""
+        from ui.qt_frame_anim import FrameAnim
+        long_a = [["INFO", "A-行-%d" % i] for i in range(400)]
+        long_b = [["INFO", "B-行-%d" % i] for i in range(400)]
+        history_store.save_record(rec(id="a", epoch=1.0, log_lines=long_a))
+        history_store.save_record(rec(id="b", epoch=2.0, log_lines=long_b))
+        d = self._shown_dialog()
+        self.assertIsInstance(d.right_host._anim, FrameAnim)
+        # 切到 a（第 1 行）：动画期间已显示首屏且计数已是完整 400 行，滑完后 400 行全部补齐
+        d.list_widget.setCurrentRow(1)
+        self.assertEqual(d.log_count.text(), "400 行")
+        self.assertIn("A-行-0", d.log_view.toPlainText())
+        # 等滑入动画结束
+        pump(260)
+        self.assertFalse(d.right_host._sliding)
+        text = d.log_view.toPlainText()
+        self.assertIn("A-行-399", text)
+        self.assertNotIn("B-行-0", text)
+        self.assertEqual(d.log_view.verticalScrollBar().value(), 0)
+
+        # 快速连续切 b → a：不能把 b 的剩余日志误插进 a
+        d.list_widget.setCurrentRow(0)
+        d.list_widget.setCurrentRow(1)
+        pump(260)
+        final_text = d.log_view.toPlainText()
+        self.assertIn("A-行-399", final_text)
+        self.assertNotIn("B-行-", final_text)
+
+
 class HistoryDialogZoomTests(_WinBase):
     def test_zoom_hides_the_list_and_overview_then_restores(self):
         history_store.save_record(rec())

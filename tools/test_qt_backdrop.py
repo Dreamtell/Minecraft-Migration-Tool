@@ -118,12 +118,47 @@ class BackdropTest(unittest.TestCase):
         after, before = _reddish(_grid(img)), _reddish(_grid(self.plain))
         self.assertGreater(after, before + 50, "背景图没有透出来（before=%d after=%d）" % (before, after))
 
+    def test_10_tab_snapshot_keeps_the_image_visible(self):
+        """切页动画盖在页上的那张位图必须是透明底。
+
+        它铺满整块页区域、停留一整段动画；填主题底色就等于把背景图糊成一块死灰
+        （2026-12-06 用户报的「切清单时整张背景图有大瑕疵」）。
+        """
+        pw = Path(_tmp.name) / "red_snap.png"
+        self.assertIsNotNone(self.bd.install(self.win, _red_image(pw)))
+        pump(120)
+        pages = self.win.tabs.pages
+        page = pages._cur_page if pages._cur_page is not None else pages._pages[0]
+        pix = pages._snapshot(page)
+        self.assertIsNotNone(pix, "页拍不出位图，切页动画会退回挪真页")
+        self.assertTrue(pix.hasAlphaChannel(), "有背景图时快照必须带 alpha 通道")
+        img = pix.toImage()
+        alpha = [img.pixelColor(x, y).alpha()
+                 for x in range(0, max(1, img.width()), max(1, img.width() // 40))
+                 for y in range(0, max(1, img.height()), max(1, img.height() // 40))]
+        clear = sum(1 for a in alpha if a == 0)
+        self.assertGreater(clear, len(alpha) // 5,
+                           "快照里几乎没有透明像素（%d/%d）：背景图会被整块盖住" % (clear, len(alpha)))
+        # 没有图时必须回到不透明底（否则纯色窗口上滑动会露出窗口后面的一层）
+        self.bd.install(self.win, "")
+        pump(120)
+        pix2 = pages._snapshot(page)
+        self.assertIsNotNone(pix2)
+        img2 = pix2.toImage()
+        alpha2 = [img2.pixelColor(x, y).alpha()
+                  for x in range(0, max(1, img2.width()), max(1, img2.width() // 40))
+                  for y in range(0, max(1, img2.height()), max(1, img2.height() // 40))]
+        self.assertEqual(sum(1 for a in alpha2 if a < 255), 0,
+                         "无背景图时快照应铺满主题底色（不该留透明洞）")
+
     def test_02_corner_transparent_only_with_image(self):
         from ui.qt_main.grad_button import GradientButton
         pw = Path(_tmp.name) / "red_b.png"
         self.bd.apply_to_all(_red_image(pw))
         pump(60)
-        btn = GradientButton("测试", theme=DARK_THEME)
+        # 必须挂在装了图的那个窗口里：_corner_paint_color 现在只认**本窗口**有没有图
+        # （全局 is_active() 会让没有图的窗口跟着透），无父窗口时 window() 是按钮自己。
+        btn = GradientButton("测试", theme=DARK_THEME, parent=self.win.centralWidget())
         self.assertEqual(btn._corner_paint_color().alpha(), 0)      # 有图 → 不铺
         self.assertEqual(QtGui.QColor(btn._corner_color()).alpha(), 255)   # 禁用态仍要实色
         self.bd.apply_to_all("")

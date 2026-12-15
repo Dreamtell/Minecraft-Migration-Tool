@@ -210,8 +210,19 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     # 设置 → 外观与启动 → 主窗口背景图
     "主窗口背景图：": "Window background:",
     "选择图片…": "Choose image…",
+    "选择文件…": "Choose file…",
+    "支持 PNG / JPG / GIF / WebP 与 MP4 / WebM / MOV 等动态视频":
+        "Supports PNG / JPG / GIF / WebP images and MP4 / WebM / MOV animated videos",
     "未设置（用纯色底）": "Not set (plain colour)",
     "选择背景图": "Choose a background image",
+    "选择背景图片或视频": "Choose a background image or video",
+    "图片与视频": "Images & Videos",
+    "图片": "Images",
+    "视频": "Videos",
+    "这张图读不出来，换一张试试": "Could not read this image. Try another file.",
+    "这个视频读不出来，换一个试试": "Could not read this video. Try another file.",
+    "当前环境缺少视频解码组件，无法加载动态视频背景":
+        "Video playback support (QtMultimedia) is unavailable in this environment.",
     "水平取景：": "Horizontal framing:",
     "垂直取景：": "Vertical framing:",
     "居中": "Centre",

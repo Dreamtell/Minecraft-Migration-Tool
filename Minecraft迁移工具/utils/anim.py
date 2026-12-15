@@ -33,9 +33,9 @@ import ctypes
 import time
 from ctypes import wintypes
 
-FPS_CAP = 240          # 再高的屏也不追：单帧成本摆在那儿，追上去只会烧 CPU
+FPS_CAP = 0            # 0 = 不限制帧率上限，完全跟随显示器真实刷新率（240/360/480/500Hz+ 均直接拉满）
 FPS_SLOW = 30          # 失焦/最小化/让路时的降帧档
-_MS_MIN = 4            # 240Hz -> 4ms（228fps）
+_MS_MIN = 1            # 最低 1ms，不人为锁死在 240Hz (4ms)
 _MS_MAX = 33           # 30Hz 屏也不给比 33ms 更慢的
 _DEFAULT_HZ = 60
 
@@ -198,9 +198,11 @@ def refresh_hz(win=None):
 
 
 def frame_ms(win=None):
-    """一帧隔多久（毫秒）。跟随刷新率，上限 FPS_CAP。"""
-    hz = min(int(refresh_hz(win) or _DEFAULT_HZ), FPS_CAP)
-    ms = int(round(1000.0 / float(hz)))
+    """一帧隔多久（毫秒）。跟随显示器真实刷新率，不限制上限（FPS_CAP > 0 时才封顶）。"""
+    hz = int(refresh_hz(win) or _DEFAULT_HZ)
+    if FPS_CAP and FPS_CAP > 0:
+        hz = min(hz, FPS_CAP)
+    ms = int(round(1000.0 / float(max(1, hz))))
     return max(_MS_MIN, min(_MS_MAX, ms))
 
 
