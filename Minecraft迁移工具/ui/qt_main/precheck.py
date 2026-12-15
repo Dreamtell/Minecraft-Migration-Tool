@@ -32,6 +32,7 @@ from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
 from ui.qt_frame_anim import FrameAnim  # noqa: E402
 from ui.qt_main.grad_button import GradientButton, tk  # noqa: E402
+from ui.qt_main.smooth import SmoothScrollArea  # noqa: E402
 from utils.dpi import px  # noqa: E402
 from utils.i18n import trp  # noqa: E402
 
@@ -279,7 +280,7 @@ class _Card(QtWidgets.QDialog):
     def _条目区(self, 条目):
         """可滚动的自检条目清单；每条一行浅底卡片 + 级别圆点。"""
         调色 = self._pal
-        区 = QtWidgets.QScrollArea(self)
+        区 = SmoothScrollArea(self)
         区.setWidgetResizable(True)
         区.setFrameShape(QtWidgets.QFrame.NoFrame)
         区.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)

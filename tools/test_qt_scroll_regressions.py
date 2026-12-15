@@ -96,12 +96,12 @@ class QtScrollTests(unittest.TestCase):
         positions=[]
         for dt in (.004,.008,.016):
             self.view._sw_cancel()
-            self.view._sw_active=True
-            self.view._sw_cur=0.0
-            self.view._sw_target=500.0
-            self.view._sw_last=0.0
-            for n in range(1,round(.096/dt)+1):
-                self.view.tick_scroll(n*dt)
+            self.view.verticalScrollBar().setValue(0)
+            self.view.wheelEvent(self.event(angle=-1200))
+            start = self.view._sw_last
+            for n in range(1, round(.096/dt)+1):
+                self.view.tick_scroll(start + n*dt)
+            self.assertTrue(0 < self.view._sw_cur < 10 * self.view.wheel_px())
             positions.append(self.view._sw_cur)
         for position in positions[1:]:
             self.assertAlmostEqual(position,positions[0],places=8)

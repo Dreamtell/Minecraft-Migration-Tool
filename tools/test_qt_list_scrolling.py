@@ -1,0 +1,182 @@
+"""Qt 列表：把真实滚轮事件发到视口，按固定时间采样，避免受 CI 帧率影响。"""
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+os.environ['QT_QPA_PLATFORM'] = 'offscreen'
+os.environ['MCTOOL_LANG'] = 'zh'
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'Minecraft迁移工具'))
+
+from _testcfg import install_qt_autorelease, use_temp_config
+
+CFG = use_temp_config('mctool-list-scroll-')
+install_qt_autorelease()
+
+from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6.QtTest import QTest
+from ui.qt_main import crash_page, precheck, preset_menu
+from ui.qt_main.smooth import SmoothList, SmoothScrollArea, SmoothTree
+from utils.theme import DARK_THEME
+
+APP = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+
+def wheel(view, angle=-120, pixels=0):
+    point = QtCore.QPointF(20, 20)
+    event = QtGui.QWheelEvent(point, point, QtCore.QPoint(0, pixels), QtCore.QPoint(0, angle),
+                              QtCore.Qt.NoButton, QtCore.Qt.NoModifier, QtCore.Qt.NoScrollPhase, False)
+    APP.sendEvent(view.viewport(), event)
+
+
+class ListScrollingTests(unittest.TestCase):
+    def check_popup(self, popup, view, distance=48):
+        self.addCleanup(popup.deleteLater)
+        self.addCleanup(popup.hide)
+        popup.show()
+        APP.processEvents()
+        bar = view.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 60)
+        bar.setValue(0)
+        wheel(view)
+        self.assertEqual(bar.value(), 0, '滚轮事件不应同步跳完整格')
+        start = view._sw_last
+        positions = [0]
+        for ms in range(16, 161, 16):
+            view.tick_scroll(start + ms / 1000)
+            positions.append(bar.value())
+        self.assertGreater(positions[1], 0)
+        self.assertEqual(positions[-1], distance)
+        self.assertTrue(all(0 <= b - a < distance / 3 for a, b in zip(positions, positions[1:])), positions)
+        wheel(view, angle=0, pixels=7)
+        self.assertEqual(bar.value(), distance - 7)
+
+    def test_precheck_entries(self):
+        entries = [('warn', f'item {n}') for n in range(40)]
+        card = precheck._Card(None, precheck.配色(DARK_THEME), 'test', 条目=entries)
+        self.check_popup(card, card.findChild(QtWidgets.QScrollArea))
+
+    def test_preset_folders(self):
+        menu = preset_menu.PresetMenu(None, DARK_THEME)
+        menu.scroll.setFixedHeight(120)
+        self.check_popup(menu, menu.scroll)
+
+    def test_crash_files(self):
+        dialog = crash_page.CrashWindow(None, DARK_THEME)
+        if not hasattr(dialog, 'files_list'):
+            dialog.deleteLater()
+            self.skipTest('此版本尚无自选文件列表')
+        dialog.files_list.addItems([str(n) for n in range(100)])
+        dialog.files_list.show()
+        self.check_popup(dialog, dialog.files_list, 60)
+
+    def make_list(self):
+        view = SmoothList()
+        self.addCleanup(view.deleteLater)
+        self.addCleanup(view.hide)
+        view.resize(320, 180)
+        view.addItems([str(n) for n in range(200)])
+        view.show()
+        APP.processEvents()
+        return view
+
+    def test_continuous_wheel_keeps_moving_between_notches(self):
+        view = self.make_list()
+        bar = view.verticalScrollBar()
+        wheel(view)
+        start = view._sw_last
+        positions = [bar.value()]
+        for frame in range(1, 26):
+            if frame in (5, 9, 13, 17):
+                wheel(view)
+            view.tick_scroll(start + frame * .016)
+            positions.append(bar.value())
+        steps = [b - a for a, b in zip(positions, positions[1:])]
+        self.assertEqual(positions[-1], 300)
+        self.assertGreater(min(steps[2:18]), 6, steps)
+        self.assertLess(max(steps), 24, steps)
+        self.assertFalse(view._sw_busy())
+
+    def test_tree_at_edge_passes_wheel_and_touchpad_to_settings_page(self):
+        page = SmoothScrollArea()
+        self.addCleanup(page.deleteLater)
+        self.addCleanup(page.hide)
+        page.resize(350, 180)
+        holder = QtWidgets.QWidget()
+        holder.resize(310, 1500)
+        tree = SmoothTree(holder)
+        tree.resize(300, 150)
+        tree.addTopLevelItems([QtWidgets.QTreeWidgetItem([str(i)]) for i in range(45)])
+        page.setWidget(holder)
+        page.show()
+        APP.processEvents()
+        inner, outer = tree.verticalScrollBar(), page.verticalScrollBar()
+        self.assertGreater(inner.maximum(), 0)
+        inner.setValue(inner.maximum())
+        # 让 Qt 从顶层窗口分派事件，直接 sendEvent(viewport) 不会冒泡。
+        pos = tree.viewport().mapTo(page, QtCore.QPoint(30, 30))
+        QTest.wheelEvent(page.windowHandle(), pos, QtCore.QPoint(), QtCore.QPoint(0, -3))
+        self.assertEqual(outer.value(), 3)
+        QTest.wheelEvent(page.windowHandle(), pos, QtCore.QPoint(0, -120))
+        for _ in range(8):
+            page.tick_scroll(page._sw_last + .016)
+        self.assertEqual(outer.value(), 51)
+        self.assertFalse(tree._sw_busy())
+
+    def test_high_resolution_wheel_preserves_fractional_pixels(self):
+        view = self.make_list()
+        for _ in range(120):
+            wheel(view, angle=-1)  # 每次只有半像素，一共一格。
+            view.tick_scroll(view._sw_last + .008)
+        for _ in range(8):
+            view.tick_scroll(view._sw_last + .016)
+        self.assertEqual(view.verticalScrollBar().value(), 60)
+        self.assertFalse(view._sw_busy())
+
+    def test_log_append_does_not_interrupt_scrolling_up(self):
+        from ui.qt_main.window import QtMainWindow
+        with mock.patch.object(QtMainWindow, '_probe_network'):
+            window = QtMainWindow()
+            self.addCleanup(window.deleteLater)
+            self.addCleanup(window.hide)
+            self.addCleanup(window._close_session_log)
+            window.show()
+            view = window.log_text
+            view.setPlainText('line\n' * 150)
+            APP.processEvents()
+            bar = view.verticalScrollBar()
+            self.assertGreater(bar.maximum(), 500)
+            for at_end in (False, True):
+                with self.subTest(at_end=at_end):
+                    start = bar.maximum() if at_end else 400
+                    bar.setValue(start)
+                    wheel(view, angle=120)
+                    for _ in range(10):
+                        window.log('next line', 'PLAIN')
+                        view.tick_scroll(view._sw_last + .016)
+                    self.assertEqual(bar.value(), start - view.wheel_px())
+                    self.assertFalse(view._sw_busy())
+
+    def test_delayed_frame_does_not_jump_to_end(self):
+        view = self.make_list()
+        wheel(view)
+        view.tick_scroll(view._sw_last + .090)
+        self.assertTrue(0 < view.verticalScrollBar().value() < 30)
+        wheel(view, angle=0, pixels=-7)
+        self.assertFalse(view._sw_busy())
+
+    def test_external_jump_wins_over_pending_scroll(self):
+        view = self.make_list()
+        # 历史窗会在首次滚动前刷新列表并取消动画，不能因此漏装滚动条信号。
+        view._sw_cancel()
+        wheel(view)
+        view.tick_scroll(view._sw_last + .016)
+        view.verticalScrollBar().setValue(400)
+        view.tick_scroll(view._sw_last + .016)
+        self.assertEqual(view.verticalScrollBar().value(), 400)
+        self.assertFalse(view._sw_busy())
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

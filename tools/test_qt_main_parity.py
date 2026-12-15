@@ -442,7 +442,8 @@ class ScrollSpeedTests(unittest.TestCase):
             CFG.write_text('{"language":"zh","theme":"dark","net_float_on":false}', encoding="utf-8")
 
     def _travel(self, level, steps=6):
-        """一格滚轮后推进固定时长,返回已走的距离:档位越快,走得越远。"""
+        """一格滚轮后推进固定时长，返回走完的百分比（不依赖字体行高）。"""
+        from PySide6.QtTest import QTest
         from ui.qt_big_view import SmoothTextEdit
         self.SW.set_speed(level)
         v = SmoothTextEdit()
@@ -450,16 +451,12 @@ class ScrollSpeedTests(unittest.TestCase):
         v.setPlainText(chr(10).join(str(n) for n in range(2000)))
         v.show()
         APP.processEvents()
-        v._sw_setup()
-        self.SW.set_speed(level)                      # _sw_setup 可能重读配置,这里以测试给的档位为准
         v.verticalScrollBar().setValue(1000)
-        v._sw_cur = v._sw_target = 1000.0
-        v._sw_target = 1000.0 + 100.0
-        v._sw_active = True
-        v._sw_last = 0.0
+        QTest.wheelEvent(v.windowHandle(), QtCore.QPoint(20, 20), QtCore.QPoint(0, -120))
+        start = v._sw_last
         for n in range(1, steps + 1):
-            v.tick_scroll(n * 0.008)
-        moved = v._sw_cur - 1000.0
+            v.tick_scroll(start + n * 0.008)
+        moved = 100 * (v._sw_cur - 1000.0) / v.wheel_px()
         v._sw_cancel()
         v.close()
         v.deleteLater()
@@ -471,26 +468,11 @@ class ScrollSpeedTests(unittest.TestCase):
         self.assertLess(moved[0], moved[2])
         self.assertLess(moved[2], moved[4])
 
-    def test_default_level_matches_the_original_curve(self):
-        """第 3 档 = GLIDE_SCALE 1.0 = 改动前的曲线(不能因为接了档位就改掉默认手感)。"""
-        self.SW.set_speed(3)
-        ease, frame, dt = self.SW.WHEEL_EASE, self.SW.WHEEL_FRAME_S, 0.008
-        expect = 100.0 * (1.0 - (1.0 - ease) ** (dt / frame))
-        from ui.qt_big_view import SmoothTextEdit
-        v = SmoothTextEdit()
-        v.resize(400, 200)
-        v.setPlainText(chr(10).join(str(n) for n in range(2000)))
-        v.show()
-        APP.processEvents()
-        v._sw_setup()
-        self.SW.set_speed(3)
-        v.verticalScrollBar().setValue(1000)
-        v._sw_cur, v._sw_target, v._sw_active, v._sw_last = 1000.0, 1100.0, True, 0.0
-        v.tick_scroll(dt)
-        self.assertAlmostEqual(v._sw_cur - 1000.0, expect, places=6)
-        v._sw_cancel()
-        v.close()
-        v.deleteLater()
+    def test_default_level_glides_over_the_full_duration(self):
+        """第 3 档：起步不跳，56ms 走一半，112ms 精确到位。"""
+        self.assertTrue(0 < self._travel(3, steps=1) < 5)
+        self.assertAlmostEqual(self._travel(3, steps=7), 50.0, places=6)
+        self.assertEqual(self._travel(3, steps=14), 100.0)
 
 
 class ScrollSpeedSettingsTests(unittest.TestCase):

@@ -1284,26 +1284,19 @@ class _PrecHold:
 
 
 class _SmoothWheel:
-    """滚轮缓动混入：自己起一个跟随刷新率的 QTimer 逐帧推进，和 Tk 版 SmoothScroller 同手感。
+    """Qt 主窗口与独立 Qt 宿主共用的滚轮缓动。由控件自己的 QTimer 驱动。
 
-    Qt 的 `ScrollPerPixel` 只是"滚动单位是像素"，滚轮本身还是一次跳到位。
+    Qt 的 `ScrollPerPixel` 只指定滚动单位，滚轮本身还是一次跳到位。
 
-    **为什么自驱动**：Qt 窗口只跑在 `app.py --qt-host` 派生的子进程里（`app.exec()`
-    正常跑事件循环），没有外部泵每帧来推 —— 早先靠 Tk 的 after 里 `pump()` 推，搬进
-    子进程后就成了"滚轮收到了、`_sw_active` 也置了、画面不动"（用户实测）。控件自带
-    驱动就与谁在跑无关了；这里**不依赖外部每帧调 `tick_scroll()`**。外部泵仍然可以
-    调，但只算补充，不会改变速度（缓动按真实 dt 算，见下）。
-
-    **帧间隔跟随显示器刷新率**：`anim.frame_ms(self)`（本机 240Hz -> 4ms，约 228fps），
-    原来是写死的 12ms。缓动系数按**真实经过时间**换算（`1-(1-WHEEL_EASE)^(dt/12ms)`），
-    所以换帧率只改变切分密度，不改变滚动速度和收敛时间（12ms 与 4ms 实测总耗时差 < 10%）。
+    帧间隔跟随显示器刷新率，位移按实际时间算。每格用三次 Hermite 曲线滑到目标，
+    连滚时沿用当前速度，不会每格都重新急冲、减速；触控板像素事件仍然直接跟手。
 
     **定时器精度**：动画期间 `anim.hold()` 把系统定时器精度提到 1ms，走完/让位/隐藏/
     销毁就 `anim.release()`（引用计数在 anim 里；`_PrecHold` 保证一次动画只 hold
     一次，绝不是每帧一进一出）。
     """
-    WHEEL_FRAME_S = 0.012      # 仅作时间标定基准，实际排帧跟随刷新率
-    WHEEL_EASE = 0.44         # 缩短松手后的拖尾，每格距离仍由 wheel_px 决定
+    WHEEL_DURATION_S = 0.112   # 默认档单格约 7 帧 @ 60Hz，连滚从最后一次输入算收尾
+    WHEEL_MAX_DT_S = 0.024     # 重绘偶尔阻塞时不在一帧里补完所有积压的时间
     WHEEL_SNAP_PX = 0.6        # 离目标不足这么多像素就吸附收工
     # 手感速度旋钮（同 Tk 版 SmoothScroller.GLIDE_SCALE）：1.0 = 原速，>1 滑得更久更慢。
     # 由设置里的 scroll_speed 档位决定；整个进程共用一份，所以只在 _SmoothWheel 上改。
@@ -1344,14 +1337,12 @@ class _SmoothWheel:
     def _sw_setup(self):
         if not _SmoothWheel._speed_loaded:      # 本进程第一次用滚轮缓动：读一次设置里的档位
             self.apply_config_speed()
-        self._sw_active = False
         self._sw_prec = _PrecHold()        # anim.hold() 的持有标记（与控件解耦）
-        self._sw_cur = float(self.verticalScrollBar().value())
-        self._sw_target = self._sw_cur
+        self._sw_cancel()
         self._sw_last = time.perf_counter()
         bar = self.verticalScrollBar()
         bar.sliderPressed.connect(self._sw_cancel)
-        bar.actionTriggered.connect(lambda *_: self._sw_cancel())
+        bar.actionTriggered.connect(self._sw_cancel)
         # 销毁是最后一道出口；这里必须用 lambda（destroyed 不调绑定方法，见 _PrecHold）
         self.destroyed.connect(lambda *_, _st=self._sw_prec: _st.release())
 
@@ -1381,35 +1372,63 @@ class _SmoothWheel:
             except Exception:              # 控件正在销毁时 QTimer 可能已经没了
                 pass
 
-    def _sw_cancel(self, *_a):
-        """用户自己拖了滚动条/翻页：动画让位，重新对齐位置。"""
+    def _sw_stop(self):
+        """自然结束时保留浮点位置，避免高精度滚轮每次不足一像素的位移被舍掉。"""
         self._sw_active = False
+        self._sw_velocity = 0.0
+        self._sw_remaining = 0.0
         self._sw_stop_timer()
         self._sw_release()
-        self._sw_cur = float(self.verticalScrollBar().value())
-        self._sw_target = self._sw_cur
+
+    def _sw_cancel(self, *_a):
+        """拖动、翻页或切换内容时让位，丢弃旧目标和小数余量。"""
+        self._sw_stop()
+        bar = self.verticalScrollBar()
+        self._sw_cur = self._sw_target = float(bar.value())
+        self._sw_maximum = bar.maximum()
+
+    def _sw_sync(self, bar):
+        # 日志追加时 setTextCursor 会先滚到底再恢复原位。只在下一帧/下次输入
+        # 检查最终位置，不能在 valueChanged 里因中途经过的值取消动画。
+        value = bar.value()
+        if value == round(self._sw_cur):
+            return
+        if (self._sw_active and self._sw_target < self._sw_cur
+                and value == bar.maximum() > self._sw_maximum):
+            return  # 刚开始向上翻就有新日志跟尾：保留用户正在看的内容
+        self._sw_cancel()
 
     def tick_scroll(self, now=None) -> bool:
         """推进一步。返回是否还在动（用于省 CPU）。"""
         if not getattr(self, "_sw_active", False):
             return False
         now = time.perf_counter() if now is None else now
-        dt = min(0.10, max(0.0, now - self._sw_last))     # 卡顿再久也只按 100ms 算
-        self._sw_last = now
-        bar = self.verticalScrollBar()
-        left = self._sw_target - self._sw_cur
-        if abs(left) < self.WHEEL_SNAP_PX:
-            self._sw_cur = self._sw_target
-            bar.setValue(int(round(self._sw_cur)))
-            self._sw_active = False
-            self._sw_release()                            # 收工就把定时器精度还回去
-            return False
+        dt = min(self.WHEEL_MAX_DT_S, now - self._sw_last)
         if dt <= 0.0:
             return True
-        k = 1.0 - (1.0 - self.WHEEL_EASE) ** (dt / (self.WHEEL_FRAME_S * self.GLIDE_SCALE))
-        self._sw_cur += left * k
-        bar.setValue(int(round(self._sw_cur)))
-        return True
+        self._sw_last = now
+        bar = self.verticalScrollBar()
+        self._sw_sync(bar)
+        if not self._sw_active:
+            return False
+        self._sw_maximum = bar.maximum()
+        left = self._sw_target - self._sw_cur
+        span = self._sw_remaining
+        if dt >= span or abs(left) < self.WHEEL_SNAP_PX:
+            self._sw_cur = self._sw_target
+            self._sw_stop()
+            bar.setValue(round(self._sw_cur))
+            return self._sw_active
+
+        # 在剩余曲线上前进 dt。起点斜率是当前速度 × 剩余时间，终点速度为零。
+        # 同时求出下一帧的速度，便于新滚轮事件接续，而不是重启一条静止曲线。
+        t = dt / span
+        slope = self._sw_velocity * span
+        self._sw_cur += left * t * t * (3 - 2 * t) + slope * t * (1 - t) ** 2
+        self._sw_velocity = (1 - t) * (6 * t * left + (1 - 3 * t) * slope) / span
+        self._sw_remaining -= dt
+        bar.setValue(round(self._sw_cur))
+        return self._sw_active
 
     def _sw_ensure_timer(self):
         """滚轮动画**自驱动**：收到滚轮就起一个跟随刷新率的 QTimer，走完自己停。
@@ -1433,12 +1452,11 @@ class _SmoothWheel:
         if not self.isVisible():          # 窗口已经藏了：动画没人看，收掉并还精度
             self._sw_cancel()
             return
-        if not self.tick_scroll(time.perf_counter()):
-            self._sw_stop_timer()
-            self._sw_release()
+        self.tick_scroll()
 
     def wheelEvent(self, ev):
-        if not hasattr(self, "_sw_active"):
+        # 历史窗在第一次滚动前就可能调用 _sw_cancel，不能用 _sw_active 判断初始化。
+        if not hasattr(self, "_sw_prec"):
             self._sw_setup()
         bar = self.verticalScrollBar()
         pix = ev.pixelDelta()
@@ -1446,10 +1464,12 @@ class _SmoothWheel:
         if not pix.isNull() and pix.y():          # 触控板：本身就是连续小步，直接跟手
             delta = -float(pix.y())
             self._sw_cancel()
-            self._sw_target = max(float(bar.minimum()),
-                                  min(float(bar.maximum()), bar.value() + delta))
-            bar.setValue(int(round(self._sw_target)))
-            self._sw_cur = self._sw_target
+            target = max(bar.minimum(), min(bar.maximum(), bar.value() + delta))
+            if target == bar.value():
+                ev.ignore()  # 嵌套列表到边界后交给外层页面
+                return
+            self._sw_cur = self._sw_target = float(target)
+            bar.setValue(round(target))
             ev.accept()
             return
         if not ang.y():
@@ -1457,15 +1477,29 @@ class _SmoothWheel:
             return
         notches = ang.y() / 120.0                 # 一格 = 120
         delta = -notches * self.wheel_px()        # 滚轮向上 = 内容往上 = value 变小
-        if not self._sw_active:
-            self._sw_cur = float(bar.value())
-            self._sw_target = self._sw_cur
-            self._sw_last = time.perf_counter()
-        self._sw_target = max(float(bar.minimum()),
-                              min(float(bar.maximum()), self._sw_target + delta))
-        self._sw_active = True
-        self._sw_ensure_timer()                   # 自己驱动，不等外部泵
+        self._sw_sync(bar)
+        target = max(float(bar.minimum()), min(float(bar.maximum()), self._sw_target + delta))
+        if target == self._sw_target:
+            # 尚在滑向边界时不让内外层一起动；真正到头才放行给外层。
+            if self._sw_active:
+                ev.accept()
+            else:
+                ev.ignore()
+            return
         ev.accept()
+        self._sw_target = target
+        self._sw_remaining = self.WHEEL_DURATION_S * self.GLIDE_SCALE
+        # 反向时立即消掉旧速度；新目标很近时限斜率，保证曲线单调、不过冲。
+        left = target - self._sw_cur
+        if self._sw_velocity * left <= 0:
+            self._sw_velocity = 0.0
+        elif abs(self._sw_velocity) * self._sw_remaining > 3 * abs(left):
+            self._sw_velocity = 3 * left / self._sw_remaining
+        if not self._sw_active:
+            self._sw_active = True
+            self._sw_maximum = bar.maximum()
+            self._sw_last = time.perf_counter()
+            self._sw_ensure_timer()               # 连滚只改目标，不重启时钟和定时器
 
     def hideEvent(self, ev):
         """窗口一藏起来就收掉动画：否则定时器精度会被一直占着。"""

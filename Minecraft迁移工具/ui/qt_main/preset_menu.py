@@ -46,6 +46,7 @@ from core.extra_presets import norm_entry, preset_groups  # noqa: E402
 from ui.qt_frame_anim import FrameAnim  # noqa: E402
 from ui.qt_main import fonts  # noqa: E402
 from ui.qt_main.grad_button import tk  # noqa: E402
+from ui.qt_main.smooth import SmoothScrollArea  # noqa: E402
 from utils.dpi import px  # noqa: E402
 from utils.i18n import tr  # noqa: E402
 
@@ -312,7 +313,7 @@ class PresetMenu(QtWidgets.QWidget):
         head.setFixedHeight(self.head_h)
         outer.addWidget(head)
 
-        self.scroll = QtWidgets.QScrollArea(self)
+        self.scroll = SmoothScrollArea(self)
         self.scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.scroll.setWidgetResizable(True)             # 内容按视口宽度撑满
         self.scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
