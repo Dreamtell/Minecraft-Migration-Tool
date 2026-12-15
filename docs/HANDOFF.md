@@ -371,8 +371,8 @@ v5 之后**开发主线是 Qt 主界面**（`Minecraft迁移工具/ui/qt_main/`�
 `start_countdown` 是开始前倒计时秒数（1~10）、`list_tab` 是上次停在三份清单的哪一页
 （0/1/2）、`toast_on` 是右下角吐司总开关（缺省开）。
 
-`fx_level`（off / light / standard / full）= 设置里的「特效强度」，一口管三件事：
-启动动画、浮标贴边粒子、消息卡片（吐司）动画。派生值仍然写回
+`fx_level`（off / light / standard / full）是历史特效偏好。2026-12-16 已从 Tk 和 Qt 设置页移除「特效强度」控件。
+启动动画、浮标贴边粒子、消息卡片（吐司）动画继续读取原偏好。派生值仍然写回
 `splash` / `float_edge_fx` 两个老键，所以**老配置不动、老代码不用改**；
 **按钮翻面手感不在其中**（94d865a 起独立成 `start_btn_feel`，见第二节）。
 `utils/fx.py` 是唯一真理表（`PRESETS`），Qt 与 Tk 共用。注意读配置要走

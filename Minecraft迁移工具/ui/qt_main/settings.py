@@ -902,14 +902,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self._muted(sec, tr("0 = 居中；负值取左/上，正值取右/下（松手生效）"))
         self._sync_bg_row()
 
-        self.fx_seg = SegmentedControl(
-            [(tr(fx.LABELS[lv]), lv) for lv in fx.LEVELS],
-            fx.normalize(self._cfg.get("fx_level")), self._theme)
-        self.fx_seg.valueChanged.connect(lambda v: self._live({"fx_level": v}))
-        row, _ = make_row(tr("特效强度："), self.fx_seg, self._theme)
-        sec.add(row)
-
-        # 「开始迁移」翻转手感：与特效强度解耦的一组独立设置
+        # 「开始迁移」按钮的翻转手感。
         self.feel_seg = SegmentedControl(
             [(tr("干脆"), "crisp"), (tr("标准"), "standard"), (tr("沉"), "heavy")],
             str(self._cfg.get("start_btn_feel", "standard") or "standard"), self._theme)
@@ -1475,7 +1468,8 @@ class SettingsDialog(QtWidgets.QDialog):
 
     # ================= 取值（保持旧接口，测试与 _apply_settings 都靠它） =================
     def values(self):
-        level = self.fx_seg.value() if hasattr(self, "fx_seg") else fx.normalize(self._cfg.get("fx_level"))
+        # 兼容历史配置，编辑其他选项时沿用已保存的特效偏好。
+        level = fx.normalize(self._cfg.get("fx_level"))
         d = fx.derived(level)
         hidden = list(self._cfg.get("buttons_hidden") or [])
         order = dict(self._cfg.get("button_order") or {})

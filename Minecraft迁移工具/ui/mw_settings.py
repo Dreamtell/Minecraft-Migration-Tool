@@ -21,7 +21,6 @@ from ui.mw_common import (
 )
 from utils import i18n
 from utils import secrets
-from utils import fx
 from utils.dpi import px
 from ui.slider_row import SliderRow
 
@@ -276,19 +275,7 @@ class SettingsMixin:
              (("light", "浅色"), ("dark", "深色")),
              lambda v: self.choose_theme(v), 名="theme")
 
-        # 特效强度：4 档只管启动动画 / 浮标粒子 / 消息卡片动画。
-        # 选完立刻落地（写进 splash / float_edge_fx 两个旧键）；按钮手感不归这里管，
-        # 这样 Tk 版和 Qt 版不用各写一套判断。
-        self.settings_fx_var = tk.StringVar(value=fx.current())
-        row_fx = tk.Frame(box1, bg=self.theme["bg"])
-        row_fx.pack(fill="x", pady=(10, 0))
-        tk.Label(row_fx, text="特效强度：", bg=self.theme["bg"],
-                 fg=self.theme["fg"], font=("微软雅黑", 9)).pack(side="left")
-        分段(row_fx, self.settings_fx_var,
-             tuple((lv, fx.LABELS[lv]) for lv in fx.LEVELS),
-             lambda v: self._set_fx_level(v), 名="fxlevel")
-
-        # 「开始迁移」按钮的翻转手感：与特效强度解耦，这里单独调翻面的快慢/过冲。
+        # 「开始迁移」按钮的翻转手感。
         row_feel = tk.Frame(box1, bg=self.theme["bg"])
         row_feel.pack(fill="x", pady=(10, 0))
         tk.Label(row_feel, text=trp("开始迁移按钮手感："), bg=self.theme["bg"],
@@ -1549,29 +1536,6 @@ class SettingsMixin:
         self.toast(trp("点外部收回消息中心已{0}",
                        i18n.tr("开启" if self.msg_click_outside_close.get() else "关闭")),
                    level="ok", key="msg_outside")
-
-    def _set_fx_level(self, 级别):
-        """特效强度：4 档只管启动动画 / 浮标粒子 / 消息卡片动画。
-
-        落地方式和别的设置一样——先改内存状态、立刻存盘，能当场生效的就当场生效：
-        启动动画要下次启动才看得到（app.py 直接读配置），粒子/卡片动画都是即时的。
-        「开始迁移」的翻面手感**不受特效强度影响**，始终按 start_btn_feel 走。
-        """
-        级别 = fx.set_level(级别)
-        try:
-            self.settings_fx_var.set(级别)
-        except Exception:
-            pass
-        派生 = fx.derived(级别)
-        self.fx_level = 级别
-        self.splash_enabled = bool(派生["splash"])
-        try:
-            self.set_float_edge_fx(bool(派生["float_edge_fx"]))
-        except Exception:
-            self.float_edge_fx = bool(派生["float_edge_fx"])
-        self.save_config()
-        self.toast(trp("✨ 特效强度已设为「{0}」", i18n.tr(fx.LABELS[级别])),
-                   level="ok", key="fxlevel")
 
     def _set_start_btn_feel(self, 值):
         """「开始迁移」按钮的翻转手感：立即生效 + 立刻存盘（下次启动还是它）。"""
