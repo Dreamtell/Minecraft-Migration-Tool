@@ -171,7 +171,8 @@ class DiffGatedRuleTests(unittest.TestCase):
         self.assertIsNotNone(finding(analyse(ctx.logs, ctx), 'AzureLibAddons'))
 
     def test_create6_railways_version_logic(self):
-        text = 'java.lang.ClassNotFoundException: com.simibubi.create.Foo\n'
+        # 故意用不命中 Create6Addons 正则的日志，单独验证 railways 版本配对分支
+        text = 'Loading Minecraft 1.20.1 with Forge 47.2.0\n'
         ctx = self._ctx(text, [
             Mod('create.jar', 'create', version='6.0.0'),
             Mod('railways.jar', 'railways', version='1.6.9'),
@@ -188,6 +189,21 @@ class DiffGatedRuleTests(unittest.TestCase):
         ctx2.minecraft_version = '1.20.1'
         ctx2.mod_diff = ModDiff(added=[Mod('create.jar', 'create', version='6.0.0')])
         self.assertIsNone(finding(analyse(ctx2.logs, ctx2), 'Create6Addons'))
+
+    def test_create6_regex_branch_hits_on_missing_create_class(self):
+        """Create6Addons 含多条 (?i) 正则，拼接后必须能正常编译并命中。"""
+        text = 'java.lang.NoClassDefFoundError: com/simibubi/create/content/kinetics/Block\n'
+        ctx = self._ctx(text, [Mod('create.jar', 'create', version='6.0.0')])
+        ctx.minecraft_version = '1.20.1'
+        ctx.mod_diff = ModDiff(added=[Mod('create.jar', 'create', version='6.0.0')])
+        self.assertIsNotNone(finding(analyse(ctx.logs, ctx), 'Create6Addons'))
+
+        # 大小写不敏感同样命中（验证 (?i:...) 局部标志生效）
+        text_ci = 'JAVA.LANG.CLASSNOTFOUNDEXCEPTION: net/createmod/catnip/Foo\n'
+        ctx_ci = self._ctx(text_ci, [Mod('create.jar', 'create', version='6.0.0')])
+        ctx_ci.minecraft_version = '1.20.1'
+        ctx_ci.mod_diff = ModDiff(added=[Mod('create.jar', 'create', version='6.0.0')])
+        self.assertIsNotNone(finding(analyse(ctx_ci.logs, ctx_ci), 'Create6Addons'))
 
     def test_epicfight_requires_mod_change(self):
         text = 'java.lang.ClassNotFoundException: yesman.epicfight.Foo\n'

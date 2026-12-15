@@ -221,10 +221,38 @@ class LogsTests(unittest.TestCase):
             log = Log(path, LogType.LOG)
             self.assertTrue(log_contains_one_of_patterns(log, ["java\\.lang\\.OutOfMemoryError"]))
             self.assertFalse(log_contains_one_of_patterns(log, ["nothing-here"]))
+            # 多条带 (?i) 前缀的 pattern 拼接不报 global flags 错误
+            self.assertTrue(log_contains_one_of_patterns(
+                log, ["(?i)no_match_here", "(?i)OUTOFMEMORYERROR"]))
 
     def test_missing_file_returns_false(self):
         log = Log(Path("no-such-file.log"), LogType.LOG)
         self.assertFalse(log_contains_one_of_patterns(log, ["x"]))
+
+    def test_collect_crash_report_dir_and_infer_types(self):
+        from core.crash_analyser import collect_custom_logs, infer_log_type
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 直接指向 crash-report（单数）文件夹也能收集，包括非 crash-* 命名的 .txt
+            cr = root / "crash-report"
+            cr.mkdir()
+            (cr / "crash-2026-01-01.txt").write_text("---- Minecraft Crash Report ----\n", encoding="utf-8")
+            (cr / "custom_report.txt").write_text("boom\n", encoding="utf-8")
+            collected = collect_logs(cr)
+            self.assertEqual(len(collected), 2)
+            self.assertTrue(all(x.type == LogType.CRASH_REPORT for x in collected))
+
+            # 重命名的 hs_err / crash report 按内容兜底识别
+            renamed_hs = root / "my_dump.txt"
+            renamed_hs.write_text("# Problematic frame:\n# C [nvoglv64.dll+0x1]\n", encoding="utf-8")
+            self.assertEqual(infer_log_type(renamed_hs), LogType.HS_ERR)
+
+            renamed_cr = root / "report.log"
+            renamed_cr.write_text("---- Minecraft Crash Report ----\nhello\n", encoding="utf-8")
+            self.assertEqual(infer_log_type(renamed_cr), LogType.CRASH_REPORT)
+
+            custom = collect_custom_logs([cr, renamed_hs, renamed_cr])
+            self.assertEqual(len(custom), 4)
 
 
 class ContextTests(unittest.TestCase):

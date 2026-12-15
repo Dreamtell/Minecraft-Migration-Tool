@@ -20,14 +20,27 @@ from pathlib import Path
 
 from .logs import Log, LogType, collect_logs
 
-# 各加载器在 latest.log 里的特征行（顺序即优先级）
+# 各加载器在 latest.log / debug.log / crash-report 里的特征行（顺序即优先级）
 _FABRIC_RE = re.compile(r"Loading Minecraft (\S+) with Fabric Loader ([\w.\-+]+)")
+_QUILT_RE = re.compile(r"Loading Minecraft (\S+) with Quilt Loader ([\w.\-+]+)")
 _NEOFORGE_RE = re.compile(r"Loading Minecraft (\S+) with NeoForge ([\w.\-+]+)")
 _FORGE_MODLOADING_RE = re.compile(r"Forge mod loading, version ([^,]+), for MC (\S+)")
+_FORGE_JAR_RE = re.compile(r"\[forge-(\d+\.\d+(?:\.\d+)?)-([\d.]+)(?:-universal)?\.jar", re.IGNORECASE)
+_FORGE_TRANSFORMER_RE = re.compile(r"TRANSFORMER/forge@([\d.]+)")
+_FORGE_MODLIST_RE = re.compile(r"\|\s*Forge\s*\|\s*forge\s*\|\s*([\d.]+)")
+_NEOFORGE_MODLIST_RE = re.compile(r"\|\s*NeoForge\s*\|\s*neoforge\s*\|\s*([\w.\-+]+)")
+_NEOFORGE_JAR_RE = re.compile(r"neoforge-([\d.\-+]+)(?:-universal)?\.jar", re.IGNORECASE)
+_NEOFORGE_FML_RE = re.compile(r"--fml\.neoForgeVersion[,\s]+([\w.\-+]+)")
+_FORGE_FML_RE = re.compile(r"--fml\.forgeVersion[,\s]+([\w.\-+]+)")
+_FML_MC_RE = re.compile(r"--fml\.mcVersion[,\s]+([\w.\-+]+)")
 _VANILLA_VERSION_RE = re.compile(r"^-- Version: (\S+)", re.MULTILINE)
 _MC_VERSION_RE = re.compile(r"Minecraft Version:\s*(\S+)")
-_MEMORY_ARGS_RE = re.compile(r"^\s*-Xm[sx]\S+", re.MULTILINE)
-_JAVA_VERSION_RE = re.compile(r"Java version:\s*([\w.\-+]+)")
+_MEMORY_ARGS_RE = re.compile(r"(?:^|\s)(-Xm[sx]\S+)")
+_JAVA_VERSION_RE = re.compile(r"Java [Vv]ersion:\s*([\w.\-+]+)")
+_HS_ERR_JAVA_RE = re.compile(r"#\s*JRE version:.*?\(([\d._+\-]+)\)")
+_RENDERER_RE = re.compile(
+    r"(?:OpenGL:|GL Caps:.*Using framebuffer|Graphics card #0 name:|OpenGL renderer string:)\s*([^\r\n]+)"
+)
 
 
 @dataclass
@@ -93,28 +106,104 @@ class RuntimeContext:
         return [mod for mod in self.mods if mod.mod_id == mod_id]
 
 
-def from_instance_dir(instance_dir, mods=None):
-    """从实例目录推断上下文（不注入、不联网）。
+def _merge_logs(primary, extra):
+    merged = []
+    seen = set()
+    for log in list(primary or ()) + list(extra or ()):
+        try:
+            key = str(Path(log.path).resolve()).lower()
+        except OSError:
+            key = str(Path(log.path).absolute()).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(log)
+    return merged
+
+
+def infer_instance_dir(paths):
+    """从日志/crash-reports 路径反推所属的实例目录（有 mods/ 才认，找不到返回 None）。"""
+    for raw in paths or ():
+        if not raw:
+            continue
+        p = Path(raw)
+        cur = p if p.is_dir() else p.parent
+        for _ in range(3):
+            if (cur / "mods").is_dir():
+                return cur
+            if (cur / ".minecraft" / "mods").is_dir():
+                return cur / ".minecraft"
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+    return None
+
+
+def from_logs(logs, instance_dir=None, mods=None):
+    """基于任意日志列表构建运行上下文（支持单独分析 crash-reports 或散装日志文件）。"""
+    log_list = _merge_logs(logs, ())
+    if instance_dir is None:
+        inferred = infer_instance_dir([log.path for log in log_list])
+        if inferred is not None:
+            instance_dir = inferred
+        elif log_list:
+            instance_dir = Path(log_list[0].path).parent
+        else:
+            instance_dir = Path(".")
+    else:
+        instance_dir = Path(instance_dir)
+
+    ctx = RuntimeContext(instance_dir=instance_dir, logs=log_list, mods=list(mods or ()))
+    # 按优先级依次遍历所有可读日志补齐环境字段（避免 latest.log 缺少 Java/GPU 时漏掉 crash-report/hs_err 里的信息）
+    ordered_logs = (
+        ctx.logs_of(LogType.LOG)
+        + ctx.logs_of(LogType.DEBUG_LOG)
+        + ctx.logs_of(LogType.CRASH_REPORT)
+        + ctx.logs_of(LogType.HS_ERR)
+        + [l for l in ctx.logs if l.type not in (LogType.LOG, LogType.DEBUG_LOG, LogType.CRASH_REPORT, LogType.HS_ERR)]
+    )
+    primary_text = ""
+    jvm_args_acc = []
+    for item in ordered_logs:
+        try:
+            body = item.reader.read_all()
+        except OSError:
+            continue
+        if not body:
+            continue
+        if not primary_text:
+            primary_text = body
+        if not ctx.loader or not ctx.minecraft_version:
+            _apply_header(ctx, body)
+        for arg in _MEMORY_ARGS_RE.findall(body):
+            if arg not in jvm_args_acc:
+                jvm_args_acc.append(arg)
+        if not ctx.java_version:
+            java = _JAVA_VERSION_RE.search(body) or _HS_ERR_JAVA_RE.search(body)
+            if java:
+                ctx.java_version = java.group(1)
+        if not ctx.renderer:
+            rm = _RENDERER_RE.search(body)
+            if rm:
+                val = rm.group(1).strip()
+                if val and "virtual" not in val.lower():
+                    ctx.renderer = val
+    ctx.jvm_args = tuple(jvm_args_acc)
+
+    has_crash_report = bool(ctx.logs_of(LogType.CRASH_REPORT))
+    ctx.launched_successfully = _infer_launch_success(primary_text, has_crash_report)
+    return ctx
+
+
+def from_instance_dir(instance_dir, mods=None, extra_logs=None):
+    """从实例目录推断上下文（不注入、不联网）；可选合并额外自选日志。
 
     mods 可以由调用方注入（例如用 core/scanner 扫 mods 目录得到的列表）；
     不注入时规则里依赖 mod id 的分支会安全地返回 False。
     """
     instance_dir = Path(instance_dir)
-    logs = collect_logs(instance_dir)
-    ctx = RuntimeContext(instance_dir=instance_dir, logs=logs, mods=list(mods or ()))
-
-    text = _read_first_available(ctx.logs_of(LogType.LOG), ctx.logs_of(LogType.CRASH_REPORT))
-
-    if text:
-        _apply_header(ctx, text)
-        ctx.jvm_args = tuple(_MEMORY_ARGS_RE.findall(text))
-        java = _JAVA_VERSION_RE.search(text)
-        if java:
-            ctx.java_version = java.group(1)
-
-    has_crash_report = bool(ctx.logs_of(LogType.CRASH_REPORT))
-    ctx.launched_successfully = _infer_launch_success(text, has_crash_report)
-    return ctx
+    logs = _merge_logs(collect_logs(instance_dir), extra_logs)
+    return from_logs(logs, instance_dir=instance_dir, mods=mods)
 
 
 def load_context_file(path):
@@ -173,6 +262,11 @@ def _apply_header(ctx, text):
         ctx.minecraft_version, ctx.loader = m.group(1), "Fabric"
         ctx.loader_version = m.group(2)
         return
+    m = _QUILT_RE.search(text)
+    if m:
+        ctx.minecraft_version, ctx.loader = m.group(1), "Quilt"
+        ctx.loader_version = m.group(2)
+        return
     m = _NEOFORGE_RE.search(text)
     if m:
         ctx.minecraft_version, ctx.loader = m.group(1), "NeoForge"
@@ -183,10 +277,39 @@ def _apply_header(ctx, text):
         ctx.loader, ctx.loader_version = "Forge", m.group(1).strip()
         ctx.minecraft_version = m.group(2)
         return
-    m = _MC_VERSION_RE.search(text)
-    if m:
-        # 崩溃报告里只有版本号，加载器信息缺失；不猜，留给规则自己判断
-        ctx.minecraft_version = m.group(1)
+
+    # 现代 Forge / NeoForge 启动器命令行参数（ModLauncher）
+    mc_m = _MC_VERSION_RE.search(text) or _FML_MC_RE.search(text)
+    if mc_m:
+        ctx.minecraft_version = mc_m.group(1)
+
+    nf = _NEOFORGE_FML_RE.search(text) or _NEOFORGE_JAR_RE.search(text)
+    if nf:
+        ctx.loader, ctx.loader_version = "NeoForge", nf.group(1).strip()
+        return
+
+    fg = _FORGE_FML_RE.search(text)
+    if fg:
+        ctx.loader, ctx.loader_version = "Forge", fg.group(1).strip()
+        return
+
+    fg_jar = _FORGE_JAR_RE.search(text)
+    if fg_jar:
+        ctx.minecraft_version = ctx.minecraft_version or fg_jar.group(1)
+        ctx.loader, ctx.loader_version = "Forge", fg_jar.group(2)
+        return
+
+    fg_tr = _FORGE_TRANSFORMER_RE.search(text) or _FORGE_MODLIST_RE.search(text)
+    if fg_tr:
+        ctx.loader, ctx.loader_version = "Forge", fg_tr.group(1)
+        return
+
+    nf_ml = _NEOFORGE_MODLIST_RE.search(text)
+    if nf_ml:
+        ctx.loader, ctx.loader_version = "NeoForge", nf_ml.group(1)
+        return
+
+    if ctx.minecraft_version:
         return
     m = _VANILLA_VERSION_RE.search(text)
     if m:

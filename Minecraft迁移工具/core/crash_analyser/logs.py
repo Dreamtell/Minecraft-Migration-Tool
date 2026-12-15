@@ -5,6 +5,7 @@
 CurseForge stdout 反混淆、上传链接、树形排序等留到 UI/上传那批再补。
 """
 
+import gzip
 import os
 from dataclasses import dataclass, field
 from enum import Enum
@@ -50,7 +51,14 @@ class LogReader:
 
     def read_all(self):
         if self._text is None:
-            data = Path(self._log.path).read_bytes()
+            path = Path(self._log.path)
+            data = path.read_bytes()
+            # 支持 .log.gz / .txt.gz 压缩历史日志（MC logs/ 目录里按日期归档）
+            if path.suffix.lower() == ".gz" or data[:2] == b"\x1f\x8b":
+                try:
+                    data = gzip.decompress(data)
+                except OSError:
+                    pass
             self._text = data.decode("utf-8", errors="replace")
         return self._text
 
@@ -104,6 +112,106 @@ class Log:
         return self.path.is_file()
 
 
+_CRASH_REPORT_DIR_NAMES = frozenset({"crash-reports", "crash-report"})
+_LOG_FILE_SUFFIXES = frozenset({".log", ".txt", ".gz"})
+_KUBEJS_LOG_NAMES = frozenset({"client.log", "server.log", "startup.log"})
+_DISCONNECT_REPORT_RE = "disconnect-"
+
+
+def _read_head_text(path, size=2048):
+    try:
+        with path.open("rb") as fh:
+            raw = fh.read(size)
+        if path.suffix.lower() == ".gz" or raw[:2] == b"\x1f\x8b":
+            try:
+                with gzip.open(path, "rb") as gfh:
+                    raw = gfh.read(size)
+            except OSError:
+                pass
+        return raw.decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def infer_log_type(path):
+    """按文件名、父目录与头部内容推断日志类型，供自定义选文件/拖入使用。"""
+    p = Path(path)
+    name = p.name.lower()
+    # 剥去 .gz 后缀再按原名判断（如 2026-08-01-1.log.gz / debug-1.log.gz）
+    stem_name = name[:-3] if name.endswith(".gz") else name
+    parent = p.parent.name.lower()
+    grandparent = p.parent.parent.name.lower() if p.parent.parent else ""
+
+    if stem_name.startswith("hs_err") or "hs_err_pid" in stem_name:
+        return LogType.HS_ERR
+    if stem_name.startswith(_DISCONNECT_REPORT_RE) and Path(stem_name).suffix in (".log", ".txt"):
+        return LogType.DISCONNECT_CLIENT
+    if stem_name.startswith("crash-") and Path(stem_name).suffix in (".log", ".txt"):
+        return LogType.CRASH_REPORT
+    if parent in _CRASH_REPORT_DIR_NAMES and Path(stem_name).suffix in (".log", ".txt"):
+        return LogType.CRASH_REPORT
+    if stem_name == "debug.log" or stem_name.startswith("debug-"):
+        return LogType.DEBUG_LOG
+    if stem_name.startswith("launcher_log") or stem_name.startswith("launcher-") or stem_name == "hmcl.log" or stem_name.startswith("pcl"):
+        return LogType.LAUNCHER_LOG
+    if "stderr" in stem_name:
+        return LogType.STDERR_STREAM
+    if "win_event" in stem_name or "winevent" in stem_name:
+        return LogType.WIN_EVENT
+    if (parent == "kubejs" or grandparent == "kubejs") and stem_name in _KUBEJS_LOG_NAMES:
+        return LogType.KUBE_JS
+    if stem_name == "crafttweaker.log" or stem_name.startswith("crafttweaker"):
+        return LogType.CRAFT_TWEAKER
+
+    # 文件名看不出来（例如用户重命名的崩溃报告/hs_err/断连报告）时，读前 2KB 特征行兜底
+    head = _read_head_text(p, 2048)
+    if ("# A fatal error has been detected by the Java Runtime Environment" in head
+            or "# Problematic frame:" in head
+            or "# There is insufficient memory for the Java Runtime Environment" in head):
+        return LogType.HS_ERR
+    if "---- Minecraft Network Protocol Error Report ----" in head:
+        return LogType.DISCONNECT_CLIENT
+    if "---- Minecraft Crash Report ----" in head:
+        return LogType.CRASH_REPORT
+    return LogType.LOG
+
+
+def _iter_crash_report_files(crash_dir):
+    """扫描 crash-reports / crash-report 目录下的崩溃报告文件（最新优先）。"""
+    if not crash_dir.is_dir():
+        return []
+    candidates = [
+        p for p in crash_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in _LOG_FILE_SUFFIXES
+    ]
+    return _newest_first(candidates)
+
+
+def _add_unique(found, seen, path, log_type):
+    try:
+        key = str(path.resolve()).lower()
+    except OSError:
+        key = str(path.absolute()).lower()
+    if key in seen:
+        return
+    seen.add(key)
+    found.append(Log(path, log_type))
+
+
+def _resolve_instance_base(instance_dir):
+    """兼容 <实例>/logs 与 <实例>/.minecraft/logs（即使只有 crash-reports 目录）。"""
+    if ((instance_dir / "logs").is_dir()
+            or (instance_dir / "crash-reports").is_dir()
+            or (instance_dir / "crash-report").is_dir()):
+        return instance_dir
+    dot_mc = instance_dir / ".minecraft"
+    if ((dot_mc / "logs").is_dir()
+            or (dot_mc / "crash-reports").is_dir()
+            or (dot_mc / "crash-report").is_dir()):
+        return dot_mc
+    return instance_dir
+
+
 def log_contains_one_of_patterns(log, patterns):
     """对应 RegexChecker.logContainsOneOfPatterns。
 
@@ -119,43 +227,192 @@ def log_contains_one_of_patterns(log, patterns):
     except OSError:
         return False
     try:
-        return compile_java("|".join(patterns)).search(contents) is not None
+        parts = []
+        for pat in patterns:
+            if pat.startswith("(?") and ")" in pat:
+                # 若子式以 (?i) 等标志开头，改写成局部 (?i:...) 以兼容 Python 3.11+ 多项拼接
+                end = pat.index(")")
+                flags = pat[2:end]
+                if flags and all(ch in "aiLmsux" for ch in flags):
+                    parts.append("(?%s:%s)" % (flags, pat[end + 1:]))
+                    continue
+            parts.append("(?:%s)" % pat)
+        return compile_java("|".join(parts)).search(contents) is not None
     except Exception:
         # Java 侧同样 catch (Exception) { return false; }
         return False
 
 
 def collect_logs(instance_dir, include=None):
-    """按常见布局收集一个实例下的日志文件（不注入、纯文件发现）。
+    """按常见布局收集一个实例或日志/崩溃报告目录下的日志文件（不注入、纯文件发现）。
 
-    返回 Log 列表，顺序固定：latest.log → 崩溃报告 → hs_err。
+    支持：
+      * 标准整合包实例根目录（<实例>/logs、debug.log、crash-reports、crash-report、
+        hs_err_pid*.log、logs/kubejs/*.log、logs/crafttweaker.log、debug/disconnect-*.txt，
+        以及 <实例>/.minecraft/ 下的同结构）；
+      * 直接传入 crash-reports / crash-report 文件夹；
+      * 直接传入 logs 文件夹。
+    返回 Log 列表，顺序固定：latest.log → debug.log → 崩溃报告 → hs_err → 扩展日志（去重，同组最新优先）。
     """
     instance_dir = Path(instance_dir)
-    logs_dir = instance_dir / "logs"
-    if not logs_dir.is_dir() and (instance_dir / ".minecraft" / "logs").is_dir():
-        logs_dir = instance_dir / ".minecraft" / "logs"
-
-    wanted = include or {LogType.LOG, LogType.CRASH_REPORT, LogType.HS_ERR}
+    wanted = include or {
+        LogType.LOG,
+        LogType.DEBUG_LOG,
+        LogType.CRASH_REPORT,
+        LogType.HS_ERR,
+        LogType.DISCONNECT_CLIENT,
+        LogType.KUBE_JS,
+        LogType.CRAFT_TWEAKER,
+        LogType.LAUNCHER_LOG,
+    }
     found = []
+    seen = set()
 
+    if not instance_dir.is_dir():
+        if instance_dir.is_file():
+            ltype = infer_log_type(instance_dir)
+            if include is None or ltype in wanted:
+                _add_unique(found, seen, instance_dir, ltype)
+        return found
+
+    dir_name = instance_dir.name.lower()
+
+    # 情况 1：直接指向 crash-reports / crash-report 文件夹
+    if dir_name in _CRASH_REPORT_DIR_NAMES:
+        if LogType.CRASH_REPORT in wanted:
+            for path in _iter_crash_report_files(instance_dir):
+                _add_unique(found, seen, path, LogType.CRASH_REPORT)
+        return found
+
+    # 情况 2：直接指向 logs 文件夹
+    if dir_name == "logs" and not (instance_dir / "logs").is_dir():
+        _collect_from_logs_dir(instance_dir, wanted, found, seen)
+        return found
+
+    # 情况 3：标准实例根目录（含 .minecraft 布局）
+    base = _resolve_instance_base(instance_dir)
+    logs_dir = base / "logs"
+
+    _collect_from_logs_dir(logs_dir, wanted, found, seen)
+
+    if LogType.CRASH_REPORT in wanted:
+        for sub_name in ("crash-reports", "crash-report"):
+            for path in _iter_crash_report_files(base / sub_name):
+                _add_unique(found, seen, path, LogType.CRASH_REPORT)
+
+    if LogType.DISCONNECT_CLIENT in wanted:
+        debug_dir = base / "debug"
+        if debug_dir.is_dir():
+            for path in _newest_first(debug_dir.glob("disconnect-*.txt"))[:5]:
+                _add_unique(found, seen, path, LogType.DISCONNECT_CLIENT)
+
+    if LogType.LAUNCHER_LOG in wanted:
+        for folder in (instance_dir, base):
+            if not folder.is_dir():
+                continue
+            for pat in ("launcher_log*.txt", "launcher*.log"):
+                for path in _newest_first(folder.glob(pat))[:2]:
+                    _add_unique(found, seen, path, LogType.LAUNCHER_LOG)
+
+    if LogType.HS_ERR in wanted:
+        for folder in (instance_dir, base, logs_dir):
+            if not folder.is_dir():
+                continue
+            for path in _newest_first(folder.glob("hs_err_pid*.log")):
+                _add_unique(found, seen, path, LogType.HS_ERR)
+    return found
+
+
+def _collect_from_logs_dir(logs_dir, wanted, found, seen):
+    """从 logs/ 目录收集 latest.log、debug.log、kubejs、crafttweaker、hs_err 等。"""
+    if not logs_dir.is_dir():
+        return
     if LogType.LOG in wanted:
         latest = logs_dir / "latest.log"
         if latest.is_file():
-            found.append(Log(latest, LogType.LOG))
-
-    if LogType.CRASH_REPORT in wanted:
-        crash_dir = logs_dir.parent / "crash-reports"
-        if crash_dir.is_dir():
-            for path in _newest_first(crash_dir.glob("crash-*.txt")):
-                found.append(Log(path, LogType.CRASH_REPORT))
-
+            _add_unique(found, seen, latest, LogType.LOG)
+    if LogType.DEBUG_LOG in wanted:
+        dbg = logs_dir / "debug.log"
+        if dbg.is_file():
+            _add_unique(found, seen, dbg, LogType.DEBUG_LOG)
+    if LogType.KUBE_JS in wanted:
+        kjs_dir = logs_dir / "kubejs"
+        if kjs_dir.is_dir():
+            for name in ("startup.log", "server.log", "client.log"):
+                f = kjs_dir / name
+                if f.is_file():
+                    _add_unique(found, seen, f, LogType.KUBE_JS)
+    if LogType.CRAFT_TWEAKER in wanted:
+        ct = logs_dir / "crafttweaker.log"
+        if ct.is_file():
+            _add_unique(found, seen, ct, LogType.CRAFT_TWEAKER)
     if LogType.HS_ERR in wanted:
-        for base in (instance_dir, logs_dir):
-            if not base.is_dir():
-                continue
-            for path in _newest_first(base.glob("hs_err_pid*.log")):
-                found.append(Log(path, LogType.HS_ERR))
+        for path in _newest_first(logs_dir.glob("hs_err_pid*.log")):
+            _add_unique(found, seen, path, LogType.HS_ERR)
+
+
+def collect_custom_logs(paths):
+    """把用户自选或拖入的文件/目录解析成去重后的 Log 列表。
+
+    * 单个文件：自动按文件名/内容推断 LogType（支持任意命名日志或崩溃报告）；
+    * 文件夹：优先按实例 / crash-reports / logs 结构收集；若是普通散装日志文件夹，
+      则扫描其顶层所有 .log / .txt 文件。
+    """
+    found = []
+    seen = set()
+    for raw in paths or ():
+        if not raw:
+            continue
+        p = Path(raw)
+        if p.is_file():
+            _add_unique(found, seen, p, infer_log_type(p))
+            continue
+        if not p.is_dir():
+            continue
+        structured = collect_logs(p)
+        if structured:
+            for item in structured:
+                _add_unique(found, seen, item.path, item.type)
+            continue
+        # 普通自定义文件夹：收集顶层可分析的 .log / .txt 文件（最新优先）
+        loose = [
+            child for child in p.iterdir()
+            if child.is_file() and child.suffix.lower() in _LOG_FILE_SUFFIXES
+        ]
+        for child in _newest_first(loose):
+            _add_unique(found, seen, child, infer_log_type(child))
     return found
+
+
+def has_analyzable_logs(path):
+    """判断路径是否直接指向日志/崩溃报告文件或包含可分析日志的目录。"""
+    p = Path(path)
+    if p.is_file():
+        return True
+    if not p.is_dir():
+        return False
+    name = p.name.lower()
+    if name in _CRASH_REPORT_DIR_NAMES or name == "logs":
+        return True
+    if ((p / "logs").is_dir()
+            or (p / "crash-reports").is_dir()
+            or (p / "crash-report").is_dir()):
+        return True
+    dot_mc = p / ".minecraft"
+    if ((dot_mc / "logs").is_dir()
+            or (dot_mc / "crash-reports").is_dir()
+            or (dot_mc / "crash-report").is_dir()):
+        return True
+    # 根目录直接放着常见崩溃文件（如用户把几个日志拷贝到一个独立文件夹）
+    for child in p.iterdir():
+        if not child.is_file():
+            continue
+        cname = child.name.lower()
+        if (cname == "latest.log"
+                or cname.startswith("hs_err")
+                or (cname.startswith("crash-") and child.suffix.lower() in _LOG_FILE_SUFFIXES)):
+            return True
+    return False
 
 
 def _newest_first(paths):

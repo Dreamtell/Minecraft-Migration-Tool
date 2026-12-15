@@ -2253,6 +2253,78 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "No log folder yet — opened the instance folder instead: {0}",
     "⚠ 目录不存在：{0}":
         "⚠ Folder not found: {0}",
+    "先选择旧版整合包路径":
+        "Choose the old modpack path first",
+    "先选择新版整合包路径":
+        "Choose the new modpack path first",
+    "实例目录 / crash-reports 文件夹，或直接把日志文件拖进窗口":
+        "Instance folder / crash-reports folder, or drag log files into this window",
+    "浏览文件夹（实例目录、crash-reports 或 logs 文件夹）":
+        "Browse folder (instance folder, crash-reports, or logs folder)",
+    "读取日志、崩溃报告、比对模组快照并跑规则":
+        "Read logs & crash reports, diff mod snapshots, and run rules",
+    "➕ 添加文件":
+        "➕ Add files",
+    "手动选择一个或多个日志 / 崩溃报告文件（支持 .log / .txt / hs_err），也可以直接拖入本窗口":
+        "Pick one or more log / crash report files (.log / .txt / hs_err), or drag and drop them into this window",
+    "清空自选":
+        "Clear files",
+    "清空下方自选 / 拖入的文件列表":
+        "Clear the selected / dropped file list below",
+    "双击或右键可移除单条；支持直接把文件或文件夹拖入窗口":
+        "Double-click or right-click to remove an item; drag and drop files or folders here",
+    "选择实例或崩溃报告目录":
+        "Select instance or crash-reports folder",
+    "选择要分析的日志或崩溃报告文件":
+        "Select log or crash report files to analyse",
+    "日志与崩溃报告 (*.log *.txt *.gz);;所有文件 (*.*)":
+        "Logs & crash reports (*.log *.txt *.gz);;All files (*.*)",
+    "📋 复制诊断报告":
+        "📋 Copy report",
+    "把当前环境摘要与全部诊断结论复制为纯文本，方便求助或存档":
+        "Copy the detected environment summary and all findings as plain text",
+    "✅ 已将诊断报告复制到剪贴板":
+        "✅ Diagnostic report copied to clipboard",
+    "💬 大白话：{0}":
+        "💬 Plain summary: {0}",
+    "专业详情":
+        "Technical details",
+    "切换分析结果展示方式：大白话+专业 / 仅大白话 / 仅专业详情":
+        "Switch display mode: Plain + Technical / Plain only / Technical only",
+    "💬 显示：大白话 + 专业":
+        "💬 View: Plain + Tech",
+    "💬 显示：仅大白话":
+        "💬 View: Plain only",
+    "🔧 显示：仅专业详情":
+        "🔧 View: Tech only",
+    "💡 大白话总览（先看这里）":
+        "💡 Plain-Language Overview (Start Here)",
+    "没找到 logs/latest.log、debug.log、crash-reports/crash-*.txt 或 hs_err_pid*.log。"
+    "先启动一次游戏（最好让它自然崩溃一次）再来诊断。":
+        "No logs/latest.log, debug.log, crash-reports/crash-*.txt or hs_err_pid*.log found. "
+        "Launch the game once (ideally until it crashes) and try again.",
+    "已自选 {n} 项（可继续拖入文件/文件夹，双击条目可移除）":
+        "{n} custom item(s) selected (drop more files/folders, double-click to remove)",
+    "可直接把 crash-reports 文件夹、崩溃报告或日志文件拖入此窗口":
+        "Drag and drop a crash-reports folder, crash reports, or log files into this window",
+    "移除此项":
+        "Remove item",
+    "清空全部自选":
+        "Clear all custom items",
+    "已拖入 {n} 项，点「开始分析」即可诊断":
+        "Added {n} dropped item(s); click Analyse to run",
+    "❌ 路径无效或无可分析目标":
+        "❌ Invalid path or nothing to analyse",
+    "原因：{0}。请选择整合包实例目录、crash-reports / logs 文件夹，或直接添加/拖入日志文件。":
+        "Reason: {0}. Choose a modpack instance folder, a crash-reports / logs folder, or add/drop log files directly.",
+    "还没填路径，也没有添加日志文件":
+        "No path entered and no log files added",
+    "先选择实例目录或添加日志文件":
+        "Choose an instance folder or add log files first",
+    "点开上方的「📂」选整合包实例 / crash-reports / logs 文件夹，或直接把崩溃报告、latest.log、hs_err 等文件拖入窗口，再点「开始分析」。分析在后台线程跑，窗口不会卡住。":
+        "Click 📂 above to pick an instance / crash-reports / logs folder, or drag and drop crash reports, latest.log, or hs_err files into this window, then click Analyse. Analysis runs in a background thread.",
+    "正在收集日志、崩溃报告、比对模组快照并跑规则，请稍候。":
+        "Collecting logs & crash reports, diffing mod snapshots, and running rules...",
     "回滚：这次还原哪些":
         "Rollback: what to restore",
     "勾掉的类别这次不动（迁移后的内容会原样留着）。":

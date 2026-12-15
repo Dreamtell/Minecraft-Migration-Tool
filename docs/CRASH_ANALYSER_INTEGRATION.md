@@ -1,10 +1,9 @@
 # 崩溃分析模块（core/crash_analyser）集成说明
 
-> 来源：Crash Assistant（Java，仓库 `Crash-Assistant-app-common-config`）的业务逻辑移植。
-> 当前状态（2026-11-29）：core 内核 + hs_err 解析 + mod 快照 + 中英消息 + **Qt 诊断页**都已落地；
-> 规则集 60 条里 55 条已移植、5 条明确跳过。只剩动作按钮（`Finding.actions` 无 UI 落点）、
-> 脚本规则、Connector 外链三件没做（见 §6）。
-> 更新：2026-11-29（原 2026-11-28）
+> 来源：Crash Assistant（Java，仓库 `Crash-Assistant-app-common-config`）的业务逻辑移植，并扩展本工具内置的离线规则库与实例静态健康扫描。
+> 当前状态（2026-12-10）：core 内核 + hs_err 解析 + 通用崩溃报告/原生崩溃摘要（`report_parser.py`）+ 实例静态健康扫描（`mod_health.py`）+ **24 条内置离线扩展规则（`rules/extended.py`）** + **大白话离线解读引擎（`plain_guide.py`）** + mod 快照 + 中英消息 + **Qt 诊断页**（含大白话总览卡、三态展示切换 `大白话+专业 / 仅大白话 / 仅专业详情`、纯文本报告复制、`.log.gz` 读取与多日志自动收集）均已落地；
+> 规则集已扩展至 **79 条生效规则**（原版 55 条 + 内置离线扩展 24 条）+ **5 项实例静态健康检查**，全部配套中英文大白话解读。
+> 更新：2026-12-10（原 2026-12-08）
 
 ## 1. 为什么这样切
 
@@ -71,16 +70,20 @@ app：规则匹配 + mod 差分 ────────→  ├─ modlist.py  
 - 版本比较、modlist 解析/写出、日志对象与正则检查、运行上下文推断
 - **规则引擎**：`analyser.py`（catalog + overrides → Findings，按优先级去重排序）
 - **hs_err 解析**：`hs_err_parser.py`（Problematic frame / 页文件）
-- **Qt 诊断页**（2026-11-29）：`ui/qt_main/crash_page.py` 独立窗口
+- **大白话离线解读**：`plain_guide.py` 为全部 79 条规则、5 项静态健康扫描及通用崩溃报告/原生崩溃摘要提供通俗解读（通俗标题、一句话原因、重点检查的 `.jar`/`.toml` 文件、分步操作建议），支持中英文并生成顶部「💡 大白话总览（先看这里）」速览卡；Qt 诊断窗提供 `both`（大白话 + 专业，默认）/ `plain`（仅大白话）/ `tech`（仅专业详情）三态实时切换，复制报告也会同步输出大白话速览与明细。
+- **Qt 诊断页**（2026-11-29 起，2026-12-10 增强）：`ui/qt_main/crash_page.py` 独立窗口
   （顶栏「🩺 崩溃诊断」+ 源路径卡里的「诊断这个实例的崩溃 ›」，非模态单例）；
-  后台 QThread 跑 `load_mods` + `diff_and_update` + `from_instance_dir` +
-  `analyse(language=界面语言)` → 结论卡片（标题 / RichText 正文 / 相关日志）；
-  三种空状态分开提示，状态行如实写「K 条规则未启用」。
+  支持直接分析整合包实例目录、`crash-reports` / `crash-report` / `logs` 文件夹，以及通过「➕ 添加文件」或**拖拽文件/文件夹进窗口**自选分析目标（自动按文件名与内容推断 `LogType`，并尽量反推所属实例的 `mods/`）；
+  后台 QThread 跑日志收集 + 可选 `load_mods` / `diff_and_update` + `analyse(language=界面语言)` → 结论卡片（标题 / RichText 正文 / 相关日志）；
+  空状态分开提示，状态行如实写「K 条规则未启用」。
 - **规则集：60 条里 55 条已移植**，5 条明确跳过（原因见 `rules/__init__.py::NOT_PORTED`）
-- 测试：`tools/test_crash_core.py`（28 例）、`tools/test_crash_rules.py`（17 例）、
-  `tools/test_crash_mixin.py`（7 例）、`tools/test_crash_mods.py`（15 例）、
-  `tools/test_crash_i18n.py`（8 例）、`tools/test_qt_crash_page.py`（27 例），
+- 测试：`tools/test_crash_core.py`、`tools/test_crash_rules.py`、
+  `tools/test_crash_mixin.py`、`tools/test_crash_mods.py`、
+  `tools/test_crash_i18n.py`、`tools/test_qt_crash_page.py`，
   `python tools/run_all.py crash` 全过
+- 注意：`collect_logs()` 默认只收集 `latest.log` / `crash-reports/` / `hs_err_pid*.log`，
+  故 55 条已移植规则里仅监听 `STDERR_STREAM` / `LAUNCHER_LOG` / `WIN_EVENT` 的 3 条
+  （`FerriteCoreNeighborTable`、`PhysX_64`、`WasClosedByWindows`）需由外部传入对应 `LogType` 才会触发。
 
 ### 规则怎么组织的
 

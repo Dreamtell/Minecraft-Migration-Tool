@@ -8,7 +8,7 @@
     同一套窗口体系：**非模态、单例**（已经开着就 raise + activate，不重复开）。
 
 线程
-    分析要读几百 MB 日志、扫 jar、跑 48 条规则，绝不能占主线程：
+    分析要读几百 MB 日志、扫 jar、跑 55 条规则，绝不能占主线程：
     `CrashWorker` 放进 `QThread`，只通过 Signal 把**纯数据**（dict / list）送回来。
     快照写入（`diff_and_update`）有副作用，只在用户点「开始分析」时调一次；
     分析期间按钮置灰、重复点击直接忽略。
@@ -32,7 +32,11 @@
     正文里的 HTML（`<strong>`、`<span style=...>`）原样交给 QLabel 的 RichText 渲染，
     **不剥标签**（core 有意保留展示格式）。
 """
+import html as _html
+import json as _json
 import os
+import re as _re
+import subprocess as _subprocess
 import sys
 from pathlib import Path
 
@@ -46,7 +50,7 @@ from ui.qt_frame_anim import FrameAnim  # noqa: E402
 from ui.qt_main import look  # noqa: E402
 from ui.qt_main.dialog_style import theme_for  # noqa: E402
 from ui.qt_main.grad_button import GradientButton, tk  # noqa: E402
-from ui.qt_main.smooth import SmoothScrollArea  # noqa: E402
+from ui.qt_main.smooth import SmoothList, SmoothScrollArea  # noqa: E402
 from ui.qt_win import fit_window  # noqa: E402
 from utils import fx, i18n  # noqa: E402
 from utils.i18n import tr, trf, trp  # noqa: E402
@@ -108,6 +112,69 @@ def rich_text(message):
     return str(message or "").replace("\r\n", "\n").replace("\n", "<br/>")
 
 
+_HTML_TAG_RE = _re.compile(r"<[^>]+>")
+
+
+def strip_html(text):
+    """把 RichText 规则消息转成干净纯文本，供「复制诊断报告」使用。"""
+    s = str(text or "").replace("\r\n", "\n")
+    s = _re.sub(r"<br\s*/?>", "\n", s, flags=_re.IGNORECASE)
+    s = _HTML_TAG_RE.sub("", s)
+    return _html.unescape(s).strip()
+
+
+def format_plain_report(payload):
+    """把一次分析结果格式化成可直接粘贴求助/发帖的纯文本诊断报告（含大白话与专业详情）。"""
+    data = payload if isinstance(payload, dict) else {}
+    lines = []
+    env = data.get("env") or {}
+    env_bits = []
+    if env.get("mc_version"):
+        env_bits.append("MC %s" % env["mc_version"])
+    if env.get("loader"):
+        ver = (" %s" % env["loader_version"]) if env.get("loader_version") else ""
+        env_bits.append("%s%s" % (env["loader"], ver))
+    if env.get("java_version"):
+        env_bits.append("Java %s" % env["java_version"])
+    if env.get("mods_count"):
+        env_bits.append("Mods: %d" % int(env["mods_count"]))
+    if env.get("renderer"):
+        env_bits.append("GPU: %s" % env["renderer"])
+
+    lines.append("=== Minecraft 崩溃诊断报告 ===")
+    if env_bits:
+        lines.append("环境: " + " | ".join(env_bits))
+    lines.append("统计: 已分析 %d 个日志 · 命中 %d 条结论" % (
+        int(data.get("logs") or 0), len(data.get("findings") or ()),
+    ))
+    overview = data.get("overview_plain")
+    if isinstance(overview, dict) and overview.get("message"):
+        lines.append("")
+        lines.append("【大白话速览】")
+        for o_line in strip_html(overview["message"]).splitlines():
+            lines.append("  " + o_line)
+    lines.append("")
+    for idx, item in enumerate(data.get("findings") or (), 1):
+        plain_title = str(item.get("plain_title") or "").strip()
+        raw_title = str(item.get("title") or "")
+        header = ("[%d] %s (%s)" % (idx, plain_title, raw_title)) if plain_title else ("[%d] %s" % (idx, raw_title))
+        lines.append(header)
+        if item.get("logs"):
+            lines.append("    相关日志: " + ", ".join(str(x) for x in item["logs"]))
+        plain_body = strip_html(item.get("plain_message") or "")
+        if plain_body:
+            lines.append("    [大白话]")
+            for p_line in plain_body.splitlines():
+                lines.append("      " + p_line)
+        body = strip_html(item.get("message") or "")
+        if body:
+            lines.append("    [专业详情]")
+            for b_line in body.splitlines():
+                lines.append("      " + b_line)
+        lines.append("")
+    return "\n".join(lines).strip() + "\n"
+
+
 def _skipped_count():
     """未启用规则条数；core 拿不到时给 0（界面不能因此打不开）。"""
     try:
@@ -124,11 +191,11 @@ def status_text(logs_n, findings_n, skipped_n):
 
 
 def logs_folder(instance_dir):
-    """这个实例的 logs 目录（Path），找不到返回 None。
+    """这个实例的 logs 或 crash-reports 目录（Path），找不到返回 None。
 
     布局以 core/crash_analyser/logs.py 的 collect_logs 为准：优先 <实例>/logs，
-    其次 <实例>/.minecraft/logs。这里**故意重新判一遍**而不去调 collect_logs ——
-    后者要读文件、建 Log 对象，只为了拿个目录太贵，而且包外也没导出目录。
+    其次 <实例>/.minecraft/logs；如果传入路径本身就是 logs / crash-reports / crash-report，
+    直接返回它自己；若只有 crash-reports 文件夹，也回退打开它。
 
     ⚠ 必须先判空串再构造 Path：`Path("") == Path(".")`，cwd 里正好有 logs/ 时
     会把它当成实例的日志目录（用户看到的就是"点了打开日志，开的是项目目录"）。
@@ -140,7 +207,18 @@ def logs_folder(instance_dir):
         root = Path(text)
     except (TypeError, ValueError):
         return None
-    for folder in (root / "logs", root / ".minecraft" / "logs"):
+    if root.is_file():
+        return root.parent if root.parent.is_dir() else None
+    if root.is_dir() and root.name.lower() in ("logs", "crash-reports", "crash-report"):
+        return root
+    for folder in (
+        root / "logs",
+        root / ".minecraft" / "logs",
+        root / "crash-reports",
+        root / "crash-report",
+        root / ".minecraft" / "crash-reports",
+        root / ".minecraft" / "crash-report",
+    ):
         if folder.is_dir():
             return folder
     return None
@@ -150,19 +228,22 @@ def logs_folder(instance_dir):
 # 路径卡里的小链接
 # ======================================================================
 class CrashLink(QtWidgets.QPushButton):
-    """「诊断这个实例的崩溃 ›」：一小行链接样式的按钮，跟着主题换色。
+    """「诊断这个实例的崩溃 ›」：只包住文字本身的小链接按钮，跟着主题换色。
 
-    没填路径时由 `set_path_available("")` 置灰，悬停提示「先选择旧版整合包路径」。
+    没填路径时由 `set_path_available("")` 置灰，悬停提示对应的空路径文案；
+    水平 SizePolicy 设为 Fixed，避免放进 QVBoxLayout 后被拉成一整行导致点右边空白也触发。
     """
 
-    def __init__(self, parent=None, theme=None, on_click=None):
+    def __init__(self, parent=None, theme=None, on_click=None, empty_tip=None):
         super().__init__(tr("诊断这个实例的崩溃 ›"), parent)
+        self._empty_tip = empty_tip or "先选择旧版整合包路径"
         self.setObjectName("crashLink")
         self.setFlat(True)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
         self.setCursor(QtCore.Qt.PointingHandCursor)
         self.setFocusPolicy(QtCore.Qt.NoFocus)
         self.setMinimumHeight(int(round(tk(22))))
-        self.setToolTip(tr("先选择旧版整合包路径"))
+        self.setToolTip(tr(self._empty_tip))
         if on_click is not None:
             self.clicked.connect(lambda _=False: on_click())
         self.set_theme(theme)
@@ -173,20 +254,21 @@ class CrashLink(QtWidgets.QPushButton):
         self.setStyleSheet(
             "QPushButton#crashLink { background: transparent; border: none; padding: 0;"
             " text-align: left; color: %s; font-size: 9pt; }"
-            "QPushButton#crashLink:hover { color: %s; }"
-            "QPushButton#crashLink:disabled { color: %s; }"
+            "QPushButton#crashLink:hover { color: %s; text-decoration: underline; }"
+            "QPushButton#crashLink:disabled { color: %s; text-decoration: none; }"
             % (c["accent"], hover, c["muted"]))
+        self.adjustSize()
 
     def set_path_available(self, path):
         """路径非空才能点（是否**有效**交给打开的窗口去判断，和按钮可用性无关）。"""
         has_path = bool(str(path or "").strip())
         self.setEnabled(has_path)
-        self.setToolTip("" if has_path else tr("先选择旧版整合包路径"))
+        self.setToolTip("" if has_path else tr(self._empty_tip))
 
 
-def make_crash_link(parent, theme=None, on_click=None):
-    """给主界面路径卡用的一行小链接。"""
-    return CrashLink(parent, theme=theme, on_click=on_click)
+def make_crash_link(parent, theme=None, on_click=None, empty_tip=None):
+    """给主界面路径卡用的文字链接。"""
+    return CrashLink(parent, theme=theme, on_click=on_click, empty_tip=empty_tip)
 
 
 # ======================================================================
@@ -223,14 +305,49 @@ def _title_font(base, pt=10.5):
     return f
 
 
-class FindingCard(_CardBase):
-    """一条命中结论：标题 + 正文（RichText）+ 相关日志 + 动作按钮。"""
+# 展示模式：both（大白话 + 专业详情，默认）、plain（仅大白话）、tech（仅专业详情）
+DISPLAY_MODES = ("both", "plain", "tech")
 
-    def __init__(self, item, theme=None, parent=None):
+
+class FindingCard(_CardBase):
+    """一条命中结论：标题 + 大白话解读区 + 专业详情正文（RichText）+ 相关日志 + 动作按钮。"""
+
+    def __init__(self, item, theme=None, parent=None, display_mode="both"):
         super().__init__(theme, parent)
         self.priority = int(item.get("priority") or 0)
+        self._display_mode = display_mode if display_mode in DISPLAY_MODES else "both"
+        self._has_plain = bool(str(item.get("plain_message") or "").strip())
+
         self.title_label = QtWidgets.QLabel(str(item.get("title") or ""), self)
         self.title_label.setFont(_title_font(self.title_label.font()))
+
+        self.plain_title_label = QtWidgets.QLabel(self)
+        self.plain_title_label.setWordWrap(True)
+        self.plain_title_label.setFont(_title_font(self.plain_title_label.font(), 10.0))
+        plain_title = str(item.get("plain_title") or "").strip()
+        if plain_title:
+            self.plain_title_label.setText(trp("💬 大白话：{0}", plain_title))
+        else:
+            self.plain_title_label.hide()
+
+        self.plain_body_label = QtWidgets.QLabel(self)
+        self.plain_body_label.setTextFormat(QtCore.Qt.RichText)
+        self.plain_body_label.setWordWrap(True)
+        self.plain_body_label.setText(rich_text(item.get("plain_message")))
+        self.plain_body_label.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+
+        self.plain_box = QtWidgets.QFrame(self)
+        self.plain_box.setObjectName("crashPlainBox")
+        plain_lay = QtWidgets.QVBoxLayout(self.plain_box)
+        plain_lay.setContentsMargins(10, 8, 10, 8)
+        plain_lay.setSpacing(4)
+        if plain_title:
+            plain_lay.addWidget(self.plain_title_label)
+        plain_lay.addWidget(self.plain_body_label)
+
+        self.tech_header_label = QtWidgets.QLabel(tr("专业详情"), self)
+        self.tech_header_label.setFont(_title_font(self.tech_header_label.font(), 9.0))
+
         self.body_label = QtWidgets.QLabel(self)
         self.body_label.setTextFormat(QtCore.Qt.RichText)
         self.body_label.setWordWrap(True)
@@ -248,6 +365,8 @@ class FindingCard(_CardBase):
         lay.setContentsMargins(14, 12, 14, 12)
         lay.setSpacing(6)
         lay.addWidget(self.title_label)
+        lay.addWidget(self.plain_box)
+        lay.addWidget(self.tech_header_label)
         lay.addWidget(self.body_label)
         if names:
             lay.addWidget(self.logs_label)
@@ -272,15 +391,35 @@ class FindingCard(_CardBase):
             row.addStretch(1)
             lay.addLayout(row)
 
+        self.set_display_mode(self._display_mode)
         self.set_theme(theme)
+
+    def set_display_mode(self, mode):
+        """切换单张卡片的显示模式：both / plain / tech。"""
+        mode = mode if mode in DISPLAY_MODES else "both"
+        self._display_mode = mode
+        show_plain = self._has_plain and mode in ("both", "plain")
+        show_tech = (mode in ("both", "tech")) or (not self._has_plain)
+        self.plain_box.setVisible(show_plain)
+        self.tech_header_label.setVisible(show_plain and show_tech)
+        self.body_label.setVisible(show_tech)
 
     def set_theme(self, theme):
         super().set_theme(theme)
         c = card_colors(self._theme)
+        dark = look.is_dark(self._theme)
+        plain_bg = _mix(c["bg"], c["accent"], 0.14 if dark else 0.08)
+        plain_edge = _mix(c["edge"], c["accent"], 0.45)
         # 高优先级（>0）用警示色标标题，普通规则用强调色
         self.title_label.setStyleSheet(
             "color: %s; background: transparent;"
             % (c["warn"] if self.priority > 0 else c["accent"]))
+        self.plain_box.setStyleSheet(
+            "QFrame#crashPlainBox { background: %s; border: 1px solid %s; border-radius: 6px; }"
+            % (plain_bg, plain_edge))
+        self.plain_title_label.setStyleSheet("color: %s; background: transparent;" % c["accent"])
+        self.plain_body_label.setStyleSheet("color: %s; background: transparent;" % c["fg"])
+        self.tech_header_label.setStyleSheet("color: %s; background: transparent;" % c["muted"])
         self.body_label.setStyleSheet("color: %s; background: transparent;" % c["fg"])
         self.logs_label.setStyleSheet(
             "color: %s; background: transparent; font-size: 8.5pt;" % c["muted"])
@@ -318,50 +457,229 @@ class InfoCard(_CardBase):
 
 
 # ======================================================================
-# 后台分析
+# 后台分析（独立子进程隔离 GIL，彻底避免拖卡主界面动态视频背景）
 # ======================================================================
-class CrashWorker(QtCore.QObject):
-    """在 QThread 里跑 load_mods → diff_and_update → from_instance_dir → analyse。
+CRASH_SUBPROCESS_ARG = "--crash-analyse"
 
-    只回传纯数据（dict/list），不把 Log / Finding 对象带过线程边界 —— 主线程那边
-    不需要再碰 core，也不担心 reader 缓存是哪个线程填的。
+
+def run_analysis_payload(instance_dir="", language=None, custom_files=None):
+    """执行一次完整的崩溃日志收集、模组扫描、快照差分与规则分析，返回纯 JSON 友好字典。
+
+    供独立子进程入口（`run_analysis_subprocess_cli`）和进程内回退路径共用。
+    """
+    from core.crash_analyser import (
+        analyse,
+        build_overview_plain,
+        collect_custom_logs,
+        diff_and_update,
+        explain_finding,
+        from_instance_dir,
+        from_logs,
+        infer_instance_dir,
+        load_mods,
+        skipped_rules,
+    )
+
+    inst = str(instance_dir or "").strip()
+    custom = [str(p) for p in (custom_files or ()) if str(p or "").strip()]
+    lang = language or i18n.language()
+    extra_logs = collect_custom_logs(custom) if custom else []
+
+    # 反推实际用于加载 mods 与写快照的实例目录：
+    # 若主路径本身是实例目录（含 mods/），用它；若是 crash-reports 或自选文件，
+    # 向上反推父级是否存在 mods/，没有就纯按日志分析（不强行写快照）。
+    mod_root = None
+    if inst:
+        p = Path(inst)
+        if p.is_dir() and ((p / "mods").is_dir() or (p / ".minecraft" / "mods").is_dir()):
+            mod_root = p / ".minecraft" if (not (p / "mods").is_dir() and (p / ".minecraft" / "mods").is_dir()) else p
+        else:
+            mod_root = infer_instance_dir([p])
+    if mod_root is None and custom:
+        mod_root = infer_instance_dir(custom)
+
+    mods = load_mods(mod_root) if mod_root is not None else []
+    if inst:
+        p = Path(inst)
+        if p.is_dir():
+            ctx = from_instance_dir(p, mods=mods, extra_logs=extra_logs)
+            # 主路径直接指 crash-reports/logs 等子目录但反推出了实例根，修正 instance_dir 供规则找 mods_folder
+            if mod_root is not None and ctx.instance_dir != mod_root:
+                ctx.instance_dir = mod_root
+        else:
+            # 主路径框里直接填了单个日志文件路径
+            single = collect_custom_logs([p])
+            ctx = from_logs(single + extra_logs, instance_dir=mod_root, mods=mods)
+    else:
+        ctx = from_logs(extra_logs, instance_dir=mod_root, mods=mods)
+
+    # 只在存在真实实例目录（有 mods/）时写快照差分，避免给临时散装日志目录写无意义快照
+    if mod_root is not None:
+        ctx.mod_diff = diff_and_update(mod_root, mods)
+
+    findings = analyse(ctx.logs, ctx, language=lang)
+    items = []
+    for finding in findings:
+        names = []
+        for log in finding.logs:
+            name = getattr(log, "file_name", None) or Path(log.path).name
+            if name not in names:
+                names.append(name)
+        plain = explain_finding(finding.reason_name, finding.message, language=lang)
+        items.append({
+            "title": finding.reason_name,
+            "message": finding.message,
+            "plain_title": plain.title,
+            "plain_message": plain.to_rich_html(language=lang),
+            "priority": finding.priority,
+            "logs": names,
+            "actions": [dict(a) for a in (finding.actions or [])],
+        })
+    overview_plain = build_overview_plain(items, language=lang) if items else None
+    env_info = {
+        "mc_version": ctx.minecraft_version or "",
+        "loader": ctx.loader or "",
+        "loader_version": ctx.loader_version or "",
+        "java_version": ctx.java_version or "",
+        "renderer": ctx.renderer or "",
+        "mods_count": len(mods),
+        "mod_root": str(mod_root) if mod_root is not None else "",
+    }
+    return {
+        "logs": len(ctx.logs),
+        "findings": items,
+        "overview_plain": overview_plain,
+        "skipped": len(skipped_rules()),
+        "language": lang,
+        "env": env_info,
+    }
+
+
+def run_analysis_subprocess_cli():
+    """独立子进程 CLI 入口：stdin 读 JSON 参数，stdout 写 JSON 结果（零 Qt/Tk 依赖）。"""
+    try:
+        raw = sys.stdin.buffer.read()
+        req = _json.loads(raw.decode("utf-8") or "{}")
+        payload = run_analysis_payload(
+            instance_dir=req.get("instance_dir", ""),
+            language=req.get("language") or None,
+            custom_files=req.get("custom_files") or (),
+        )
+        out = _json.dumps({"ok": True, "payload": payload}, ensure_ascii=False).encode("utf-8")
+        sys.stdout.buffer.write(out)
+        sys.stdout.buffer.flush()
+        return 0
+    except Exception as exc:
+        err = _json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False).encode("utf-8")
+        try:
+            sys.stdout.buffer.write(err)
+            sys.stdout.buffer.flush()
+        except Exception:
+            pass
+        return 1
+
+
+def _analysis_subprocess_cmd():
+    """返回拉起崩溃分析独立子进程的命令与工作目录；不可用时返回 (None, None)。"""
+    app_root = Path(__file__).resolve().parents[2]
+    if getattr(sys, "frozen", False):
+        return [sys.executable, CRASH_SUBPROCESS_ARG], str(app_root)
+    app_py = app_root / "app.py"
+    if not app_py.is_file():
+        return None, None
+    # 源码模式优先跳过 app.py 顶层 tkinter/tendo 等重导入，直接最小脚本调用本模块 CLI，
+    # 启动快 ~250ms 且不触发单实例锁或 GUI 模块。
+    code = (
+        "import sys; sys.path.insert(0, %r); "
+        "from ui.qt_main.crash_page import run_analysis_subprocess_cli; "
+        "raise SystemExit(run_analysis_subprocess_cli())"
+    ) % str(app_root)
+    return [sys.executable, "-c", code], str(app_root)
+
+
+def _run_analysis_in_subprocess(instance_dir, language, custom_files):
+    """在独立子进程中运行分析；子进程本身不可拉起时返回 None 交由调用方回退进程内执行。"""
+    cmd, cwd = _analysis_subprocess_cmd()
+    if not cmd:
+        return None
+    req_bytes = _json.dumps({
+        "instance_dir": instance_dir,
+        "language": language,
+        "custom_files": list(custom_files or ()),
+    }, ensure_ascii=False).encode("utf-8")
+    creationflags = getattr(_subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    try:
+        proc = _subprocess.run(
+            cmd,
+            input=req_bytes,
+            stdout=_subprocess.PIPE,
+            stderr=_subprocess.PIPE,
+            cwd=cwd,
+            env=env,
+            creationflags=creationflags,
+            timeout=120,
+        )
+    except Exception:
+        return None
+    raw_out = (proc.stdout or b"").strip()
+    if not raw_out:
+        return None
+    try:
+        resp = _json.loads(raw_out.decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+    if not isinstance(resp, dict) or "ok" not in resp:
+        return None
+    return resp
+
+
+class CrashWorker(QtCore.QObject):
+    """在 QThread 里调度崩溃分析（优先独立子进程隔离 GIL，彻底不卡主界面视频背景）。
+
+    支持三种输入组合：
+      1. 只给整合包实例目录（原路径）→ 扫 mods + 快照差分 + 收集 logs/crash-reports/hs_err；
+      2. 给 crash-reports / logs / 散装日志目录或单个文件 → 不强求 mods/config，有就自动反推；
+      3. 给自定义文件/目录列表 custom_files（可与实例目录共存）→ 自动推断 LogType 并合并分析。
+
+    为什么优先独立子进程：
+      扫描几百个 mod JAR（zipfile 纯 Python 解析）与几十条日志正则会连续霸占 Python GIL
+      长达 2~5 秒，把同进程主线程的 60fps 动态视频背景绘制拖卡。放在独立子进程里运行，
+      主进程 QThread 只在 OS 层面阻塞等待管道返回（自动释放 GIL），主界面丝滑不掉帧。
+      若子进程因极端环境无法拉起，自动静默回退到进程内 `run_analysis_payload`。
     """
 
     finished = QtCore.Signal(object)      # payload: {"logs": n, "findings": [...], "skipped": k}
     failed = QtCore.Signal(str)
 
-    def __init__(self, instance_dir, language=None, parent=None):
+    def __init__(self, instance_dir="", language=None, custom_files=None, parent=None,
+                 use_subprocess=True):
         super().__init__(parent)
-        self.instance_dir = str(instance_dir)
+        self.instance_dir = str(instance_dir or "").strip()
+        self.custom_files = [str(p) for p in (custom_files or ()) if str(p or "").strip()]
         self.language = language or i18n.language()
+        self.use_subprocess = bool(use_subprocess)
 
     @QtCore.Slot()
     def run(self):
         try:
-            from core.crash_analyser import (
-                analyse, diff_and_update, from_instance_dir, load_mods, skipped_rules)
-            mods = load_mods(self.instance_dir)
-            # 先建上下文（只读），再动快照：diff_and_update **有副作用**（写快照），
-            # 只在用户点「开始分析」这一刻调用一次，且不放在 from_instance_dir 之前。
-            ctx = from_instance_dir(self.instance_dir, mods=mods)
-            ctx.mod_diff = diff_and_update(self.instance_dir, mods)
-            findings = analyse(ctx.logs, ctx, language=self.language)
-            items = []
-            for finding in findings:
-                names = []
-                for log in finding.logs:
-                    name = getattr(log, "file_name", None) or Path(log.path).name
-                    if name not in names:
-                        names.append(name)
-                items.append({
-                    "title": finding.reason_name,
-                    "message": finding.message,
-                    "priority": finding.priority,
-                    "logs": names,
-                    "actions": [dict(a) for a in (finding.actions or [])],
-                })
-            payload = {"logs": len(ctx.logs), "findings": items,
-                       "skipped": len(skipped_rules()), "language": self.language}
+            if self.use_subprocess:
+                resp = _run_analysis_in_subprocess(
+                    self.instance_dir, self.language, self.custom_files
+                )
+                if resp is not None:
+                    if resp.get("ok"):
+                        self.finished.emit(resp.get("payload") or {})
+                    else:
+                        self.failed.emit(str(resp.get("error") or tr("未知错误")))
+                    return
+            payload = run_analysis_payload(
+                instance_dir=self.instance_dir,
+                language=self.language,
+                custom_files=self.custom_files,
+            )
         except Exception as error:                       # 规则/日志损坏都不该炸掉窗口
             self.failed.emit(str(error))
             return
@@ -386,36 +704,41 @@ class CrashWindow(QtWidgets.QDialog):
         self._thread = None
         self._worker = None
         self.cards = []
+        self.custom_files = []                   # 用户自选或拖入的文件 / 文件夹路径（保序去重）
+        self._last_payload = None                # 最近一次分析结果（供复制诊断报告使用）
+        self.display_mode = "both"               # both（大白话+专业）/ plain（仅大白话）/ tech（仅专业）
+        self.overview_card = None                # 顶部大白话速览卡（不计入 self.cards，避免影响卡片计数）
         self.skipped_count = _skipped_count()
 
         self.setWindowTitle(tr("🩺 崩溃诊断"))
         self.setModal(False)
-        fit_window(self, 640, 420, 860, 640)
+        self.setAcceptDrops(True)
+        fit_window(self, 660, 460, 880, 680)
 
         root = QtWidgets.QVBoxLayout(self)
         root.setContentsMargins(12, 12, 12, 10)
         root.setSpacing(8)
 
-        # ---- 顶部一行：实例路径 + 浏览 + 开始分析 + 状态行 ----
+        # ---- 顶部一行：实例/日志目录 + 浏览 + 开始分析 + 状态行 ----
         top = QtWidgets.QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
         top.setSpacing(8)
         self.path_edit = QtWidgets.QLineEdit(self)
         self.path_edit.setPlaceholderText(
-            tr("整合包实例目录（含 mods/ 和 logs/ 的那个文件夹）"))
+            tr("实例目录 / crash-reports 文件夹，或直接把日志文件拖进窗口"))
         self.path_edit.setMinimumWidth(220)
         self.path_edit.returnPressed.connect(self.start_analysis)
         top.addWidget(self.path_edit, 3)
 
         self.browse_btn = GradientButton("📂", kind="neutral", theme=self._theme,
                                         height=30)
-        self.browse_btn.setToolTip(tr("浏览…（选择要诊断的实例目录）"))
+        self.browse_btn.setToolTip(tr("浏览文件夹（实例目录、crash-reports 或 logs 文件夹）"))
         self.browse_btn.clicked.connect(self._browse)
         top.addWidget(self.browse_btn)
 
         self.analyse_btn = GradientButton(tr("开始分析"), kind="add", theme=self._theme,
                                           height=30)
-        self.analyse_btn.setToolTip(tr("读取日志、比对模组快照并跑规则"))
+        self.analyse_btn.setToolTip(tr("读取日志、崩溃报告、比对模组快照并跑规则"))
         self.analyse_btn.clicked.connect(self.start_analysis)
         top.addWidget(self.analyse_btn)
 
@@ -426,6 +749,46 @@ class CrashWindow(QtWidgets.QDialog):
         self.status_label.setMaximumWidth(340)
         top.addWidget(self.status_label, 2)
         root.addLayout(top)
+
+        # ---- 自定义文件区：可自选文件 / 拖入窗口 / 移除 / 清空 ----
+        custom_bar = QtWidgets.QHBoxLayout()
+        custom_bar.setContentsMargins(0, 0, 0, 0)
+        custom_bar.setSpacing(6)
+
+        self.add_files_btn = GradientButton(tr("➕ 添加文件"), kind="neutral",
+                                            theme=self._theme, height=28)
+        self.add_files_btn.setToolTip(
+            tr("手动选择一个或多个日志 / 崩溃报告文件（支持 .log / .txt / hs_err），也可以直接拖入本窗口"))
+        self.add_files_btn.clicked.connect(self._browse_files)
+        custom_bar.addWidget(self.add_files_btn)
+
+        self.clear_files_btn = GradientButton(tr("清空自选"), kind="neutral",
+                                              theme=self._theme, height=28)
+        self.clear_files_btn.setToolTip(tr("清空下方自选 / 拖入的文件列表"))
+        self.clear_files_btn.clicked.connect(self.clear_custom_files)
+        custom_bar.addWidget(self.clear_files_btn)
+
+        self.custom_hint_label = QtWidgets.QLabel(self)
+        self.custom_hint_label.setWordWrap(True)
+        custom_bar.addWidget(self.custom_hint_label, 1)
+
+        self.mode_btn = GradientButton(self._mode_btn_label(), kind="neutral",
+                                       theme=self._theme, height=28)
+        self.mode_btn.setToolTip(tr("切换分析结果展示方式：大白话+专业 / 仅大白话 / 仅专业详情"))
+        self.mode_btn.clicked.connect(self._cycle_display_mode)
+        custom_bar.addWidget(self.mode_btn)
+        root.addLayout(custom_bar)
+
+        self.files_list = SmoothList(self)
+        self.files_list.setObjectName("crashFilesList")
+        self.files_list.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+        self.files_list.setMaximumHeight(92)
+        self.files_list.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.files_list.customContextMenuRequested.connect(self._files_context_menu)
+        self.files_list.itemDoubleClicked.connect(lambda item: self.remove_custom_file(item.data(QtCore.Qt.UserRole)))
+        self.files_list.setToolTip(tr("双击或右键可移除单条；支持直接把文件或文件夹拖入窗口"))
+        self.files_list.hide()
+        root.addWidget(self.files_list)
 
         # ---- 结论卡片（可滚动；滚轮平滑，同设置窗） ----
         self.scroll = SmoothScrollArea(self)
@@ -452,6 +815,12 @@ class CrashWindow(QtWidgets.QDialog):
                             "不是主界面「执行日志」里的那份（那是本工具自己的会话日志）")
         self.open_logs_btn.clicked.connect(self._open_logs_folder)
         bar.addWidget(self.open_logs_btn)
+        self.copy_report_btn = GradientButton(tr("📋 复制诊断报告"), kind="neutral",
+                                              theme=self._theme, height=30)
+        self.copy_report_btn.setToolTip(tr("把当前环境摘要与全部诊断结论复制为纯文本，方便求助或存档"))
+        self.copy_report_btn.setEnabled(False)
+        self.copy_report_btn.clicked.connect(self._copy_report)
+        bar.addWidget(self.copy_report_btn)
         bar.addStretch(1)
         self.close_btn = QtWidgets.QPushButton(tr("✕ 关闭"), self)
         look.style_button(self.close_btn, "neutral")
@@ -465,9 +834,11 @@ class CrashWindow(QtWidgets.QDialog):
         self._apply_style()
         self.set_instance_dir(instance_dir)
         self._refresh_open_logs_btn()
-        self._add_info(tr("先选择实例目录"), tr(
-            "点开上方的「📂」选一个整合包实例（就是那个有 mods/ 和 logs/ 的文件夹），"
-            "然后点「开始分析」。分析在后台线程跑，窗口不会卡住。"))
+        self._refresh_custom_files_ui()
+        self._add_info(tr("先选择实例目录或添加日志文件"), tr(
+            "点开上方的「📂」选整合包实例 / crash-reports / logs 文件夹，"
+            "或直接把崩溃报告、latest.log、hs_err 等文件拖入窗口，再点「开始分析」。"
+            "分析在后台线程跑，窗口不会卡住。"))
 
     # ---------------- 对外 ----------------
     def set_instance_dir(self, path):
@@ -488,8 +859,12 @@ class CrashWindow(QtWidgets.QDialog):
             return
         self._theme = dict(theme)
         self._apply_style()
-        for widget in (self.browse_btn, self.analyse_btn, self.open_logs_btn):
+        for widget in (self.browse_btn, self.analyse_btn, self.open_logs_btn,
+                       self.copy_report_btn, self.add_files_btn, self.clear_files_btn,
+                       self.mode_btn):
             widget.set_theme(self._theme)
+        if self.overview_card is not None:
+            self.overview_card.set_theme(self._theme)
         for card in self.cards:
             card.set_theme(self._theme)
 
@@ -546,12 +921,47 @@ class CrashWindow(QtWidgets.QDialog):
             }}
             QScrollArea {{ background: transparent; }}
             QWidget#crashInner {{ background: transparent; }}
+            QListWidget#crashFilesList {{
+                background: {entry_bg}; color: {entry_fg};
+                border: 1px solid {edge}; border-radius: 8px; padding: 3px 6px;
+                selection-background-color: {sel_bg}; selection-color: {sel_fg};
+            }}
         """)
         self.status_label.setStyleSheet(
             "color: %s; background: transparent; font-size: 9pt;" % muted)
+        self.custom_hint_label.setStyleSheet(
+            "color: %s; background: transparent; font-size: 8.5pt;" % muted)
 
     # ---------------- 卡片操作 ----------------
+    def _mode_btn_label(self):
+        return {
+            "both": tr("💬 显示：大白话 + 专业"),
+            "plain": tr("💬 显示：仅大白话"),
+            "tech": tr("🔧 显示：仅专业详情"),
+        }.get(self.display_mode, tr("💬 显示：大白话 + 专业"))
+
+    def set_display_mode(self, mode):
+        """切换诊断结论展示风格（both / plain / tech），实时更新现有卡片。"""
+        if mode not in DISPLAY_MODES:
+            return
+        self.display_mode = mode
+        self.mode_btn.setText(self._mode_btn_label())
+        if self.overview_card is not None:
+            self.overview_card.setVisible(mode in ("both", "plain"))
+        for card in self.cards:
+            if isinstance(card, FindingCard):
+                card.set_display_mode(mode)
+
+    def _cycle_display_mode(self):
+        idx = DISPLAY_MODES.index(self.display_mode) if self.display_mode in DISPLAY_MODES else 0
+        self.set_display_mode(DISPLAY_MODES[(idx + 1) % len(DISPLAY_MODES)])
+
     def _clear_cards(self):
+        if self.overview_card is not None:
+            self.cards_layout.removeWidget(self.overview_card)
+            self.overview_card.setParent(None)
+            self.overview_card.deleteLater()
+            self.overview_card = None
         for card in self.cards:
             self.cards_layout.removeWidget(card)
             card.setParent(None)
@@ -568,7 +978,22 @@ class CrashWindow(QtWidgets.QDialog):
         self._add_widget(InfoCard(title, body, self._theme, self.inner))
 
     def _add_card(self, item):
-        self._add_widget(FindingCard(item, self._theme, self.inner))
+        self._add_widget(FindingCard(item, self._theme, self.inner, display_mode=self.display_mode))
+
+    def _set_overview_card(self, overview):
+        if not isinstance(overview, dict) or not overview.get("message"):
+            return
+        card = FindingCard(
+            {"title": overview.get("title") or tr("💡 大白话总览（先看这里）"),
+             "message": overview.get("message") or "",
+             "priority": 9999},
+            self._theme, self.inner, display_mode="tech",
+        )
+        # 插入到所有 FindingCard 之前，但单独挂在 self.overview_card 上不干扰 self.cards 顺序/数量
+        self.cards_layout.insertWidget(0, card)
+        self.overview_card = card
+        self.overview_card.setVisible(self.display_mode in ("both", "plain"))
+        self._fade_in(card)
 
     def _fade_in(self, widget):
         """卡片淡入：时长乘 fx.anim_scale()，特效关闭（0）时直接到位。"""
@@ -599,9 +1024,147 @@ class CrashWindow(QtWidgets.QDialog):
     # ---------------- 交互 ----------------
     def _browse(self):
         path = QtWidgets.QFileDialog.getExistingDirectory(
-            self, tr("选择整合包实例目录"), self.path_edit.text() or str(Path.home()))
+            self, tr("选择实例或崩溃报告目录"), self.path_edit.text() or str(Path.home()))
         if path:
             self.path_edit.setText(path)
+
+    def _browse_files(self):
+        start_dir = self.path_edit.text().strip() or str(Path.home())
+        paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
+            self,
+            tr("选择要分析的日志或崩溃报告文件"),
+            start_dir,
+            tr("日志与崩溃报告 (*.log *.txt *.gz);;所有文件 (*.*)"),
+        )
+        if paths:
+            self.add_custom_files(paths)
+
+    def add_custom_files(self, paths):
+        """追加自定义文件或目录（保序去重，忽略不存在的路径），返回本次新增数量。"""
+        if getattr(self, "_busy", False):
+            return 0
+        existing = {self._norm_key(p) for p in self.custom_files}
+        added = 0
+        for raw in paths or ():
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            p = Path(text)
+            if not p.exists():
+                continue
+            key = self._norm_key(p)
+            if key in existing:
+                continue
+            existing.add(key)
+            self.custom_files.append(str(p))
+            added += 1
+        if added:
+            self._refresh_custom_files_ui()
+        return added
+
+    def remove_custom_file(self, path):
+        if getattr(self, "_busy", False) or not path:
+            return
+        target = self._norm_key(path)
+        before = len(self.custom_files)
+        self.custom_files = [p for p in self.custom_files if self._norm_key(p) != target]
+        if len(self.custom_files) != before:
+            self._refresh_custom_files_ui()
+
+    def clear_custom_files(self):
+        if getattr(self, "_busy", False):
+            return
+        if self.custom_files:
+            self.custom_files = []
+            self._refresh_custom_files_ui()
+
+    @staticmethod
+    def _norm_key(path):
+        try:
+            return str(Path(path).resolve()).lower()
+        except OSError:
+            return str(Path(path).absolute()).lower()
+
+    def _refresh_custom_files_ui(self):
+        from core.crash_analyser import infer_log_type
+        self.files_list.clear()
+        for raw in self.custom_files:
+            p = Path(raw)
+            if p.is_dir():
+                tag = "📁"
+                label = "%s %s  (%s)" % (tag, p.name or raw, raw)
+            else:
+                ltype = infer_log_type(p).name
+                label = "📄 %s  [%s]  (%s)" % (p.name, ltype, p.parent.name or str(p.parent))
+            item = QtWidgets.QListWidgetItem(label)
+            item.setData(QtCore.Qt.UserRole, raw)
+            item.setToolTip(raw)
+            self.files_list.addItem(item)
+        has_items = bool(self.custom_files)
+        self.files_list.setVisible(has_items)
+        self.clear_files_btn.setEnabled(has_items and not self._busy)
+        if has_items:
+            self.custom_hint_label.setText(
+                trf("已自选 {n} 项（可继续拖入文件/文件夹，双击条目可移除）", n=len(self.custom_files)))
+        else:
+            self.custom_hint_label.setText(
+                tr("可直接把 crash-reports 文件夹、崩溃报告或日志文件拖入此窗口"))
+
+    def _files_context_menu(self, pos):
+        item = self.files_list.itemAt(pos)
+        if item is None or self._busy:
+            return
+        menu = QtWidgets.QMenu(self)
+        act_rm = menu.addAction(tr("移除此项"))
+        act_clear = menu.addAction(tr("清空全部自选"))
+        chosen = menu.exec(self.files_list.mapToGlobal(pos))
+        if chosen is act_rm:
+            self.remove_custom_file(item.data(QtCore.Qt.UserRole))
+        elif chosen is act_clear:
+            self.clear_custom_files()
+
+    def _dropped_local_paths(self, mime):
+        if mime is None or not mime.hasUrls():
+            return []
+        out = []
+        for url in mime.urls():
+            if url.isLocalFile():
+                local = url.toLocalFile()
+                if local:
+                    out.append(local)
+        return out
+
+    def dragEnterEvent(self, event):
+        if not self._busy and self._dropped_local_paths(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if not self._busy and self._dropped_local_paths(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dropEvent(self, event):
+        if self._busy:
+            event.ignore()
+            return
+        paths = self._dropped_local_paths(event.mimeData())
+        if not paths:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        # 如果当前主路径框为空且只拖入了一个完整整合包实例目录，直接填入路径框更顺手；
+        # 其余情况（单个/多个日志文件、crash-reports 文件夹、或已有路径）一律加入自选列表。
+        if len(paths) == 1 and not self.path_edit.text().strip() and Path(paths[0]).is_dir():
+            p = Path(paths[0])
+            if (p / "mods").is_dir() or (p / ".minecraft" / "mods").is_dir():
+                self.set_instance_dir(str(p))
+                return
+        added = self.add_custom_files(paths)
+        if added:
+            self.status_label.setText(trf("已拖入 {n} 项，点「开始分析」即可诊断", n=added))
 
     def _refresh_open_logs_btn(self, *_):
         """路径为空就置灰（同 CrashLink：置灰时把原因写进 tooltip）。
@@ -654,43 +1217,58 @@ class CrashWindow(QtWidgets.QDialog):
         self._busy = bool(busy)
         self.analyse_btn.setEnabled(not busy)
         self.browse_btn.setEnabled(not busy)
+        self.add_files_btn.setEnabled(not busy)
+        self.clear_files_btn.setEnabled((not busy) and bool(self.custom_files))
         self.path_edit.setReadOnly(busy)
         self.analyse_btn.setText(tr("正在分析…") if busy else tr("开始分析"))
 
     def _show_invalid(self, reason):
         self._clear_cards()
-        self._add_info(tr("❌ 不是有效的整合包实例"),
-                       trp("原因：{0}。请选择包含 mods/、config/ 和日志的实例根目录。",
+        self._add_info(tr("❌ 路径无效或无可分析目标"),
+                       trp("原因：{0}。请选择整合包实例目录、crash-reports / logs 文件夹，或直接添加/拖入日志文件。",
                            reason))
         self.status_label.setText(trp("⚠ 路径无效：{0}", reason))
 
     @QtCore.Slot()
     def start_analysis(self):
-        """点「开始分析」：校验路径 → 起后台线程。分析期间重复点击直接忽略。"""
+        """点「开始分析」：校验路径/自选文件 → 起后台线程。分析期间重复点击直接忽略。"""
         if self._busy:
             return
         path = self.path_edit.text().strip()
-        if not path:
-            self._show_invalid(tr("还没填实例路径"))
+        custom = list(self.custom_files)
+
+        if not path and not custom:
+            self._show_invalid(tr("还没填路径，也没有添加日志文件"))
             return
-        try:
-            from core.instance_check import is_valid_instance
-            valid, reason, _details = is_valid_instance(path)
-        except Exception as error:                 # 校验本身出错也按路径无效处理
-            self._show_invalid(str(error))
-            return
-        if not valid:
-            self._show_invalid(tr(reason))
-            return
+
+        if path:
+            p = Path(path)
+            if not p.exists():
+                self._show_invalid(tr("路径不存在"))
+                return
+            # 既兼容完整整合包实例（is_valid_instance），也放行 crash-reports / logs 目录
+            # 或直接含可分析日志的目录/单个文件；只有什么都没有且没有自选文件时才拦下。
+            from core.crash_analyser import has_analyzable_logs
+            analyzable = has_analyzable_logs(p)
+            if not analyzable:
+                try:
+                    from core.instance_check import is_valid_instance
+                    valid, reason, _details = is_valid_instance(path)
+                except Exception as error:
+                    self._show_invalid(str(error))
+                    return
+                if not valid and not custom:
+                    self._show_invalid(tr(reason))
+                    return
 
         self._set_busy(True)
         self._clear_cards()
         self.status_label.setText(tr("正在读取日志并跑规则…"))
         self._add_info(tr("正在分析…"),
-                       tr("正在收集日志、比对模组快照并跑规则，请稍候。"))
+                       tr("正在收集日志、崩溃报告、比对模组快照并跑规则，请稍候。"))
 
         thread = QtCore.QThread()                  # 不挂 parent：窗口销毁也不能带走它
-        worker = CrashWorker(path, i18n.language())
+        worker = CrashWorker(path, i18n.language(), custom_files=custom)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.finished.connect(self._on_analysis_done)
@@ -699,19 +1277,22 @@ class CrashWindow(QtWidgets.QDialog):
         worker.failed.connect(thread.quit)
         thread.finished.connect(worker.deleteLater)
         thread.finished.connect(thread.deleteLater)     # 窗口先没了也照样回收线程对象
-        thread.finished.connect(self._on_thread_finished)
+        thread.finished.connect(lambda t=thread: self._on_thread_finished(t))
         thread.finished.connect(lambda t=thread: _forget_thread(t))
         _LIVE_THREADS.add(thread)
         self._thread, self._worker = thread, worker
+        self._live_workers = getattr(self, "_live_workers", set())
+        self._live_workers.add((thread, worker))
+        thread.finished.connect(lambda pair=(thread, worker): self._live_workers.discard(pair))
         thread.start()
 
     # ---------------- 线程回包 ----------------
-    @QtCore.Slot()
-    def _on_thread_finished(self):
+    def _on_thread_finished(self, thread=None):
         # 线程对象由 thread.finished → thread.deleteLater 回收（见 start_analysis）；
-        # 这里只放掉引用。不在窗口销毁时调用也没关系，模块级 _LIVE_THREADS 兜着。
-        self._thread = None
-        self._worker = None
+        # 只在当前持有的是这根刚结束的线程时才清引用，避免连续两次分析时旧线程尾包误清掉新线程！
+        if thread is None or self._thread is thread:
+            self._thread = None
+            self._worker = None
 
     @QtCore.Slot(object)
     def _on_analysis_done(self, payload):
@@ -719,25 +1300,39 @@ class CrashWindow(QtWidgets.QDialog):
             return                                  # 窗口早已收尾/重置
         self._set_busy(False)
         data = payload if isinstance(payload, dict) else {}
+        self._last_payload = data
         logs_n = int(data.get("logs") or 0)
         items = list(data.get("findings") or [])
         self.skipped_count = int(data.get("skipped") or self.skipped_count)
+        self.copy_report_btn.setEnabled(bool(items))
 
         self._clear_cards()
-        if logs_n <= 0:
+        if logs_n <= 0 and not items:
             self._add_info(tr("📭 这个实例里没有日志"), tr(
-                "没找到 logs/latest.log、crash-reports/crash-*.txt 或 hs_err_pid*.log。"
+                "没找到 logs/latest.log、debug.log、crash-reports/crash-*.txt 或 hs_err_pid*.log。"
                 "先启动一次游戏（最好让它自然崩溃一次）再来诊断。"))
         elif not items:
             self._add_info(tr("🤔 没有命中任何已知原因"), trf(
                 "已把日志跑过所有已启用的规则（另有 {s} 条未启用），没有匹配上任何已知崩溃原因。"
                 "可以在完整日志里搜 java.lang.Exception、查看 hs_err 文件，或把日志发出来人工看。",
                 s=self.skipped_count))
+        if items and data.get("overview_plain"):
+            self._set_overview_card(data["overview_plain"])
         for item in items:
             self._add_card(item)
         self.status_label.setText(status_text(logs_n, len(items), self.skipped_count))
         self._log(trp("崩溃诊断：{0}",
                       status_text(logs_n, len(items), self.skipped_count)))
+
+    def _copy_report(self):
+        """把最近一次分析结果以纯文本形式复制到剪贴板。"""
+        if not self._last_payload or not self._last_payload.get("findings"):
+            return
+        text = format_plain_report(self._last_payload)
+        cb = QtWidgets.QApplication.clipboard()
+        if cb is not None:
+            cb.setText(text)
+        self.status_label.setText(tr("✅ 已将诊断报告复制到剪贴板"))
 
     @QtCore.Slot(str)
     def _on_analysis_failed(self, message):

@@ -203,7 +203,7 @@ class CrashWindowTests(unittest.TestCase):
         pump(50)
         self.assertIsNone(self.win._thread)                 # 没起线程
         self.assertEqual(len(self.win.cards), 1)
-        self.assertIn("不是有效的", self.win.cards[0].title_label.text())
+        self.assertIn("路径无效", self.win.cards[0].title_label.text())
         self.assertIn("路径无效", self.win.status_label.text())
         self.assertIn("mods", self.win.cards[0].body_label.text())
 
@@ -280,6 +280,140 @@ class CrashWindowTests(unittest.TestCase):
         self.assertFalse(snapshot_path(root).is_file())    # 只填路径不写快照
         self._analyse(root)
         self.assertTrue(snapshot_path(root).is_file())     # 点「开始分析」才写
+
+    def test_直接选择crash_reports目录可独立分析(self):
+        """不填整合包根目录、直接给 crash-reports 或 crash-report 文件夹也能分析。"""
+        tmp = tempfile.TemporaryDirectory(prefix="mctool-crash-reports-only-")
+        self.addCleanup(tmp.cleanup)
+        cr_dir = Path(tmp.name) / "crash-reports"
+        cr_dir.mkdir()
+        (cr_dir / "crash-2026-12-08_00.00.00-client.txt").write_text(OOM_TEXT, encoding="utf-8")
+        cards = self._analyse(cr_dir)
+        titles = [c.title_label.text() for c in cards]
+        self.assertIn("OutOfMemoryError", titles)
+        self.assertIn("已分析 1 个日志", self.win.status_label.text())
+
+    def test_单数crash_report文件夹也被实例自动收集(self):
+        """实例下的 crash-report（单数）与 crash-reports（复数）都应扫描。"""
+        tmp, root = make_instance(with_logs=False)
+        self.addCleanup(tmp.cleanup)
+        cr_dir = root / "crash-report"
+        cr_dir.mkdir()
+        (cr_dir / "report1.txt").write_text(OOM_TEXT, encoding="utf-8")
+        cards = self._analyse(root)
+        titles = [c.title_label.text() for c in cards]
+        self.assertIn("OutOfMemoryError", titles)
+
+    def test_自定义选文件无需实例目录即可分析(self):
+        """主路径留空，仅通过 add_custom_files 添加任意命名的崩溃报告/hs_err 文件也能分析。"""
+        tmp = tempfile.TemporaryDirectory(prefix="mctool-crash-custom-")
+        self.addCleanup(tmp.cleanup)
+        f1 = Path(tmp.name) / "my_crash.txt"
+        f1.write_text("---- Minecraft Crash Report ----\n" + OOM_TEXT, encoding="utf-8")
+        f2 = Path(tmp.name) / "jvm_dump.log"
+        f2.write_text("# A fatal error has been detected by the Java Runtime Environment:\n"
+                      + ALC_TEXT, encoding="utf-8")
+        added = self.win.add_custom_files([str(f1), str(f2), str(f1)])   # 重复应去重
+        self.assertEqual(added, 2)
+        self.assertFalse(self.win.files_list.isHidden())
+        self.assertEqual(self.win.files_list.count(), 2)
+
+        self.win.set_instance_dir("")
+        self.win.start_analysis()
+        self.assertTrue(pump_until(lambda: not self.win._busy, 30))
+        titles = [c.title_label.text() for c in self.win.cards]
+        self.assertEqual(titles, ["AlLibAlcCleanup", "OutOfMemoryError"])
+        self.assertIn("已分析 2 个日志", self.win.status_label.text())
+
+        # 移除单个 & 清空
+        self.win.remove_custom_file(str(f1))
+        self.assertEqual(self.win.files_list.count(), 1)
+        self.win.clear_custom_files()
+        self.assertEqual(self.win.files_list.count(), 0)
+        self.assertTrue(self.win.files_list.isHidden())
+
+    def test_拖入文件与文件夹添加到窗口(self):
+        from PySide6 import QtGui
+        tmp = tempfile.TemporaryDirectory(prefix="mctool-crash-drop-")
+        self.addCleanup(tmp.cleanup)
+        f1 = Path(tmp.name) / "latest.log"
+        f1.write_text(OOM_TEXT, encoding="utf-8")
+        cr_dir = Path(tmp.name) / "crash-reports"
+        cr_dir.mkdir()
+        (cr_dir / "crash-2026-12-08.txt").write_text(MIXIN_TEXT, encoding="utf-8")
+
+        mime = QtCore.QMimeData()
+        mime.setUrls([QtCore.QUrl.fromLocalFile(str(f1)),
+                      QtCore.QUrl.fromLocalFile(str(cr_dir))])
+        pos = QtCore.QPointF(10, 10)
+        ev = QtGui.QDropEvent(
+            pos, QtCore.Qt.CopyAction, mime,
+            QtCore.Qt.LeftButton, QtCore.Qt.NoModifier)
+        self.win.dropEvent(ev)
+        self.assertTrue(ev.isAccepted())
+        self.assertEqual(len(self.win.custom_files), 2)
+        self.win.start_analysis()
+        self.assertTrue(pump_until(lambda: not self.win._busy, 30))
+        titles = [c.title_label.text() for c in self.win.cards]
+        self.assertIn("OutOfMemoryError", titles)
+        self.assertIn("MixinApply", titles)
+
+    def test_复制诊断报告为纯文本(self):
+        from ui.qt_main.crash_page import format_plain_report
+        tmp, root = make_instance(OOM_TEXT, ALC_TEXT)
+        self.addCleanup(tmp.cleanup)
+        self.assertFalse(self.win.copy_report_btn.isEnabled())
+        self._analyse(root)
+        self.assertTrue(self.win.copy_report_btn.isEnabled())
+        self.win.copy_report_btn.click()
+        cb_text = QtWidgets.QApplication.clipboard().text()
+        self.assertIn("Minecraft 崩溃诊断报告", cb_text)
+        self.assertIn("【大白话速览】", cb_text)
+        self.assertIn("[大白话]", cb_text)
+        self.assertIn("[专业详情]", cb_text)
+        self.assertIn("OutOfMemoryError", cb_text)
+        self.assertNotIn("<strong>", cb_text)
+        self.assertIn("AlLibAlcCleanup", format_plain_report(self.win._last_payload))
+
+    def test_大白话总览与三态视图切换(self):
+        tmp, root = make_instance(OOM_TEXT, ALC_TEXT)
+        self.addCleanup(tmp.cleanup)
+        cards = self._analyse(root)
+        self.assertEqual(len(cards), 2)
+        self.assertIsNotNone(self.win.overview_card)
+        self.assertFalse(self.win.overview_card.isHidden())
+        self.assertIn("大白话总览", self.win.overview_card.title_label.text())
+
+        # 默认 both：大白话区和专业详情同时可见
+        first = cards[0]
+        self.assertEqual(self.win.display_mode, "both")
+        self.assertFalse(first.plain_box.isHidden())
+        self.assertFalse(first.tech_header_label.isHidden())
+        self.assertFalse(first.body_label.isHidden())
+        self.assertIn("大白话", first.plain_title_label.text())
+
+        # 点一次切到 plain（仅大白话）：隐藏专业详情，保留大白话与总览
+        self.win.mode_btn.click()
+        self.assertEqual(self.win.display_mode, "plain")
+        self.assertFalse(self.win.overview_card.isHidden())
+        self.assertFalse(first.plain_box.isHidden())
+        self.assertTrue(first.tech_header_label.isHidden())
+        self.assertTrue(first.body_label.isHidden())
+
+        # 再点一次切到 tech（仅专业详情）：隐藏总览与大白话区，显示专业详情
+        self.win.mode_btn.click()
+        self.assertEqual(self.win.display_mode, "tech")
+        self.assertTrue(self.win.overview_card.isHidden())
+        self.assertTrue(first.plain_box.isHidden())
+        self.assertTrue(first.tech_header_label.isHidden())
+        self.assertFalse(first.body_label.isHidden())
+
+        # 第三次回到 both
+        self.win.mode_btn.click()
+        self.assertEqual(self.win.display_mode, "both")
+        self.assertFalse(self.win.overview_card.isHidden())
+        self.assertFalse(first.plain_box.isHidden())
+        self.assertFalse(first.body_label.isHidden())
 
 
 class MainWindowEntryTests(unittest.TestCase):
@@ -500,6 +634,33 @@ class LogFolderButtonTests(unittest.TestCase):
             self.win._open_logs_folder()            # 直接调也不许有动作
         startfile.assert_not_called()
         warning.assert_not_called()
+
+    def test_独立子进程分析与进程内分析结论一致且失败可回退(self):
+        """崩溃分析优先走独立子进程隔离 GIL，结果与进程内一致；子进程异常时自动回退进程内。"""
+        from ui.qt_main import crash_page
+
+        tmp, root = make_instance(with_logs=True, log_text=OOM_TEXT)
+        self.addCleanup(tmp.cleanup)
+
+        resp = crash_page._run_analysis_in_subprocess(str(root), "zh", [])
+        self.assertIsNotNone(resp)
+        self.assertTrue(resp["ok"], resp)
+        sub_payload = resp["payload"]
+        inproc_payload = crash_page.run_analysis_payload(str(root), "zh", [])
+        self.assertEqual(sub_payload["logs"], inproc_payload["logs"])
+        self.assertEqual(
+            [f["title"] for f in sub_payload["findings"]],
+            [f["title"] for f in inproc_payload["findings"]],
+        )
+
+        # 子进程拉起失败时，CrashWorker 必须自动回退到进程内并照常返回结果
+        got = []
+        with mock.patch.object(crash_page, "_run_analysis_in_subprocess", return_value=None):
+            worker = crash_page.CrashWorker(str(root), "zh")
+            worker.finished.connect(got.append)
+            worker.run()
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["logs"], inproc_payload["logs"])
 
 
 if __name__ == "__main__":

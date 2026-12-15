@@ -15,6 +15,7 @@
     * autoFixButtons 的 Swing 回调；这里改成 rule.actions 描述，由 UI 绑定行为。
 """
 
+import html
 import re
 
 from .. import module_finder
@@ -151,6 +152,10 @@ def find_conflicting_mixin(mixin_config, log, config_to_jar_map):
     return None
 
 
+def _esc(text):
+    return html.escape(str(text or ""), quote=False)
+
+
 def _append(rule, key):
     rule.message += MESSAGES.get(key, "")
 
@@ -171,9 +176,9 @@ def match(rule, log, ctx):
         if result.is_missing_class:
             _append(rule, "warnings.mixin_apply_missing_class")
             rule.message = rule.message.replace(
-                "$MISSING_CLASS$", "<strong style='color: red;'>%s</strong>" % result.missing_class)
+                "$MISSING_CLASS$", "<strong style='color: red;'>%s</strong>" % _esc(result.missing_class))
             rule.actions.append({"kind": "find_missing_class", "missing_class": result.missing_class})
-            rule.message = rule.message.replace("$LOG_FILENAME$", candidate.name)
+            rule.message = rule.message.replace("$LOG_FILENAME$", _esc(candidate.name))
             return True
 
         mixin_config = result.mixin_config
@@ -188,9 +193,9 @@ def match(rule, log, ctx):
         if result.required_java_version is not None:
             _append(rule, "warnings.mixin_apply_java_version")
             rule.message = rule.message.replace(
-                "$REQUIRED_JAVA_VERSION$", "<strong style='color: red;'>%s</strong>" % result.required_java_version)
+                "$REQUIRED_JAVA_VERSION$", "<strong style='color: red;'>%s</strong>" % _esc(result.required_java_version))
             rule.message = rule.message.replace(
-                "$CURRENT_JAVA_VERSION$", "<strong style='color: red;'>JAVA_%s</strong>" % get_major_java_version(ctx))
+                "$CURRENT_JAVA_VERSION$", "<strong style='color: red;'>JAVA_%s</strong>" % _esc(get_major_java_version(ctx)))
         elif result.missing_or_corrupted_mixin_config:
             _append(rule, "warnings.mixin_config_missing_or_corrupted")
             if jar_unknown:
@@ -208,13 +213,13 @@ def match(rule, log, ctx):
                     _append(rule, "warnings.mixin_apply")
             _append(rule, "warnings.mixin_apply_common_end")
 
-        rule.message = rule.message.replace("$MOD$", "<strong style='color: red;'>%s</strong>" % jar_name)
-        rule.message = rule.message.replace("$CONFIG$", "<strong>%s</strong>" % mixin_config)
+        rule.message = rule.message.replace("$MOD$", "<strong style='color: red;'>%s</strong>" % _esc(jar_name))
+        rule.message = rule.message.replace("$CONFIG$", "<strong>%s</strong>" % _esc(mixin_config))
         if conflicting_mixin is not None:
-            rule.message = rule.message.replace("$CONFIG_2$", "<strong>%s</strong>" % conflicting_mixin)
+            rule.message = rule.message.replace("$CONFIG_2$", "<strong>%s</strong>" % _esc(conflicting_mixin))
         if conflicting_jar_name is not None:
             rule.message = rule.message.replace(
-                "$MOD_2$", "<strong style='color: red;'>%s</strong>" % conflicting_jar_name)
-        rule.message = rule.message.replace("$LOG_FILENAME$", candidate.name)
+                "$MOD_2$", "<strong style='color: red;'>%s</strong>" % _esc(conflicting_jar_name))
+        rule.message = rule.message.replace("$LOG_FILENAME$", _esc(candidate.name))
         return True
     return False

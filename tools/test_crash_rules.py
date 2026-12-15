@@ -63,6 +63,13 @@ class EngineTests(unittest.TestCase):
             self.assertTrue(rule.patterns or rule.name in OVERRIDES, msg=rule.name)
             self.assertTrue(rule.log_types, msg=rule.name)
 
+    def test_all_rule_patterns_compile(self):
+        """所有带 patterns 的规则都必须能编译通过（防 (?i) 拼接报 global flags 错误）。"""
+        for rule in build_rules():
+            if rule.patterns:
+                compiled = rule.compiled_pattern()
+                self.assertIsNotNone(compiled, msg=rule.name)
+
 
 class LogRuleTests(unittest.TestCase):
     def _instance(self, log_text, prefix="mctool-crash-", hs_err=None, mods=()):
@@ -112,15 +119,37 @@ class LogRuleTests(unittest.TestCase):
         self.assertIsNone(finding(analyse(newer.logs, newer), "LegacyTooManyIds"))
 
     def test_unsupported_class_version_numbers(self):
-        ctx = self._instance(
+        import zipfile
+        temp = tempfile.TemporaryDirectory(prefix="mctool-crash-ucv-")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        (root / "logs").mkdir(parents=True)
+        (root / "mods").mkdir()
+        (root / "logs" / "latest.log").write_text(
             "Loading Minecraft 1.20.1 with Fabric Loader 0.15.11\n"
             "java.lang.UnsupportedClassVersionError: com/example/Foo has been compiled by a more "
             "recent version of the Java Runtime (class file version 65.0), this version of the "
-            "Java Runtime only recognizes class file versions up to 61.0\n")
+            "Java Runtime only recognizes class file versions up to 61.0\n",
+            encoding="utf-8")
+        with zipfile.ZipFile(root / "mods" / "bad_java21.jar", "w") as jar:
+            jar.writestr("com/example/Foo.class", "")
+        ctx = from_instance_dir(root, mods=[Mod("bad_java21.jar", mod_id="bad")])
         hit = finding(analyse(ctx.logs, ctx), "UnsupportedClassVersion")
         self.assertIsNotNone(hit)
         self.assertIn("21", hit.message)   # 65 - 44
         self.assertIn("17", hit.message)   # 61 - 44
+        self.assertIn("bad_java21.jar", hit.message)
+
+    def test_log_fragments_escape_html_angles(self):
+        """日志里的尖括号（如 Java 泛型 / <init>）必须转义，避免破坏 QLabel RichText。"""
+        ctx = self._instance(
+            "Forge mod loading, version 47.1.106, for MC 1.20.1\n"
+            "Caused by: net.minecraft.ResourceLocationException: "
+            "Non [a-z0-9/._-] character in path of location: mod:<init>&bad\n")
+        hit = finding(analyse(ctx.logs, ctx), "ResourceLocationException")
+        self.assertIsNotNone(hit)
+        self.assertIn("&lt;init&gt;&amp;bad", hit.message)
+        self.assertNotIn("<init>", hit.message)
 
     def test_pure_regex_rule(self):
         ctx = self._instance("java.io.IOException: There is not enough space on the disk\n")
@@ -244,6 +273,114 @@ class OrderingTests(unittest.TestCase):
         self.assertEqual(hits[0].reason_name, "CurseForgeCorrupted")   # priority 2000
         oom = finding(hits, "OutOfMemoryError")
         self.assertEqual(len(oom.logs), 2)
+
+    def test_conflicting_rules_are_suppressed(self):
+        """互斥声明生效：AlLibAlcCleanup 命中时抑制 Jvm；CurseForgeCorrupted 命中时抑制 MissingUnsupportedDependencies。"""
+        temp = tempfile.TemporaryDirectory(prefix="curseforge-conflict-")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        (root / "logs").mkdir(parents=True)
+        (root / "hs_err_pid1.log").write_text(
+            "# Problematic frame:\n"
+            "# V  [jvm.dll+0x1234]\n"
+            "AL lib: (EE) alc_cleanup: 1 device not closed\n",
+            encoding="utf-8")
+        (root / "logs" / "latest.log").write_text(
+            "Forge mod loading, version 47.2.0, for MC 1.20.1\n"
+            "[main/ERROR] [net.minecraftforge.fml/]: Missing or unsupported mandatory dependencies:\n"
+            "    Mod ID: 'minecraft', Requested by: 'modx', Actual version: '[MISSING]'\n",
+            encoding="utf-8")
+        ctx = from_instance_dir(root)
+        ctx.os_name = "Windows"
+        hits = analyse(ctx.logs, ctx)
+        names = reasons(hits)
+        self.assertIn("AlLibAlcCleanup", names)
+        self.assertNotIn("Jvm", names)
+        self.assertIn("CurseForgeCorrupted", names)
+        self.assertNotIn("MissingUnsupportedDependencies", names)
+
+
+class GenericCrashReportTests(unittest.TestCase):
+    """通用崩溃报告解析：未命中 55 条特定规则时，仍能抽出失败模组/嫌疑模组/堆栈/实体/方块。"""
+
+    def test_parses_mod_loading_error_and_suspected_mods(self):
+        temp = tempfile.TemporaryDirectory(prefix="mctool-generic-cr-")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        cr = root / "crash-reports"
+        cr.mkdir()
+        (cr / "crash-2026-07-27_17.06.34-fml.txt").write_text(
+            "---- Minecraft Crash Report ----\n"
+            "// Embeddium instance tainted by mods: [oculus, acceleratedrendering]\n"
+            "Time: 2026-07-27 17:06:34\n"
+            "Description: Mod loading error has occurred\n\n"
+            "java.lang.Exception: Mod Loading has failed\n"
+            "\tat net.minecraftforge.logging.CrashReportExtender.dump(CrashReportExtender.java:60) ~[forge-1.20.1-47.4.0-universal.jar:?] {}\n"
+            "\nA detailed walkthrough of the error, its code path and all known details is as follows:\n"
+            "-- Head --\n"
+            "Thread: Render thread\n"
+            "Suspected Mod:\n"
+            "\tDrippy Loading Screen (drippyloadingscreen), Version: 3.1.0\n"
+            "\t\tMixin class: de.keksuccino.drippyloadingscreen.MixinForgeLoadingOverlay\n"
+            "-- MOD embeddium --\n"
+            "\tMod File: /C:/pack/mods/embeddium-0.3.31+mc1.20.1.jar\n"
+            "\tFailure message: Embeddium (embeddium) has failed to load correctly\n"
+            "\t\tjava.util.ConcurrentModificationException: null\n"
+            "\tMod Version: 0.3.31+mc1.20.1\n"
+            "\tException message: java.util.ConcurrentModificationException\n"
+            "-- System Details --\n"
+            "\tMinecraft Version: 1.20.1\n"
+            "\tJava Version: 19.0.2, Oracle Corporation\n"
+            "\tLoaded Shaderpack: (off)\n",
+            encoding="utf-8",
+        )
+        ctx = from_instance_dir(cr)
+        self.assertEqual(ctx.loader, "Forge")
+        self.assertEqual(ctx.loader_version, "47.4.0")
+        hits = analyse(ctx.logs, ctx, language="zh")
+        self.assertEqual(len(hits), 1)
+        hit = hits[0]
+        self.assertIn("embeddium", hit.reason_name)
+        self.assertIn("embeddium-0.3.31+mc1.20.1.jar", hit.message)
+        self.assertIn("ConcurrentModificationException", hit.message)
+        self.assertIn("Drippy Loading Screen", hit.message)
+        self.assertNotIn("(off)", hit.message)
+
+    def test_parses_ticking_entity_and_stack_jar_unquote(self):
+        temp = tempfile.TemporaryDirectory(prefix="mctool-generic-ent-")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        cr = root / "crash-reports"
+        cr.mkdir()
+        (cr / "crash-2026-08-07-server.txt").write_text(
+            "---- Minecraft Crash Report ----\n"
+            "Time: 2026-08-07 21:29:19\n"
+            "Description: Ticking entity\n\n"
+            "java.lang.NullPointerException: gunData is null\n"
+            "\tat com.tacz.guns.util.AttachmentDataUtils.foo(AttachmentDataUtils.java:145) ~[%5B枪械%5D%20tacz-1.1.8.jar:?] {}\n"
+            "\nA detailed walkthrough of the error, its code path and all known details is as follows:\n"
+            "-- Head --\n"
+            "Suspected Mods:\n"
+            "\tCarpet: NeoForged (Forge Backport) (carpet), Version: 1.4.112\n"
+            "-- Entity being ticked --\n"
+            "\tEntity Type: tacz:bullet (com.tacz.guns.entity.EntityKineticBullet)\n"
+            "\tEntity's Exact location: 1262.95, 110.43, -437.03\n",
+            encoding="utf-8",
+        )
+        ctx = from_instance_dir(cr)
+        hits = analyse(ctx.logs, ctx, language="zh")
+        # 既命中 ErroringEntityOrBlockEntity 专项诊断，又保留带堆栈与实体详情的通用崩溃报告摘要
+        self.assertGreaterEqual(len(hits), 1)
+        summary_hit = next((h for h in hits if "Ticking entity" in h.reason_name), None)
+        self.assertIsNotNone(summary_hit)
+        msg = summary_hit.message
+        self.assertIn("Carpet: NeoForged (Forge Backport) (carpet)", msg)
+        self.assertIn("v1.4.112", msg)
+        self.assertIn("[枪械] tacz-1.1.8.jar", msg)
+        self.assertIn("tacz:bullet", msg)
+        entity_hit = finding(hits, "ErroringEntityOrBlockEntity")
+        self.assertIsNotNone(entity_hit)
+        self.assertIn("Neruina", entity_hit.message)
 
 
 if __name__ == "__main__":

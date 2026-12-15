@@ -94,12 +94,14 @@ class _Messages:
 MESSAGES = _Messages()
 
 # 本批未移植的规则 → 原因。引擎会跳过它们，UI 可以据此提示"N 条规则未启用"。
+# 注：ErroringEntity 的离线等价能力已由内置扩展规则 ErroringEntityOrBlockEntity 提供，
+# 但原版 Codex 规则本身仍保留在 NOT_PORTED 清单以维持上游 catalog 60 条口径透明。
 NOT_PORTED = {
-    "CodexAnalysis": "Codex 在线分析集成",
-    "CodexMessage": "Codex 在线分析集成",
-    "ErroringEntity": "Codex 在线分析集成",
+    "CodexAnalysis": "Codex 在线分析集成（已由离线 report_parser + 扩展规则库补齐）",
+    "CodexMessage": "Codex 在线分析集成（已由离线 report_parser + 扩展规则库补齐）",
+    "ErroringEntity": "Codex 在线分析集成（已由内置离线规则 ErroringEntityOrBlockEntity 替代）",
     "ScriptedAnalysis": "依赖 JEXL 脚本引擎",
-    "DuplicatedCrashAssistantMod": "需要扫描 mods 目录里重复的 Crash Assistant jar",
+    "DuplicatedCrashAssistantMod": "需要扫描 mods 目录里重复的 Crash Assistant jar（通用重复 mod 已由 StaticDuplicateModIds 覆盖）",
 }
 
 # 消息里的 $LINK.X$ 占位符 → 可读名称（上游按语言取链接文字，这里给英文名）

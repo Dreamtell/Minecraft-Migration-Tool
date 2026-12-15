@@ -59,6 +59,14 @@ class MixinApplyTests(unittest.TestCase):
         self.assertEqual(hit.actions[0]['kind'], 'find_missing_class')
         self.assertNotIn('$', hit.message)
 
+    def test_missing_class_escapes_html_in_message_not_action(self):
+        hit = self._hit(
+            'Caused by: org.spongepowered.asm.mixin.throwables.ClassMetadataNotFoundException: '
+            'com.example.<Init>&Foo\n')
+        self.assertIsNotNone(hit)
+        self.assertIn('com.example.&lt;Init&gt;&amp;Foo', hit.message)
+        self.assertEqual(hit.actions[0]['missing_class'], 'com.example.<Init>&Foo')
+
     def test_required_java_version(self):
         hit = self._hit(
             'Loading Minecraft 1.20.1 with Fabric Loader 0.15.11\n'

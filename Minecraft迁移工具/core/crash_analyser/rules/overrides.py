@@ -11,9 +11,11 @@
 未出现在这里的规则 = 纯正则规则，由引擎用 catalog.json 里的 patterns 直接匹配。
 """
 
+import html
 import re
 
 from . import MESSAGES
+from .extended import EXTENDED_OVERRIDES
 from .mixin_apply import match as mixin_apply
 from .. import module_finder
 from ..hs_err_parser import (
@@ -61,6 +63,11 @@ def _fill(rule, token, value):
     rule.message = rule.message.replace(token, value)
 
 
+def _esc(text):
+    """转义日志原文里的 HTML 特殊字符（< > &），避免 Java 泛型/<init> 等破坏 QLabel RichText。"""
+    return html.escape(str(text or ""), quote=False)
+
+
 def _super(rule, log):
     pattern = rule.compiled_pattern()
     return bool(pattern and pattern.search(_text(log)))
@@ -75,7 +82,7 @@ def _ends(rule, log, token, pattern):
     match = pattern.search(_text(log))
     if not match:
         return False
-    _fill(rule, token, match.group(1))
+    _fill(rule, token, _esc(match.group(1)))
     return True
 
 
@@ -85,7 +92,7 @@ def out_of_memory(rule, log, ctx):
     if not _super(rule, log):
         return False
     memory = " ".join(ctx.jvm_args) if ctx.jvm_args else "UNDEFINED"
-    _fill(rule, "$CURRENT_MEMORY_ARGS$", "<strong>%s</strong>" % memory)
+    _fill(rule, "$CURRENT_MEMORY_ARGS$", "<strong>%s</strong>" % _esc(memory))
     return True
 
 
@@ -99,7 +106,7 @@ def duplicated_mods(rule, log, ctx):
             mods_line = lines[i + 1]
         if mods_line is not None and ("EarlyLoadingException: Duplicate mods found" in line
                                       or "ModLoadingException" in line):
-            _fill(rule, "$LINE_FROM_LOG$", mods_line)
+            _fill(rule, "$LINE_FROM_LOG$", _esc(mods_line))
             return True
     return False
 
@@ -124,8 +131,11 @@ def unsupported_class_version(rule, log, ctx):
     module_name, compiled, runtime = match.group(1), match.group(2), match.group(3)
     if module_name.startswith("net/minecraft/"):
         return False   # MixinApply.isInternalClass
-    _fill(rule, "$CLASS_NAME$", module_name)
-    _fill(rule, "$JARS$", "")           # 需要扫描 jar，下一批
+    jars = module_finder.find_jars_in_folder(
+        [module_name], ctx.mods, ctx.mods_folder, module_finder.CLASS_OR_PACKAGE)
+    jars_html = ("<strong style='color: red;'>%s</strong>" % "\n".join(_esc(j) for j in jars)) if jars else ""
+    _fill(rule, "$CLASS_NAME$", _esc(module_name))
+    _fill(rule, "$JARS$", jars_html)
     _fill(rule, "$COMPILED_VERSION$", str(int(compiled) - 44))
     _fill(rule, "$RUNTIME_VERSION$", str(int(runtime) - 44))
     return True
@@ -147,7 +157,7 @@ def resource_location_exception(rule, log, ctx):
                 error_line = line.split("ResourceLocationException: ")[1]
             else:
                 error_line = lines[i - 1] + "\n" + line
-            _fill(rule, "$LINE_FROM_LOG$", error_line)
+            _fill(rule, "$LINE_FROM_LOG$", _esc(error_line))
             return True
         prev_bad = ("Failure message: " in line or "encountered an error while dispatching" in line
                     or "Failed to create mod instance" in line)
@@ -164,8 +174,8 @@ def server_config_corrupted(rule, log, ctx):
                 " of type SERVER for modid ")[0]
             for later in lines[i + 1:]:
                 if "Caused by: com.electronwill.nightconfig.core.io.ParsingException: " in later:
-                    _fill(rule, "$MOD_ID$", mod_id)
-                    _fill(rule, "$CONFIG_FILE$", config)
+                    _fill(rule, "$MOD_ID$", _esc(mod_id))
+                    _fill(rule, "$CONFIG_FILE$", _esc(config))
                     return True
             return False
     return False
@@ -209,16 +219,16 @@ def missing_unsupported_dependencies(rule, log, ctx):
             continue
         if "]: " not in line or i + 1 >= len(lines) or not _is_message_line(lines[i + 1]):
             continue
-        problem_lines.append(line.split("]: ")[1])
+        problem_lines.append(_esc(line.split("]: ")[1]))
         for later in lines[i + 1:]:
             if not _is_message_line(later):
                 break
-            problem_lines.append(re.sub(r"^[ \t]+", "&nbsp;&nbsp;&nbsp;&nbsp;", later))
+            problem_lines.append(re.sub(r"^[ \t]+", "&nbsp;&nbsp;&nbsp;&nbsp;", _esc(later)))
             mod_ids.update(_mod_ids_from_line(later))
     if not problem_lines:
         return False
     _fill(rule, "$LINE_FROM_LOG$", "\n".join(problem_lines))
-    pairs = ["%s -> %s" % (mod.mod_id, mod.jar_name) for mod in ctx.mods if mod.mod_id in mod_ids]
+    pairs = ["%s -> %s" % (_esc(mod.mod_id), _esc(mod.jar_name)) for mod in ctx.mods if mod.mod_id in mod_ids]
     _fill(rule, "$MOD_IDS_TO_JAR_NAMES$", "\n".join(pairs))
     return True
 
@@ -246,7 +256,7 @@ def modernfix_watchdog(rule, log, ctx):
         if "IntegratedWatchdog" in line and "A single server tick has taken" in line:
             if "[ModernFix integrated server watchdog/ERROR] " in line:
                 line = line.split("[org.embeddedt.modernfix.world.IntegratedWatchdog/]: ")[-1]
-            _fill(rule, "$LINE_FROM_LOG$", line)
+            _fill(rule, "$LINE_FROM_LOG$", _esc(line))
             return True
     return False
 
@@ -260,7 +270,7 @@ def ferrite_core_neighbor_table(rule, log, ctx):
         if marker in line and "FerriteCore" in line:
             error_line = line.split("Caused by: java.lang.UnsupportedOperationException: ")[1]
             error_line = error_line.replace(". As a temporary", ".\nAs a temporary")
-            _fill(rule, "$ERROR_LINE$", error_line)
+            _fill(rule, "$ERROR_LINE$", _esc(error_line))
             return True
     return False
 
@@ -271,7 +281,7 @@ def kubejs_datapack(rule, log, ctx):
     for line in _lines(log):
         if ("IllegalStateException: Failed to parse " in line
                 and " from pack KubeJS Resource Pack [data]" in line):
-            _fill(rule, "$LINE_FROM_LOG$", line[line.index(": ") + 2:])
+            _fill(rule, "$LINE_FROM_LOG$", _esc(line[line.index(": ") + 2:]))
             return True
     return False
 
@@ -285,7 +295,7 @@ def language_provider_mismatch(rule, log, ctx):
             error_line = line
             if i + 1 < len(lines) and "We have found" in lines[i + 1]:
                 error_line += "\n" + lines[i + 1]
-            _fill(rule, "$LINE_FROM_LOG$", error_line)
+            _fill(rule, "$LINE_FROM_LOG$", _esc(error_line))
             return True
     return False
 
@@ -382,7 +392,7 @@ def geckolib_oculus_compat(rule, log, ctx):
     detected = ctx.mods_with_id("geckoanimfix")
     if not detected:
         return False
-    _fill(rule, "$JAR_NAME$", "<strong style='color: red;'>%s</strong>" % detected[0].jar_name)
+    _fill(rule, "$JAR_NAME$", "<strong style='color: red;'>%s</strong>" % _esc(detected[0].jar_name))
     return True
 
 
@@ -462,7 +472,7 @@ def java_too_high(rule, log, ctx):
         return False
     if not hs_err_contains_all_of_frames(log, "spark-", "libasyncProfiler.so.tmp"):
         return False
-    _fill(rule, "$JAVA_VERSION$", ctx.java_version)
+    _fill(rule, "$JAVA_VERSION$", _esc(ctx.java_version))
     return True
 
 
@@ -472,7 +482,7 @@ def gpu_driver_issue(rule, log, ctx):
     if not hs_err_contains_one_of_frames(log, "glfw.dll"):
         return False
     _fill(rule, "$PROBLEMATIC_FRAME$", "glfw.dll")
-    _fill(rule, "$CURRENT_GPU$", ctx.renderer or "UNDEFINED")
+    _fill(rule, "$CURRENT_GPU$", _esc(ctx.renderer or "UNDEFINED"))
     return True
 
 
@@ -568,7 +578,7 @@ def connector_incompatible_fabric_mods(rule, log, ctx):
         else:
             line = MESSAGES.get("warnings.connector_incompatible_fabric_mods_no_alternative", "")
         line = line.replace("$MOD_ID$", "<strong style='color: red;'>%s</strong> (%s)"
-                            % (found.mod_id, found.jar_name))
+                            % (_esc(found.mod_id), _esc(found.jar_name)))
         rule.message += line + "\n"
 
     if triggered:
@@ -587,8 +597,8 @@ def module_find(rule, log, ctx):
                 " not found, required by ")[0].strip()
             jars = module_finder.find_jars_in_folder(
                 [module], ctx.mods, ctx.mods_folder, module_finder.PACKAGE)
-            _fill(rule, "$LINE_FROM_LOG$", error_line)
-            _fill(rule, "$JARS$", "<strong style='color: red;'>%s</strong>" % "\n".join(jars))
+            _fill(rule, "$LINE_FROM_LOG$", _esc(error_line))
+            _fill(rule, "$JARS$", "<strong style='color: red;'>%s</strong>" % "\n".join(_esc(j) for j in jars))
             return True
     return False
 
@@ -613,9 +623,9 @@ def module_resolution(rule, log, ctx):
                 or "Module mixinextras.neoforge contains package" in line):
             additional = ('<strong style="color:green">%s</strong>\n\n'
                           % MESSAGES.get("warnings.module_resolution_mixin_extras_neo", ""))
-        _fill(rule, "$LINE_FROM_LOG$", error_line)
-        _fill(rule, "$JARS$", "<strong style='color: red;'>%s</strong>" % "\n".join(jars))
-        _fill(rule, "$PACKAGE$", "<strong>%s</strong>" % package)
+        _fill(rule, "$LINE_FROM_LOG$", _esc(error_line))
+        _fill(rule, "$JARS$", "<strong style='color: red;'>%s</strong>" % "\n".join(_esc(j) for j in jars))
+        _fill(rule, "$PACKAGE$", "<strong>%s</strong>" % _esc(package))
         _fill(rule, "$FIRST_PRIORITY_WARNINGS$", additional)
         return True
     return False
@@ -742,3 +752,4 @@ OVERRIDES = {
     "PhysX_64": physx,
     "WasClosedByWindows": was_closed_by_windows,
 }
+OVERRIDES.update(EXTENDED_OVERRIDES)

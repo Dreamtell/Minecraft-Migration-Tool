@@ -28,6 +28,16 @@ from tkinter import messagebox
 from utils.dpi import UI_SCALE, window_geometry  # noqa: E402
 
 
+# ---- 崩溃诊断独立子进程入口 ----
+# 崩溃分析要解析几百个 mod JAR 与大量正则规则；跑在主进程 QThread 里会高频争抢
+# Python GIL，拖卡主界面 60fps 动态视频背景。放在独立进程里可彻底隔离 GIL。
+if "--crash-analyse" in sys.argv:
+    try:
+        from ui.qt_main.crash_page import run_analysis_subprocess_cli
+    except Exception:
+        sys.exit(2)
+    sys.exit(run_analysis_subprocess_cli())
+
 # ---- 独立进程闪屏的子进程入口 ----
 # 必须放在所有重活之前：子进程只负责画闪屏，绝不碰 Tk/单实例锁/托盘。
 if "--splash-child" in sys.argv:
