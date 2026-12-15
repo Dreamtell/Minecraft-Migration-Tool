@@ -1,0 +1,111 @@
+"""Qt 放大查看的单击与双击，走真实视口事件，包括系统送来的 DblClick。"""
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import Mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
+
+
+def setUpModule():
+    global app, view, QtCore, QtGui
+    from _testcfg import use_temp_config, install_qt_autorelease
+    use_temp_config("mctool-card-click-")
+    os.environ.update(QT_QPA_PLATFORM="offscreen", MCTOOL_LANG="zh")
+    from ui import qt_big_view as view
+    from PySide6 import QtCore, QtGui
+    app = view.QtWidgets.QApplication.instance() or view.QtWidgets.QApplication([])
+    install_qt_autorelease()
+
+
+class CardClickTests(unittest.TestCase):
+    def setUp(self):
+        from utils.theme import LIGHT_THEME
+        self.addCleanup(app.setDoubleClickInterval, app.doubleClickInterval())
+        app.setDoubleClickInterval(500)
+        self.win = view.QtBigView([f"{i}.jar" for i in range(25)], True, "", "mods",
+                                  LIGHT_THEME, online_tags=False)
+        self.addCleanup(self.win.close)
+        self.win._open_detail = Mock()
+        self.win.show()
+        app.processEvents()
+        self.cards = self.win.cards
+        self.pos = self.cards.visualRect(self.win.card_model.index(0, 0)).center()
+
+    def send(self, event_type, stamp, pos):
+        left = QtCore.Qt.LeftButton
+        buttons = QtCore.Qt.NoButton if event_type == QtCore.QEvent.MouseButtonRelease else left
+        event = QtGui.QMouseEvent(event_type, QtCore.QPointF(pos),
+                                  QtCore.QPointF(self.cards.viewport().mapToGlobal(pos)),
+                                  left, buttons, QtCore.Qt.NoModifier)
+        event.setTimestamp(stamp)
+        app.sendEvent(self.cards.viewport(), event)
+
+    def click(self, stamp, pos=None, native_double=False):
+        pos = self.pos if pos is None else pos
+        kind = QtCore.QEvent.MouseButtonDblClick if native_double else QtCore.QEvent.MouseButtonPress
+        self.send(kind, stamp, pos)
+        self.send(QtCore.QEvent.MouseButtonRelease, stamp + 30, pos)
+
+    def test_slow_native_double_is_two_immediate_toggles(self):
+        self.click(1000)
+        self.assertTrue(self.win.store.at(0).checked)
+        self.click(1250, native_double=True)
+        self.win._open_detail.assert_not_called()
+        self.assertFalse(self.win.store.at(0).checked)
+        self.assertEqual(app.doubleClickInterval(), 500)
+
+    def test_fast_double_restores_selection_and_third_click_works(self):
+        self.win.store.set_checked(0, True)
+        self.click(1000)
+        self.click(1140, native_double=True)
+        self.win._open_detail.assert_called_once_with(0)
+        self.assertTrue(self.win.store.at(0).checked)
+        self.click(1250)
+        self.assertFalse(self.win.store.at(0).checked)
+        self.win._open_detail.assert_called_once_with(0)
+
+    def test_scroll_breaks_pair_even_on_same_item(self):
+        self.click(1000)
+        self.cards.verticalScrollBar().setValue(3)
+        self.click(1110)
+        self.win._open_detail.assert_not_called()
+        self.assertFalse(self.win.store.at(0).checked)
+
+    def test_time_and_distance_limits_for_regular_presses(self):
+        self.click(1000)
+        self.click(1175, self.pos + QtCore.QPoint(5, 0))
+        self.win._open_detail.assert_called_once_with(0)
+        self.win._open_detail.reset_mock()
+        self.click(2000)
+        self.click(2176)
+        self.click(2300, self.pos + QtCore.QPoint(6, 0))
+        self.win._open_detail.assert_not_called()
+
+    def test_second_press_must_finish_on_card_body(self):
+        self.click(1000)
+        self.send(QtCore.QEvent.MouseButtonDblClick, 1120, self.pos)
+        self.win._open_detail.assert_not_called()
+        self.send(QtCore.QEvent.MouseButtonRelease, 1150, self.pos + QtCore.QPoint(0, 64))
+        self.win._open_detail.assert_not_called()
+        self.assertTrue(self.win.store.at(0).checked)
+        self.assertFalse(self.win.store.at(1).checked)
+
+    def test_drag_and_distant_clicks_do_not_open_details(self):
+        self.send(QtCore.QEvent.MouseButtonPress, 1000, self.pos)
+        self.send(QtCore.QEvent.MouseButtonRelease, 1030, self.pos + QtCore.QPoint(19, 0))
+        self.click(1120)
+        self.click(1250, self.pos + QtCore.QPoint(12, 0))
+        self.win._open_detail.assert_not_called()
+
+    def test_adjacent_cards_and_action_icons(self):
+        self.win._card_action = Mock()
+        self.click(1000)
+        rect = self.cards.visualRect(self.win.card_model.index(1, 0))
+        self.click(1120, rect.center())
+        self.assertEqual(self.win.store.counts()[2], 2)
+        action = self.win.card_delegate.actions[0][0]
+        self.click(1210, self.win.card_delegate.action_rect(rect, 0).center())
+        self.win._card_action.assert_called_once_with(1, action)
+        self.win._open_detail.assert_not_called()
