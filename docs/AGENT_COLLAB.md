@@ -73,7 +73,7 @@ python tools/agent_board.py prune                                    # 清理 2 
 
 ### 交棒前（上一棒）
 
-1. 跑测试：`python tools/run_all.py`（每文件独立进程，退出码可信）
+1. 按 [AGENTS.md 的测试范围](../AGENTS.md#测试范围) 评估风险并完成验证。低风险小改动默认跳过全量测试。
 2. **提交**：别把半成品留在工作区——工作区是"没人管"的区域，下一个人一切换分支就没了
 3. **推送**：`git push origin <你的分支>`
 4. **写交接**：在 `docs/HANDOFF.md`（总）/ `docs/HANDOFF-qt-main.md`（Qt 侧）写清「做到哪、下一步、已知坑」。
@@ -189,7 +189,7 @@ git push origin main
 - [ ] 每完成一小块就 `git diff` 看一眼
 
 **收工前**
-- [ ] `python tools/run_all.py` 通过（或说明为什么没跑）
+- [ ] 已按改动风险选择验证范围，并说明实际验证结果
 - [ ] `git add` 只加自己的文件
 - [ ] `git commit` + `git push origin <自己的分支>`
 - [ ] `python tools/agent_board.py done <id> --note "..."` 释放认领
