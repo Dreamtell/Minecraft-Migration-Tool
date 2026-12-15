@@ -1,8 +1,9 @@
 # core/mca —— Minecraft 区域文件与区块 NBT 读写
 
-> 2026-12-06 · 按 `Minecraft迁移工具/core/mca/` 全部 12 个模块、5 个
-> `tools/test_mca_*.py`、`tools/_mca_truth.py` 与 `requirements.txt` 逐条核对源码写成，
-> 没有运行任何代码。代码里读不出结论的地方标「未验证」。
+> 2026-12-07 更新（初稿 2026-12-06）：按 `Minecraft迁移工具/core/mca/` 全部 12 个模块、5 个
+> `tools/test_mca_*.py`、`tools/_mca_truth.py` 与 `requirements.txt` 核对源码写成；
+> 5 个测试文件已在 2026-12-07 实跑全过（`python tools/run_all.py mca`，共 207 个用例）。
+> 上游 Java 源码与 JDK 产物未在本机复现核对，涉及上游语义一致性处仍标「未验证」。
 
 ## 1. 是什么 / 移植自哪里 / 当前状态
 
@@ -21,17 +22,67 @@ LZ4Block 的常量与合法性检查对照 lz4-java 1.9.0（`core/mca/lz4block.p
 
 | 项 | 数据 | 证据 |
 |---|---|---|
-| 引入时间 | 12 个模块 + 5 个测试 + `tools/_mca_truth.py` 一次性进仓库，共 18 个文件、4,686 行 | `git log --diff-filter=A -- Minecraft迁移工具/core/mca/__init__.py` → `8cd509a`（2026-12-05） |
-| 规模 | 12 个模块共 2,600 行 | `wc -l`：filters 612、selection 447、region 341、ops 316、versions 224、lz4block 173、chunkdata 146、mutf8 125、compression 78、`__init__` 56、nbtio 45、errors 37 |
-| 产品代码引用 | **零**。全仓 `core.mca` / `core/mca` 的命中只有包自身、`tools/test_mca_*.py` 与 `requirements.txt` | `grep -rn "core[./]mca" --include=*.py .` 排除 `core/mca/` 后只剩测试 |
-| 文档 | `docs/HANDOFF.md:338` 有「`core/mca`（存档区块读写，尚无界面入口）」一节摘要；`AGENTS.md:17`、`:32` 各一句；本文是细节版 | `grep -rn mca AGENTS.md docs/` |
-| 测试 | 5 个文件 / 198 个 `def test_` / 2,003 行（`_mca_truth.py` 另有 83 行） | 逐文件 `grep -c "^\s*def test_"` |
+| 引入与后续改动 | 初版 12 个模块 + 5 个测试 + `tools/_mca_truth.py` 在 `8cd509a`（2026-12-05）一次性进仓库；`82629eb`（2026-12-06）在 `filters.py` / `versions.py` 新增 `#ProtoEntities`、`LightPopulated` 两个过滤字段及对应测试 | `git log --oneline -- Minecraft迁移工具/core/mca` |
+| 规模 | 14 个模块共 3,307 行 | `filters` 636、`selection` 447、`scan` 386、`region` 341、`ops` 316、`terrain` 280、`versions` 241、`lz4block` 173、`chunkdata` 146、`mutf8` 125、`compression` 78、`__init__` 56、`nbtio` 45、`errors` 37 |
+| 产品代码引用 | 界面入口：`ui/qt_main/chunk_page.py`（区块管理窗口）在函数内**延迟** `import core.mca`，主窗口 `ui/qt_main/window.py` 只在点「⛏ 区块管理」时才导入该模块，启动路径仍未加载 nbtlib / numpy / lz4 | `grep -rn "core[./]mca" --include=*.py .`；`grep -n "import core" Minecraft迁移工具/ui/qt_main/chunk_page.py` |
+| 文档 | `docs/HANDOFF.md` 里「尚无界面入口」一节已过时（入口已接）；`AGENTS.md` 有条目索引；本文是细节版 | `grep -rn mca AGENTS.md docs/` |
+| 测试 | 7 个文件 / 229 个 `def test_` / 2,356 行（`_mca_truth.py` 另有 83 行） | 2026-12-13 `python tools/run_all.py mca` 全过 |
 | 怎么跑 | `python tools/run_all.py mca` —— 按文件名子串过滤，正好命中这 5 个 | `tools/run_all.py:89-93`（`收集()` 里 `glob("test_*.py")` + `if 关键字 and 关键字 not in p.name`） |
 | 依赖声明 | `requirements.txt:33-37`，`:34` 原话「目前还没有界面入口 import 它，所以不装也不影响程序启动；用到 core.mca 时必需」 | 同左 |
 
-所以它现在是**一个只有测试在消费的库**：能跑、有覆盖，但没有界面入口，也没有运行时
-接线。别把它当「已经能用」的功能，也别因为 `grep` 不到引用就当死代码删掉——它是以后接
-存档区块操作的地基。
+现在它**已经接上界面**：主窗口顶栏「⛏ 区块管理」打开 `ui/qt_main/chunk_page.py` 的非模态
+单例窗口，可以选世界 / 维度、按表达式预览选区、删除（可选备份）、导出、带偏移导入。窗口
+和 ops 都靠后台 QThread 跑，操作前先干跑出计划并要求确认。界面本身没有改 `core/mca` 的
+语义；已知限制见第 7 节。
+
+地图不是只读缩略图，而是按 MCA Selector 的 `scale/offset` 模型实现的 1 方块 = 1 像素画布：
+
+* `scale` = 一个屏幕像素代表多少方块；`offset` = 画布左上角对应的方块坐标。初始
+  `scale=1`、方块 `(0,0)` 在画布中心；窗口 resize 不重新居中；
+* 每个区域固定渲染成 512×512（32×32 区块，每区块 16×16 列），渲染时逐列从最高 section
+  往下取最上面的不透明方块，不再做 5 点平均，所以草地、树叶、建筑边缘不会糊成泥色；
+* 调色板解包严格按版本走：1.16+（`DataVersion >= 2529`）每个 long 只放
+  `64 // bits` 个索引、绝不跨 long；1.13–1.15 才是连续位流。5/6/7 bit 的模组区块
+  如果按旧布局解，会出现周期性条纹和整片错色，这是之前的“地图乱七八糟”主因；
+* 水按 `terrain_h/water_h/water_rgb` 三个缓冲区记录水面、水底与深度，再按
+  `TileImage.shade` 的坡度 + 海拔公式做明暗；生物群系从 1.18 的 `biomes.palette/data`
+  读取，染色用整数 `>> 8`，缺群系回退平原；
+* 地图上方是与 MCA Selector 对齐的 Y 控件：滑条 -64..319、数值框 -64..2047，默认 319；
+  「仅此层」只画 `y = height` 那一层（`drawLayer`），「洞穴」跳过表层、画第一处空气
+  下面的方块（`drawCaves`，优先于仅此层）。三项任一变化都换一套缓存键
+  `v2_h<height>_<t|l|c>`，不会拿旧模式的贴图凑合；
+* 渲染结果在扫描线程里一次写出 `z1/z2/z4/z8` 四张 zlib 压缩缓存，界面按
+  `zoom_level = max(highest_one_bit(int(scale)), 1)` 读最近邻整数 LOD，
+  `SmoothPixmapTransform=False`，只放大/抽点，绝不插值；
+* 缓存路径 `<配置目录>/map_cache/<sha1(维度绝对路径)[:12]>/<渲染键>/z<zoom>/r.<rx>.<rz>.<mtime>.<size>.bin`，
+  区域文件一变，旧缓存自然失效；重新扫描会强制重读。0 字节区域、全空气区域和渲染后
+  一个像素都没写出的区域会被跳过并清掉旧缓存，不再画成黑块；
+* 缩放/平移到还没缓存的区域时，地图只发一次 `regionNeeded`，窗口用后台线程按可见区域
+  懒渲染，不动选区；Y/仅此层/洞穴切换后也只重渲染可见区域；
+* **预览加载与 MCA Selector 对齐，不再先扫全维度**：留空表达式时只读每个区域文件的
+  4 KiB header 数区块（不解析 NBT），地图由可见区域懒渲染；有表达式时扫描只产出选区
+  （`render=False`），底图同样按可见区域浇出来。缓存按区域文件的 `mtime_ns + size`
+  精确定位，重新打开/平移回来时只做 stat + 直接读贴图，不再重复解析区块；
+* 懒渲染一次取最多 24 个可见区域，父进程按 `clamp(cpu-2, 1, 4)` 个 spawn 进程并行；
+  实测本机 4 个进程最快（8 个只有 1.78×，16 个反而更慢，瓶颈在磁盘/内存带宽）；
+  0 字节/全空气区域会记进负缓存，不会在每次平移时反复重试；
+* 滚轮以光标为锚点缩放（`1.03±jy/1000`，`scale` 范围 0.05–63.9999）；中键或
+  Ctrl/Meta+左键拖动平移；WASD/方向键按 5 方块/帧移动（Shift 10 方块），`+/-` 缩放，
+  Ctrl+0 只重置 `scale`;
+* 左键**按下即写入**选区，拖动持续写入，松开不提交；右键同样立即取消。`scale > 1.5`
+  时按整区域操作，否则按区块操作；区块网格只在 `scale <= 1.5` 时显示；
+* 地形对**扫描到的每个区块**都渲染，不只算过滤命中的区块，所以过滤预览只命中几个区块时
+  地图仍然显示整片世界，用户可以在被过滤掉的地方直接补选；
+* 与 MCA Selector 一致，打开世界 / 留空表达式点「预览」只加载地形，**默认不选中任何
+  区块**；要全选用「全选」按钮，要条件选区写表达式。清空选区只清高亮，保留底图，
+  仍可继续框选；
+* 颜色表里没有的模组方块按 MCA Selector 的行为渲染成纯白；这不是解码失败，而是
+  “这个方块不在颜色表里”的标记。
+
+真实存档（502 个区域、183891 个区块）上的参考耗时：header 计数 0.14 s；旧的全维度
+扫描+渲染约 108 s；冷缓存渲染 9 个最大区域约 7.5 s（4 进程）；缓存命中后读 9 张 z1
+贴图约 48 ms、`has_fresh_tile` 9 次约 1 ms。剩下的主要成本是 `nbtlib` 解析（约 42%）
+和逐列 numpy 渲染（约 49%），只在冷缓存/换 Y 时发生。
 
 ## 2. 模块地图
 
@@ -48,6 +99,8 @@ LZ4Block 的常量与合法性检查对照 lz4-java 1.9.0（`core/mca/lz4block.p
 | `region.py` | `Region` / `Slot`：区域文件头解析与写出、坏块登记、外置 `.mcc`、原子保存 |
 | `selection.py` | `ChunkSet`（1024 位掩码）/ `Selection`（跨区域、可反选、半径扩展、并/差、JSON 持久化） |
 | `filters.py` | 过滤表达式的扫描 / 解析 / 求值（`parse` / `matches` / `Group` / `Filter`）与整维度批量过滤（`apply`） |
+| `scan.py` | 界面用的维度扫描：区域批处理 + `Selection`/`terrain` 合并；按 CPU 数自动用 `ProcessPoolExecutor`（spawn）并行，区域少于 8 个或区域文件总量小于 48MB 时走单进程；支持取消令牌，退出时在区块/区域边界停下 |
+| `terrain.py` | 区块地表取色：1.20 颜色表（MCA Selector MIT 数据，`data/` 下）、方块状态位集、草/水/树叶染色、5 列取样平均 |
 | `ops.py` | `delete_chunks` / `export_chunks` / `import_chunks` + `OpReport`，含偏移重定位和整文件备份 |
 
 ## 3. 数据流：Region → DimensionRegions → filters → ops
@@ -296,7 +349,7 @@ core.mca 不成立；实际装 nbtlib 时 numpy 会作为它的依赖被装上�
 
 ## 6. 测试覆盖
 
-共 5 个文件、198 个 `def test_`、2,003 行。`tools/run_all.py` 用
+共 8 个核心文件、251 个 `def test_`。`tools/run_all.py` 用
 `测试目录.glob("test_*.py")` 收集（`run_all.py:89-93`），每个文件独立进程跑
 （`run_all.py:234` 的 `subprocess.Popen`，单文件超时 300s）。测试文件自己把
 `Minecraft迁移工具/` 与 `tools/` 插进 `sys.path`（`test_mca_codec.py:21-22`）。
@@ -305,9 +358,12 @@ core.mca 不成立；实际装 nbtlib 时 numpy 会作为它的依赖被装上�
 |---|---|---|---|
 | `test_mca_codec.py` | 37 | `Mutf8Tests`(11)、`Xxh32Tests`(3)、`Lz4BlockTests`(15)、`CompressionTests`(8) | MUTF-8 与 JDK 常量逐字对比、随机 Unicode 往返、NUL / emoji 经 nbtlib 实写实读、根名也走 MUTF-8、65535 字节上限、截断字符串与非 Compound 根都包成 `ChunkReadError`、XXH32 与 `xxhash` 逐长度对拍、LZ4Block 解 JDK 产出、RAW / 结束块的字节确定性、块结构、缺结束块被接受、10 个损坏用例（魔数、截断头、截断载荷、翻转载荷、翻转校验、未知方式、声明长度超块、负长度、解压炸弹、结束块校验）、四种压缩往返、类型 0 按不压缩读、写不支持类型的报错、gzip 输出确定性、`0x80` 外置位独立 |
 | `test_mca_region.py` | 48 | `NamingTests`(3)、`OpenTests`(6)、`SaveLoadTests`(16)、`CorruptionTests`(10)、`ExternalMccTests`(11)、`AtomicSaveTests`(2) | 文件名解析 / 负坐标序号 / `.mcc` 命名；缺失、0 字节、只有头、短文件、坏文件名；布局（首块紧跟 2 个头扇区、块间无空洞、文件按扇区对齐）、`get_chunk_at`、未改块逐字节不变、四种可写压缩往返、默认 zlib 与替换保留类型、不可写类型回退 zlib、时间戳沿用 / 取当前 / 32 位全用、NUL+emoji 落盘、删块只影响该块、空区域删文件 / 保留、存到别处不动源、坏目标名报错、不留临时文件；5 类头损坏 + 截断文件 + 扇区数为 0 仍能读 + 重存丢 corrupt 且好块不变 + 垃圾负载是 `ChunkReadError` + 自定义压缩可原样搬运；`MAX_INLINE_PAYLOAD` 恰好 255 扇区的边界（差 1 字节就外置）、外置往返、负坐标 `.mcc` 名、缩回后删 `.mcc`、删块后删 `.mcc`、删空后连 `.mcc` 一起清、DataVersion 2202 拒绝且状态不变 / 2203 允许、`.mcc` 丢失记为 corrupt、存到别处按目标命名且不动源；`os.replace` 失败原文件不变、写一半失败不留临时文件 |
-| `test_mca_filters.py` | 45 | `NumberFieldTests`(11)、`TextFieldTests`(16)、`ParserTests`(6)、`GroupSemanticsTests`(3)、`ApplyTests`(9) | 各数值字段（DataVersion 默认 100、InhabitedTime 刻度 / 时长、两种布局的坐标、LastUpdate、Timestamp 来自文件头、实体 / 方块实体计数、缺字段永不为真）；Status 补命名空间 / 旧布局 / legacy 未知、Compression、Palette 的 contains / intersects / 等值 / 补命名空间 / 旧布局 / legacy 未知、Biome 1.18+ 与 1.17- 未知、Entities 与无实体文件；合法表达式往返、AND/OR 链、引号转义、15 类语法错误的报错文本（`test_mca_filters.py:286-308`）、不带引号下划线的已知怪癖、时长解析；`AND`/`OR` 从左到右无优先级的一组反例、组与取反、嵌套取反；在真实区域文件上跑 Palette / Entities / Compression / Timestamp 过滤、`bounds` 限制与跨区域、坏块只进 `unreadable`、空表达式报错、头被截断的区域文件只进 `broken_regions`、没有 `region/` 目录返回 0、`region_coords` 只认合法文件名 |
+| `test_mca_filters.py` | 54 | `NumberFieldTests`(11)、`ExtraFieldTests`(9)、`TextFieldTests`(16)、`ParserTests`(6)、`GroupSemanticsTests`(3)、`ApplyTests`(9) | 各数值字段（DataVersion 默认 100、InhabitedTime 刻度 / 时长、两种布局的坐标、LastUpdate、Timestamp 来自文件头、实体 / 方块实体计数、缺字段永不为真）；`#ProtoEntities`（只认根 `entities`，忽略 1.12- `Level.Entities`）与 `LightPopulated`（`isLightOn` / `Level.LightPopulated`，非法值经 `parse()` 包成 `ParseError`）；Status 补命名空间 / 旧布局 / legacy 未知、Compression、Palette 的 contains / intersects / 等值 / 补命名空间 / 旧布局 / legacy 未知、Biome 1.18+ 与 1.17- 未知、Entities 与无实体文件；合法表达式往返、AND/OR 链、引号转义、15 类语法错误的报错文本、不带引号下划线的已知怪癖、时长解析；`AND`/`OR` 从左到右无优先级的一组反例、组与取反、嵌套取反；在真实区域文件上跑 Palette / Entities / Compression / Timestamp 过滤、`bounds` 限制与跨区域、坏块只进 `unreadable`、空表达式报错、头被截断的区域文件只进 `broken_regions`、没有 `region/` 目录返回 0、`region_coords` 只认合法文件名 |
 | `test_mca_ops.py` | 24 | `DeleteTests`(7)、`ExportTests`(5)、`ImportTests`(12) | 删除同时清 region/entities/poi、未选中块字节不变、dry-run 文件不变、备份整文件、删不存在的块不算错、反选被拒、删空后文件消失；导出只写选中块、字节一致、可跳过 entities/poi、dry-run 不写、导出进已有世界是合并；无偏移字节级搬运（含时间戳）、目标已有块默认跳过、`overwrite` 替换、方块偏移改写 xPos/zPos、偏移跨区域、实体 `Position`/`Pos` 改写、负偏移按 `>>4` 向下取整、dry-run、备份目标文件、poi 不重定位、偏移形状错误、反选被拒 |
 | `test_mca_selection.py` | 44 | `ChunkSetTests`(8)、`CoordinateTests`(2)、`SelectionBasicsTests`(7)、`SelectionAreaTests`(5)、`SelectionDiscTests`(8)、`SelectionAlgebraTests`(7)、`SelectionPersistenceTests`(7) | 位操作 / 越界 / 升序迭代 / fill / 集合运算与就地版本 / 128 字节与 hex 往返 / 相等与哈希；负坐标序号与区域坐标；增删、`set_selected` 尊重反选、toggle、迭代顺序与计数、反选拒绝 count/iter、clear；矩形含端点 / 反向 / 跨区域 / 负坐标 / 反选语义 / `count_in_area`；半径 0/1/2 的形状与计数、`bounds` 限制、负半径、`add_radius` 增长与反选拒绝；四种反选组合的并 / 差用逐点模型对账、merge/subtract 就地、invert 与 copy 独立；dump/load、跳过空区域、反选往返、文件往返、拒绝未知版本、`from_chunks`、copy 独立 |
+| `test_mca_terrain.py` | 12 | `PaletteTests`(7)、`ChunkColorTests`(5) | 颜色表随包存在、纯色方块、草/水染色、透明无颜色、未知方块回退白、状态位集 base64 与 Java 一致；顶部不透明方块优先、整节同方块快捷路径、空气节跳过、1.17- `Level.Sections`、无分区返回 None、区域颜色字节是小端 ARGB |
+| `test_mca_maprender.py` | 32 | `ColorTests`(10)、`ShadeTests`(3)、`LodTests`(2)、`CacheTests`(4)、`UnpackTests`(6)、`RenderModeTests`(7) | 1 方块=1 像素与区域/区块坐标、草/树叶的平原·沼泽·丛林染色、表外方块纯白、顶层方块优先、水体水面/水底/深度、水浸方块、空区块不写、1.17- `Level.Sections`；海拔 ±24 明暗、10 格水深混色、平地不产生假坡度；zoom=2 左上角采样与自身高度网格重新 shade；z1/z2/z4/z8/z16 缓存往返、header-only 32×32、缺失/非法 zoom；4bit 快速解包、5/6/7bit 的 per-long 布局（含跨 long 对照）、1.13–1.15 连续位流、1.18 biomes 的 long 位宽与 Java 索引；Y 高度封顶、仅此层、洞穴跳过表层、洞穴优先于仅此层、渲染键随三项变化、缓存按渲染键隔离 |
+| `test_mca_scan.py` | 14 | `WorkerCountTests`(5)、`ParallelScanTests`(5)、`RenderModeScanTests`(4) | 区域太少保持单进程、显式 worker 数按区域数/上限封顶、小区域不自动并行、环境变量覆盖；并行与单进程的 selection/terrain 完全一致、重复区域文件名去重、坏区域只计数不中断、并行进度最后到达 total、预置取消信号返回空结果；懒渲染写入指定渲染键、仅此层用独立缓存、0 字节区域清掉旧黑块缓存、全空气区域清掉旧黑块缓存 |
 
 **覆盖缺口（读代码可确认，未被任何用例覆盖）**：没装 lz4 的 `RuntimeError` 分支；
 DataVersion 只在 `Level` 里的布局（与 5.11 的 `nbtio` 分歧直接相关）；同一
@@ -315,15 +371,14 @@ DataVersion 只在 `Level` 里的布局（与 5.11 的 `nbtio` 分歧直接相�
 实体 / POI 文件头被截断（`RegionFormatError` 逃逸）；多线程共用缓存；权限不足导致的
 `OSError`；`Selection.save` 的非原子写入。
 
-## 7. 接入 UI 前必须先做什么
+## 7. 接入 UI 的取舍与剩余限制
 
-按「不做就会出事故」排序：
+第 1 条已在接入时按推荐路线解决；其余仍是现状，按「不做就会出事故」排序：
 
-1. **决定依赖是不是硬的**。现在 `requirements.txt:34` 明确写「不装也不影响启动」，而一旦
-   UI 入口 `import core.mca`，`nbtlib` + `numpy`（`ops.py:23`）+ `lz4`（用到 LZ4 区块时）
-   就变成启动路径的一部分。两条路选一条：把导入延迟到真正用到区块功能的分支里（推荐，
-   保持启动不变重），或把 `requirements.txt:33-37` 整块挪进「必需」并同步 `AGENTS.md`
-   的换机说明。顺带把 `lz4` 写成「可选」还是「必需」统一掉（5.6）。
+1. **依赖仍是软的（已解决）**。`ui/qt_main/chunk_page.py` 只在函数内
+   `import core.mca`，`window.py` 也只在点「⛏ 区块管理」时导入该模块，所以启动路径
+   不加载 `nbtlib` + `numpy` + `lz4`，`requirements.txt:34` 的说法继续成立。打包时
+   仍需按下面第 354 行的说明把这三个包收进 `--hidden-import`。
 2. **搞清楚临时文件写在哪**。`Region.save` / `_atomic_write` 的临时文件是
    `mkstemp(..., dir=dest.parent)`（`region.py:258`、`:329`），**不落 `%TEMP%`**，所以
    `app.py:110` 那套「启动时钉死临时目录」的加固在这里不适用；代价是断电 / 被杀时

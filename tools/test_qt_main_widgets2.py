@@ -1043,6 +1043,72 @@ class WindowWiringTests(unittest.TestCase):
             w._open_full_log()
         start.assert_called_once_with(str(p))
 
+    def test_magnify_buttons_disabled_when_list_is_empty(self):
+        """模组清单 / config 清单为空时对应的「放大查看」不可用，填入条目启用，忙态解锁后仍保持空清单禁用。"""
+        w = self.make()
+        mod_btn = w._btn_widgets["mod_magnify"]
+        cfg_btn = w._btn_widgets["cfg_magnify"]
+        scan_btn = w._btn_widgets["scan_diff"]
+
+        # 初始两个清单均为空：对应放大查看禁用；扫描差异不受空清单限制
+        self.assertFalse(mod_btn.isEnabled())
+        self.assertFalse(cfg_btn.isEnabled())
+        self.assertTrue(scan_btn.isEnabled())
+
+        # 只有空白和注释行仍算空
+        w.mod_text.setPlainText("   \n# 注释\n")
+        w.config_text.setPlainText("# only comment\n  ")
+        self.assertFalse(mod_btn.isEnabled())
+        self.assertFalse(cfg_btn.isEnabled())
+
+        # 填入有效条目后独立启用
+        w.mod_text.setPlainText("sodium.jar")
+        self.assertTrue(mod_btn.isEnabled())
+        self.assertFalse(cfg_btn.isEnabled())
+
+        w.config_text.setPlainText("jei/jei.toml")
+        self.assertTrue(mod_btn.isEnabled())
+        self.assertTrue(cfg_btn.isEnabled())
+
+        # 清空 mod 后仅 mod 放大查看变灰，且经历一次忙态锁定/解锁后不会误恢复为可用
+        w.mod_text.setPlainText("")
+        self.assertFalse(mod_btn.isEnabled())
+        self.assertTrue(cfg_btn.isEnabled())
+        w._scanning = True
+        w._refresh_busy_state()
+        self.assertFalse(mod_btn.isEnabled())
+        self.assertFalse(cfg_btn.isEnabled())
+        w._scanning = False
+        w._refresh_busy_state()
+        self.assertFalse(mod_btn.isEnabled(), "空模组清单在忙态结束后不应把放大查看误启用")
+        self.assertTrue(cfg_btn.isEnabled())
+
+    def test_init_never_flashes_orphan_toplevel_windows(self):
+        """构造 QtMainWindow（show 之前）绝不能把无 parent 按钮短暂弹成独立顶层小窗。"""
+        shown = []
+
+        class _Watch(QtCore.QObject):
+            def eventFilter(self, obj, ev):
+                if (ev.type() == QtCore.QEvent.Show
+                        and isinstance(obj, QtWidgets.QWidget)
+                        and obj.isWindow()):
+                    shown.append(type(obj).__name__)
+                return False
+
+        qapp = QtWidgets.QApplication.instance()
+        watcher = _Watch()
+        qapp.installEventFilter(watcher)
+        try:
+            w = self.W()
+            pump(20)
+            w.close()
+            w._close_session_log()
+            w.deleteLater()
+            pump(20)
+        finally:
+            qapp.removeEventFilter(watcher)
+        self.assertEqual(shown, [], f"show() 之前不应弹出任何顶层窗口，实际弹出: {shown}")
+
 
 if __name__ == "__main__":
     unittest.main()

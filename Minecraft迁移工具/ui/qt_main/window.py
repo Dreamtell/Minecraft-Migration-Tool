@@ -24,7 +24,7 @@ from utils.theme import LIGHT_THEME, DARK_THEME
 from ui.qt_main.pack_warning import palette as palette_warn
 from ui.qt_main import look
 from ui.qt_main import fonts
-from ui.qt_main.grad_button import GradientButton, tk
+from ui.qt_main.grad_button import GradientButton, HoloGradientButton, RadarGradientButton, tk
 from ui.qt_main.rounded_edit import RoundedLineEdit
 from ui.qt_big_view import SmoothTextEdit
 from ui.qt_frame_anim import FrameAnim
@@ -947,13 +947,23 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 self._crash_win = None
             except Exception:
                 pass
-        # 源路径卡里那行小链接的颜色也是构造时算的
-        crash_link = getattr(self, "crash_link", None)
-        if crash_link is not None:
+        # 区块管理窗同理：配色与按钮描边都是构造时算的
+        chunk = getattr(self, "_chunk_win", None)
+        if chunk is not None:
             try:
-                crash_link.set_theme(self.theme)
+                chunk.set_theme(self.theme)
+            except RuntimeError:
+                self._chunk_win = None
             except Exception:
                 pass
+        # 源/目标路径卡里那行小链接的颜色也是构造时算的
+        for link_attr in ("crash_link", "target_crash_link"):
+            cl = getattr(self, link_attr, None)
+            if cl is not None:
+                try:
+                    cl.set_theme(self.theme)
+                except Exception:
+                    pass
         if hasattr(self, "tabs"):
             self.tabs.set_theme(self.theme)
         for hint in getattr(self, "_empty_hints", ()):
@@ -1061,18 +1071,42 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 self, tr("崩溃诊断"), trp("无法打开崩溃诊断：{0}", error))
             return None
 
+    def _open_chunk_manager(self, world_dir=None):
+        """打开「⛏ 区块管理」窗口（非模态、单例）。
+
+        world_dir 给了就带进窗口；没给（None）就不改窗口里已填的路径。
+        """
+        if world_dir is not None and not isinstance(world_dir, str):
+            world_dir = None                     # 防 clicked(bool) 之类把它当成路径
+        try:
+            from ui.qt_main import chunk_page
+        except Exception as error:
+            QtWidgets.QMessageBox.critical(
+                self, tr("区块管理"), trp("无法打开区块管理：{0}", error))
+            return None
+        try:
+            return chunk_page.open_chunk_window(self, self.theme, world_dir)
+        except Exception as error:
+            QtWidgets.QMessageBox.critical(
+                self, tr("区块管理"), trp("无法打开区块管理：{0}", error))
+            return None
+
     def _sync_crash_link(self):
-        """路径卡里的小链接：只有填了源路径才能点（是否有效交给诊断窗口判断）。"""
-        link = getattr(self, "crash_link", None)
-        if link is None:
-            return
-        path = str(getattr(self, "source_path", "") or "").strip()
-        setter = getattr(link, "set_path_available", None)
-        if callable(setter):
-            setter(path)
-        else:                                # 兜底：辅助类换了实现也别把主界面带崩
-            link.setEnabled(bool(path))
-            link.setToolTip("" if path else tr("先选择旧版整合包路径"))
+        """源/目标路径卡里的小链接：只有填了对应路径才能点（是否有效交给诊断窗口判断）。"""
+        for link_attr, path_attr, empty_tip in (
+            ("crash_link", "source_path", "先选择旧版整合包路径"),
+            ("target_crash_link", "target_path", "先选择新版整合包路径"),
+        ):
+            link = getattr(self, link_attr, None)
+            if link is None:
+                continue
+            path = str(getattr(self, path_attr, "") or "").strip()
+            setter = getattr(link, "set_path_available", None)
+            if callable(setter):
+                setter(path)
+            else:                            # 兜底：辅助类换了实现也别把主界面带崩
+                link.setEnabled(bool(path))
+                link.setToolTip("" if path else tr(empty_tip))
 
     def _apply_settings(self, vals, silent=False):
         """把设置选择落地:更新内存属性/界面/主题/历史份数,再持久化。
@@ -1127,10 +1161,13 @@ class QtMainWindow(QtWidgets.QMainWindow):
             dock.set_close_on_outside_click(self.config["msg_click_outside_close"])
         self._sync_net_float()
 
-        # 3d) 特效强度:存档位 + 立刻刷新缓存(吐司动画/浮标粒子读它)
+        # 3d) 特效强度:存档位 + 立刻刷新缓存(吐司动画/浮标粒子/全息与雷达按钮读它)
         level = fx.normalize(vals.get("fx_level", self.config.get("fx_level")))
         fx.set_level(level)
         self.config["fx_level"] = level
+        for fx_btn in (self._scan_button(), getattr(self, "crash_btn", None)):
+            if fx_btn is not None and hasattr(fx_btn, "sync_fx"):
+                fx_btn.sync_fx()
 
         # 3c) 开始按钮手感 + 右下角消息卡片(与 Tk 版同键,立即生效)
         feel = vals.get("start_btn_feel", "standard")
@@ -1212,13 +1249,19 @@ class QtMainWindow(QtWidgets.QMainWindow):
         topbar.setContentsMargins(0, 0, 0, 0)
         topbar.setSpacing(6)
         topbar.addStretch()
-        # 🩺 崩溃诊断：独立窗口（非模态、单例），挨着 ⚙ / 🌗（用户确认的落点）
-        self.crash_btn = GradientButton(tr("🩺 崩溃诊断"), kind="tool", theme=self.theme,
-                                        height=34)
+        # 🩺 崩溃诊断：独立窗口（非模态、单例），挨着 ⚙ / 🌗（采用方案 A 雷达激光扫描仪按钮）
+        self.crash_btn = RadarGradientButton(tr("🩺 崩溃诊断"), kind="tool", theme=self.theme,
+                                             height=34)
         self.crash_btn.setToolTip(tr("分析这个实例的崩溃日志"))
         # 用 lambda 吞掉 clicked 自带的 checked=False：否则它会被当成 instance_dir 传进去
         self.crash_btn.clicked.connect(lambda _=False: self._open_crash_diag())
         topbar.addWidget(self.crash_btn)
+        # ⛏ 区块管理：独立窗口（非模态、单例），挨着 🩺（同一套窗口体系）
+        self.chunk_btn = GradientButton(tr("⛏ 区块管理"), kind="tool", theme=self.theme,
+                                        height=34)
+        self.chunk_btn.setToolTip(tr("按过滤表达式删除 / 导出 / 导入存档区块"))
+        self.chunk_btn.clicked.connect(lambda _=False: self._open_chunk_manager())
+        topbar.addWidget(self.chunk_btn)
         # ⚙:Tk 实测 46×34 物理像素、15 磅**常规**(不传 weight),自绘(见 grad_button)
         self.settings_btn = GradientButton("⚙", kind="tool", theme=self.theme,
                                            height=34, font_pt=15.0, bold=False,
@@ -1284,19 +1327,23 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self._src_card = src_card
         self._src_btns_layout = src_btns
         self._path_btns = {"browse_source": self.src_browse_btn, "copy_target": copy_btn}
-        # 路径卡里的第二行：小链接，带着当前源路径直接打开诊断窗口；没填路径时置灰
+        # 路径卡里的第二行：小链接，带着当前源路径直接打开诊断窗口；只包文字，不撑满整行
         from ui.qt_main.crash_page import make_crash_link
         self.crash_link = make_crash_link(
-            self, self.theme, lambda: self._open_crash_diag(self.source_path))
-        src_box.addWidget(self.crash_link)
-        self._sync_crash_link()
+            self, self.theme, lambda: self._open_crash_diag(self.source_path),
+            empty_tip="先选择旧版整合包路径")
+        src_box.addWidget(self.crash_link, 0, QtCore.Qt.AlignLeft)
         layout.addWidget(src_card)
 
         # 目标路径
         tgt_card = look.SectionFrame(tr("⬇ 新版整合包（迁移目的地）"), self.theme)
-        tgt_row = QtWidgets.QHBoxLayout(tgt_card)
+        tgt_box = QtWidgets.QVBoxLayout(tgt_card)
+        tgt_box.setContentsMargins(0, 0, 0, 0)
+        tgt_box.setSpacing(2)
+        tgt_row = QtWidgets.QHBoxLayout()
         tgt_row.setContentsMargins(0, 0, 0, 0)
         tgt_row.setSpacing(8)
+        tgt_box.addLayout(tgt_row)
         self.target_edit = RoundedLineEdit(self.target_path, theme=self.theme, parent=self)
         self.target_edit.setObjectName("pathEdit")
         self.target_edit.textChanged.connect(self._on_target_changed)
@@ -1317,6 +1364,11 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self._target_row_layout = tgt_row
         self._tgt_card = tgt_card
         self._tgt_btns_layout = tgt_btns
+        self.target_crash_link = make_crash_link(
+            self, self.theme, lambda: self._open_crash_diag(self.target_path),
+            empty_tip="先选择新版整合包路径")
+        tgt_box.addWidget(self.target_crash_link, 0, QtCore.Qt.AlignLeft)
+        self._sync_crash_link()
         layout.addWidget(tgt_card)
 
         # 存档名 + 实时"存在/不存在"状态(同 Tk:短输入框 + 例子 + 状态,贴着左边)
@@ -1581,14 +1633,16 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self.start_btn.setProperty("tall", True)
 
         # 两个开关固定在左边;右边这一排可在「界面按钮」里调顺序/隐藏
+        # ⚠ 先把 bottom 挂进主布局，再注册按钮排：否则 action_row 还没有宿主 QWidget，
+        #   _layout_button_row 里对无 parent 的按钮调 setVisible(True) 会把按钮短暂弹成
+        #   独立顶层小窗（启动闪屏旁边一闪而过的幽灵窗口）。
         action_row = QtWidgets.QHBoxLayout()
         action_row.setSpacing(_btn_row_gap())
         bottom.addLayout(action_row, 1)
+        layout.addLayout(bottom)
         self._register_button_row("action", action_row,
                                   [("history", self.history_btn), ("start", self.start_btn)],
                                   stretch_start=True)
-
-        layout.addLayout(bottom)
         # 日志在主操作行**下面**（同 Tk：先 opt_frame、后 log_frame）
         layout.addWidget(log_group)
 
@@ -1696,7 +1750,16 @@ class QtMainWindow(QtWidgets.QMainWindow):
         v.addWidget(prog)
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(_btn_row_gap())   # 同 Tk WrapRow:按钮之间 2×5 物理像素
-        v.addLayout(row)
+        # 按钮行单独包一层并锁住最小高度：渐变按钮的 QSS 规则把 min-height 让成 0，
+        # 主窗口高度紧张时布局会把它压到十几像素（125% 缩放下尤其明显）。
+        # Tk 的按钮高度是固定的，这里也不许挤。
+        row_host = QtWidgets.QWidget(page)
+        row_host.setMinimumHeight(int(round(tk(30))))
+        host_lay = QtWidgets.QVBoxLayout(row_host)
+        host_lay.setContentsMargins(0, 0, 0, 0)
+        host_lay.setSpacing(0)
+        host_lay.addLayout(row)
+        v.addWidget(row_host)
         self._register_button_row(group, row, buttons, stretch_end=True)
         if legend:
             # 独立一行,不和按钮混排(「界面按钮」重排只动按钮那一排)
@@ -1778,7 +1841,11 @@ class QtMainWindow(QtWidgets.QMainWindow):
         for item in buttons:
             if len(item) == 3:
                 key, label, cb = item
-                b = GradientButton(label, kind=_action_kind(key), theme=self.theme)
+                # 「🔍 扫描差异」为主界面王牌功能，采用方案 D 全息附魔铭牌按钮
+                if key == "scan_diff":
+                    b = HoloGradientButton(label, kind=_action_kind(key), theme=self.theme)
+                else:
+                    b = GradientButton(label, kind=_action_kind(key), theme=self.theme)
                 b.clicked.connect(cb)
             else:                         # (key, 现成控件)
                 key, b = item
@@ -1815,7 +1882,13 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 sprung = True
             w = self._btn_widgets[k]
             row.addWidget(w)
-            w.setVisible(k not in hidden)
+            want_vis = k not in hidden
+            # ⚠ 绝不对尚未挂父控件（isWindow()）的子按钮调 setVisible(True)：
+            #   Qt 会把无 parent 的 QWidget 当成独立顶层窗口弹出，造成启动时屏幕旁一闪而过的小窗。
+            #   有 parent 时正常切换显隐；无 parent 时只在需要隐藏时写 setHidden(True)，
+            #   等到布局挂进主窗口后 Qt 会自动随父窗口显示。
+            if w.parentWidget() is not None or not want_vis:
+                w.setVisible(want_vis)
             extra = info.get("after", {}).get(k)
             if extra is not None:
                 row.addWidget(extra)
@@ -2039,8 +2112,18 @@ class QtMainWindow(QtWidgets.QMainWindow):
                                  if n_cfg else tr("⚙️ config 清单"))
             self.tabs.setTabText(self._extra_tab_index, i18n.trf("📦 其它文件 {n}", n=n_extra)
                                  if n_extra else tr("📦 其它文件"))
+            self._sync_magnify_buttons()
         except Exception:
             pass
+
+    def _sync_magnify_buttons(self):
+        """对应清单为空（不含有效条目，或正在忙态锁定）时禁用「📂 放大查看」按钮。"""
+        widgets = getattr(self, "_btn_widgets", {})
+        busy = self._is_busy()
+        for key, box in (("mod_magnify", self.mod_text), ("cfg_magnify", self.config_text)):
+            w = widgets.get(key)
+            if w is not None:
+                w.setEnabled((not busy) and bool(self._list_lines(box)))
 
     def _on_tab_changed(self, index):
         """记住当前页签(保存到配置时写回 list_tab)。"""
@@ -2149,6 +2232,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
     def _on_target_changed(self, text):
         """目标路径变化:更新变量。"""
         self.target_path = text.strip()
+        self._sync_crash_link()
         self._validate_paths()
 
     def _on_world_changed(self, text):
@@ -2418,6 +2502,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
             w = widgets.get(key)
             if w is not None:
                 w.setEnabled(not busy)
+        self._sync_magnify_buttons()
         self.tabs.set_locked(busy and not self._migration_running)
         # ↑ 迁移期间**页签可以切**(用户要求:迁移时想翻到别的清单看)。注意这只是
         # 「切页」放开了:清单本身仍然只读、操作类按钮仍然禁用,那是下面几段各自在管的
@@ -2426,15 +2511,18 @@ class QtMainWindow(QtWidgets.QMainWindow):
         # 快照的冷启动成本在迁移一开始就预热掉了(见 _begin_prepare)。
         # 扫描 / 历史窗回滚 / 倒计时不在这条豁免里,照旧锁住。
 
-        for name in ("settings_btn", "theme_btn", "apply_pill", "restore_pill", "crash_btn"):
+        for name in ("settings_btn", "theme_btn", "apply_pill", "restore_pill", "crash_btn",
+                     "chunk_btn"):
             w = getattr(self, name, None)
             if w is not None:
                 w.setEnabled(not busy)
-        # 路径卡里那条「诊断这个实例的崩溃 ›」是第二个入口，忙态要和顶栏那颗一起灰掉，
-        # 否则两个入口行为不一致（顶栏点不动、链接还能点）。
-        _clink = getattr(self, "crash_link", None)
-        if _clink is not None and hasattr(_clink, "set_path_available"):
-            _clink.set_path_available("" if busy else self.source_path)
+        # 源/目标路径卡里的「诊断这个实例的崩溃 ›」在忙态要和顶栏那颗一起灰掉，
+        # 否则几个入口行为不一致（顶栏点不动、链接还能点）。
+        for link_attr, path_attr in (("crash_link", "source_path"),
+                                     ("target_crash_link", "target_path")):
+            _clink = getattr(self, link_attr, None)
+            if _clink is not None and hasattr(_clink, "set_path_available"):
+                _clink.set_path_available("" if busy else getattr(self, path_attr, ""))
         for name in ("source_edit", "target_edit", "world_edit"):
             w = getattr(self, name, None)
             if w is not None:
@@ -4230,6 +4318,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
         text_edit = self.mod_text if which == "mod" else self.config_text
         title = tr("模组清单") if which == "mod" else tr("config 清单")
         entries = self._list_lines(text_edit)
+        if not entries:
+            return
         try:
             from ui.qt_big_view import QtBigView
             from ui.qt_host import _make_hooks
@@ -4328,6 +4418,9 @@ class QtMainWindow(QtWidgets.QMainWindow):
         total = sum(1 for d in (src_p, tgt_p) if (d / "mods").is_dir()
                     for _ in (d / "mods").glob("*.jar"))
         self._scan_total = total
+        btn = self._scan_button()
+        if btn is not None and hasattr(btn, "set_scanning"):
+            btn.set_scanning(True)
         self._set_scan_label(tr("⏳ 扫描中…"))
 
         # 在后台线程扫描(避免阻塞主界面)。进度走 queue.Queue:扫描线程只往队列里放,
@@ -4396,6 +4489,9 @@ class QtMainWindow(QtWidgets.QMainWindow):
         if t is not None:
             t.stop()
         self._scan_progress = None
+        btn = self._scan_button()
+        if btn is not None and hasattr(btn, "set_scanning"):
+            btn.set_scanning(False)
         self._set_scan_label(tr("🔍 扫描差异"))
 
     # ---- 扫描前:清单里源 mods 找不到的行标红 ----
@@ -5140,6 +5236,10 @@ class QtMainWindow(QtWidgets.QMainWindow):
         cw = getattr(self, "_crash_win", None)
         if cw is not None and getattr(cw, "is_analysing", lambda: False)():
             return tr("崩溃诊断")
+        # 区块管理的扫描/删除/导出/导入同样是后台 QThread，算进忙态
+        kw = getattr(self, "_chunk_win", None)
+        if kw is not None and getattr(kw, "is_analysing", lambda: False)():
+            return tr("区块管理")
         return None
 
     def show_from_tray(self):
@@ -5216,10 +5316,28 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self.request_quit()
 
     def request_quit(self):
-        """真正退出:存盘 → 撤托盘 → 关会话日志 → 退出事件循环。"""
+        """真正退出:存盘 → 收崩溃分析线程 → 撤托盘 → 关会话日志 → 退出事件循环。"""
         self._quitting = True
+        stopped = True
         try:
             self.save_config()
+            cw = getattr(self, "_crash_win", None)
+            if cw is not None:
+                try:
+                    cw.wait_all_workers(3000)
+                except Exception:
+                    pass
+            kw = getattr(self, "_chunk_win", None)
+            if kw is not None:
+                try:
+                    # 先让扫描在下一个区块/区域边界停下；进程池的剩余任务会在
+                    # 父线程退出时被取消，不能刚点退出就卡在队列收尾上。
+                    cancel = getattr(kw, "cancel_scan", None)
+                    if cancel is not None:
+                        cancel()
+                    stopped = kw.wait_all_workers(3000)
+                except Exception:
+                    stopped = True
             tray = getattr(self, "_tray", None)
             if tray is not None:
                 try:
@@ -5232,6 +5350,10 @@ class QtMainWindow(QtWidgets.QMainWindow):
             # closeEvent；_quitting 已置位，窗口不再需要全进程事件。重复摘除是安全的。
             self._detach_app_event_filter()
             QtWidgets.QApplication.instance().quit()
+            if not stopped:
+                # 扫描线程 3 秒还没停（正在解压大区块 / 进程池收尾）：直接结束进程，
+                # 否则 Windows 上托盘已撤、单实例锁还活着，用户再双击会“没反应”。
+                os._exit(0)
 
     def _close_session_log(self):
         """同 Tk 版 _close_execution_log:退出前把会话日志文件关掉(Windows 下开着的文件删不掉)。"""

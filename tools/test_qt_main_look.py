@@ -364,6 +364,111 @@ class WindowLookTests(unittest.TestCase):
         for th in (DARK_THEME, LIGHT_THEME):
             self.assertGreater(len(look.build_qss(th)), 3000)
 
+    def test_scan_diff_uses_holo_button_and_respects_fx_and_scanning(self):
+        """「🔍 扫描差异」使用方案 D 全息附魔按钮，联动 fx_level 与扫描忙态，隐藏自动停表。"""
+        from utils import fx
+        from ui.qt_main.grad_button import HoloGradientButton
+        fx.set_level("standard")
+        w = self.make("dark")
+        btn = w._btn_widgets["scan_diff"]
+        self.assertIsInstance(btn, HoloGradientButton)
+        self.assertEqual(btn.property("kind"), "add")
+        self.assertTrue(btn._holo_timer.isActive(), "可见且 fx=standard 时全息动画应运行")
+
+        # 扫描忙态切换：即使禁用态也保持加速全息动画
+        btn.set_scanning(True)
+        self.assertTrue(btn.is_scanning())
+        btn.setEnabled(False)
+        self.assertTrue(btn._holo_timer.isActive(), "扫描忙态期间应保持加速动画")
+        btn.set_scanning(False)
+        self.assertFalse(btn._holo_timer.isActive(), "普通禁用态应停表")
+        btn.setEnabled(True)
+        self.assertTrue(btn._holo_timer.isActive())
+
+        # 特效关闭档立刻停表，恢复档位续播
+        fx.set_level("off")
+        btn.sync_fx()
+        self.assertFalse(btn._holo_timer.isActive(), "fx=off 时全息动画必须暂停")
+        fx.set_level("standard")
+        btn.sync_fx()
+        self.assertTrue(btn._holo_timer.isActive())
+
+        # 扫光无缝回绕检查：平时与悬停态下，shift=0.9999 与 shift=0.0001 两帧像素必须完全一致（0 像素跳变）
+        # 且悬停态仍走连续自动扫光（shift=0.5 与 shift=0.0001 画面应不同，不锁死在鼠标位置）
+        btn._holo_star_phase = 0.0
+        for hover_t in (0.0, 1.0):
+            btn._t = hover_t
+            btn._holo_shift = 0.9999
+            im_end = QtGui.QImage(btn.size(), QtGui.QImage.Format_ARGB32)
+            im_end.fill(QtCore.Qt.transparent)
+            btn.render(im_end)
+            btn._holo_shift = 0.0001
+            im_start = QtGui.QImage(btn.size(), QtGui.QImage.Format_ARGB32)
+            im_start.fill(QtCore.Qt.transparent)
+            btn.render(im_start)
+            self.assertEqual(im_end, im_start, f"hover={hover_t} 时跨 1.0→0.0 循环边界必须零像素跳变")
+            btn._holo_shift = 0.5
+            im_mid = QtGui.QImage(btn.size(), QtGui.QImage.Format_ARGB32)
+            im_mid.fill(QtCore.Qt.transparent)
+            btn.render(im_mid)
+            self.assertNotEqual(im_mid, im_start, f"hover={hover_t} 时全息扫光应持续自动扫过按钮")
+
+        # 隐藏自动停表并释放高精度定时器
+        w.hide()
+        pump(20)
+        self.assertFalse(btn._holo_timer.isActive())
+        self.assertFalse(btn._holo_prec.held)
+
+    def test_crash_btn_uses_radar_button_and_respects_fx_and_seam(self):
+        """顶栏「🩺 崩溃诊断」使用方案 A 雷达激光按钮，联动 fx_level、禁用态、无缝回绕且隐藏停表。"""
+        from utils import fx
+        from ui.qt_main.grad_button import RadarGradientButton
+        fx.set_level("standard")
+        w = self.make("dark")
+        btn = w.crash_btn
+        self.assertIsInstance(btn, RadarGradientButton)
+        self.assertEqual(btn.property("kind"), "tool")
+        self.assertEqual(btn.height(), 34)
+        self.assertTrue(btn._radar_timer.isActive(), "可见且 fx=standard 时雷达扫描动画应运行")
+
+        # 禁用态停表，恢复续播
+        btn.setEnabled(False)
+        self.assertFalse(btn._radar_timer.isActive(), "禁用态应停表")
+        btn.setEnabled(True)
+        self.assertTrue(btn._radar_timer.isActive())
+
+        # 特效关闭档立刻停表，恢复档位续播
+        fx.set_level("off")
+        btn.sync_fx()
+        self.assertFalse(btn._radar_timer.isActive(), "fx=off 时雷达动画必须暂停")
+        fx.set_level("standard")
+        btn.sync_fx()
+        self.assertTrue(btn._radar_timer.isActive())
+
+        # 无缝回绕检查：平时与悬停态下，cycle=0.9999 与 cycle=0.0001 两帧像素完全一致，且扫描中段有激光变化
+        for hover_t in (0.0, 1.0):
+            btn._t = hover_t
+            btn._radar_cycle = 0.9999
+            im_end = QtGui.QImage(btn.size(), QtGui.QImage.Format_ARGB32)
+            im_end.fill(QtCore.Qt.transparent)
+            btn.render(im_end)
+            btn._radar_cycle = 0.0001
+            im_start = QtGui.QImage(btn.size(), QtGui.QImage.Format_ARGB32)
+            im_start.fill(QtCore.Qt.transparent)
+            btn.render(im_start)
+            self.assertEqual(im_end, im_start, f"hover={hover_t} 时跨 1.0→0.0 周期边界必须零像素跳变")
+            btn._radar_cycle = 0.40
+            im_mid = QtGui.QImage(btn.size(), QtGui.QImage.Format_ARGB32)
+            im_mid.fill(QtCore.Qt.transparent)
+            btn.render(im_mid)
+            self.assertNotEqual(im_mid, im_start, f"hover={hover_t} 时雷达激光应持续自动扫过按钮")
+
+        # 隐藏自动停表并释放高精度定时器
+        w.hide()
+        pump(20)
+        self.assertFalse(btn._radar_timer.isActive())
+        self.assertFalse(btn._radar_prec.held)
+
 
 class TitleBarTests(unittest.TestCase):
     def test_non_windows_returns_false(self):

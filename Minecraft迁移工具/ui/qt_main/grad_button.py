@@ -508,3 +508,530 @@ class GradientButton(QtWidgets.QPushButton):
                        QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, rest)
             return
         p.drawText(r, QtCore.Qt.AlignCenter, text)
+
+
+class _HoloPrecGuard:
+    """HoloGradientButton 悬停/扫描高刷时的定时器精度守卫（纯 Python 对象，destroyed 安全归还）。"""
+    __slots__ = ("held",)
+
+    def __init__(self):
+        self.held = False
+
+    def acquire(self):
+        if not self.held:
+            self.held = True
+            try:
+                from utils import anim
+                anim.hold()
+            except Exception:
+                self.held = False
+
+    def release(self):
+        if self.held:
+            self.held = False
+            try:
+                from utils import anim
+                anim.release()
+            except Exception:
+                pass
+
+
+class HoloGradientButton(GradientButton):
+    """全息附魔铭牌按钮（方案 D）—— 用于主界面王牌功能「🔍 扫描差异」。
+
+    视觉与交互：
+      · 深青宝石 → 靛蓝底面，与普通工具栏渐变按钮同高、同圆角、同三层柔影与点击手感；
+      · 倾斜全息镭射虹彩带在渐变面与文字之间持续从左到右无缝流转，悬停时整体提亮并保持
+        连续自动扫光（不被鼠标位置打断）；
+      · 细碎镭射微斜纹 + 5 颗缓慢呼吸的附魔小星芒 + 全息虹彩细描边；
+      · 扫描忙态（set_scanning(True)）时进入高频加速态，禁用态按原规范自动降为哑光灰面；
+      · 联动 utils.fx：fx=off 时自动停表定格在优雅静态全息帧；窗口隐藏/不可见时自动停表零耗电。
+    """
+
+    def __init__(self, text="", kind="add", theme=None, height=30, width=None,
+                 font_pt=9.0, bold=True, parent=None, click_guard_ms=300):
+        super().__init__(
+            text=text, kind=kind, theme=theme, height=height, width=width,
+            font_pt=font_pt, bold=bold, parent=parent, click_guard_ms=click_guard_ms,
+        )
+        self._holo_shift = 0.25         # 0..1 连续积分的扫光进度（出界回绕，绝无跳变）
+        self._holo_star_phase = 0.0     # 连续积分的星芒相位（切换扫描态不跳相）
+        self._holo_scanning = False
+        self._holo_last = time.perf_counter()
+        self._holo_prec = _HoloPrecGuard()
+        self._holo_timer = QtCore.QTimer(self)
+        self._holo_timer.setTimerType(QtCore.Qt.PreciseTimer)
+        self._holo_timer.timeout.connect(self._holo_tick)
+        self.destroyed.connect(lambda *_, _p=self._holo_prec: _p.release())
+
+    # ---- 对外状态 ----
+    def set_scanning(self, on: bool):
+        on = bool(on)
+        if on != self._holo_scanning:
+            self._holo_scanning = on
+            self.sync_fx()
+            self.update()
+
+    def is_scanning(self) -> bool:
+        return bool(self._holo_scanning)
+
+    def sync_fx(self):
+        """按可见性、启用态、悬停/扫描状态与特效档位同步全息动画节拍。"""
+        fx_off = False
+        try:
+            from utils import fx
+            fx_off = (fx.current() == "off")
+        except Exception:
+            pass
+        # 扫描忙态期间按钮可能被置为 disabled（防重复点），仍允许保持加速全息动画提示运行中
+        want_run = (
+            self.isVisible()
+            and not fx_off
+            and (self.isEnabled() or self._holo_scanning)
+        )
+        if not want_run:
+            if self._holo_timer.isActive():
+                self._holo_timer.stop()
+            self._holo_prec.release()
+            return
+        # 悬停或扫描忙态时加 anim.hold() 跑满屏刷新率；待机也用平滑帧率不卡顿
+        fast = bool(self._holo_scanning or self._t > 0.01 or self.underMouse())
+        try:
+            from utils import anim
+            ms = max(1, int(anim.frame_ms(self.window())))
+        except Exception:
+            ms = 8
+        if fast:
+            self._holo_prec.acquire()
+        else:
+            self._holo_prec.release()
+        if self._holo_timer.interval() != ms:
+            self._holo_timer.setInterval(ms)
+        if not self._holo_timer.isActive():
+            self._holo_last = time.perf_counter()
+            self._holo_timer.start()
+
+    def _holo_tick(self):
+        if not self.isVisible():
+            self.sync_fx()
+            return
+        now = time.perf_counter()
+        dt = min(0.05, max(1e-4, now - self._holo_last))
+        self._holo_last = now
+        # 用速度增量积分而非 phase * speed：切入/退出扫描忙态时只平滑变速、绝不跳相
+        spd = 0.55 if self._holo_scanning else 0.26
+        star_spd = 4.2 if self._holo_scanning else 2.2
+        self._holo_shift = (self._holo_shift + dt * spd) % 1.0
+        self._holo_star_phase = (self._holo_star_phase + dt * star_spd) % (math.tau * 100.0)
+        self.update()
+
+    # ---- 事件 ----
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.sync_fx()
+
+    def hideEvent(self, e):
+        self._holo_timer.stop()
+        self._holo_prec.release()
+        super().hideEvent(e)
+
+    def closeEvent(self, e):
+        self._holo_timer.stop()
+        self._holo_prec.release()
+        super().closeEvent(e)
+
+    def enterEvent(self, e):
+        super().enterEvent(e)
+        self.sync_fx()
+
+    def leaveEvent(self, e):
+        super().leaveEvent(e)
+        self.sync_fx()
+
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if e.type() == QtCore.QEvent.EnabledChange:
+            self.sync_fx()
+
+    # ---- 绘制 ----
+    def _is_dark_theme(self) -> bool:
+        try:
+            return bool(look.is_dark(self._theme))
+        except Exception:
+            return True
+
+    def _render_holo(self, p, dpr, enabled, t, press, corner_color):
+        if corner_color.alpha() > 0:
+            p.fillRect(self.rect(), corner_color)
+
+        scanning = self._holo_scanning
+        active = enabled or scanning
+        hv = max(0.0, min(1.0, t)) if enabled else 0.0
+        lift = (-tk(1.6) * hv * (1.0 - press * 0.5) + tk(1.4) * press) if enabled else 0.0
+        padx, pady = tk(PADX), tk(PADY)
+        r = QtCore.QRectF(padx, pady + lift,
+                          self.width() - 2 * padx, self.height() - 2 * pady)
+        radius = tk(max(0, min(8, int(self._h) // 3)))
+
+        # 投影：与普通 GradientButton 完全一致的三层柔影
+        p.setPen(QtCore.Qt.NoPen)
+        sh_lv = int(round(hv * (1.0 - 0.55 * press) * 3))
+        kf = 0.4 + 0.6 * (sh_lv / 3.0)
+        for dy, a in ((3.6, 20), (2.4, 30), (1.2, 42)):
+            p.setBrush(QtGui.QColor(0, 0, 0, int(a * kf)))
+            p.drawRoundedRect(r.translated(0.0, tk(dy)), radius, radius)
+
+        if not active:
+            # 普通禁用态（非扫描忙态）：沿用统一的哑光禁用色，不花哨
+            face, fg = disabled_colors(self._theme, self._corner_color())
+            p.setBrush(QtGui.QColor(face))
+            p.drawRoundedRect(r, radius, radius)
+            self._paint_text(p, r, fg, dpr)
+            return
+
+        w, h = r.width(), r.height()
+        is_dark = self._is_dark_theme()
+        shift = self._holo_shift % 1.0
+        star_phase = self._holo_star_phase
+
+        path = QtGui.QPainterPath()
+        path.addRoundedRect(r, radius, radius)
+        p.save()
+        p.setClipPath(path)
+
+        # 1) 宝石青 → 靛蓝底面渐变（悬停向白轻提亮）
+        c_top = _mix("#1b7f79" if is_dark else "#1e968f", "#ffffff", 0.14 * hv)
+        c_bot = _mix("#2e4896" if is_dark else "#3258b5", "#ffffff", 0.14 * hv)
+        bg = QtGui.QLinearGradient(r.topLeft(), r.bottomRight())
+        bg.setColorAt(0.0, QtGui.QColor(c_top))
+        bg.setColorAt(1.0, QtGui.QColor(c_bot))
+        p.setBrush(QtGui.QBrush(bg))
+        p.drawRect(r)
+
+        # 2) 全息虹彩带：完整行程 [-0.75, +1.75]（两端均完全移出按钮边缘，回绕 0 像素跳变）
+        #    无论平时还是悬停高亮均保持连续自动扫光，悬停时只增强光泽亮度，不被鼠标打断。
+        foil_w = w * 0.82
+        a_hi = int(68 + 64 * hv + (28 if scanning else 0))
+        a_mid = int(42 + 44 * hv)
+        core = min(195, int(a_hi * 1.25))
+        auto_u = -0.75 + shift * 2.50
+        cx = r.left() + w * auto_u
+        p.save()
+        p.translate(cx, r.center().y())
+        p.rotate(-26.0)
+        fg_grad = QtGui.QLinearGradient(-foil_w * 0.5, 0.0, foil_w * 0.5, 0.0)
+        fg_grad.setColorAt(0.00, QtGui.QColor(120, 255, 220, 0))
+        fg_grad.setColorAt(0.22, QtGui.QColor(95, 245, 220, a_mid))
+        fg_grad.setColorAt(0.40, QtGui.QColor(145, 200, 255, a_hi))
+        fg_grad.setColorAt(0.52, QtGui.QColor(255, 255, 255, core))
+        fg_grad.setColorAt(0.65, QtGui.QColor(220, 145, 255, a_hi))
+        fg_grad.setColorAt(0.82, QtGui.QColor(255, 210, 140, a_mid))
+        fg_grad.setColorAt(1.00, QtGui.QColor(255, 210, 140, 0))
+        p.setBrush(QtGui.QBrush(fg_grad))
+        p.drawRect(QtCore.QRectF(-foil_w * 0.5, -h * 1.5, foil_w, h * 3.0))
+        p.restore()
+
+        # 3) 细腻微斜镭射棱纹
+        p.save()
+        p.translate(r.center())
+        p.rotate(-32.0)
+        diag = math.hypot(w, h) * 1.2
+        p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, int(14 + 14 * hv)), 0.8))
+        x = -diag * 0.5
+        while x < diag * 0.5:
+            p.drawLine(QtCore.QPointF(x, -diag * 0.5), QtCore.QPointF(x, diag * 0.5))
+            x += 5.0
+        p.restore()
+
+        # 4) 5 颗缓慢呼吸的附魔星芒
+        stars = (
+            (0.14, 0.28, 0.0), (0.31, 0.76, 1.3), (0.64, 0.24, 2.5),
+            (0.84, 0.72, 3.8), (0.91, 0.30, 5.1),
+        )
+        for su, sv, sph in stars:
+            tw = (0.5 + 0.5 * math.sin(star_phase + sph)) ** 3.0
+            if tw > 0.12:
+                sx, sy = r.left() + w * su, r.top() + h * sv
+                sr = max(1.8, h * 0.11 * (0.6 + 0.6 * tw))
+                sc = QtGui.QColor(255, 255, 255, int((150 + 85 * hv) * tw))
+                p.setPen(QtGui.QPen(sc, 1.0))
+                p.drawLine(QtCore.QPointF(sx - sr, sy), QtCore.QPointF(sx + sr, sy))
+                p.drawLine(QtCore.QPointF(sx, sy - sr), QtCore.QPointF(sx, sy + sr))
+
+        p.restore()
+
+        # 5) 精致全息虹彩内描边
+        inset_r = r.adjusted(0.6, 0.6, -0.6, -0.6)
+        ir = max(1.0, radius - 0.6)
+        eg = QtGui.QLinearGradient(r.topLeft(), r.bottomRight())
+        eg.setColorAt(0.0, QtGui.QColor(135, 255, 235, int(105 + 110 * hv)))
+        eg.setColorAt(0.5, QtGui.QColor(235, 215, 255, int(115 + 110 * hv)))
+        eg.setColorAt(1.0, QtGui.QColor(150, 185, 255, int(105 + 110 * hv)))
+        p.setBrush(QtCore.Qt.NoBrush)
+        p.setPen(QtGui.QPen(QtGui.QBrush(eg), 1.1))
+        p.drawRoundedRect(inset_r, ir, ir)
+
+        # 6) 文字 + 极淡 1px 阴影，保证全息高光滑过时文字依然清晰锐利
+        self._paint_text(p, r.translated(0.0, 0.8), "#00000055", dpr)
+        self._paint_text(p, r, "#ffffff", dpr)
+
+    def paintEvent(self, _e):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        enabled = self.isEnabled()
+        t = max(0.0, min(1.18, self._t)) if enabled else 0.0
+        press = max(0.0, min(1.0, self._press)) if enabled else 0.0
+        self._render_holo(p, _dpr(), enabled, t, press, self._corner_paint_color())
+        p.end()
+
+
+class RadarGradientButton(GradientButton):
+    """雷达激光扫描仪按钮（方案 A）—— 用于主界面顶栏「🩺 崩溃诊断」。
+
+    视觉与交互：
+      · 深海青蓝 → 翡翠青底面，与顶栏工具按钮同高、同圆角、同三层柔影与点击手感；
+      · 细密雷达矩阵刻度底纹 + 细锐青白激光扫描束（带柔和青绿尾迹）从左向右无缝扫过
+        并在扫过后短暂呼吸停顿，扫过处点亮青/琥珀微光检出点；
+      · 无论平时还是悬停高亮均保持连续自动扫描，悬停时仅提亮光束与底面并浮起；
+      · 完整出界行程确保周期回绕 0 像素跳变，禁用态自动降为哑光灰面并停表；
+      · 联动 utils.fx：fx=off 时自动停表；窗口隐藏/不可见时自动停表零耗电。
+    """
+
+    def __init__(self, text="", kind="tool", theme=None, height=34, width=None,
+                 font_pt=9.0, bold=True, parent=None, click_guard_ms=300):
+        super().__init__(
+            text=text, kind=kind, theme=theme, height=height, width=width,
+            font_pt=font_pt, bold=bold, parent=parent, click_guard_ms=click_guard_ms,
+        )
+        self._radar_cycle = 0.0         # 0..1 连续积分的雷达扫描周期（两端完全出界，零跳变）
+        self._radar_scanning = False
+        self._radar_last = time.perf_counter()
+        self._radar_prec = _HoloPrecGuard()
+        self._radar_timer = QtCore.QTimer(self)
+        self._radar_timer.setTimerType(QtCore.Qt.PreciseTimer)
+        self._radar_timer.timeout.connect(self._radar_tick)
+        self.destroyed.connect(lambda *_, _p=self._radar_prec: _p.release())
+
+    # ---- 对外状态 ----
+    def set_scanning(self, on: bool):
+        on = bool(on)
+        if on != self._radar_scanning:
+            self._radar_scanning = on
+            self.sync_fx()
+            self.update()
+
+    def is_scanning(self) -> bool:
+        return bool(self._radar_scanning)
+
+    def sync_fx(self):
+        """按可见性、启用态、悬停/忙态与特效档位同步雷达扫描节拍。"""
+        fx_off = False
+        try:
+            from utils import fx
+            fx_off = (fx.current() == "off")
+        except Exception:
+            pass
+        want_run = (
+            self.isVisible()
+            and not fx_off
+            and (self.isEnabled() or self._radar_scanning)
+        )
+        if not want_run:
+            if self._radar_timer.isActive():
+                self._radar_timer.stop()
+            self._radar_prec.release()
+            return
+        fast = bool(self._radar_scanning or self._t > 0.01 or self.underMouse())
+        try:
+            from utils import anim
+            ms = max(1, int(anim.frame_ms(self.window())))
+        except Exception:
+            ms = 8
+        if fast:
+            self._radar_prec.acquire()
+        else:
+            self._radar_prec.release()
+        if self._radar_timer.interval() != ms:
+            self._radar_timer.setInterval(ms)
+        if not self._radar_timer.isActive():
+            self._radar_last = time.perf_counter()
+            self._radar_timer.start()
+
+    def _radar_tick(self):
+        if not self.isVisible():
+            self.sync_fx()
+            return
+        now = time.perf_counter()
+        dt = min(0.05, max(1e-4, now - self._radar_last))
+        self._radar_last = now
+        spd = 0.85 if self._radar_scanning else 0.38
+        self._radar_cycle = (self._radar_cycle + dt * spd) % 1.0
+        self.update()
+
+    # ---- 事件 ----
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.sync_fx()
+
+    def hideEvent(self, e):
+        self._radar_timer.stop()
+        self._radar_prec.release()
+        super().hideEvent(e)
+
+    def closeEvent(self, e):
+        self._radar_timer.stop()
+        self._radar_prec.release()
+        super().closeEvent(e)
+
+    def enterEvent(self, e):
+        super().enterEvent(e)
+        self.sync_fx()
+
+    def leaveEvent(self, e):
+        super().leaveEvent(e)
+        self.sync_fx()
+
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if e.type() == QtCore.QEvent.EnabledChange:
+            self.sync_fx()
+
+    # ---- 绘制 ----
+    def _is_dark_theme(self) -> bool:
+        try:
+            return bool(look.is_dark(self._theme))
+        except Exception:
+            return True
+
+    def _render_radar(self, p, dpr, enabled, t, press, corner_color):
+        if corner_color.alpha() > 0:
+            p.fillRect(self.rect(), corner_color)
+
+        scanning = self._radar_scanning
+        active = enabled or scanning
+        hv = max(0.0, min(1.0, t)) if enabled else 0.0
+        lift = (-tk(1.6) * hv * (1.0 - press * 0.5) + tk(1.4) * press) if enabled else 0.0
+        padx, pady = tk(PADX), tk(PADY)
+        r = QtCore.QRectF(padx, pady + lift,
+                          self.width() - 2 * padx, self.height() - 2 * pady)
+        radius = tk(max(0, min(8, int(self._h) // 3)))
+
+        # 投影：与普通 GradientButton 完全一致的三层柔影
+        p.setPen(QtCore.Qt.NoPen)
+        sh_lv = int(round(hv * (1.0 - 0.55 * press) * 3))
+        kf = 0.4 + 0.6 * (sh_lv / 3.0)
+        for dy, a in ((3.6, 20), (2.4, 30), (1.2, 42)):
+            p.setBrush(QtGui.QColor(0, 0, 0, int(a * kf)))
+            p.drawRoundedRect(r.translated(0.0, tk(dy)), radius, radius)
+
+        if not active:
+            face, fg = disabled_colors(self._theme, self._corner_color())
+            p.setBrush(QtGui.QColor(face))
+            p.drawRoundedRect(r, radius, radius)
+            self._paint_text(p, r, fg, dpr)
+            return
+
+        w, h = r.width(), r.height()
+        is_dark = self._is_dark_theme()
+        cycle = self._radar_cycle % 1.0
+
+        path = QtGui.QPainterPath()
+        path.addRoundedRect(r, radius, radius)
+        p.save()
+        p.setClipPath(path)
+
+        # 1) 方案 A 底面：深海青蓝 → 翡翠青（悬停向白轻提亮）
+        top_c = _mix("#0c7c73" if is_dark else "#0e8e84", "#ffffff", 0.16 * hv)
+        bot_c = _mix("#095566" if is_dark else "#0a687c", "#ffffff", 0.16 * hv)
+        bg = QtGui.QLinearGradient(r.topLeft(), r.bottomLeft())
+        bg.setColorAt(0.0, QtGui.QColor(top_c))
+        bg.setColorAt(1.0, QtGui.QColor(bot_c))
+        p.setBrush(QtGui.QBrush(bg))
+        p.drawRect(r)
+
+        # 2) 微弱雷达矩阵刻度底纹（科技感但不抢文字）
+        grid_step = max(6.0, h * 0.26)
+        p.setPen(QtGui.QPen(QtGui.QColor(150, 255, 240, int(18 + 14 * hv)), 0.7))
+        gx = r.left() + grid_step * 0.5
+        while gx < r.right():
+            p.drawLine(QtCore.QPointF(gx, r.top()), QtCore.QPointF(gx, r.bottom()))
+            gx += grid_step
+        gy = r.top() + grid_step * 0.5
+        while gy < r.bottom():
+            p.drawLine(QtCore.QPointF(r.left(), gy), QtCore.QPointF(r.right(), gy))
+            gy += grid_step
+
+        # 3) 主激光扫描束（带柔和青绿拖尾）
+        #    行程 [-0.15*w, +1.50*w]：起点前置辉光在左边界外，终点拖尾(0.38*w)及检出点余晖
+        #    均完全离开右边界，保证跨 1.0→0.0 循环边界 0 像素跳变。
+        sweep_end = 1.0 if scanning else 0.80
+        if cycle < sweep_end:
+            u_beam = cycle / sweep_end
+            bx = r.left() - w * 0.15 + u_beam * (w * 1.65)
+            tail_w = w * 0.34
+            lead_w = w * 0.06
+            tg = QtGui.QLinearGradient(bx - tail_w, r.top(), bx + lead_w, r.top())
+            tg.setColorAt(0.00, QtGui.QColor(72, 255, 224, 0))
+            tg.setColorAt(0.72, QtGui.QColor(72, 255, 224, int(52 + 34 * hv + (28 if scanning else 0))))
+            tg.setColorAt(0.92, QtGui.QColor(225, 255, 250, int(115 + 45 * hv)))
+            tg.setColorAt(1.00, QtGui.QColor(225, 255, 250, 0))
+            p.setPen(QtCore.Qt.NoPen)
+            p.setBrush(QtGui.QBrush(tg))
+            p.drawRect(QtCore.QRectF(bx - tail_w, r.top(), tail_w + lead_w, h))
+
+            # 细锐激光核心线
+            core_pen = QtGui.QPen(QtGui.QColor(220, 255, 252, int(170 + 60 * hv)), max(1.2, h * 0.05))
+            p.setPen(core_pen)
+            p.drawLine(QtCore.QPointF(bx, r.top()), QtCore.QPointF(bx, r.bottom()))
+
+            # 4) 检出微光点：激光刚扫过时短暂亮起的青/琥珀点（象征检测到崩溃线索）
+            blips = (
+                (0.22, 0.26, QtGui.QColor(130, 255, 215)),
+                (0.46, 0.74, QtGui.QColor(255, 214, 102)),
+                (0.74, 0.30, QtGui.QColor(130, 255, 215)),
+                (0.86, 0.68, QtGui.QColor(255, 160, 122)),
+            )
+            p.setPen(QtCore.Qt.NoPen)
+            fade_span = w * 0.38
+            for bu, bv, bcol in blips:
+                px = r.left() + w * bu
+                py = r.top() + h * bv
+                dist = bx - px
+                if 0.0 <= dist <= fade_span:
+                    k = (1.0 - dist / fade_span) ** 1.6
+                    halo = QtGui.QColor(bcol)
+                    halo.setAlpha(int(110 * k))
+                    p.setBrush(halo)
+                    rad_h = h * 0.14 * (0.7 + 0.5 * (1.0 - k))
+                    p.drawEllipse(QtCore.QPointF(px, py), rad_h, rad_h)
+                    core_c = QtGui.QColor(255, 255, 255, int(225 * k))
+                    p.setBrush(core_c)
+                    rad_c = max(1.2, h * 0.05)
+                    p.drawEllipse(QtCore.QPointF(px, py), rad_c, rad_c)
+
+        # 5) 顶边 1px 亮青高光
+        p.fillRect(QtCore.QRectF(r.left(), r.top(), w, 1.0),
+                   QtGui.QColor(160, 255, 245, int(75 + 60 * hv)))
+
+        p.restore()
+
+        # 6) 精致雷达青光内描边
+        inset_r = r.adjusted(0.6, 0.6, -0.6, -0.6)
+        ir = max(1.0, radius - 0.6)
+        edge = QtGui.QColor(115, 255, 235, int(95 + 115 * hv + (40 if scanning else 0)))
+        p.setBrush(QtCore.Qt.NoBrush)
+        p.setPen(QtGui.QPen(edge, 1.0))
+        p.drawRoundedRect(inset_r, ir, ir)
+
+        # 7) 文字 + 极淡 1px 阴影，保证激光扫过时文字依然清晰锐利
+        self._paint_text(p, r.translated(0.0, 0.8), "#00000055", dpr)
+        self._paint_text(p, r, "#ffffff", dpr)
+
+    def paintEvent(self, _e):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        enabled = self.isEnabled()
+        t = max(0.0, min(1.18, self._t)) if enabled else 0.0
+        press = max(0.0, min(1.0, self._press)) if enabled else 0.0
+        self._render_radar(p, _dpr(), enabled, t, press, self._corner_paint_color())
+        p.end()

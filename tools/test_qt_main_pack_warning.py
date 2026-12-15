@@ -154,6 +154,8 @@ class BusyLockTests(unittest.TestCase):
 
     def _locked(self):
         w = self.w
+        # mod_magnify / cfg_magnify 在对应清单为空时本身就处于禁用态；这里先填上内容
+        # 或按“有条目时的忙态可恢复集合”来检验，下面在 setUp / 测试里覆盖空清单场景。
         return ([w._btn_widgets[k] for k in w._BUSY_LOCKED_KEYS]
                 + [w.settings_btn, w.theme_btn, w.src_browse_btn,
                    w.tgt_browse_btn] + list(w._path_btns.values()))
@@ -170,6 +172,9 @@ class BusyLockTests(unittest.TestCase):
 
     def test_scan_locks_and_unlocks(self):
         w = self.w
+        # 先填一条模组和一条 config，使放大查看按钮在闲时处于可用态，验证忙态锁定与解锁
+        w.mod_text.setPlainText("a.jar")
+        w.config_text.setPlainText("jei/jei.toml")
         self.assertTrue(all(x.isEnabled() for x in self._locked()))
         w._scanning = True
         w._refresh_busy_state()
@@ -185,6 +190,8 @@ class BusyLockTests(unittest.TestCase):
 
     def test_countdown_locks_but_start_button_stays_clickable(self):
         w = self.w
+        w.mod_text.setPlainText("a.jar")
+        w.config_text.setPlainText("jei/jei.toml")
         w._begin_countdown(5, {})
         try:
             self.assertFalse(any(x.isEnabled() for x in self._locked()))

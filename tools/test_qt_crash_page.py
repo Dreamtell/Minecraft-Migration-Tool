@@ -474,6 +474,8 @@ class MainWindowEntryTests(unittest.TestCase):
         self.assertTrue(self.w._src_card.isAncestorOf(link))   # 链接在路径卡里面
         self.assertFalse(link.isEnabled())                      # 没填路径 → 置灰
         self.assertIn("先选择旧版整合包路径", link.toolTip())
+        # 只包住文字本身，不撑满整张路径卡宽度（点右边空白不应命中按钮）
+        self.assertLess(link.width(), self.w._src_card.width() // 2)
 
         self.w.source_edit.setText(str(root))                   # 填了路径 → 可点
         pump(20)
@@ -482,6 +484,38 @@ class MainWindowEntryTests(unittest.TestCase):
         pump(30)
         self.assertIsNotNone(self.w._crash_win)
         self.assertEqual(self.w._crash_win.path_edit.text(), str(root))
+
+    def test_目标路径卡也有小链接且只包文字(self):
+        tmp, root = make_instance(with_logs=False)
+        self.addCleanup(tmp.cleanup)
+        self.w.target_path = ""
+        self.w.target_edit.setText("")
+        pump(10)
+        link = self.w.target_crash_link
+        self.assertIsNotNone(link)
+        self.assertTrue(self.w._tgt_card.isAncestorOf(link))
+        self.assertFalse(link.isEnabled())
+        self.assertIn("先选择新版整合包路径", link.toolTip())
+        self.assertLess(link.width(), self.w._tgt_card.width() // 2)
+
+        self.w.target_edit.setText(str(root))
+        pump(20)
+        self.assertTrue(link.isEnabled())
+        link.click()
+        pump(30)
+        self.assertIsNotNone(self.w._crash_win)
+        self.assertEqual(self.w._crash_win.path_edit.text(), str(root))
+
+    def test_request_quit_等待崩溃分析线程收尾(self):
+        self.w.crash_btn.click()
+        pump(20)
+        cw = self.w._crash_win
+        self.assertIsNotNone(cw)
+        with mock.patch.object(cw, "wait_all_workers") as wait_all, \
+                mock.patch.object(self.w, "save_config"), \
+                mock.patch.object(QtWidgets.QApplication.instance(), "quit"):
+            self.w.request_quit()
+        wait_all.assert_called_once()
 
 
 class LogFolderButtonTests(unittest.TestCase):

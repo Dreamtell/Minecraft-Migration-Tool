@@ -1,22 +1,21 @@
 # ui/qt_main/buttons_fx_demo.py
-"""按钮特效实验台：把程序里真实的按钮搬过来，给选中的那颗加特效。
+"""「🔍 扫描差异」王牌按钮专属设计实验台（4 套方案并排放入真实模组工具栏）。
 
-    python -m ui.qt_main.buttons_fx_demo              # 交互
+    python -m ui.qt_main.buttons_fx_demo              # 交互预览
     python -m ui.qt_main.buttons_fx_demo --shot a.png # 离屏出图
 
-四种特效可以叠加，全部画在按钮**上面**的一层透明 overlay 里，
-按钮本身（GradientButton / FlipButton）一行代码都不用改：
-    glow    悬停光晕（外圈呼吸）
-    ripple  点击波纹（从落点扩散，裁在按钮圆角里）
-    burst   点击粒子（十来个亮点向外炸开）
-    flow    边框流光（一小段高光沿边框跑）
-另有 wave：只对「开始迁移」这类 FlipButton 生效（它自带逐字波浪）。
+每一行都完整还原主界面「🧩 模组清单」工具栏的真实邻居布局：
+    [📂 放大查看]  [➕ 添加模组]  ★[🔍 扫描差异]★  [🗑️ 清空清单]  [🔎 检查存在]
+并在底部给出一个放大 1.35× 的近距特写台 + 扫描忙态模拟按钮，方便近距离细看纹理细节：
+    A · 雷达激光扫描仪（scanner）   深青翡翠底 + 微矩阵底纹 + 青白激光束扫过并点亮差异微光点
+    B · 双色差异棱镜（prism）      左翡翠青 / 右电光蓝紫双边比对渐变 + 悬停时对比滑尺跟随光标
+    C · 星曜极光徽章（aurora）     深邃玻璃感极光丝绸光流 + 顶部倒角高光 + 精致边框巡游流光
+    D · 全息附魔铭牌（holo）       宝石紫青底 + 倾斜全息镭射虹彩随鼠标角度实时折射变色 + 附魔细星
 """
 
 from __future__ import annotations
 
 import math
-import random
 import sys
 import time
 
@@ -33,430 +32,694 @@ def _u(v):
 
 
 DARK = {
-    "bg": "#1e1e1e", "card": "#2e2e2e", "fg": "#ffffff", "muted": "#9aa0a6",
-    "accent": "#4a90d9", "a1": (59, 108, 255), "a2": (139, 92, 246),
+    "is_dark": True,
+    "bg": "#1e1e1e", "card": "#2b2b2b", "fg": "#ffffff", "muted": "#9aa0a6",
+    "border": "#3f3f3f", "accent": "#4a90d9",
 }
 LIGHT = {
+    "is_dark": False,
     "bg": "#f0f0f0", "card": "#ffffff", "fg": "#1b1b1b", "muted": "#5f6368",
-    "accent": "#2f7fd1", "a1": (37, 99, 235), "a2": (124, 58, 237),
+    "border": "#cccccc", "accent": "#2f7fd1",
 }
 
-FX_ALL = ("glow", "ripple", "burst", "flow")
+VARIANTS = (
+    ("scanner", "方案 A · 雷达激光扫描仪",
+     "深青翡翠渐变 + 微矩阵底纹 + 柔和青白激光束优雅扫过并短暂点亮「差异微光点」；点击体验脉冲扫描态"),
+    ("prism", "方案 B · 双色差异棱镜",
+     "左翡翠青（源实例）↔ 右电光蓝紫（目标实例）双边对比；鼠标左右滑动时，棱镜对比分割线实时跟手移动"),
+    ("aurora", "方案 C · 星曜极光徽章",
+     "类似「开始迁移」的深邃高定质感：克制的极光丝绸光流 + 1px 顶部玻璃倒角 + 精致金属流光细描边"),
+    ("holo", "方案 D · 全息附魔铭牌",
+     "MC 附魔闪卡灵感：深青宝石底 + 全息虹彩倾斜折射光，鼠标划过实时随角度流转变色 + 细碎附魔星点"),
+)
 
 
-class _Overlay(QtWidgets.QWidget):
-    """盖在按钮上的透明层，所有特效都在这儿画。"""
+def _frame_ms(widget) -> int:
+    try:
+        from utils import anim
+        win = widget.window() if widget is not None else None
+        return max(1, int(anim.frame_ms(win)))
+    except Exception:
+        return 8
 
-    def __init__(self, host, btn, theme):
-        super().__init__(host)
-        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
-        self.setAttribute(QtCore.Qt.WA_NoSystemBackground, True)
-        self._btn = btn
-        self._theme = theme
-        self._fx = set()
-        self._ripples = []          # [(x, y, t0)]
-        self._parts = []            # [(x, y, vx, vy, t0, 颜色)]
-        self._flow_phase = 0.0
-        self._glow = 0.0
-        self._last = time.perf_counter()
-        self._timer = QtCore.QTimer(self)
-        self._timer.setTimerType(QtCore.Qt.PreciseTimer)
-        self._timer.setInterval(16)
-        self._timer.timeout.connect(self._tick)
 
-    # ---- 对外 ----
-    def fx(self):
-        return set(self._fx)
+class _PrecGuard:
+    """配对管理 anim.hold() / release()，销毁时靠纯 Python 对象安全归还。"""
+    __slots__ = ("held",)
 
-    def set_fx(self, names):
-        self._fx = set(n for n in names if n in FX_ALL)
-        self._ensure()
+    def __init__(self):
+        self.held = False
 
-    def burst_at(self, pos):
-        now = self._now()
-        if "ripple" in self._fx:
-            self._ripples.append((pos.x(), pos.y(), now))
-        if "burst" in self._fx:
-            rnd = random.Random(int(now * 1000) & 0xFFFF)
-            for _ in range(14):
-                ang = rnd.uniform(0.0, math.pi * 2)
-                spd = rnd.uniform(_u(90), _u(240))
-                self._parts.append((pos.x(), pos.y(),
-                                    math.cos(ang) * spd, math.sin(ang) * spd - _u(40),
-                                    now, rnd.choice(("#ffffff", "#9ecbff", "#c7b3ff"))))
-        self._ensure()
+    def acquire(self):
+        if not self.held:
+            self.held = True
+            try:
+                from utils import anim
+                anim.hold()
+            except Exception:
+                self.held = False
 
-    # ---- 内部 ----
-    def _now(self):
-        return time.perf_counter()
+    def release(self):
+        if self.held:
+            self.held = False
+            try:
+                from utils import anim
+                anim.release()
+            except Exception:
+                pass
 
-    def _ensure(self):
-        busy = bool(self._ripples or self._parts or "flow" in self._fx or "glow" in self._fx)
-        if busy and not self._timer.isActive():
-            self._last = self._now()
-            self._timer.start()
-        elif not busy and self._timer.isActive():
-            self._timer.stop()
-        self.update()
 
-    def _tick(self):
-        now = self._now()
-        dt = max(1e-4, now - self._last)
-        self._last = now
-        self._flow_phase = (self._flow_phase + dt / 1.6) % 1.0
-        # 波纹 0.45s、粒子 0.55s 后清掉
-        self._ripples = [r for r in self._ripples if now - r[2] < 0.45]
-        self._parts = [p for p in self._parts if now - p[4] < 0.55]
-        self.update()
-        self._ensure()
+def _clamp(v, lo=0.0, hi=1.0):
+    return lo if v < lo else hi if v > hi else v
 
-    def _path(self):
-        # 用**自己的**矩形：本控件就是按钮同尺寸的覆盖层，
-        # 用 self._btn.geometry() 会带上按钮在父容器里的偏移，裁剪区整体错位。
-        rect = QtCore.QRectF(self.rect())
-        r = max(_u(6), min(_u(14), rect.height() / 2.0))
-        path = QtGui.QPainterPath()
-        path.addRoundedRect(rect, r, r)
-        return path, rect
 
-    def paintEvent(self, ev):
-        if not self._fx:
-            return
-        now = self._now()
-        p = QtGui.QPainter(self)
-        p.setRenderHint(QtGui.QPainter.Antialiasing)
+def _lerp_color(c1: str, c2: str, k: float) -> QtGui.QColor:
+    a, b = QtGui.QColor(c1), QtGui.QColor(c2)
+    k = _clamp(k)
+    return QtGui.QColor(
+        int(a.red() + (b.red() - a.red()) * k),
+        int(a.green() + (b.green() - a.green()) * k),
+        int(a.blue() + (b.blue() - a.blue()) * k),
+    )
 
-        # 翻面期间按钮会被透视压扁，而波纹/粒子还是按原矩形画的，会有"环比按钮宽"
-        # 的错位感。翻面那 320ms 里把特效整体淡出，翻完再回来。
-        f = float(getattr(self._btn, "_f", 0.0) or 0.0)
-        if 0.0 < f < 1.0:
-            if f < 0.15:
-                p.setOpacity(1.0 - f / 0.15)
-            elif f > 0.85:
-                p.setOpacity((f - 0.85) / 0.15)
-            else:
-                p.setOpacity(0.0)
-        path, rect = self._path()
-        # 产品里传进来的是 utils.theme 的字典，没有 accent 键，这里兜一个默认蓝
-        accent = QtGui.QColor(self._theme.get("accent") or "#4a90d9")
 
-        # 1) 悬停光晕：按钮外面的几圈柔光
-        if "glow" in self._fx:
-            want = 1.0 if self._btn.underMouse() else 0.0
-            rate = 9.0 if want > self._glow else 4.0
-            self._glow += (want - self._glow) * min(1.0, 0.12 * rate)
-            if self._glow > 0.01:
-                breath = 0.72 + 0.28 * math.sin(now * 3.4)
-                p.setBrush(QtCore.Qt.NoBrush)
-                for i, (pad, alpha, width) in enumerate(((2.0, 46, 8.0), (5.0, 30, 6.0), (9.0, 16, 4.0))):
-                    c = QtGui.QColor(accent)
-                    c.setAlpha(int(alpha * self._glow * breath))
-                    pen = QtGui.QPen(c)
-                    pen.setWidthF(width)
-                    p.setPen(pen)
-                    rr = rect.adjusted(-pad, -pad, pad, pad)
-                    p.drawRoundedRect(rr, rr.height() / 2.0, rr.height() / 2.0)
+def _draw_scan_diff_face(
+    p: QtGui.QPainter,
+    r: QtCore.QRectF,
+    radius: float,
+    variant: str,
+    phase: float,
+    hover: float,
+    press: float,
+    mouse_u: float,
+    mouse_v: float,
+    scanning: bool,
+    is_dark: bool,
+):
+    """绘制「🔍 扫描差异」4 套专属方案的按钮本体底面与纹理（位于文字下方）。"""
+    path = QtGui.QPainterPath()
+    path.addRoundedRect(r, radius, radius)
 
-        # 2) 裁到按钮内部：波纹 / 粒子 / 流光都只画在按钮上
-        p.save()
-        p.setClipPath(path)
+    w, h = r.width(), r.height()
+    hv = _clamp(hover)
+    spd_mul = 2.3 if scanning else (1.35 if hv > 0.2 else 1.0)
+    t_eff = phase * spd_mul
 
-        if "flow" in self._fx:
-            # 沿边框跑的一小段高光：路径上取 24 个采样点，越靠中间越亮
-            length = 0.16
-            start = self._flow_phase * (1.0 + length) - length
-            p.setBrush(QtCore.Qt.NoBrush)
-            for i in range(26):
-                frac = start + length * (i / 25.0)
-                if frac < 0.0 or frac > 1.0:
-                    continue
-                pt = path.pointAtPercent(frac)
-                k = math.sin(math.pi * (i / 25.0))
-                c = QtGui.QColor("#ffffff")
-                c.setAlpha(int(150 * k))
-                pen = QtGui.QPen(c)
-                pen.setWidthF(_u(1.6))
-                p.setPen(pen)
-                p.drawPoint(pt)
+    # 1) 按方案画基础彩色底面 + 专属纹理（裁在圆角按钮面内部）
+    p.save()
+    p.setClipPath(path)
 
-        for x, y, t0 in self._ripples:
-            t = min(1.0, (now - t0) / 0.45)
-            c = QtGui.QColor("#ffffff")
-            c.setAlpha(int(120 * (1.0 - t)))
-            pen = QtGui.QPen(c)
-            pen.setWidthF(_u(2.0) * (1.0 - 0.5 * t))
-            p.setPen(pen)
-            p.setBrush(QtCore.Qt.NoBrush)
-            rad = _u(6) + t * max(rect.width(), rect.height()) * 0.75
-            p.drawEllipse(QtCore.QPointF(x, y), rad, rad)
-
+    if variant == "scanner":
+        # 方案 A：雷达激光扫描仪 —— 深海青蓝 → 翡翠青
+        top_c = _lerp_color("#0c7c73" if is_dark else "#0e8e84", "#ffffff", 0.16 * hv)
+        bot_c = _lerp_color("#095566" if is_dark else "#0a687c", "#ffffff", 0.16 * hv)
+        bg = QtGui.QLinearGradient(r.topLeft(), r.bottomLeft())
+        bg.setColorAt(0.0, top_c)
+        bg.setColorAt(1.0, bot_c)
         p.setPen(QtCore.Qt.NoPen)
-        for x, y, vx, vy, t0, col in self._parts:
-            t = (now - t0) / 0.55
-            c = QtGui.QColor(col)
-            c.setAlpha(int(200 * max(0.0, 1.0 - t)))
-            p.setBrush(c)
-            px = x + vx * t * 0.55
-            py = y + vy * t * 0.55 + 0.5 * _u(240) * (t * 0.55) ** 2
-            p.drawEllipse(QtCore.QPointF(px, py), _u(1.9), _u(1.9))
+        p.setBrush(QtGui.QBrush(bg))
+        p.drawRect(r)
 
+        # 微弱雷达矩阵刻度底纹（科技感但不抢文字）
+        grid_step = max(6.0, h * 0.26)
+        p.setPen(QtGui.QPen(QtGui.QColor(150, 255, 240, int(18 + 14 * hv)), 0.7))
+        gx = r.left() + grid_step * 0.5
+        while gx < r.right():
+            p.drawLine(QtCore.QPointF(gx, r.top()), QtCore.QPointF(gx, r.bottom()))
+            gx += grid_step
+        gy = r.top() + grid_step * 0.5
+        while gy < r.bottom():
+            p.drawLine(QtCore.QPointF(r.left(), gy), QtCore.QPointF(r.right(), gy))
+            gy += grid_step
+
+        # 主激光扫描束（左右往返或单向带拖尾扫过）
+        cycle = (phase * (0.95 if scanning else 0.42)) % 1.0
+        # 扫过 0..0.72，停顿呼吸 0.72..1.0（扫描态则连续不歇）
+        u_beam = cycle if scanning else min(1.0, cycle / 0.78)
+        beam_active = 1.0 if scanning else (1.0 if cycle < 0.78 else 0.0)
+        bx = r.left() - w * 0.20 + u_beam * (w * 1.40)
+
+        if beam_active > 0.0:
+            # 拖尾辉光（激光束后方柔和青绿光晕）
+            tail_w = w * 0.34
+            tg = QtGui.QLinearGradient(bx - tail_w, r.top(), bx + w * 0.06, r.top())
+            tg.setColorAt(0.0, QtGui.QColor(72, 255, 224, 0))
+            tg.setColorAt(0.72, QtGui.QColor(72, 255, 224, int(52 + 34 * hv + (28 if scanning else 0))))
+            tg.setColorAt(0.92, QtGui.QColor(225, 255, 250, int(115 + 45 * hv)))
+            tg.setColorAt(1.0, QtGui.QColor(225, 255, 250, 0))
+            p.setPen(QtCore.Qt.NoPen)
+            p.setBrush(QtGui.QBrush(tg))
+            p.drawRect(QtCore.QRectF(bx - tail_w, r.top(), tail_w + w * 0.06, h))
+
+            # 细锐激光核心线
+            core_pen = QtGui.QPen(QtGui.QColor(220, 255, 252, int(170 + 60 * hv)), max(1.2, h * 0.05))
+            p.setPen(core_pen)
+            p.drawLine(QtCore.QPointF(bx, r.top()), QtCore.QPointF(bx, r.bottom()))
+
+        # 差异微光点：激光刚刚扫过时短暂亮起的小青/琥珀点（象征检测到差异！）
+        blips = (
+            (0.22, 0.26, QtGui.QColor(130, 255, 215)),
+            (0.46, 0.74, QtGui.QColor(255, 214, 102)),
+            (0.74, 0.30, QtGui.QColor(130, 255, 215)),
+            (0.86, 0.68, QtGui.QColor(255, 160, 122)),
+        )
+        p.setPen(QtCore.Qt.NoPen)
+        for bu, bv, bcol in blips:
+            px = r.left() + w * bu
+            py = r.top() + h * bv
+            dist = bx - px
+            # 刚被激光扫过 0..0.38*w 时亮起然后柔和衰减
+            if 0.0 <= dist <= w * 0.38 and beam_active > 0.0:
+                k = (1.0 - dist / (w * 0.38)) ** 1.6
+                # 外光环
+                halo = QtGui.QColor(bcol)
+                halo.setAlpha(int(110 * k))
+                p.setBrush(halo)
+                p.drawEllipse(QtCore.QPointF(px, py), h * 0.14 * (0.7 + 0.5 * (1.0 - k)),
+                              h * 0.14 * (0.7 + 0.5 * (1.0 - k)))
+                # 亮核
+                core = QtGui.QColor(255, 255, 255, int(225 * k))
+                p.setBrush(core)
+                p.drawEllipse(QtCore.QPointF(px, py), max(1.2, h * 0.05), max(1.2, h * 0.05))
+
+        # 顶边 1px 亮青高光
+        p.fillRect(QtCore.QRectF(r.left(), r.top(), w, 1.0),
+                   QtGui.QColor(160, 255, 245, int(75 + 60 * hv)))
+
+    elif variant == "prism":
+        # 方案 B：双色差异棱镜 —— 左翡翠青（源） ↔ 右电光蓝紫（目标），对比分割线跟手滑动
+        # 平时分割线在 0.36..0.64 之间缓缓呼吸巡游；悬停时紧跟鼠标 mouse_u
+        idle_u = 0.50 + 0.18 * math.sin(phase * (2.6 if scanning else 1.15))
+        split_u = idle_u * (1.0 - hv) + _clamp(mouse_u, 0.12, 0.88) * hv
+        sx = r.left() + w * split_u
+        slant = h * 0.38  # 斜切角度，视觉更有速度感
+
+        # 整面先铺右侧「目标蓝紫」渐变
+        r_top = _lerp_color("#3b6cff" if is_dark else "#3b72f6", "#ffffff", 0.15 * hv)
+        r_bot = _lerp_color("#6c42d9" if is_dark else "#5b3fd6", "#ffffff", 0.15 * hv)
+        rg = QtGui.QLinearGradient(r.topLeft(), r.bottomLeft())
+        rg.setColorAt(0.0, r_top)
+        rg.setColorAt(1.0, r_bot)
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(QtGui.QBrush(rg))
+        p.drawRect(r)
+
+        # 左侧「源翡翠青」斜切多边形
+        left_poly = QtGui.QPolygonF([
+            QtCore.QPointF(r.left() - 2.0, r.top() - 2.0),
+            QtCore.QPointF(sx + slant * 0.5, r.top() - 2.0),
+            QtCore.QPointF(sx - slant * 0.5, r.bottom() + 2.0),
+            QtCore.QPointF(r.left() - 2.0, r.bottom() + 2.0),
+        ])
+        l_top = _lerp_color("#18b888" if is_dark else "#15b081", "#ffffff", 0.15 * hv)
+        l_bot = _lerp_color("#0e8a78" if is_dark else "#0e8575", "#ffffff", 0.15 * hv)
+        lg = QtGui.QLinearGradient(r.topLeft(), r.bottomLeft())
+        lg.setColorAt(0.0, l_top)
+        lg.setColorAt(1.0, l_bot)
+        p.setBrush(QtGui.QBrush(lg))
+        p.drawPolygon(left_poly)
+
+        # 柔和棱镜融合过渡光带（盖在分割线两侧，既看得出左右双色又不生硬）
+        band_w = max(14.0, w * 0.24)
+        p.save()
+        p.translate(sx, r.center().y())
+        p.rotate(math.degrees(math.atan2(slant, h)))
+        mg = QtGui.QLinearGradient(-band_w * 0.5, 0.0, band_w * 0.5, 0.0)
+        mg.setColorAt(0.0, QtGui.QColor(255, 255, 255, 0))
+        mg.setColorAt(0.42, QtGui.QColor(210, 255, 255, int(48 + 38 * hv)))
+        mg.setColorAt(0.50, QtGui.QColor(255, 255, 255, int(135 + 65 * hv)))
+        mg.setColorAt(0.58, QtGui.QColor(225, 215, 255, int(48 + 38 * hv)))
+        mg.setColorAt(1.0, QtGui.QColor(255, 255, 255, 0))
+        p.setBrush(QtGui.QBrush(mg))
+        p.drawRect(QtCore.QRectF(-band_w * 0.5, -h, band_w, h * 2.0))
+        # 中心细锐棱镜光丝
+        p.fillRect(QtCore.QRectF(-0.7, -h, 1.4, h * 2.0),
+                   QtGui.QColor(255, 255, 255, int(155 + 75 * hv)))
         p.restore()
-        p.end()
+
+        # 上半轻微玻璃折光，拉通左右统一质感
+        gl = QtGui.QLinearGradient(r.topLeft(), QtCore.QPointF(r.left(), r.top() + h * 0.45))
+        gl.setColorAt(0.0, QtGui.QColor(255, 255, 255, int(42 + 25 * hv)))
+        gl.setColorAt(1.0, QtGui.QColor(255, 255, 255, 0))
+        p.setBrush(QtGui.QBrush(gl))
+        p.drawRect(QtCore.QRectF(r.left(), r.top(), w, h * 0.45))
+
+    elif variant == "aurora":
+        # 方案 C：星曜极光徽章 —— 呼应 FlipButton 的深邃高定质感（暗底/彩底自适应）
+        if is_dark:
+            c_top = _lerp_color("#16323a", "#214b57", hv)
+            c_bot = _lerp_color("#0c1c26", "#132d3d", hv)
+        else:
+            c_top = _lerp_color("#1b6d85", "#2486a2", hv)
+            c_bot = _lerp_color("#14496a", "#1c5e88", hv)
+        bg = QtGui.QLinearGradient(r.topLeft(), r.bottomLeft())
+        bg.setColorAt(0.0, c_top)
+        bg.setColorAt(1.0, c_bot)
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(QtGui.QBrush(bg))
+        p.drawRect(r)
+
+        # 内部柔和极光丝绸光流（青绿 + 冰蓝 + 微紫，极度克制顺滑）
+        blobs = (
+            (0.25 + 0.35 * math.sin(t_eff * 0.85), 0.35 + 0.25 * math.cos(t_eff * 0.70),
+             QtGui.QColor(56, 232, 185, int(92 + 52 * hv)), 0.58),
+            (0.75 + 0.32 * math.cos(t_eff * 0.75 + 1.2), 0.65 + 0.25 * math.sin(t_eff * 0.90),
+             QtGui.QColor(82, 168, 255, int(88 + 48 * hv)), 0.55),
+            (0.50 + 0.38 * math.sin(t_eff * 0.60 + 2.8), 0.50 + 0.20 * math.cos(t_eff * 1.05),
+             QtGui.QColor(178, 130, 255, int(62 + 40 * hv)), 0.48),
+        )
+        for ux, uy, col, rk in blobs:
+            cx, cy = r.left() + w * ux, r.top() + h * uy
+            rad = max(h * 1.15, w * rk)
+            rg = QtGui.QRadialGradient(QtCore.QPointF(cx, cy), rad)
+            rg.setColorAt(0.0, col)
+            c_end = QtGui.QColor(col)
+            c_end.setAlpha(0)
+            rg.setColorAt(1.0, c_end)
+            p.setBrush(QtGui.QBrush(rg))
+            p.drawRect(r)
+
+        # 左侧竖直小强调条（和 FlipButton「开始迁移」同款家族基因！）
+        bar_h = h * 0.52
+        bar_r = QtCore.QRectF(r.left() + 3.2, r.center().y() - bar_h * 0.5, 2.6, bar_h)
+        p.setBrush(QtGui.QColor(96, 245, 200, int(190 + 60 * hv)))
+        p.drawRoundedRect(bar_r, 1.3, 1.3)
+
+        # 顶部 1px 玻璃高光倒角线
+        top_g = QtGui.QLinearGradient(r.topLeft(), r.topRight())
+        top_g.setColorAt(0.0, QtGui.QColor(130, 255, 225, 20))
+        top_g.setColorAt(0.5, QtGui.QColor(210, 255, 245, int(115 + 75 * hv)))
+        top_g.setColorAt(1.0, QtGui.QColor(140, 190, 255, 20))
+        p.setPen(QtGui.QPen(QtGui.QBrush(top_g), 1.0))
+        p.drawLine(QtCore.QPointF(r.left() + radius * 0.4, r.top() + 0.8),
+                   QtCore.QPointF(r.right() - radius * 0.4, r.top() + 0.8))
+
+    elif variant == "holo":
+        # 方案 D：全息附魔铭牌 —— 宝石绿青底 + 随鼠标角度流转变色的全息镭射闪卡
+        c_top = _lerp_color("#1b7f79" if is_dark else "#1e968f", "#ffffff", 0.14 * hv)
+        c_bot = _lerp_color("#2e4896" if is_dark else "#3258b5", "#ffffff", 0.14 * hv)
+        bg = QtGui.QLinearGradient(r.topLeft(), r.bottomRight())
+        bg.setColorAt(0.0, c_top)
+        bg.setColorAt(1.0, c_bot)
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(QtGui.QBrush(bg))
+        p.drawRect(r)
+
+        # 全息虹彩带：完整行程 [-0.75, +1.75] 确保两端完全出界，循环回绕零跳变
+        # 无论平时还是悬停高亮均保持连续自动扫光，悬停时仅增强光泽亮度
+        shift = (phase * (0.55 if scanning else 0.26)) % 1.0
+        foil_w = w * 0.82
+        a_hi = int(68 + 64 * hv + (28 if scanning else 0))
+        a_mid = int(42 + 44 * hv)
+        core = min(195, int(a_hi * 1.25))
+        cx = r.left() + w * (-0.75 + shift * 2.50)
+        p.save()
+        p.translate(cx, r.center().y())
+        p.rotate(-26.0)
+        fg = QtGui.QLinearGradient(-foil_w * 0.5, 0.0, foil_w * 0.5, 0.0)
+        fg.setColorAt(0.00, QtGui.QColor(120, 255, 220, 0))
+        fg.setColorAt(0.22, QtGui.QColor(95, 245, 220, a_mid))
+        fg.setColorAt(0.40, QtGui.QColor(145, 200, 255, a_hi))
+        fg.setColorAt(0.52, QtGui.QColor(255, 255, 255, core))
+        fg.setColorAt(0.65, QtGui.QColor(220, 145, 255, a_hi))
+        fg.setColorAt(0.82, QtGui.QColor(255, 210, 140, a_mid))
+        fg.setColorAt(1.00, QtGui.QColor(255, 210, 140, 0))
+        p.setBrush(QtGui.QBrush(fg))
+        p.drawRect(QtCore.QRectF(-foil_w * 0.5, -h * 1.5, foil_w, h * 3.0))
+        p.restore()
+
+        # 细碎微斜网格（像真实镭射闪卡的微棱纹）
+        p.save()
+        p.translate(r.center())
+        p.rotate(-32.0)
+        diag = math.hypot(w, h) * 1.2
+        p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, int(14 + 14 * hv)), 0.8))
+        x = -diag * 0.5
+        while x < diag * 0.5:
+            p.drawLine(QtCore.QPointF(x, -diag * 0.5), QtCore.QPointF(x, diag * 0.5))
+            x += 5.0
+        p.restore()
+
+        # 5 颗缓慢闪烁的附魔小星芒（十字符号微闪，很有 MC 附魔灵气）
+        stars = (
+            (0.14, 0.28, 0.0), (0.31, 0.76, 1.3), (0.64, 0.24, 2.5),
+            (0.84, 0.72, 3.8), (0.91, 0.30, 5.1),
+        )
+        for su, sv, sph in stars:
+            tw = (0.5 + 0.5 * math.sin(phase * (4.2 if scanning else 2.2) + sph)) ** 3.0
+            if tw > 0.12:
+                sx, sy = r.left() + w * su, r.top() + h * sv
+                sr = max(1.8, h * 0.11 * (0.6 + 0.6 * tw))
+                sc = QtGui.QColor(255, 255, 255, int((150 + 85 * hv) * tw))
+                p.setPen(QtGui.QPen(sc, 1.0))
+                p.drawLine(QtCore.QPointF(sx - sr, sy), QtCore.QPointF(sx + sr, sy))
+                p.drawLine(QtCore.QPointF(sx, sy - sr), QtCore.QPointF(sx, sy + sr))
+
+    p.restore()
+
+    # 2) 外描边（方案 C 带边框巡游流光，其余带精致微发光边，让它在一排普通按钮里一眼是主角）
+    inset_r = r.adjusted(0.6, 0.6, -0.6, -0.6)
+    ir = max(1.0, radius - 0.6)
+    p.setBrush(QtCore.Qt.NoBrush)
+    if variant == "scanner":
+        edge = QtGui.QColor(115, 255, 235, int(95 + 115 * hv + (40 if scanning else 0)))
+        p.setPen(QtGui.QPen(edge, 1.0))
+        p.drawRoundedRect(inset_r, ir, ir)
+    elif variant == "prism":
+        eg = QtGui.QLinearGradient(r.topLeft(), r.topRight())
+        eg.setColorAt(0.0, QtGui.QColor(115, 255, 215, int(110 + 100 * hv)))
+        eg.setColorAt(1.0, QtGui.QColor(170, 155, 255, int(110 + 100 * hv)))
+        p.setPen(QtGui.QPen(QtGui.QBrush(eg), 1.05))
+        p.drawRoundedRect(inset_r, ir, ir)
+    elif variant == "aurora":
+        # 基础精细边框 + 沿圆角巡游的高光流线
+        base_edge = QtGui.QColor(96, 230, 200, int(90 + 115 * hv))
+        p.setPen(QtGui.QPen(base_edge, 1.1))
+        p.drawRoundedRect(inset_r, ir, ir)
+        border_path = QtGui.QPainterPath()
+        border_path.addRoundedRect(inset_r, ir, ir)
+        flow_ph = (phase * (0.68 if scanning else 0.34)) % 1.0
+        length = 0.24
+        steps = 30
+        prev_pt = None
+        for i in range(steps + 1):
+            u = i / float(steps)
+            pt = border_path.pointAtPercent((flow_ph + length * u) % 1.0)
+            if prev_pt is not None and (pt - prev_pt).manhattanLength() < w * 0.25:
+                k = math.sin(math.pi * u)
+                c = QtGui.QColor(215, 255, 248, int((185 + 65 * hv) * (k ** 0.8)))
+                pen = QtGui.QPen(c, 1.6)
+                pen.setCapStyle(QtCore.Qt.RoundCap)
+                p.setPen(pen)
+                p.drawLine(prev_pt, pt)
+            prev_pt = pt
+    elif variant == "holo":
+        eg = QtGui.QLinearGradient(r.topLeft(), r.bottomRight())
+        eg.setColorAt(0.0, QtGui.QColor(135, 255, 235, int(105 + 110 * hv)))
+        eg.setColorAt(0.5, QtGui.QColor(235, 215, 255, int(115 + 110 * hv)))
+        eg.setColorAt(1.0, QtGui.QColor(150, 185, 255, int(105 + 110 * hv)))
+        p.setPen(QtGui.QPen(QtGui.QBrush(eg), 1.1))
+        p.drawRoundedRect(inset_r, ir, ir)
 
 
-class _Host(QtWidgets.QWidget):
-    """按钮 + 覆盖层 + 选中框。"""
+def _make_scan_diff_button(variant: str, theme: dict, height: int = 30,
+                           font_pt: float = 9.0, width=None):
+    """基于真实 GradientButton 派生的「🔍 扫描差异」王牌按钮原型（尺寸/字体/点击手感与邻居完全齐平）。"""
+    from ui.qt_main.grad_button import GradientButton, PADX, PADY, _dpr, tk as _gb_tk
 
-    def __init__(self, btn, theme, parent=None):
-        super().__init__(parent)
-        self._btn = btn
-        self._theme = theme
-        self._selected = False
-        lay = QtWidgets.QVBoxLayout(self)
-        lay.setContentsMargins(_u(9), _u(5), _u(9), _u(5))
-        lay.addWidget(btn)
-        self.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
-        self._ov = _Overlay(self, btn, theme)
-        self._ov.setGeometry(self.rect())
-        btn.installEventFilter(self)
+    class _ScanDiffBtn(GradientButton):
+        def __init__(self):
+            super().__init__(
+                text="🔍 扫描差异", kind="add", theme=theme,
+                height=height, width=width, font_pt=font_pt, bold=True,
+            )
+            self._variant = variant
+            self._phase = 0.0
+            self._mouse_u = 0.5
+            self._mouse_v = 0.5
+            self._scanning = False
+            self._last_t = time.perf_counter()
+            self._prec = _PrecGuard()
+            self._timer = QtCore.QTimer(self)
+            self._timer.setTimerType(QtCore.Qt.PreciseTimer)
+            self._timer.timeout.connect(self._tick)
+            self.setMouseTracking(True)
+            self.destroyed.connect(lambda *_, _p=self._prec: _p.release())
 
-    def button(self):
-        return self._btn
+        def set_scanning(self, on: bool):
+            self._scanning = bool(on)
+            self.setText("⏳ 扫描中…" if self._scanning else "🔍 扫描差异")
+            self.update()
 
-    def overlay(self):
-        return self._ov
+        def stop_anim(self):
+            self._timer.stop()
+            self._prec.release()
 
-    def set_selected(self, on):
-        self._selected = bool(on)
-        self.update()
-
-    def resizeEvent(self, ev):
-        self._ov.setGeometry(self.rect())
-        super().resizeEvent(ev)
-
-    def eventFilter(self, obj, ev):
-        if obj is self._btn and ev.type() == QtCore.QEvent.MouseButtonPress:
-            if ev.button() == QtCore.Qt.LeftButton:
-                self._ov.burst_at(ev.position())
-        return False
-
-    def paintEvent(self, ev):
-        if not self._selected:
-            return
-        p = QtGui.QPainter(self)
-        p.setRenderHint(QtGui.QPainter.Antialiasing)
-
-        # 翻面期间按钮会被透视压扁，而波纹/粒子还是按原矩形画的，会有"环比按钮宽"
-        # 的错位感。翻面那 320ms 里把特效整体淡出，翻完再回来。
-        f = float(getattr(self._btn, "_f", 0.0) or 0.0)
-        if 0.0 < f < 1.0:
-            if f < 0.15:
-                p.setOpacity(1.0 - f / 0.15)
-            elif f > 0.85:
-                p.setOpacity((f - 0.85) / 0.15)
+        def _sync_timer(self):
+            if self.isVisible():
+                ms = _frame_ms(self)
+                if self._timer.interval() != ms:
+                    self._timer.setInterval(ms)
+                self._prec.acquire()
+                if not self._timer.isActive():
+                    self._last_t = time.perf_counter()
+                    self._timer.start()
             else:
-                p.setOpacity(0.0)
-        c = QtGui.QColor(self._theme.get("accent") or "#4a90d9")
-        c.setAlpha(170)
-        pen = QtGui.QPen(c)
-        pen.setStyle(QtCore.Qt.DashLine)
-        pen.setWidthF(_u(1.2))
-        p.setPen(pen)
-        p.setBrush(QtCore.Qt.NoBrush)
-        rr = QtCore.QRectF(self.rect()).adjusted(_u(1), _u(1), -_u(1), -_u(1))
-        p.drawRoundedRect(rr, _u(10), _u(10))
-        p.end()
+                self.stop_anim()
+
+        def _tick(self):
+            now = time.perf_counter()
+            dt = min(0.05, max(1e-4, now - self._last_t))
+            self._last_t = now
+            self._phase = (self._phase + dt) % 1000.0
+            self.update()
+
+        def showEvent(self, e):
+            super().showEvent(e)
+            self._sync_timer()
+
+        def hideEvent(self, e):
+            self.stop_anim()
+            super().hideEvent(e)
+
+        def mouseMoveEvent(self, e):
+            if self.width() > 0 and self.height() > 0:
+                self._mouse_u = _clamp(e.position().x() / float(self.width()))
+                self._mouse_v = _clamp(e.position().y() / float(self.height()))
+            super().mouseMoveEvent(e)
+
+        def paintEvent(self, _e):
+            p = QtGui.QPainter(self)
+            p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+            dpr = _dpr()
+            enabled = self.isEnabled()
+            t = max(0.0, min(1.18, self._t)) if enabled else 0.0
+            press = max(0.0, min(1.0, self._press)) if enabled else 0.0
+            corner = self._corner_paint_color()
+            if corner.alpha() > 0:
+                p.fillRect(self.rect(), corner)
+
+            lift = (-_gb_tk(1.6) * min(1.0, t) * (1.0 - press * 0.5) + _gb_tk(1.4) * press)
+            padx, pady = _gb_tk(PADX), _gb_tk(PADY)
+            r = QtCore.QRectF(padx, pady + lift,
+                              self.width() - 2 * padx, self.height() - 2 * pady)
+            radius = _gb_tk(max(0, min(8, int(self._h) // 3)))
+
+            # 投影（和邻居 GradientButton 保持一致的 3 层柔影）
+            p.setPen(QtCore.Qt.NoPen)
+            sh_lv = int(round(min(1.0, t) * (1.0 - 0.55 * press) * 3))
+            kf = 0.4 + 0.6 * (sh_lv / 3.0)
+            for dy, a in ((3.6, 20), (2.4, 30), (1.2, 42)):
+                p.setBrush(QtGui.QColor(0, 0, 0, int(a * kf)))
+                p.drawRoundedRect(r.translated(0.0, _gb_tk(dy)), radius, radius)
+
+            # 方案专属本体底面 + 纹理
+            _draw_scan_diff_face(
+                p, r, radius, self._variant, self._phase,
+                min(1.0, t), press, self._mouse_u, self._mouse_v,
+                self._scanning, bool(self._theme.get("is_dark", True)),
+            )
+
+            # 文字 + 极淡 1px 阴影，保证任何光束扫过时文字依然清晰锐利
+            self._paint_text(p, r.translated(0.0, 0.8), "#00000055", dpr)
+            self._paint_text(p, r, "#ffffff", dpr)
+            p.end()
+
+    return _ScanDiffBtn()
 
 
-class ButtonsFxDemo(QtWidgets.QWidget):
+class ScanDiffShowcase(QtWidgets.QWidget):
+    """把 4 套「🔍 扫描差异」方案并排放入真实模组清单工具栏的对比实验台。"""
+
     def __init__(self, theme=None):
         super().__init__()
         self._theme = dict(theme or DARK)
-        self.setWindowTitle("按钮特效实验台")
-        self.resize(_u(720), _u(430))
-        self._rows = []
+        self._scanning = False
+        self._scan_btns = []
+        self.setWindowTitle("「🔍 扫描差异」王牌按钮 · 4 方案工具栏实景对比")
+        self.resize(int(round(_u(900))), int(round(_u(640))))
         self._build()
 
-    # ---------------- UI ----------------
+    def _is_dark(self) -> bool:
+        return bool(self._theme.get("is_dark", True))
+
     def _build(self):
-        from ui.qt_main.flip_button import FlipButton
         from ui.qt_main.grad_button import GradientButton
 
         th = self._theme
-        border = "#3a3a3a" if th is DARK else "#c4c4c4"
-        _acc = th.get("accent") or "#4a90d9"
-        card = th["card"]
+        is_dark = self._is_dark()
+        bg, card, fg, muted, border, acc = (
+            th["bg"], th["card"], th["fg"], th["muted"], th["border"], th["accent"]
+        )
         self.setStyleSheet(
             "QWidget{background:%s;color:%s;}"
-            "QRadioButton,QCheckBox{spacing:%dpx;background:transparent;}"
-            "QRadioButton::indicator,QCheckBox::indicator{width:%dpx;height:%dpx;"
-            "border:1px solid %s;background:%s;}"
-            "QRadioButton::indicator{border-radius:%dpx;}"
-            "QCheckBox::indicator{border-radius:%dpx;}"
-            "QRadioButton::indicator:checked,QCheckBox::indicator:checked{"
-            "background:%s;border-color:%s;}"
+            "QFrame#rowCard{background:%s;border:1px solid %s;border-radius:%dpx;}"
             "QPushButton{border:1px solid %s;border-radius:%dpx;padding:%dpx %dpx;"
             "background:%s;color:%s;}"
             "QPushButton:hover{border-color:%s;}"
-            % (th["bg"], th["fg"], _u(6), _u(13), _u(13), border, card,
-               _u(7), _u(4), th["accent"], th["accent"],
-               border, _u(6), _u(4), _u(12), card, th["fg"], th["accent"]))
+            % (bg, fg, card, border, int(round(_u(10))),
+               border, int(round(_u(6))), int(round(_u(4))), int(round(_u(12))),
+               card, fg, acc)
+        )
 
-        root = QtWidgets.QHBoxLayout(self)
-        root.setContentsMargins(_u(16), _u(14), _u(16), _u(14))
-        root.setSpacing(_u(16))
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(int(round(_u(16))), int(round(_u(14))),
+                                 int(round(_u(16))), int(round(_u(14))))
+        outer.setSpacing(int(round(_u(10))))
 
-        # 左：按钮清单（每行一个单选 + 真实按钮）
-        left = QtWidgets.QVBoxLayout()
-        left.setSpacing(_u(2))
-        title = QtWidgets.QLabel("程序里真实的按钮")
-        f = title.font(); f.setBold(True); f.setPixelSize(15)
-        title.setFont(f)
-        left.addWidget(title)
+        # 顶栏标题 + 控制按钮
+        top = QtWidgets.QHBoxLayout()
+        top.setSpacing(int(round(_u(10))))
+        t_col = QtWidgets.QVBoxLayout()
+        t_col.setSpacing(int(round(_u(2))))
+        title = QtWidgets.QLabel("「🔍 扫描差异」王牌按钮 · 真实模组工具栏实景对比")
+        tf = title.font(); tf.setBold(True); tf.setPixelSize(16)
+        title.setFont(tf)
+        sub = QtWidgets.QLabel("每行都还原真实工具栏邻居，直接滑过 / 点击每行的「🔍 扫描差异」感受手感与辨识度")
+        sub.setStyleSheet("color:%s;" % muted)
+        t_col.addWidget(title)
+        t_col.addWidget(sub)
+        top.addLayout(t_col, 1)
 
-        specs = [
-            ("开始迁移（FlipButton）", lambda: FlipButton("🚀 开始迁移", dark=(th is DARK))),
-            ("添加模组（GradientButton/add）", lambda: GradientButton("添加模组", kind="add", theme=th, height=30)),
-            ("清空清单（danger）", lambda: GradientButton("清空清单", kind="danger", theme=th, height=30)),
-            ("检查是否存在（neutral）", lambda: GradientButton("检查是否存在", kind="neutral", theme=th, height=30)),
-            ("⚙ 设置（tool）", lambda: GradientButton("⚙ 设置", kind="tool", theme=th, height=30)),
-        ]
-        self._group = QtWidgets.QButtonGroup(self)
-        self._group.setExclusive(True)
-        for i, (desc, make) in enumerate(specs):
-            row = QtWidgets.QHBoxLayout()
-            row.setSpacing(_u(8))
-            row.setContentsMargins(0, 0, 0, 0)
-            radio = QtWidgets.QRadioButton()
-            radio.setFixedWidth(_u(18))
-            self._group.addButton(radio, i)
-            row.addWidget(radio)
-            btn = make()
-            host = _Host(btn, th)
-            host.setFixedWidth(_u(190))
-            row.addWidget(host, 0, QtCore.Qt.AlignLeft)
-            lab = QtWidgets.QLabel(desc)
-            lab.setStyleSheet("color:%s;" % th["muted"])
-            row.addWidget(lab, 1)
-            wrap = QtWidgets.QWidget()
-            wrap.setLayout(row)
-            # 行高固定，否则 VBox 会把多余的纵向空间摊到每行之间（看着像没对齐）
-            wrap.setSizePolicy(QtWidgets.QSizePolicy.Preferred,
-                               QtWidgets.QSizePolicy.Fixed)
-            left.addWidget(wrap)
-            self._rows.append((radio, host, btn))
-            if i == 0:
-                self._flip = btn
-                btn.clicked.connect(self._preview_flip)
-                radio.setChecked(True)
-                host.set_selected(True)
-        left.addStretch(1)
-        root.addLayout(left, 1)
+        self._scan_toggle = QtWidgets.QPushButton("模拟扫描忙态：关" if not self._scanning else "模拟扫描忙态：开")
+        self._scan_toggle.clicked.connect(self._toggle_scanning)
+        top.addWidget(self._scan_toggle)
 
-        # 右：特效开关
-        right = QtWidgets.QVBoxLayout()
-        right.setSpacing(_u(8))
-        h = QtWidgets.QLabel("给选中的按钮加")
-        f2 = h.font(); f2.setBold(True); f2.setPixelSize(15)
-        h.setFont(f2)
-        right.addWidget(h)
-
-        self._checks = {}
-        for key, label in (("glow", "悬停光晕"), ("ripple", "点击波纹"),
-                           ("burst", "点击粒子"), ("flow", "边框流光")):
-            cb = QtWidgets.QCheckBox(label)
-            cb.stateChanged.connect(self._apply_fx)
-            right.addWidget(cb)
-            self._checks[key] = cb
-
-        self._wave = QtWidgets.QCheckBox("文字波浪（仅开始迁移）")
-        self._wave.setChecked(True)
-        self._wave.stateChanged.connect(self._apply_wave)
-        right.addWidget(self._wave)
-
-        right.addSpacing(_u(8))
-        note = QtWidgets.QLabel("点「开始迁移」本体可以预览翻面；\n"
-                                "特效画在按钮上面的一层透明 overlay 里，按钮类本身不改。")
-        note.setWordWrap(True)
-        note.setStyleSheet("color:%s;" % th["muted"])
-        right.addWidget(note)
-
-        right.addStretch(1)
-        theme_btn = QtWidgets.QPushButton("切浅色")
-        theme_btn.setFixedWidth(_u(96))
+        theme_btn = QtWidgets.QPushButton("切浅色" if is_dark else "切深色")
         theme_btn.clicked.connect(self._toggle_theme)
-        right.addWidget(theme_btn, 0, QtCore.Qt.AlignLeft)
-        root.addLayout(right, 0)
+        top.addWidget(theme_btn)
+        outer.addLayout(top)
 
-        self._group.buttonClicked.connect(self._on_pick)
-        self._apply_fx()
-        self._apply_wave()
+        self._scan_btns = []
 
-    # ---------------- 逻辑 ----------------
-    def _fx_set(self):
-        return {k for k, cb in self._checks.items() if cb.isChecked()}
+        # 4 行真实模组工具栏（A / B / C / D）
+        for vkey, vtitle, vdesc in VARIANTS:
+            box = QtWidgets.QFrame()
+            box.setObjectName("rowCard")
+            bl = QtWidgets.QVBoxLayout(box)
+            bl.setContentsMargins(int(round(_u(12))), int(round(_u(9))),
+                                  int(round(_u(12))), int(round(_u(9))))
+            bl.setSpacing(int(round(_u(6))))
 
-    def _on_pick(self, *_):
-        idx = self._group.checkedId()
-        for i, (_r, host, _b) in enumerate(self._rows):
-            host.set_selected(i == idx)
-        self._apply_fx()
+            head = QtWidgets.QHBoxLayout()
+            head.setSpacing(int(round(_u(10))))
+            h_lbl = QtWidgets.QLabel(vtitle)
+            hf = h_lbl.font(); hf.setBold(True); hf.setPixelSize(13)
+            h_lbl.setFont(hf)
+            h_lbl.setStyleSheet("background:transparent;")
+            d_lbl = QtWidgets.QLabel(vdesc)
+            d_lbl.setStyleSheet("color:%s;background:transparent;font-size:12px;" % muted)
+            head.addWidget(h_lbl)
+            head.addWidget(d_lbl, 1)
+            bl.addLayout(head)
 
-    def _apply_fx(self, *_):
-        idx = self._group.checkedId()
-        names = self._fx_set()
-        for i, (_r, host, _b) in enumerate(self._rows):
-            host.overlay().set_fx(names if i == idx else set())
+            # 真实模组工具栏一排 5 颗按钮（左右都是真实 GradientButton）
+            bar = QtWidgets.QHBoxLayout()
+            bar.setSpacing(int(round(_u(6))))
+            bar.setContentsMargins(0, 0, 0, 0)
 
-    def _preview_flip(self, *_):
-        """点「开始迁移」本体 → 翻到红色背面，1.5 秒后翻回正面。"""
-        b = getattr(self, "_flip", None)
-        if b is None or b.is_back():
+            b_mag = GradientButton("📂 放大查看", kind="neutral", theme=th, height=30)
+            b_add = GradientButton("➕ 添加模组", kind="add", theme=th, height=30)
+            b_scan = _make_scan_diff_button(vkey, th, height=30, font_pt=9.0)
+            b_clr = GradientButton("🗑️ 清空清单", kind="danger", theme=th, height=30)
+            b_chk = GradientButton("🔎 检查存在", kind="neutral", theme=th, height=30)
+
+            for b in (b_mag, b_add, b_scan, b_clr, b_chk):
+                b.set_corner_bg(card)
+                bar.addWidget(b)
+            bar.addStretch(1)
+
+            b_scan.clicked.connect(lambda _c=False, btn=b_scan: self._pulse_one(btn))
+            b_scan.set_scanning(self._scanning)
+            self._scan_btns.append(b_scan)
+            bl.addLayout(bar)
+            outer.addWidget(box)
+
+        # 底部：4 套方案 1.35× 放大特写并排细看（无邻居干扰，看清每一条激光/棱镜/星芒细节）
+        zoom_box = QtWidgets.QFrame()
+        zoom_box.setObjectName("rowCard")
+        zl = QtWidgets.QVBoxLayout(zoom_box)
+        zl.setContentsMargins(int(round(_u(12))), int(round(_u(9))),
+                              int(round(_u(12))), int(round(_u(10))))
+        zl.setSpacing(int(round(_u(6))))
+        z_head = QtWidgets.QLabel("细节放大特写（鼠标慢慢划过 B 棱镜 / D 全息，看实时跟随与折射效果；点任意一颗试 2 秒扫描态）")
+        z_head.setStyleSheet("color:%s;background:transparent;font-size:12px;" % muted)
+        zl.addWidget(z_head)
+
+        z_row = QtWidgets.QHBoxLayout()
+        z_row.setSpacing(int(round(_u(18))))
+        for vkey, vtitle, _vdesc in VARIANTS:
+            col = QtWidgets.QVBoxLayout()
+            col.setSpacing(int(round(_u(4))))
+            zb = _make_scan_diff_button(vkey, th, height=40, font_pt=10.5, width=int(round(_u(148))))
+            zb.set_corner_bg(card)
+            zb.clicked.connect(lambda _c=False, btn=zb: self._pulse_one(btn))
+            zb.set_scanning(self._scanning)
+            self._scan_btns.append(zb)
+            col.addWidget(zb, 0, QtCore.Qt.AlignHCenter)
+            short = QtWidgets.QLabel(vtitle.split("·")[0].strip() + " " + vtitle.split("·")[1].strip())
+            short.setStyleSheet("color:%s;background:transparent;font-size:11px;" % muted)
+            col.addWidget(short, 0, QtCore.Qt.AlignHCenter)
+            z_row.addLayout(col)
+        z_row.addStretch(1)
+        zl.addLayout(z_row)
+        outer.addWidget(zoom_box)
+
+    def _pulse_one(self, btn):
+        """点单颗按钮临时演练 2 秒「扫描中…」高频态，再自动还原。"""
+        if btn._scanning:
             return
-        b.flip_to_back("⏳ 迁移中...")
-        QtCore.QTimer.singleShot(1500, lambda: b.flip_to_front("🚀 开始迁移"))
+        btn.set_scanning(True)
+        QtCore.QTimer.singleShot(2000, lambda b=btn: b.set_scanning(False) if not self._scanning else None)
 
-    def _apply_wave(self, *_):
-        from ui.qt_main.flip_button import FlipButton
-        for _r, _host, btn in self._rows:
-            if isinstance(btn, FlipButton):
-                btn.set_wave(self._wave.isChecked())
+    def _toggle_scanning(self):
+        self._scanning = not self._scanning
+        self._scan_toggle.setText("模拟扫描忙态：开" if self._scanning else "模拟扫描忙态：关")
+        for b in self._scan_btns:
+            b.set_scanning(self._scanning)
+
+    def _stop_all(self):
+        for b in self._scan_btns:
+            try:
+                b.stop_anim()
+            except Exception:
+                pass
 
     def _toggle_theme(self):
-        # 重建比逐个改颜色省事，也顺便验证"换主题后特效还正常"
-        self._theme = LIGHT if self._theme is DARK else DARK
+        self._stop_all()
+        self._theme = dict(LIGHT if self._is_dark() else DARK)
         for w in self.findChildren(QtWidgets.QWidget):
             w.deleteLater()
         lay = self.layout()
         if lay is not None:
-            QtWidgets.QWidget().setLayout(lay)     # 摘掉旧布局
-        self._rows = []
+            QtWidgets.QWidget().setLayout(lay)
+        self._scan_btns = []
         self._build()
+
+    def closeEvent(self, ev):
+        self._stop_all()
+        super().closeEvent(ev)
 
 
 def main(argv=None):
     argv = list(sys.argv if argv is None else argv)
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(argv)
-    win = ButtonsFxDemo(LIGHT if "--light" in argv else DARK)
+    win = ScanDiffShowcase(LIGHT if "--light" in argv else DARK)
     win.show()
     win.raise_()
     if "--shot" in argv:
-        path = argv[argv.index("--shot") + 1] if len(argv) > argv.index("--shot") + 1 else "buttons_fx.png"
-        # 勾上全部特效，截一张"全部生效"的图
-        for cb in win._checks.values():
-            cb.setChecked(True)
-        def _paint():
-            host = win._rows[0][1]
-            ov = host.overlay()
-            ov._glow = 1.0
-            c = ov._btn.rect().center()
-            ov.burst_at(QtCore.QPointF(c.x() - _u(28), c.y()))
+        path = argv[argv.index("--shot") + 1] if len(argv) > argv.index("--shot") + 1 else "scan_diff_fx.png"
+        def _pose():
+            # 把每个方案调到最具代表性的相位帧，方便截图一眼看清差异
+            for b in win._scan_btns:
+                b._phase = 1.25
+                b.update()
         def _grab():
             win.grab().save(path)
             print("saved", path)
             app.quit()
-        QtCore.QTimer.singleShot(60, _paint)
-        QtCore.QTimer.singleShot(200, _grab)
+        QtCore.QTimer.singleShot(80, _pose)
+        QtCore.QTimer.singleShot(180, _grab)
     return app.exec()
 
 
