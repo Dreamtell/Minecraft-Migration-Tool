@@ -4,11 +4,8 @@
 （card_list.py 里那一堆 rounded_image / _corner_photo 就是为此存在的），
 Qt 里是原生能力。
 
-运行方式（关键）：
-- 主窗口仍然是 Tk，QApplication 与 Tk mainloop 同进程共存；
-- Tk 用 root.after 定时调用本窗口的 pump()，里面只做 QApplication.processEvents()；
-- 所以 Qt 的所有回调（按钮点击、动画、绘制）都是在 Tk 的 after 回调里被调用的，
-  也就是说它们跑在主线程、且不处于 Tk 的绘制过程中 —— 从这些回调里改 Tk 控件是安全的。
+Qt 主界面直接建窗，Tk 主界面通过 --qt-host 子进程建窗。
+两种入口都使用 Qt 事件循环，批量 JAR 解析交给独立工作进程。
 
 不依赖 Tk：本文件只通过 hooks 里的 write_back 与主窗口交互。
 """
@@ -19,6 +16,7 @@ import difflib
 import importlib.util
 import re
 import sys
+import threading
 import time
 import webbrowser
 from pathlib import Path
@@ -37,7 +35,7 @@ if not _HAS_PYSIDE:                          # pragma: no cover
 
 from PySide6 import QtCore, QtGui, QtWidgets   # noqa: E402
 
-from core.scanner import (get_full_mod_metadata, get_mod_icon,   # noqa: E402
+from core.scanner import (iter_mod_details,                      # noqa: E402
                           guess_tags, split_cn_name,
                           compare_versions, detect_instance_env)
 from core.migrator import _is_safe_path                          # noqa: E402
@@ -53,8 +51,7 @@ try:
     from utils import netmeter  # noqa: F401
 except Exception:
     pass
-from utils.helpers import (begin_bulk_scan, end_bulk_scan,          # noqa: E402
-                           get_icon_path, style_window_hwnd, text_delta,
+from utils.helpers import (get_icon_path, style_window_hwnd, text_delta,  # noqa: E402
                            trace_exc, trace_line)
 # 滚动速度档位表只此一份（Tk 版 SmoothScroller 的 1~5 档），Qt 滚轮缓动直接读它
 from utils.helpers import SmoothScroller as _TkSmoothScroller      # noqa: E402
@@ -211,90 +208,129 @@ def resolve_entry(entry: str, is_mod: bool, mods_dir, config_dir):
     return None
 
 
-def scan_entry(entry: str, is_mod: bool, mods_dir, config_dir, online_tags: bool,
-               source_path: str) -> dict:
-    """扫描单条目，返回元数据 dict（字段与 Tk 版一致）。"""
-    base = {"status": tr("❌ 缺失"), "name": Path(entry).name or entry, "path": str(entry),
+def _inspect_entry(entry, is_mod, mods_dir, config_dir, source_path):
+    """只检查路径和文件大小。缺失条目也要清掉上次扫描的详情。"""
+    base = {"status": "❌ 缺失", "name": Path(entry).name or entry, "path": str(entry),
             "type": "?", "modid": "?", "version": "?", "size": "?", "cn": "", "desc": "",
             "disp": "", "tags": [], "tags_online": False, "icon_path": None}
+    if is_mod:
+        base["cn"], _ = split_cn_name(base["name"])
+    elif source_path:
+        base["path"] = str(Path(source_path) / "config" / entry)
     try:
         obj = resolve_entry(entry, is_mod, mods_dir, config_dir)
-    except Exception:
-        obj = None
-    if obj is None:
-        if is_mod:
-            cn, _en = split_cn_name(Path(entry).name or entry)
-            base["cn"] = cn
-        elif not is_mod and source_path:
-            # config 条目不存在时也给个可信的相对路径
-            base["path"] = str(Path(source_path) / "config" / entry)
-        return base
-    try:
-        if is_mod:
-            info = get_full_mod_metadata(str(obj))
-            cn, _en = split_cn_name(obj.name)
-            desc = str(info.get("description", "") or "").replace("\n", " ").strip()
-            base_tags = ([info.get("mod_type", "")]
-                         if info.get("mod_type") in ("Fabric", "Forge") else []) \
-                        + ([info["env"]] if info.get("env") else [])
-            tags = base_tags + guess_tags(desc, info.get("name", ""), info.get("modid", ""))
-            online = False
-            if online_tags:
-                try:
-                    from core.mod_search import fetch_categories_cached
-                    cats = fetch_categories_cached(info.get("modid") or obj.stem,
-                                                   modid=info.get("modid", ""),
-                                                   name=info.get("name", ""))
-                    if cats:
-                        tags, online = base_tags + cats, True
-                except Exception:
-                    pass
-            try:
-                icon_path = get_mod_icon(str(obj))
-            except Exception:
-                icon_path = None
-            base.update({"status": tr("✅ 存在"), "name": obj.name, "path": str(obj),
-                         "type": info.get("mod_type", "?"), "modid": info.get("modid", "?"),
-                         "version": info.get("version", "?"),
-                         "size": round(obj.stat().st_size / 1024, 1),
-                         "cn": cn, "disp": str(info.get("name") or "").strip(),
-                         "desc": "" if desc in ("无", "未知") else tr(desc),
-                         "tags": tags, "tags_online": online, "icon_path": icon_path})
-        else:
+        if obj is not None:
             size = round(obj.stat().st_size / 1024, 1) if obj.is_file() else ""
-            base.update({"status": tr("✅ 存在"), "name": obj.name, "path": str(obj),
-                         "type": tr("文件夹") if obj.is_dir() else tr("文件"), "modid": "",
-                         "version": "", "size": size, "cn": "", "desc": "",
-                         "icon_path": None})
-    except Exception:
+            base.update(status="✅ 存在", name=obj.name, path=str(obj), size=size)
+            if not is_mod:
+                base.update(type=tr("文件夹") if obj.is_dir() else tr("文件"), modid="", version="")
+    except (OSError, ValueError):
         pass
     return base
 
 
+def _mod_details(info, icon_path):
+    desc = str(info.get("description", "") or "").replace("\n", " ").strip()
+    base_tags = ([info["mod_type"]] if info.get("mod_type") in ("Fabric", "Forge") else [])
+    if info.get("env"):
+        base_tags.append(info["env"])
+    tags = guess_tags(desc, info.get("name", ""), info.get("modid", ""))
+    return {"type": info.get("mod_type", "?"), "modid": info.get("modid", "?"),
+            "version": info.get("version", "?"), "disp": str(info.get("name") or "").strip(),
+            "desc": "" if desc in ("无", "未知") else tr(desc), "tags": base_tags + tags,
+            "tags_online": False, "icon_path": icon_path}, base_tags
+
+
 class _ScanSignals(QtCore.QObject):
-    """QRunnable 不是 QObject，用一个信号载体把结果送回主线程。"""
-    done = QtCore.Signal(object, dict)     # (Entry, meta)
+    batch = QtCore.Signal(object, object)  # 本轮取消标记、[(Entry, 数据, 是否完成)]
+    environment = QtCore.Signal(object, object)
 
 
 class _ScanTask(QtCore.QRunnable):
-    def __init__(self, item, ctx: dict, signals: _ScanSignals):
+    def __init__(self, items, ctx, signals, cancel, detect_env):
         super().__init__()
-        self.item = item
+        self.items = list(items)
         self.ctx = ctx
         self.signals = signals
-        self.setAutoDelete(True)
+        self.cancel = cancel
+        self.detect_env = detect_env
 
-    def run(self):                          # 在 QThreadPool 的工作线程里执行
+    def run(self):
         try:
-            meta = scan_entry(self.item.entry, self.ctx["is_mod"], self.ctx["mods_dir"],
-                              self.ctx["config_dir"], self.ctx["online_tags"],
-                              self.ctx["source_path"])
+            self._scan()
         except Exception:
-            meta = {"status": tr("❌ 缺失")}
+            # 意外 I/O 或解析故障也要让本批退出“检测中”，保留已收到的结果。
+            if not self.cancel.is_set():
+                trace_exc("qt_big_view", "scan")
+                self.signals.batch.emit(self.cancel, [(it, {}, True) for it in self.items])
+
+    def _scan(self):
+        # 先让整份清单的存在性落定，读 JAR 和可选的联网查标签都排在后面。
+        ctx = self.ctx
+        mods = []
+        batch = []
+        for item in self.items:
+            if self.cancel.is_set():
+                return
+            data = _inspect_entry(item.entry, ctx["is_mod"], ctx["mods_dir"],
+                                  ctx["config_dir"], ctx["source_path"])
+            needs_details = ctx["is_mod"] and data["status"] == "✅ 存在"
+            if needs_details:
+                mods.append((item, data["path"]))
+            batch.append((item, data, not needs_details))
+            if len(batch) == 32:
+                self.signals.batch.emit(self.cancel, batch)
+                batch = []
+        if batch:
+            self.signals.batch.emit(self.cancel, batch)
+
+        if self.detect_env and not self.cancel.is_set():
+            try:
+                env = detect_instance_env(ctx["source_path"])
+            except Exception:
+                trace_exc("qt_big_view", "detect_instance_env")
+            else:
+                self.signals.environment.emit(self.cancel, env)
+        if not mods or self.cancel.is_set():
+            return
+        details = iter_mod_details(path for _, path in mods)
+        online = []
+        batch = []
+        for (item, path), (info, icon) in zip(mods, details):
+            if self.cancel.is_set():
+                return
+            data, base_tags = _mod_details(info, icon)
+            if ctx["online_tags"]:
+                online.append((item, path, info, base_tags))
+            batch.append((item, data, not ctx["online_tags"]))
+            if len(batch) == 8:
+                self.signals.batch.emit(self.cancel, batch)
+                batch = []
+        if batch:
+            self.signals.batch.emit(self.cancel, batch)
+        if online and not self.cancel.is_set():
+            # 沿用两路并发。联网慢时，其余卡片仍能先显示本地名称和图标。
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                for _ in pool.map(self._online_tags, online):
+                    if self.cancel.is_set():
+                        break
+
+    def _online_tags(self, request):
+        if self.cancel.is_set():
+            return
+        item, path, info, base_tags = request
+        data = {}
         try:
-            self.signals.done.emit(self.item, meta)
-        except RuntimeError:
+            from core.mod_search import fetch_categories_cached
+            cats = fetch_categories_cached(info.get("modid") or Path(path).stem,
+                                           modid=info.get("modid", ""), name=info.get("name", ""))
+            if cats:
+                data = {"tags": base_tags + cats, "tags_online": True}
+        except Exception:
             pass
+        if not self.cancel.is_set():
+            self.signals.batch.emit(self.cancel, [(item, data, True)])
 
 
 # --------------------------------------------------------------------------- #
@@ -329,13 +365,13 @@ class Entry:
         self.icon_path = None
         self.scanned = False
 
-    def apply(self, meta: dict):
+    def apply(self, meta: dict, complete=True):
         for k, v in meta.items():
             if k in Entry.__slots__ or k in ("status", "name", "path", "type", "modid",
                                               "version", "size", "cn", "disp", "desc",
                                               "tags", "tags_online", "icon_path"):
                 setattr(self, k, v)
-        self.scanned = True
+        self.scanned = complete
 
     # ---- 卡片显示用的派生字段 ----
     @property
@@ -375,18 +411,11 @@ class Store(QtCore.QObject):
         sp = Path(self.source_path) if self.source_path else None
         self.mods_dir = (sp / "mods") if (sp and is_mod) else None
         self.config_dir = (sp / "config") if (sp and not is_mod) else None
-        self._pool = QtCore.QThreadPool()
-        # 6 个并发在 SSD 上换不来多少速度，却让界面线程在 GIL 上排到第 7 位；
-        # 3 个线程总耗时差不多（扫描大部分时间在等磁盘），界面明显更跟手
-        # 2 个线程：jar 元数据解析大量时间在 GIL 里做 Python 层循环，
-        # 并发再高也只是跟界面线程抢 GIL（实测 3 线程比 2 线程更卡）。
-        self._pool.setMaxThreadCount(2)
         self._signals = _ScanSignals()
-        self._signals.done.connect(self._on_scanned)
+        self._signals.batch.connect(self._on_scanned)
+        self._cancel = threading.Event()
         self._pending = set()
-        # 扫描结果先攒着，由窗口按「可见行」节流刷新（见 BigView._flush_rows）
         self._dirty = set()
-        self._gil_lent = False          # 是否已经把 GIL 切换间隔调细（配对 end_bulk_scan）
 
     # ---- 查询 ----
     def ctx(self) -> dict:
@@ -439,37 +468,33 @@ class Store(QtCore.QObject):
         self.rebuild()
 
     # ---- 扫描 ----
-    def _start_scan(self, item):
-        """起一条扫描任务，并保证"有一批在扫"期间 GIL 是让出来的。"""
-        self._pending.add(id(item))
-        if not self._gil_lent:
-            self._gil_lent = True
-            begin_bulk_scan()
-        self._pool.start(_ScanTask(item, self.ctx(), self._signals))
+    def _start_scan(self, items, *, detect_env=False):
+        if not items:
+            return
+        self._pending.update(id(it) for it in items)
+        task = _ScanTask(items, self.ctx(), self._signals, self._cancel, detect_env)
+        QtCore.QThreadPool.globalInstance().start(task)
+
+    def cancel_scan(self):
+        self._cancel.set()
+        self._pending.clear()
+        self._dirty.clear()
 
     def scan_all(self):
+        self.cancel_scan()
+        self._cancel = threading.Event()
         for it in self.items:
             it.scanned = False
-        self._pending = {id(it) for it in self.items}
-        self._dirty.clear()
-        if not self.items:
-            return
-        if not self._gil_lent:
-            self._gil_lent = True
-            begin_bulk_scan()
-        for it in self.items:
-            self._pool.start(_ScanTask(it, self.ctx(), self._signals))
+        self._start_scan(self.items, detect_env=bool(self.source_path))
 
-    def _on_scanned(self, item, meta):
-        item.apply(meta)
-        self._pending.discard(id(item))
-        if not self._pending and self._gil_lent:
-            self._gil_lent = False
-            end_bulk_scan()
-        # 这里**不**直接发 dataChanged：一千条就是一千次重绘请求，扫描还没跑完时
-        # 这些请求全叠在滚动/搜索上，用户感觉就是"检测没完之前窗口特别卡"。
-        # 先按 id 攒着（行号会被排序/搜索改掉），由窗口每 200ms 只刷看得见的那几行。
-        self._dirty.add(id(item))
+    def _on_scanned(self, cancel, batch):
+        if cancel.is_set():
+            return
+        for item, meta, complete in batch:
+            item.apply(meta, complete)
+            if complete:
+                self._pending.discard(id(item))
+            self._dirty.add(id(item))
 
     def take_dirty(self) -> set:
         """取走这轮攒下的"数据变了"的条目 id（取完即清空）。"""
@@ -569,8 +594,7 @@ class Store(QtCore.QObject):
             return 0
         self.items.extend(Entry(p, is_new=True) for p in new)
         self.entries_changed()
-        for it in self.items[-len(new):]:
-            self._start_scan(it)
+        self._start_scan(self.items[-len(new):])
         return len(new)
 
     def entries_changed(self):
@@ -633,8 +657,7 @@ class Store(QtCore.QObject):
                         self.rows_removed.emit(前, 前 + 删数 - 1)
                     if 增数:
                         self.rows_inserted.emit(前, 前 + 增数 - 1)
-                for it in 待扫:
-                    self._start_scan(it)
+                self._start_scan(待扫)
                 return len(self.items), True
         # 其余情况（中间改/重排/有过滤）：整份重建
         旧 = {}
@@ -654,8 +677,7 @@ class Store(QtCore.QObject):
             items.append(it)
         self.items = items
         self.entries_changed()
-        for it in 待扫:
-            self._start_scan(it)
+        self._start_scan(待扫)
         return len(items), True
 
     def entry_texts(self) -> list:
@@ -2276,7 +2298,7 @@ class DetailDialog(QtWidgets.QDialog):
         lay.addLayout(head)
         info = QtWidgets.QLabel(
             tr("Mod ID：%s\n版本：%s\n类型：%s\n大小：%s KB\n状态：%s\n路径：%s")
-            % (it.modid, it.version, it.type, it.size, it.status, it.path))
+            % (it.modid, it.version, it.type, it.size, tr(it.status), it.path))
         info.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
         info.setWordWrap(True)
         lay.addWidget(info)
@@ -3655,7 +3677,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
 # 主窗口
 # --------------------------------------------------------------------------- #
 class QtBigView(QtWidgets.QWidget):
-    """放大查看（PySide6 试点）。由 Tk 侧定时调用 pump() 驱动。"""
+    """Qt 主界面与独立 Qt 宿主共用的放大查看窗口。"""
 
     def __init__(self, entries, is_mod, source_path, title, theme, online_tags=True,
                  hooks=None, parent=None, cards=False):
@@ -3667,10 +3689,9 @@ class QtBigView(QtWidgets.QWidget):
         self.store = Store(entries, is_mod, source_path, online_tags, parent=self)
         # 打开那一刻的清单快照：写回时拿它算"这边改了什么"（见 _write_back）
         self._snapshot = [str(x) for x in (entries or [])]
-        # 这个实例是哪个 MC 版本 + 哪个加载器：联网搜索拿去过滤候选池。
-        # 只探一次（建窗口时），拿不准就是空串 = 不过滤。
-        self.env = detect_instance_env(source_path) if source_path else \
-            {"mc": "", "loader": "", "src": ""}
+        # 实例探测可能要抽读多个 JAR，放到扫描线程，首帧无需等它。
+        self.env = {"mc": "", "loader": "", "src": ""}
+        self.store._signals.environment.connect(self._on_environment)
         self.setWindowTitle(tr("放大查看 - %s") % title)
         fit_window(self, 860, 540, 1000, 660)
         # 放大查看统一使用卡片视图。保留 cards 参数以兼容旧调用方，实际不再允许切回表格。
@@ -3899,7 +3920,7 @@ class QtBigView(QtWidgets.QWidget):
         self._dc_row = None             # 双击后要吃掉一次 clicked 的行号（见 _eat_click）
         # 上一次卡片点击：(行号, 时间, 落点)。手写双击判定用，见 _card_press
         self._last_click = None
-        # 摘要常驻 200ms 刷一次：扫描结果是一条一条回来的，如果只在 reset 时统计，
+        # 摘要常驻 200ms 刷一次：扫描结果是分批回来的，如果只在 reset 时统计，
         # 扫描期间计数会一直停在 0。200ms 一次全量统计，三千条也只要 0.3ms。
         self._summary_text = ""
         self._sum_timer = QtCore.QTimer(self)
@@ -4343,6 +4364,10 @@ class QtBigView(QtWidgets.QWidget):
             it.pop_t = 0.0
             self._animate_pop(it, 1.0)
         return n
+
+    def _on_environment(self, cancel, env):
+        if not cancel.is_set():
+            self.env = env
 
     def _on_detect(self):
         self.store.scan_all()
@@ -4809,7 +4834,7 @@ class QtBigView(QtWidgets.QWidget):
             sb = self._active_view().verticalScrollBar()
             try:
                 # 当前**显示**的条数（搜索过滤后）：0 条时进度条必须是空的
-                行数 = int(self.store.counts()[1])
+                行数 = len(self.store.order)
             except Exception:
                 行数 = None
             比例 = self.scroll_progress.set_range(sb.value(), sb.maximum(),
@@ -4872,16 +4897,14 @@ class QtBigView(QtWidgets.QWidget):
             return
         view = self._active_view()
         pos = self.store._pos
-        try:
-            top = view.rowAt(0)
-            bot = view.rowAt(max(0, view.viewport().height() - 1))
-        except Exception:
-            top, bot = 0, len(self.store.order) - 1
-        count = len(self.store.order)
+        # QListView 没有 QTableView.rowAt。两种视图都用视口坐标查可见行。
+        rect = view.viewport().rect()
+        top = view.indexAt(rect.topLeft()).row()
         if top < 0:
-            top = 0
-        if bot < 0:
-            bot = count - 1
+            return
+        bot = view.indexAt(QtCore.QPoint(0, rect.bottom())).row()
+        if bot < 0:  # 列表不足一屏，底部是空白
+            bot = len(self.store.order) - 1
         for i in dirty:
             r = pos.get(i)
             if r is not None and top <= r <= bot:
@@ -5069,20 +5092,8 @@ class QtBigView(QtWidgets.QWidget):
                     _drop()
             else:
                 _drop()
-        # 不要在这里阻塞：打开窗口就会把整份清单排进线程池（每个任务要开 jar 读元数据），
-        # 关窗时等它们跑完，就是用户看到的"点关闭卡一下"（m14856，最多 1.5 秒）。
-        # 清掉还没开始的任务、断开回调，正在跑的那两三个让它在后台自己结束。
-        try:
-            self.store._pool.clear()
-        except Exception:
-            pass
-        try:
-            for _名 in ("done", "failed"):
-                _信 = getattr(self.store._signals, _名, None)
-                if _信 is not None:
-                    _信.disconnect()
-        except Exception:
-            pass
+        self._sum_timer.stop()
+        self.store.cancel_scan()
         self._write_back()
         super().closeEvent(ev)
 

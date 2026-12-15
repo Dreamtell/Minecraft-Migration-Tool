@@ -1,4 +1,5 @@
 # core/scanner.py
+import hashlib
 import io
 import itertools
 import zipfile
@@ -7,6 +8,8 @@ import re
 import threading
 import tempfile
 import tomllib
+from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 
 # 界面语言：备注/来源这类拼出来才显示的文案走 trp 模板
@@ -122,7 +125,7 @@ def guess_tags(desc="", name="", modid=""):
     return tags[:3]
 
 
-def get_mod_icon(jar_path, cache_dir=None):
+def get_mod_icon(jar_path, cache_dir=None, *, _archive=None):
     """取模组图标（返回缓存 PNG 的路径；没有图标返回 None）。
 
     图标来源：Fabric 的 `icon` 字段 / Forge 的 `logoFile` → 包根 icon.png →
@@ -135,7 +138,9 @@ def get_mod_icon(jar_path, cache_dir=None):
     cache = Path(cache_dir) if cache_dir else Path(ICON_CACHE_DIR)
     try:
         st = jar_path.stat()
-        key = f"{abs(hash((str(jar_path), int(st.st_mtime), st.st_size))):x}"
+        # Python 的 hash 在不同进程间随机，扫描子进程重启后也要能命中缓存。
+        identity = f"{jar_path.resolve()}\0{st.st_mtime_ns}\0{st.st_size}"
+        key = hashlib.sha256(identity.encode("utf-8", "surrogatepass")).hexdigest()
     except Exception:
         return None
     png = cache / f"{key}.png"
@@ -146,7 +151,7 @@ def get_mod_icon(jar_path, cache_dir=None):
         return None
     entry = None
     try:
-        with zipfile.ZipFile(jar_path, "r") as zf:
+        with (nullcontext(_archive) if _archive is not None else zipfile.ZipFile(jar_path)) as zf:
             names = zf.namelist()
             lower = {n.lower(): n for n in names}
             if "fabric.mod.json" in names:
@@ -188,9 +193,20 @@ def get_mod_icon(jar_path, cache_dir=None):
         from PIL import Image
         im = Image.open(io.BytesIO(raw)).convert("RGBA")
         im.thumbnail((96, 96), Image.LANCZOS)
-        im.save(png, "PNG")
+        # 重检或重复条目可能同时读写同一缓存，读者只能看见完整 PNG。
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=cache, suffix=".tmp", delete=False) as f:
+                tmp = Path(f.name)
+                im.save(f, "PNG")
+            tmp.replace(png)
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
         return png
     except Exception:
+        if png.exists():
+            return png
         try:
             none_mark.write_bytes(b"")
         except Exception:
@@ -306,7 +322,7 @@ def _clean_meta(value, default="未知"):
     return s
 
 
-def get_full_mod_metadata(jar_path):
+def get_full_mod_metadata(jar_path, *, _archive=None):
     """
     从 jar 中读取完整的模组元数据（用于详情展示）
     返回字典: {modid, version, mod_type, name, description, authors, dependencies}
@@ -321,7 +337,7 @@ def get_full_mod_metadata(jar_path):
         "dependencies": "无"
     }
     try:
-        with zipfile.ZipFile(jar_path, 'r') as zf:
+        with (nullcontext(_archive) if _archive is not None else zipfile.ZipFile(jar_path)) as zf:
             if 'fabric.mod.json' in zf.namelist():
                 with zf.open('fabric.mod.json') as f:
                     content = f.read().decode('utf-8', errors='ignore')
@@ -374,6 +390,30 @@ def _parse_batch(paths):
 
 def iter_mod_metadata(paths):
     """按输入顺序返回元数据。一次只发一小批，取消后无需等整个整合包读完。"""
+    yield from _iter_parsed(paths, _parse_batch)
+
+
+def _details_batch(paths, *, cache_dir):
+    """放大查看同时需要详情和图标，共用一次 JAR 中央目录解析。"""
+    results = []
+    for path in paths:
+        try:
+            with zipfile.ZipFile(path) as archive:
+                info = get_full_mod_metadata(path, _archive=archive)
+                icon = get_mod_icon(path, cache_dir, _archive=archive)
+        except Exception:
+            # 单个损坏的文件沿用详情页的错误描述，不影响同批其它模组。
+            info, icon = get_full_mod_metadata(path), None
+        results.append((info, icon))
+    return results
+
+
+def iter_mod_details(paths):
+    """按输入顺序返回 (完整元数据, 本地图标路径)，不在子进程内联网。"""
+    yield from _iter_parsed(paths, partial(_details_batch, cache_dir=ICON_CACHE_DIR))
+
+
+def _iter_parsed(paths, parse_batch):
     paths = list(paths)
     done = 0
     if len(paths) >= _PROCESS_MIN_JARS and threading.current_thread() is not threading.main_thread():
@@ -386,14 +426,14 @@ def iter_mod_metadata(paths):
                 with ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn")) as pool:
                     while done < len(paths):
                         batch = paths[done:done + _PARSE_BATCH]
-                        results = pool.submit(_parse_batch, batch).result()
+                        results = pool.submit(parse_batch, batch).result()
                         done += len(batch)
                         yield from results
             except (OSError, RuntimeError):
                 # 进程不可用或中途退出：只补未交付的部分，不重复发进度。
                 pass
     for path in paths[done:]:
-        yield get_mod_metadata(path)
+        yield from parse_batch([path])
 
 
 # Old parser results may have mistaken a dependency ID for the mod's own ID.

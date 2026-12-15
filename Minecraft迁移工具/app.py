@@ -50,7 +50,8 @@ if "--splash-child" in sys.argv:
 # ---- Qt 窗口的子进程入口 ----
 # 关键：这条分支要**在 import tkinter 之外**先跑掉，子进程里只有 Qt、没有 Tk
 # （见 ui/qt_host.py 顶部：两个 GUI 库共享主线程会出致命的 GIL 错误）。
-if "--qt-host" in sys.argv:
+# spawn 会以 __mp_main__ 重放入口并继承 --qt-host，扫描进程不能再建一个窗口。
+if __name__ == "__main__" and "--qt-host" in sys.argv:
     try:
         from ui.qt_host import run_host
     except Exception:
@@ -110,7 +111,7 @@ def _enable_fatal_log():
         return None
 
 
-_IS_MP_CHILD = multiprocessing.parent_process() is not None
+_IS_MP_CHILD = __name__ == "__mp_main__" or multiprocessing.parent_process() is not None
 # 源码模式下 spawn 子进程会重新执行本模块顶层（frozen 模式由 freeze_support 提前
 # 截住）。子进程不要打开第二份 fatal 日志，也不要去清理程序目录的临时文件夹。
 _FATAL_LOG = None if _IS_MP_CHILD else _enable_fatal_log()

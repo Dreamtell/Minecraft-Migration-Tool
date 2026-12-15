@@ -746,3 +746,9 @@ viewport 因此从 `(9, 3)` 才开始（实测 `modListEdit` 946×215、viewport
 - **补装 `_GlassFitter` 事件过滤器 + 绘制前几何兜底**：`_ensure_glass()` 先前只构造了 `wdg._bd_glass_fit` 却忘了调用 `wdg.installEventFilter(wdg._bd_glass_fit)`，导致窗口/列表放大后 `_GlassLayer` 停留在初始尺寸、露出半条未压暗的背景图。现已装上过滤器，并在 `_GlassLayer.paintEvent()` 开头对比 `host.rect().adjusted(1, 1, -1, -1)` 兜底。
 - **切页动画透明快照**：`main_tabs.py` 的 `_Pages._snapshot()` 在 `backdrop.is_active_for(page.window())` 为真时将位图底色填成 `QtCore.Qt.transparent`（无图时仍填 `self._bg`），`_SnapSlide.paintEvent()` 同步改为按 `is_active_for(self.window())` 决定是否铺底，解决切换清单页签时背景图被死灰块遮住 150ms 的问题。
 - 回归：`tools/test_qt_backdrop.py::test_10_tab_snapshot_keeps_the_image_visible`（验证有图时快照带 alpha 透明像素、清图后恢复全不透明底）。
+
+## 18. 放大查看的存在性检测（2026-12-16）
+
+- `ui/qt_big_view.py` 先在后台分批返回文件状态，再由 `core/scanner.iter_mod_details` 处理详情和图标。16 个及以上现存 JAR 复用差异扫描的 spawn 进程逻辑，每批 8 个，进程不可用时在工作线程续扫。联网标签放在本地详情之后。关闭或重检会取消旧轮次，已经发出的旧信号也按取消标记丢弃。
+- `app.py --qt-host` 在源码模式下必须检查 `__name__`。spawn 会继承命令行，以 `__mp_main__` 重放入口，不能重复启动宿主。卡片是 QListView，要用 `indexAt` 查视口，调用表格的 `rowAt` 会使原有异常兜底刷新整份清单。
+- 回归见 `tools/test_qt_big_view_scan.py`。离屏滚动探针（400 个各含 1200 个占位文件的 JAR、4 个缺失项，8ms 定时）间隔 p95 从约 70ms 降到约 9ms。真实整合包、动态背景开启时的桌面滚动手感仍待实机验收。
