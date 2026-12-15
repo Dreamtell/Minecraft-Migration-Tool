@@ -88,8 +88,13 @@ class ModStyleTests(unittest.TestCase):
         self.assertEqual(bar.indicator_rect().left(), left.left())
         self.assertEqual(bar.tabRect(1), right)
 
-    def test_hover_keeps_card_text_in_place(self):
+    def test_hover_moves_card_and_text_together(self):
         class TextPainter(view.QtGui.QPainter):
+            def drawRoundedRect(self, rect, *args):
+                if rect.width() > 800:
+                    positions["surface"] = self.transform().mapRect(rect)
+                super().drawRoundedRect(rect, *args)
+
             def drawText(self, rect, alignment, text):
                 positions[text] = self.transform().mapRect(rect)
                 super().drawText(rect, alignment, text)
@@ -110,16 +115,24 @@ class ModStyleTests(unittest.TestCase):
             before = positions.copy()
             delegate.hover_row = 0
             frames = []
-            for progress in (.5, 1.0):
+            for progress in (.08, .5, 1.0):
                 positions.clear()
                 delegate._hover_frame(progress)
                 delegate.paint(painter, option, p.card_model.index(0, 0))
                 frames.append(draw.call_args.args[1])
-                self.assertEqual(positions, before)
-            peak, settled = frames
+                dy = positions["surface"].top() - before["surface"].top()
+                self.assertLess(dy, 0)
+                for key, rect in before.items():
+                    self.assertEqual(positions[key], rect.translated(0, dy), key)
+            peak, settled = frames[-2:]
             self.assertLess(peak.top(), settled.top())
             self.assertLess(settled.top(), rest.top())
             self.assertGreater(settled.width(), rest.width())
+            delegate.hover_row = -1
+            delegate._hover_frame(1.0)
+            positions.clear()
+            delegate.paint(painter, option, p.card_model.index(0, 0))
+            self.assertEqual(positions, before)
 
     def test_reverse_hover_continues_both_rows(self):
         p = self.panel

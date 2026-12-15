@@ -2193,21 +2193,23 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
         muted = _mix(fill, fg, .69)
         edge = _mix(fill, fg, .10)
         painter.setPen(QtCore.Qt.NoPen)
-        # 仅移动底板和插图，文字排版、行高、点击区域始终使用原始坐标。
-        surface = rect.translated(0, -1.5 * lift)
         painter.setBrush(_qcolor("#000000", int(12 + 22 * hover)))
         painter.drawRoundedRect(rect.translated(0, 1 + hover), RADIUS, RADIUS)
+        # 底板和内容一起浮起，对齐物理像素。过冲留给图标，避免文字回落时抖一格。
+        if hover:
+            dpr = painter.device().devicePixelRatioF()
+            painter.translate(0, -round(2 * hover * dpr) / dpr)
         border = _mix(edge, accent, max(.55 * hover, sel))
         painter.setPen(QtGui.QPen(QtGui.QColor(border), 1 + sel * .6))
         painter.setBrush(QtGui.QColor(fill))
-        painter.drawRoundedRect(surface, RADIUS, RADIUS)
+        painter.drawRoundedRect(rect, RADIUS, RADIUS)
 
         icon = QtCore.QRectF(rect.left() + 13, rect.center().y() - ICON_PX / 2,
                              ICON_PX, ICON_PX)
         pm = self._icon(it) if self.store.is_mod else self._config_icon(it)
         grow = 2 * lift - 5 * (1 - arrival)
         artwork = icon.adjusted(-grow, -grow, grow, grow)
-        artwork.translate(0, 8 * (1 - arrival) - 3 * lift)
+        artwork.translate(0, 8 * (1 - arrival) - lift)
         mod_style.draw_icon(painter, artwork, pm or self._fallback_icon(it.title))
         if sel > .01:
             painter.save()
