@@ -71,6 +71,69 @@ class ModStyleTests(unittest.TestCase):
         self.assertEqual(p.card_delegate.hover_row, -1)
         self.assertEqual(p.cards.verticalScrollBar().value(), 0)
 
+    def test_tab_indicator_moves_and_reverses_from_current_position(self):
+        bar = self.dialog.tabs.tabBar()
+        left, right = bar.tabRect(0), bar.tabRect(1)
+        self.assertEqual(bar.indicator_rect().left(), left.left())
+        QTest.mouseClick(bar, view.QtCore.Qt.LeftButton, pos=right.center())
+        self.assertEqual(self.dialog.tabs.currentIndex(), 1)
+        # 固定在时间线中点，避免并发测试时依赖系统定时器精度。
+        bar._slide._calc.setCurrentTime(bar._slide.duration() // 2)
+        mid = bar.indicator_rect()
+        self.assertLess(left.left(), mid.left())
+        self.assertLess(mid.left(), right.left())
+        QTest.mouseClick(bar, view.QtCore.Qt.LeftButton, pos=left.center())
+        self.assertAlmostEqual(bar.indicator_rect().left(), mid.left(), delta=1)
+        QTest.qWait(360)
+        self.assertEqual(bar.indicator_rect().left(), left.left())
+        self.assertEqual(bar.tabRect(1), right)
+
+    def test_hover_keeps_card_text_in_place(self):
+        class TextPainter(view.QtGui.QPainter):
+            def drawText(self, rect, alignment, text):
+                positions[text] = self.transform().mapRect(rect)
+                super().drawText(rect, alignment, text)
+
+        p = self.panel
+        p._on_results([dict(title="Example", description="Details",
+                            latest_version="1.0", categories=["forge"])], "", "")
+        delegate = p.card_delegate
+        delegate._finish_intro()
+        option = view.QtWidgets.QStyleOptionViewItem()
+        option.rect = view.QtCore.QRect(0, 0, 920, view.CARD_H)
+        canvas = view.QtGui.QPixmap(option.rect.size())
+        positions = {}
+        with TextPainter(canvas) as painter:
+            delegate.paint(painter, option, p.card_model.index(0, 0))
+            self.assertIn("Example", positions)
+            before = positions.copy()
+            positions.clear()
+            delegate.hover_row = 0
+            delegate._hover_frame(1.0)
+            delegate.paint(painter, option, p.card_model.index(0, 0))
+        self.assertEqual(positions, before)
+
+    def test_window_icons_and_toolbar_feedback(self):
+        self.addCleanup(app.setWindowIcon, app.windowIcon())
+        app.setWindowIcon(view.QtGui.QIcon())
+        win = view.QtBigView([], True, "", "mods", DARK_THEME, online_tags=False)
+        self.addCleanup(win.close)
+        standalone = view.OnlineSearchDialog("test", "test", "", "", DARK_THEME, win)
+        self.addCleanup(standalone.close)
+        for dialog in (win, self.dialog, standalone):
+            self.assertFalse(dialog.windowIcon().pixmap(16).isNull())
+        for button in (win.btn_del, win.btn_add, win.btn_all, win.btn_inv, win.btn_none):
+            self.assertTrue(button.c1)
+            self.assertNotEqual(button.c1, button.c2)
+        fx.set_level("off")
+        button = win.btn_all
+        point = view.QtCore.QPointF(6, 6)
+        app.sendEvent(button, view.QtGui.QEnterEvent(point, point, point))
+        self.assertEqual(button._sw.state(), view.QtCore.QAbstractAnimation.Running)
+        button._sw._calc.setCurrentTime(80)
+        self.assertGreater(button._sweep, 0)
+        self.assertLess(button._sweep, 1)
+
     def test_off_and_repeated_search(self):
         fx.set_level("off")
         self.dialog.tabs.setCurrentIndex(1)

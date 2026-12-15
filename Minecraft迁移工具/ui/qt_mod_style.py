@@ -237,13 +237,70 @@ class ModBanner(QtWidgets.QWidget):
         p.end()
 
 
+class ModTabBar(QtWidgets.QTabBar):
+    """保留原生页签点击、键盘和焦点处理，单独画滑动的选中底色。"""
+
+    def __init__(self):
+        super().__init__()
+        self.setDrawBase(False)
+        self._color = self.palette().highlight().color()
+        self._index = -1
+        self._moving = None
+        self._slide = FrameAnim(self)
+        self._slide.setDuration(260)
+        self._slide.setEasingCurve(QtCore.QEasingCurve.InOutCubic)
+        self._slide.valueChanged.connect(self._move_indicator)
+        self._slide.finished.connect(self._settle)
+        self.currentChanged.connect(self._select)
+
+    def set_color(self, color):
+        self._color = QtGui.QColor(color)
+        self.update()
+
+    def _move_indicator(self, rect):
+        self._moving = rect
+        self.update()
+
+    def _target(self):
+        return QtCore.QRectF(self.tabRect(self._index)).adjusted(0, 0, -6, 0)
+
+    def indicator_rect(self):
+        # 静止时以当前布局为准，兼容首帧、字体缩放、切语言和窗口缩放。
+        return self._moving if self._moving is not None else self._target()
+
+    def _settle(self):
+        self._moving = None
+        self.update()
+
+    def _select(self, index):
+        start = self.indicator_rect()
+        self._index = index
+        self._slide.stop()
+        if not self.isVisible() or start.isEmpty():
+            self._settle()
+            return
+        # 连点反向时从正在显示的位置接续。
+        self._slide.setStartValue(start)
+        self._slide.setEndValue(self._target())
+        self._slide.start()
+
+    def paintEvent(self, event):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(self._color)
+        p.drawRoundedRect(self.indicator_rect(), 9, 9)
+        p.end()
+        super().paintEvent(event)
+
+
 class ModTabs(QtWidgets.QTabWidget):
-    """切页期间短暂淡入，完成或中断就释放离屏绘制层。"""
+    """滑动页签选中块并淡入内容，完成或中断就释放离屏绘制层。"""
 
     def __init__(self):
         super().__init__()
         self.setDocumentMode(True)
-        self.tabBar().setDrawBase(False)
+        self.setTabBar(ModTabBar())
         self._fade = FrameAnim(self)
         self._fade.setEasingCurve(QtCore.QEasingCurve.OutCubic)
         self._fade.valueChanged.connect(self._opacity)

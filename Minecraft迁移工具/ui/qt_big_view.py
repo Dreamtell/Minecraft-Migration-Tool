@@ -117,6 +117,13 @@ def available() -> bool:
     return True
 
 
+def _set_window_icon(window):
+    """Qt 主界面可以直接构造子窗，绕过独立宿主的 ensure_app。"""
+    path = get_icon_path()
+    if path:
+        window.setWindowIcon(QtGui.QIcon(path))
+
+
 # --------------------------------------------------------------------------- #
 # 颜色工具
 # --------------------------------------------------------------------------- #
@@ -1046,16 +1053,9 @@ class AnimButton(QtWidgets.QPushButton):
         self.update()
 
     def _animate(self, anim, target, duration, curve=None):
+        # 和主窗口一致，按压、回弹和悬停按固定时长反馈。
         anim.stop()
-        if not fx.anim_scale():
-            if anim is self._sw:
-                self._sweep_done()
-            elif anim is self._pa:
-                self._on_press(target)
-            else:
-                self._on_val(target)
-            return
-        anim.setDuration(fx.ms(duration))
+        anim.setDuration(duration)
         if curve is not None:
             anim.setEasingCurve(curve)
         cur = anim.currentValue()
@@ -1127,10 +1127,10 @@ class AnimButton(QtWidgets.QPushButton):
             path = QtGui.QPainterPath()
             path.addRoundedRect(r, 8, 8)
             p.setClipPath(path)
-            x = r.left() - r.width() * 1.1 + self._sweep * (r.width() * 2.2)
-            band = QtGui.QLinearGradient(x, r.top(), x + r.width() * 0.55, r.bottom())
+            x = r.left() - r.width() * .65 + self._sweep * (r.width() * 1.75)
+            band = QtGui.QLinearGradient(x, r.top(), x + r.width() * .55, r.top() + 12)
             band.setColorAt(0.0, _qcolor("#ffffff", 0))
-            band.setColorAt(0.5, _qcolor("#ffffff", 44))
+            band.setColorAt(0.5, _qcolor("#ffffff", 85))
             band.setColorAt(1.0, _qcolor("#ffffff", 0))
             p.setBrush(QtGui.QBrush(band))
             p.drawRect(r)
@@ -2160,13 +2160,11 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
         if row < 10 and self._intro_t < 1:
             progress = min(1.0, max(0.0, (self._intro_t - row * .04) / .64))
             offset = (1 - progress) ** 3
-            painter.translate(0, 5 * offset)
             painter.setOpacity(1 - .82 * offset)
         if pop < 1:
             painter.setOpacity(painter.opacity() * pop)
             painter.translate(-(1 - pop) * 16, 0)
         rect = QtCore.QRectF(option.rect).adjusted(CARD_MARGIN, 4, -CARD_MARGIN, -4)
-        rect.translate(0, -hover * 1.5)
         th = self.theme
         accent = th.get("card_sel_bar", "#3286df")
         fill = _mix(th.get("entry_bg", "#ffffff"), accent, .07 * hover)
@@ -2208,7 +2206,7 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
         align = QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter
         painter.setFont(self._f_small)
         painter.setPen(QtGui.QColor(muted))
-        if it.version and it.version != "?":
+        if it.version and it.version not in ("?", "未知", tr("未知")):
             version = str(it.version)
             if not version.lower().startswith("v"):
                 version = "v" + version
@@ -2293,6 +2291,7 @@ class DetailDialog(QtWidgets.QDialog):
         self.theme = theme
         self.env = dict(env or {})
         self.setWindowTitle(tr("模组详情"))
+        _set_window_icon(self)
         # 尺寸统一走 ui/qt_win.fit_window：最小 720x520（再小联网搜索页会被挤成一条缝），
         # 打开时 940x700 —— 之前按屏幕 72% 算出来 1120x820，用户嫌太大
         fit_window(self, 720, 520, 940, 700)
@@ -2396,6 +2395,7 @@ class DetailDialog(QtWidgets.QDialog):
         accent = theme["card_sel_bar"]
         self.banner.dark = _is_dark(theme)
         self.banner.update()
+        self.tabs.tabBar().set_color(theme["card_sel_bg"])
         self.reveal.theme = self.close_btn.theme = theme
         self.setStyleSheet(f"""
             QDialog {{ background:{bg}; }}
@@ -2403,10 +2403,9 @@ class DetailDialog(QtWidgets.QDialog):
             QLabel#meta {{ color:{muted}; }}
             QTabWidget::pane {{ border:0; }}
             QTabBar::tab {{ padding:8px 20px; color:{muted}; margin-right:6px;
-                            border-radius:9px; background:transparent; }}
-            QTabBar::tab:hover {{ background:{surface}; color:{fg}; }}
-            QTabBar::tab:selected {{ color:{theme['card_sel_fg']};
-                                    background:{theme['card_sel_bg']}; font-weight:bold; }}
+                            font-weight:bold; border:none; background:transparent; }}
+            QTabBar::tab:hover {{ color:{fg}; }}
+            QTabBar::tab:selected {{ color:{theme['card_sel_fg']}; }}
             QFrame#modInfo, QTextEdit {{ background:{surface}; border:1px solid {edge};
                                         border-radius:12px; }}
             QFrame#modInfo QLineEdit {{ color:{fg}; background:transparent;
@@ -2870,6 +2869,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         self.env = dict(env or {})
         self._widen_note = ""       # "自动放宽过滤"的说明，下一次结果里带出来
         self.setWindowTitle(tr("联网搜索 - %s") % title)
+        _set_window_icon(self)
         self.resize(880, 520)
         self.setAttribute(QtCore.Qt.WA_DeleteOnClose, True)
         self._signals = _SearchSignals()
@@ -3212,6 +3212,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
             return
         dlg = QtWidgets.QDialog(self)
         dlg.setWindowTitle(tr("📈 网络用量（本工具）"))
+        _set_window_icon(dlg)
         dlg.resize(620, 300)
         布局 = QtWidgets.QVBoxLayout(dlg)
         图 = NetUsageChart(self.theme, dlg)
@@ -3591,6 +3592,7 @@ class QtBigView(QtWidgets.QWidget):
         self.env = {"mc": "", "loader": "", "src": ""}
         self.store._signals.environment.connect(self._on_environment)
         self.setWindowTitle(tr("放大查看 - %s") % title)
+        _set_window_icon(self)
         fit_window(self, 860, 540, 1000, 660)
         # 放大查看统一使用卡片视图。保留 cards 参数以兼容旧调用方，实际不再允许切回表格。
         self._start_cards = True
@@ -3629,20 +3631,20 @@ class QtBigView(QtWidgets.QWidget):
         tools.setSpacing(6)
         is_mod = self.store.is_mod
         self.btn_detect = AnimButton(tr("🔍 检测存在性"), "#3f8ae0", "#2f6fd0", th)
-        self.btn_del = AnimButton.secondary(tr("🗑 移出清单"), th)
-        self.btn_add = AnimButton.secondary(tr("➕ 添加模组"), th) if is_mod else None
-        self.btn_all = AnimButton.secondary(tr("☑ 全选"), th)
-        self.btn_inv = AnimButton.secondary(tr("⇄ 反选"), th)
+        self.btn_del = AnimButton(tr("🗑 移出清单"), "#e0574f", "#c62828", th)
+        self.btn_add = AnimButton(tr("➕ 添加模组"), "#3fb27f", "#2e8b57", th) if is_mod else None
+        self.btn_all = AnimButton(tr("☑ 全选"), "#7c6cf0", "#5b4bd6", th)
+        self.btn_inv = AnimButton(tr("⇄ 反选"), "#7c6cf0", "#5b4bd6", th)
         # 不要写"清空"：它清的是**勾选**（选中态），不是清空清单 —— 那有"移出清单"负责，
         # 两个都叫清空会让人以为清单被删了
-        self.btn_none = AnimButton.secondary(tr("⬜ 清空勾选"), th)
+        self.btn_none = AnimButton(tr("⬜ 清空勾选"), "#e53935", "#c62828", th)
         self.btn_all.setToolTip(tr("勾选当前显示的所有条目（不会改清单内容）"))
         self.btn_inv.setToolTip(tr("把已勾选 / 未勾选反过来（只作用于当前显示）"))
         self.btn_none.setToolTip(tr("取消所有勾选（只清选中态，清单内容不动）"))
-        self.btn_online = (AnimButton(tr("🌐 联网搜索"), "#138886", "#106f86", th)
+        self.btn_online = (AnimButton(tr("🌐 联网搜索"), "#7e57c2", "#5e35b1", th)
                            if is_mod else None)
         # 定位错误：跳到下一个"迁移/扫描时报过错的条目"（主界面记着那份名单，见 hooks.failed）
-        self.btn_fail = AnimButton(tr("📍 定位错误"), "#d64545", "#b7323e", th)
+        self.btn_fail = AnimButton(tr("📍 定位错误"), "#e53935", "#c62828", th)
         self.btn_fail.setToolTip(tr("跳到下一个出错的条目（清单里标红的那几条）"))
         # 工具条按钮按「界面按钮」的配置摆：隐藏的不加、顺序照配置（和 Tk 版共用一套 key，
         # 两个窗口各自有哪几个按钮就摆哪几个）。改完设置后下次打开这个窗口生效。
@@ -4990,15 +4992,7 @@ def ensure_app(theme: dict = None):
         app = QtWidgets.QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)      # 关掉 Qt 窗口不能退出进程（Tk 还在跑）
     app.setFont(QtGui.QFont("Microsoft YaHei", 9))
-    try:
-        # 窗口图标：Qt 不设的话标题栏/任务栏是 Windows 那个通用占位图标
-        # （和主窗口的 1.ico 完全不是一个东西）。设成应用级默认图标，Qt 的所有
-        # 顶层窗口（放大查看、详情、联网搜索…）都跟着用。
-        _ico = get_icon_path()
-        if _ico:
-            app.setWindowIcon(QtGui.QIcon(_ico))
-    except Exception:
-        pass
+    _set_window_icon(app)
     try:
         # 供使用原生双击事件的控件使用。放大查看卡片独立判定。
         app.setDoubleClickInterval(DOUBLE_CLICK_MS)
