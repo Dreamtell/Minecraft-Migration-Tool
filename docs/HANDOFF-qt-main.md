@@ -1,12 +1,9 @@
 # Qt 主界面分册（Hand-off · Qt）
 
 > 总入口是 `docs/HANDOFF.md`；本册只写 Qt 主界面（`Minecraft迁移工具/ui/qt_main/`）。
-> 基线：分支 `feature/qt-update-fixes`，HEAD `8cd509a`（2026-12-05）。`d4d8035` 之后
-> Qt 侧还落了 67342ab / 772a46c / 94d865a / ed24098 / 266f933 / 8cd509a 六条实质改动，
-> 本册各节按 8cd509a 的代码核对。
-> **行号按 8cd509a 的工作区核对**（`ui/qt_main/window.py` 在该提交之后还有一点未提交改动，
-> 集中在 5217 行以后）。行号仍会随提交漂，以当前代码为准，别把本册当补丁坐标。
-> 约定：文中**裸文件名**（如 `window.py:1196`、`look.py:198`）一律指 `ui/qt_main/` 下的同名文件；
+> 最近更新：2026-12-07（分支 `feature/qt-update-fixes`，基于 `82629eb` + 12-07 工作区修补；
+> §1–§11 的函数/控件行号基线仍沿自 `8cd509a` 核对版，会随提交漂移，定位请以符号名为准）。
+> 约定：文中**裸文件名**（如 `window.py:1196`、`look.py:200`）一律指 `ui/qt_main/` 下的同名文件；
 > `app.py`、`utils/anim.py`、`ui/qt_host.py`、`tools/run_all.py` 这类会带目录。
 >
 > `docs/QT_MAIN_STATUS.md` 是第一阶段开发日志，**只作历史存档**，不要当现状读。
@@ -435,32 +432,33 @@ net_float_x/y（`:2600`）、net_float_on（`:2616`）；另有启动时写语�
   `cwd=tools`、`PYTHONIOENCODING=utf-8`、`MCTOOL_LANG=zh`（`:40-41`、`:49`）；单文件超时 300s（`:25`）；全过退出码 0（`:95-102`）。
   理由（`run_all.py:4-9`）：Qt 测试各建 QApplication/主窗并 monkeypatch 全局，同进程会「单跑通过、全量随机挂」。
   **不要拿 `unittest discover` 当 CI 信号。**
-- Qt 测试硬要求：`offscreen` 必须在 import PySide6 **之前**设 —— **26 个**文件用
-  `os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")`（如 `tools/test_qt_main_widgets.py:8`、`tools/test_qt_main_overview.py:9`），
-  `tools/test_qt_scroll_regressions.py:22` 直接赋值。所以不需要真实显示器/可见窗口。
-  （`tools/test_qt_*.py` 共 28 个：27 个设了 `QT_QPA_PLATFORM`，只有 `test_qt_boot_splash.py` 完全不建 Qt；
-  计数：`grep -l QT_QPA_PLATFORM tools/test_qt_*.py | wc -l`。）
+- Qt 测试硬要求：`offscreen` 必须在 import PySide6 **之前**设 —— **28 个**文件设了
+  `QT_QPA_PLATFORM=offscreen`（绝大多数用 `os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")`，
+  `tools/test_qt_scroll_regressions.py` 直接赋值），所以不需要真实显示器/可见窗口。
+  （`tools/test_qt_*.py` 共 **29 个**：28 个设了 `QT_QPA_PLATFORM`，只有 `test_qt_fallback.py` 不建 Qt 窗口；
+  注：`test_qt_boot_splash.py` 也设了 `setdefault` 以防路径里碰 Qt。）
   `QApplication` 单例统一 `QtWidgets.QApplication.instance() or QtWidgets.QApplication([])`（如 `tools/test_qt_frames_and_scroll.py:35`、`tools/test_qt_win.py:27`）。
 - 配置必须隔离：`MCTOOL_CONFIG` 指向临时目录 + `_testcfg.use_config`（`tools/test_qt_fallback.py:9-21`），历史目录也指临时目录。
 
-### 12.1 28 个 `test_qt_*` 按用途分组
+### 12.1 29 个 `test_qt_*` 按用途分组
 
 - **平台 / 宿主契约**：`test_qt_fallback`（PySide6 载入后绝不在同进程建 `Tk()`；`_重启为纯Tk进程` 要放锁、`MCTOOL_MAIN=tk` 压过后端）、
   `test_qt_win`（`fit_window` 尺寸钳制，离屏跑）、`test_qt_scroll_regressions`（Qt 必须绝不被 import 进 Tk 应用进程）。
 - **主界面 parity**：`test_qt_main_parity`、`test_qt_main_lists_parity`、`test_qt_main_input_parity`、`test_qt_main_links_buttons`、
   `test_qt_main_settings_parity`、`test_qt_main_history_parity`、`test_qt_main_completion`、`test_qt_main_pack_warning`、
   `test_qt_main_edit_sfx`、`test_qt_main_message_center`。
-- **外观与自绘控件数值**：`test_qt_main_look`（基准图 `_dctest/accept/shots/tk_main.png`）、`test_qt_visual_parity`、
+- **外观与自绘控件数值**：`test_qt_main_look`（含常态/聚焦同宽断言；基准图 `_dctest/accept/shots/tk_main.png`）、`test_qt_visual_parity`、
   `test_qt_main_widgets`（toast + flip 按钮离屏渲染）、`test_qt_main_widgets2`（SwitchRow/MainTabs/BottomBar 文案与顺序）、
   `test_qt_star_slider`、`test_qt_frames_and_scroll`、`test_qt_update_fixes`、`test_qt_main_overview`。
-- **新功能专项（2026-11~12 新增的 7 个）**：`test_qt_boot_splash`（闪屏时序/最短时长/开关关闭时不碰 Qt/预览入口顺序）、
+- **新功能专项（2026-11~12 新增的 8 个）**：`test_qt_backdrop`（主窗口背景图 / 半透明 `_GlassLayer` / 取景偏移 / 透明切页快照）、
+  `test_qt_boot_splash`（闪屏时序/最短时长/开关关闭时不碰 Qt/预览入口顺序）、
   `test_qt_crash_page`（崩溃诊断窗与 `CrashWorker`）、`test_qt_list_progress`（清单液态进度条）、
   `test_qt_preset_menu`（「＋ 常用目录」）、`test_qt_rounded_edit`（圆角输入框，100/125/150/200% 下的描边厚度）、
   `test_qt_settings_bg`（设置窗背景：档位/起停表/缓存作废）、`test_qt_click_guard`（`GradientButton` 连点守卫 300/650ms）。
 
 ---
 
-## 13. 13 条坑（会再踩）
+## 13. 14 条坑（会再踩）
 
 1. **Qt 进程不能 import tkinter**，也不能 import 顶层 import tkinter 的模块（`ui.mw_common`、`utils.helpers`）：
    `ui/qt_main/buttons.py:11`、`look.py:13`、`settings.py:56`、`winstyle.py:4-5`、`app_qt.py:12-13`。
@@ -491,6 +489,14 @@ net_float_x/y（`:2600`）、net_float_on（`:2616`）；另有启动时写语�
 13. **`valueChanged` 不能做信号对信号连接**（PySide6 6.12 直接 `RuntimeError`），且 `frame_ms` 必须传**顶层窗口**，
     否则子控件被强制原生化（`ui/qt_frame_anim.py:22,25-26`）；动画期间不 `hold()` 就被 15.6ms 粒度卡回约 64fps
     （`utils/anim.py:238`，项目里已踩三次 `:248-250`）。
+14. **描边宽度不能只在一个状态上改**：`QTextEdit#modListEdit/#configListEdit/#extraListEdit` 的聚焦描边
+    从 1px 变 2px，会把内沿让出 1 *逻辑*像素；125% 缩放下 1 逻辑像素 = 1.25 设备像素、四边取整不一致，
+    看起来像整个文本框（连同半透明面板里的背景图）向右挪了一截（2026-12-06 用录屏逐帧量出来的：
+    卡片/壁纸零位移，只有描边那一列从 34 变 34–35）。正确做法：**常态与聚焦同宽**（都 2px），
+    用「border + padding」凑出与通用 1px 规则相同的内容盒，聚焦只换颜色；
+    `look.py` 的 `#modListEdit, #configListEdit, #extraListEdit` 常态规则与 `:focus` 规则就是照这个写的。
+    注意别用 `padding: 1px` 直接改——那会真的把文字推 1px。
+
 
 ---
 
@@ -501,7 +507,7 @@ net_float_x/y（`:2600`）、net_float_on（`:2616`）；另有启动时写语�
 - `buttons.py:113 ButtonPrefsDialog` 与 `window.py:1959 _open_button_prefs` 全仓无调用点（真入口在设置窗第 4 页）。
 - `star_slider.py` / `pulse_demo.py` 是独立可预览控件，**主界面未 import**（`pulse_demo` 只被 `flip_button.py:85` 注明同曲线），用途待定。
 - `ui/mw_qt.py:118-179` 的 `_pump_qt`/`_flush_qt_deletes` 空转（见 §7）。
-- 本册行号基线是 2026-12-05 的 `8cd509a` 工作区（`window.py` 在该提交后还有未提交改动，从 5217 行起）。
+- `backdrop.py`（§17）现已改用 `is_active_for(win)` 按窗口判断背景图，但 `grad_button.py` 的 `_corner_paint_color` 仍读全局 `is_active()`（目前只有主窗装背景图，影响仅限于同进程多窗并存场景）。
 - 未亲读、只按结构推断的项：`star_slider` 的预期用途、`pulse_demo` 是否会挂到「开始迁移」按钮。
 
 ---
@@ -537,9 +543,9 @@ net_float_x/y（`:2600`）、net_float_on（`:2616`）；另有启动时写语�
 - 回归测试：`tools/test_qt_main_widgets2.py`（MainTabs 几何/压缩/省略/条数重算）、
   `tools/test_qt_main_lists_parity.py` 的 `TailPillFitTests`（真窗口最小宽四种组合、1100 宽、
   条数 0→456、英文 1000）。
-## 17. 主窗口背景图（2026-12-06）
+## 17. 主窗口背景图（2026-12-06 ~ 12-07）
 
-设置里选一张本地图，整窗铺在面板后面。模块是新建的 `backdrop.py`，**没有改 `window.py` 和 `look.py`**。
+设置里选一张本地图，整窗铺在面板后面。核心实现在新建的 `backdrop.py`（初版不改 `look.py`/`main_tabs.py`，后续面板半透明、区段标题去方板、圆角底与透明切页快照同步改了 `look.py` / `main_tabs.py` / `rounded_edit.py` / `grad_button.py` / `settings.py` / `app_qt.py` / `__main__.py`，**没有改 `window.py` 布局结构**）。
 
 ### 17.1 为什么只要一个控件就够
 
@@ -588,14 +594,13 @@ Tk 侧只在 `ui/main_window.py` 的 `save_config()` 里加了这个键（`self.
 
 ### 17.5 没做的（需要时再说）
 
-- `main_tabs.py:322/420/468`、`bottom_bar.py:58`、`ui/qt_tabs.py:214`、`ui/qt_big_view.py:858` 有同类预铺底色，
-  但它们的底色与卡片同色、又不压在图上，本轮没动。哪天有人把图铺到更深的层，这些也要按 17.3 的办法处理。
+- `bottom_bar.py:58`、`ui/qt_tabs.py:214`、`ui/qt_big_view.py:858` 仍有预铺主题底色的逻辑（`main_tabs.py` 的 `_Bar` / `_SnapSlide` / `_Pages` 已在 §17.6 / §17.10 改为有图时让路）。若将来把图铺进子窗或更深层，这些也要按同样方式处理。
 - 没做模糊/毛玻璃（`QGraphicsBlurEffect` 太贵），也没做整窗半透明 ——
   `winstyle.py:7-8` 那条警告仍然有效：窗口一旦 layered，DWM 会跳过自己的弹出/关闭/最小化动画。
 - 图像来源只有本地文件（`QFileDialog`），没有内置图库/在线图。
 
-回归测试：`tools/test_qt_backdrop.py`（图能透出、清掉回纯色底、有图时四角透明而禁用态仍实色、配置与快照同步、四个大文本区变透明）。
-注意它**不在** `python tools/run_all.py qt_main` 的筛选里（文件名没有 `qt_main`），全量 `run_all.py` 才会跑到。
+回归测试：`tools/test_qt_backdrop.py`（10 个用例，覆盖图能透出、清掉回纯色底、四角透明而禁用态仍实色、配置与快照同步、`_GlassLayer` 圆角底、区段标题跳过边线、取景偏移、切页透明快照）。
+注意它**不在** `python tools/run_all.py qt_main` 的筛选里（文件名没有 `qt_main`），全量 `run_all.py` 或 `python tools/run_all.py backdrop` 才会跑到。
 ### 17.6 面板半透明（2026-12-06 补，当天改了两轮）
 
 第一版只做了「图从卡片缝隙里透出来」，用户看完的反馈是**「没做到半透明」**：清单编辑器和日志框
@@ -734,3 +739,10 @@ viewport 因此从 `(9, 3)` 才开始（实测 `modListEdit` 946×215、viewport
 回归（`tools/test_qt_backdrop.py`）：`test_05` 现在断言四个文本区的 viewport 样式表是
 `background: transparent;` 且子控件 `_bdGlassLayer` 存在、左上角在 `(1,1)`；`test_06` 对带 viewport 的控件
 断言同样的两件事（没有 viewport 的才断言 `rgba(`），清图后图层消失、样式表还原。
+
+### 17.10 窗口级判定、面板缩放跟随与透明切页快照（2026-12-07 第六轮）
+
+- **按窗口判定背景图**（`backdrop.is_active_for(win)`）：自绘与快照逻辑改用按窗口判定，避免同进程并存多个窗口（设置窗、大视图、测试替身）时因全局 `_ACTIVE` 误判。
+- **补装 `_GlassFitter` 事件过滤器 + 绘制前几何兜底**：`_ensure_glass()` 先前只构造了 `wdg._bd_glass_fit` 却忘了调用 `wdg.installEventFilter(wdg._bd_glass_fit)`，导致窗口/列表放大后 `_GlassLayer` 停留在初始尺寸、露出半条未压暗的背景图。现已装上过滤器，并在 `_GlassLayer.paintEvent()` 开头对比 `host.rect().adjusted(1, 1, -1, -1)` 兜底。
+- **切页动画透明快照**：`main_tabs.py` 的 `_Pages._snapshot()` 在 `backdrop.is_active_for(page.window())` 为真时将位图底色填成 `QtCore.Qt.transparent`（无图时仍填 `self._bg`），`_SnapSlide.paintEvent()` 同步改为按 `is_active_for(self.window())` 决定是否铺底，解决切换清单页签时背景图被死灰块遮住 150ms 的问题。
+- 回归：`tools/test_qt_backdrop.py::test_10_tab_snapshot_keeps_the_image_visible`（验证有图时快照带 alpha 透明像素、清图后恢复全不透明底）。

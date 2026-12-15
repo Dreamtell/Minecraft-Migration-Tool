@@ -1,7 +1,7 @@
 # 会话交接（Hand-off）
 
 > 基线提交：**不写死**——分支和提交号常变，一律以 `git branch --show-current` 与 `git log -1` 为准
-> 最近更新：2026-12-05（v5.0.0 已发布；**v5 之后的开发主线是 Qt 主界面**，见下方「先读这里」
+> 最近更新：2026-12-07（v5.0.0 已发布；**v5 之后的开发主线是 Qt 主界面**，见下方「先读这里」
 > 与 `docs/HANDOFF-qt-main.md`；换机器上手看仓库根 `AGENTS.md`）
 > 这份文件是跨会话的记忆。新会话开工前先读它，能省掉一轮"你重新熟悉环境"。
 > 文中的路径与提交号都经过实测核对；与旧版记录冲突时**以本文为准**。
@@ -10,7 +10,7 @@
 
 ## 先读这里：Qt 主界面（v5 之后的主线）
 
-v5 之后**开发主线是 Qt 主界面**（`Minecraft迁移工具/ui/qt_main/`，37 个 `.py`：31 个正式模块
+v5 之后**开发主线是 Qt 主界面**（`Minecraft迁移工具/ui/qt_main/`，38 个 `.py`：32 个正式模块
 + 3 个 `*_demo` 预览入口 + 1 个孤儿 `star_slider.py`，外加 `__init__` / `__main__`），但**运行
 缺省仍是 Tk 后端**；Tk 版仍在，做修复与打磨。两套界面共用同一份 `core/` 与 `utils/`，也共用
 同一份配置 JSON。
@@ -21,7 +21,7 @@ v5 之后**开发主线是 Qt 主界面**（`Minecraft迁移工具/ui/qt_main/`�
   Tk 主进程需要 Qt 时（放大查看、差异扫描）才起 `python app.py --qt-host` **子进程**。
   两个方向不能混：主进程一旦 import 过 PySide6，就绝不同进程建 `Tk()`（`app.py:238-261` 改为重启成纯 Tk 进程）。
 - **细节分册**：`docs/HANDOFF-qt-main.md` —— 模块地图、主窗口结构、子窗、线程/帧契约、
-  配置契约、13 条坑、测试套路。
+  配置契约、14 条坑、测试套路、主窗口背景图实现与历次修补。
 - `docs/QT_MAIN_STATUS.md` 是第一阶段开发日志，**只作历史存档**，不要当现状读。
 
 ---
@@ -352,10 +352,11 @@ v5 之后**开发主线是 Qt 主界面**（`Minecraft迁移工具/ui/qt_main/`�
 
 | 模块 | 行数 | 做什么 |
 |---|---|---|
+| `backdrop.py` | 587 | 主窗口背景图：cover 铺满 + 暗纱 + 取景偏移（`main_bg_image` / `main_bg_offset`）+ `_GlassLayer` 圆角半透明底，详见 `HANDOFF-qt-main.md` §17 |
 | `boot_splash.py` | 58 | 启动闪屏时序 `start` / `finish`；正式入口 `app_qt.run` 与预览入口 `python -m ui.qt_main` 共用，真正的闪屏进程是 `ui/splash_qt.py` |
 | `list_progress.py` | 401 | 清单文本框下面的液态滚动进度条（Tk `LiquidProgress` 的 Qt 版） |
 | `preset_menu.py` | 779 | Qt 版「＋ 常用目录 ▾」分组卡片弹窗，对齐 `ui/preset_menu.py` |
-| `rounded_edit.py` | 129 | 按物理像素自绘的圆角单行输入框 `RoundedLineEdit`（见文末 2026-12-05 交接） |
+| `rounded_edit.py` | 140 | 按物理像素自绘的圆角单行输入框 `RoundedLineEdit`（见文末 2026-12-05 交接） |
 | `settings_bg.py` | 609 | 设置窗动态背景（星云 + 星空 + 软线，见第五节末） |
 
 ---
@@ -624,7 +625,7 @@ CoarseTimer 与 PreciseTimer 都能排到 4ms（p50 4.00 / 4.01）。选 Precise
 
 | 优先级 | 事项 |
 |---|---|
-| **阻塞** | **全量测试是红的**（`82629eb` 之后）：`python tools/run_all.py` = 62 个文件 61 过，唯一失败 `tools/test_mca_filters.py`（54 个用例 4 个 error）。错误原文 `core.mca.filters.ParseError: 字段 LightPopulated 的值有问题：LightPopulated 只能是 0 或 1：'2'`，抛错点在 `core/mca/filters.py:559`（`_parse_filter` 的包装处）。这批 `core/mca/filters.py` / `core/mca/versions.py` 是并行会话的在途改动，2026-12-06 按用户要求随其它改动一起提交推送了 —— **上游跑 CI 会失败**。收尾二选一：等那边改完，或按 nbtlib 的实际解析行为修 `_parse_filter` 的值校验 |
+| 已完成 | ~~全量测试是红的~~（2026-12-07 修复）：`82629eb` 之后 `test_mca_filters` 的 4 个 error 是**测试自身写错**，`core/mca` 产品代码没问题 —— 3 处 `modern_chunk().root` / `flattened_chunk().root` / `legacy_chunk().root` 去取 `.root`（nbtlib 2.0.4 的 `File` 直接继承 `Compound`，本身就是 dict，没有这个属性），1 处非法值用例期望 `FilterError`，而 `parse()` 按本文件既有约定把字段错误包成 `ParseError`（带字段名与位置）。已改测试，54/54 通过。**`_parse_filter` 的值校验不要动** |
 | **进行中** | 用户口述清单：已过「浮标」「迁移历史」。原定的下一条「迁移锁屏」**已作废**——功能 2026-10-31 整体移除（见第四节），下一条等用户口述 |
 | 中 | 打包验证（`--exclude-module numpy` 去掉后 matplotlib/TkAgg 未实跑）；**Qt 主界面成为默认后端后要重打一次**，确认 `_qt`/PySide6 只带一份、体积与启动时间可接受 |
 | 中 | MC百科接入（跳转链接零风险 → API 需申请） |
@@ -666,9 +667,9 @@ app.main()
   漏掉的。压测至少用满宽度 + 栈满 4 条。
 
 Qt 侧测试套路不同（`tools/run_all.py` 分进程、`QT_QPA_PLATFORM=offscreen`、`MCTOOL_CONFIG`
-隔离、28 个 `tools/test_qt_*.py` 的分组分工），见 `docs/HANDOFF-qt-main.md` §12。
-全量测试**不要写死数字**，跑一次 `python tools/run_all.py` 自己数（当前 61 个测试文件、
-1,290 个 `def test_`，且 `tools/test_toast.py` 是冒烟脚本、不在 `def test_` 口径里）。
+隔离、29 个 `tools/test_qt_*.py` 的分组分工），见 `docs/HANDOFF-qt-main.md` §12。
+全量测试**不要写死数字**，跑一次 `python tools/run_all.py` 自己数（2026-12-07 实测 62 个测试文件、
+1,310 个 `def test_`，全过；`tools/test_toast.py` 是冒烟脚本、不在 `def test_` 口径里）。
 
 ## 八、浮层与真透明（吐司踩过的四个坑）
 

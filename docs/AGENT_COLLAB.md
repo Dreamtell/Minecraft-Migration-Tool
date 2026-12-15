@@ -8,8 +8,31 @@
 
 ## 0. 一句话版本
 
-**动手前 `git status --short`；收工前 `git commit` + `git push`；接手时先 `git pull`。**
-这三步能防住本文件里 90% 的事故。
+**每次改文件前必须先看有没有别的 agent 正在动它：`agent_board.py status` + `check` / `claim` + `git status --short`；收工前 `git commit` + `git push` + `agent_board.py done`；接手时先 `git pull`。**
+只要目标文件被别的活跃 agent 认领，或处于未认领的 `M` 状态、刚被外部改过，**立刻停手不要覆盖，先换文件或问用户**。这几步能防住本文件里 90% 的事故。
+
+---
+
+## 0.5 本机实时互通：工作声明板（`tools/agent_board.py`）
+
+当一台机器上**同时开着多个独立会话**（例如 Antigravity + Claude Code + Codex）共用同一个工作区时，
+靠记忆或猜 `git status` 很容易撞车。使用本仓自带的零依赖声明板（数据落在 `.agent_board/<id>.json`，
+**每人写自己的文件互不覆盖**，目录已进 `.gitignore` 不入库）：
+
+```bash
+python tools/agent_board.py status                                   # 看活跃 agent、占用范围、最近留言、未认领的 git 脏文件
+python tools/agent_board.py claim agy-docs -t "完善文档" -f docs/     # 声明任务与文件范围（若与活跃同伴重叠会直接报错拦截）
+python tools/agent_board.py add-files agy-docs AGENTS.md             # 中途追加要改的文件
+python tools/agent_board.py check --as agy-docs ui/qt_main/window.py # 临时检查某个文件能不能动
+python tools/agent_board.py note agy-docs "文档已更新" --to claude-qt # 给同伴留言（会在 status 里展示）
+python tools/agent_board.py ping agy-docs -s paused --note "等确认"   # 刷新心跳或切换状态（working / paused / blocked）
+python tools/agent_board.py done agy-docs --note "已收工"             # 标记收工并立即释放所有文件认领
+python tools/agent_board.py prune                                    # 清理 2 小时前的陈旧/已收工记录
+```
+
+- **防死锁**：默认 45 分钟无心跳自动标为 `STALE`，不再阻塞后续认领（仍会在 `status` 里提示核实）。
+- **未登记告警**：`status` 会比对 `git status`，把没被任何活跃 agent 认领的改动列在 `[WARN]` 里。
+- **长任务需要彻底隔离**：如果两个 agent 必须改同一批文件，直接用外部 `git worktree add ../mctool-wt-<名> -b <分支>`，不要把 worktree 建在仓库目录里面。
 
 ---
 
@@ -154,13 +177,14 @@ git push origin main
 ## 8. 一页检查表
 
 **开工前**
-- [ ] `git status --short` 干净
+- [ ] `python tools/agent_board.py status` 看清活跃同伴与留言
+- [ ] `python tools/agent_board.py claim <id> -t "..." -f ...` 声明范围
+- [ ] `git status --short` 确认没有未说明的冲突改动
 - [ ] `git pull` 过（或确认自己的分支已同步）
 - [ ] 读了 `docs/HANDOFF.md` 最新的交接段
-- [ ] 知道自己要改哪些文件，别人是否正在改
 
 **干活时**
-- [ ] 一个文件一个写者
+- [ ] 一个文件一个写者（要扩范围先 `agent_board.py add-files`）
 - [ ] 用 `edit` 不用 `write` 覆盖
 - [ ] 每完成一小块就 `git diff` 看一眼
 
@@ -168,6 +192,7 @@ git push origin main
 - [ ] `python tools/run_all.py` 通过（或说明为什么没跑）
 - [ ] `git add` 只加自己的文件
 - [ ] `git commit` + `git push origin <自己的分支>`
+- [ ] `python tools/agent_board.py done <id> --note "..."` 释放认领
 - [ ] 在 HANDOFF 写下「做到哪、下一步、坑」
 - [ ] `git status --short` 是空的
 

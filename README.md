@@ -69,8 +69,10 @@ have tuned for months.
 - System tray: closing the window can keep a running task alive in the background.
 - Animated splash screen that stays smooth (60 fps) while the main window is being built.
 - **Optional Qt main window** — *Settings → Main window implementation*: keep the classic Tk
-  window (default) or switch to the PySide6 build. Both run the same `core/` engine and read the
-  same config; the switch takes effect on the next start.
+  window (default) or switch to the PySide6 build (includes custom main-window background image &
+  framing controls, animated settings backdrop, crisp physical-pixel rounded inputs, and the
+  🩺 Crash Diagnostics window). Both run the same `core/` engine and read the same config; the
+  switch takes effect on the next start.
 
 ---
 

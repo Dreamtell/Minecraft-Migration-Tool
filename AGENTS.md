@@ -1,5 +1,16 @@
 # 本仓库的智能体说明
 
+> **【最高优先级 · 改文件前必做】**：本仓库常有多个 agent 并行工作。**修改任何文件之前，必须先确认有没有别的 agent 正在动它**：
+> 1. 跑 `python tools/agent_board.py status` 查看活跃 agent、占用范围、最近留言和未认领的脏文件；
+> 2. 跑 `python tools/agent_board.py check --as <你的id> <要改的文件...>`（或直接 `claim` / `add-files`）确认无冲突；
+> 3. 再看 `git status --short` 及目标文件近期是否被外部改过。
+> **只要发现别人正在动（看板已认领，或 `M` 状态未说明归属），立刻停手，不要动该文件，先换任务或问用户。** 收工后跑 `python tools/agent_board.py done <你的id>` 释放认领。
+
+> **【最高优先级 · AI 生图 / 视频生成与保密红线】**：本机已配置外部 AI 生图与视频生成接口，智能体在制作图标、插画、背景图、动态壁纸或过场动画等视觉素材时**可以调用生图与视频生成功能**，但必须严格遵守以下保密红线：
+> 1. **生图**（OpenAI Images 协议）：凭据与端点在仓库外 `%USERPROFILE%\.minecraft_migrate_image_secret.json`（`GET <base_url>/models` 查模型、`POST <base_url>/images/generations` 生图，`Authorization: Bearer <api_key>`，响应取 `data[0].b64_json` 或 `data[0].url`）；
+> 2. **视频生成**：凭据与端点在仓库外 `%USERPROFILE%\.minecraft_migrate_video_secret.json`（`GET <base_url>/models` 查模型、`POST <base_url>/videos/generations` 生成视频，`Authorization: Bearer <api_key>`，JSON 请求体需含 `prompt` 及 `model` 等字段；可用模型见配置文件内 `models` 字段，若遇 `upstream_error` 的 `503`/`401` 属上游渠道故障，直接回报用户即可，勿死循环重试）；
+> 3. **绝对禁止泄露**：所有调用脚本只能在运行时从上述仓库外本机文件（或环境变量）读取配置，**千万不要把任何 API Key 和生图/视频网站/接口域名（URL）写入仓库内任何文件、代码、注释、文档、测试、示例配置、临时脚本或 commit 记录中**；提交前务必用 `git diff` 复核，确保零泄露。
+
 产品本体在 `Minecraft迁移工具/`。两套主界面共用 `core/`、`utils/` 和同一份配置：
 
 - **Tk 后端**（配置缺省 `tk`）：主进程是 Tk；放大查看 / 差异扫描的 Qt 窗口走
@@ -17,19 +28,21 @@
 - `Minecraft迁移工具/core/` —— 迁移、自检、联网搜索、存档区块读写（`core/mca/`）、
   崩溃分析（`core/crash_analyser/`）；不碰 UI
 - `Minecraft迁移工具/ui/` —— Tk 界面（`mw_*.py` 按功能分模块）；`ui/qt_main/` 是 Qt 主界面
-  （入口 `app_qt.py`；含设置、托盘、浮标、历史、翻转按钮、崩溃诊断窗 `crash_page.py`、闪屏
-  `boot_splash.py`；`star_slider.py` 是未接线的孤儿控件），`ui/qt_host.py` 是 Tk 主进程叫起
-  Qt 窗口的子进程宿主
+  （入口 `app_qt.py`；含设置、托盘、浮标、历史、翻转按钮、主窗口背景图 `backdrop.py`、物理像素输入框
+  `rounded_edit.py`、崩溃诊断窗 `crash_page.py`、闪屏 `boot_splash.py`；`star_slider.py` 是未接线的孤儿控件），
+  `ui/qt_host.py` 是 Tk 主进程叫起 Qt 窗口的子进程宿主
 - `Minecraft迁移工具/utils/` —— i18n、动画、DPI、音效、国旗等基础设施
-- `tools/` —— 测试与工具：`run_all.py`（每个测试文件独立进程）、`test_*.py`、`_testcfg.py`
+- `tools/` —— 测试与工具：`run_all.py`（每个测试文件独立进程）、`agent_board.py`（本地多 agent 工作声明板）、`test_*.py`、`_testcfg.py`
 - `docs/HANDOFF.md` —— 架构、约定、踩坑（最权威，先看它）
 - `docs/AGENT_COLLAB.md` —— **多个 agent 协作与接手**：分支归属、交接动作、危险命令、
   故障速查、检查表（换机器 / 多人并行的纪律，出事前先读它）
-- `docs/HANDOFF-qt-main.md` —— **Qt 主界面分册**：模块地图、线程契约、13 条坑
+- `docs/HANDOFF-qt-main.md` —— **Qt 主界面分册**：模块地图、线程契约、14 条坑、主窗口背景图（§17）
 - `docs/HANDOFF-flip-button.md` —— 「开始迁移」3D 翻转按钮的交接
 - `docs/HANDOFF-settings-bg.md` —— 设置窗动态背景（设计记录 + 现状）
 - `docs/CRASH_ANALYSER_INTEGRATION.md` —— 崩溃分析接入
 - `docs/MCA_MODULE.md` —— `core/mca` 存档区块库（无界面入口）
+- `docs/PLAN-qt-smart-log.md` / `docs/PLAN-qt-visual-polish.md` —— 未实施的设计方案（**勿当成已实现**）
+- `docs/perf-notes.md` / `docs/tk-perf-notes.md` —— 性能参考与 Tk 主进程实测调优笔记
 - `docs/QT_MAIN_STATUS.md` —— 第一阶段开发日志，**只作历史存档**
 - `docs/RELEASE_v5.0.0_body.md` —— 发布正文模板
 - `打包_命令行.bat` —— 打包入口（在仓库根，不在产品目录）
@@ -75,8 +88,10 @@
 
    - `%USERPROFILE%\.minecraft_migrate_config.json` —— 主题、语言、各种开关
    - `%USERPROFILE%\.minecraft_migrate_secret.json` —— CurseForge API Key，**永远不要提交**
+   - `%USERPROFILE%\.minecraft_migrate_image_secret.json` —— 本地 AI 生图接口配置（含 `base_url`、`api_key`、`models`），**永远不要提交**，也不要把其中的接口域名/网站或 Key 写进仓库任何文件
+   - `%USERPROFILE%\.minecraft_migrate_video_secret.json` —— 本地 AI 视频生成接口配置（含 `base_url`、`api_key`、`endpoint`、`models`），**永远不要提交**，也不要把其中的接口域名/网站或 Key 写进仓库任何文件
 
-   直接拷这两个文件最省事；不拷就回到默认设置（语言会重新问一次）。
+   直接拷这些文件最省事；不拷就回到默认设置（语言会重新问一次）。
 
 6. **不在仓库里的东西**（没有也能开发，别去找）：
 
@@ -149,6 +164,7 @@ cmd //c 打包_命令行.bat nopause       # 打包（产物在 dist/app）
   `tempfile` 在 `%TEMP%` 不可用时会悄悄退回当前目录，锁和 `tmp*` 目录就会撒进程序目录。
   改这段务必保证 `Path` 等名字都已导入——上一版就是漏了 `from pathlib import Path`，
   `NameError` 被外层 `try/except` 吞掉，加固等于没做
+- **AI 生图 / 视频生成密钥与接口域名零泄露**：见文首「【最高优先级 · AI 生图 / 视频生成与保密红线】」，任何 API Key 与接口域名严禁写入仓库内任何文件或 commit 记录
 
 ## 多个 agent 协作改代码（分工 + 接力）
 
@@ -191,15 +207,16 @@ cmd //c 打包_命令行.bat nopause       # 打包（产物在 dist/app）
 
 ### 规矩
 
-1. **开工前先 `git status --short`**：看到别人正在改的文件（`M` 状态）就别动它，
-   换文件、先做别的、或者去问。
-2. **一个文件一个写者**。DSH 的 task `write_scopes` 只是声明，**不是锁**，别指望它拦冲突。
-3. 非改同一个文件不可：一个人写，另一个人给 diff/patch 由写者应用。
+1. **开工前先看看板再 `git status --short`**：
+   - 先跑 `python tools/agent_board.py status` 看其他 agent 正在做什么、占了哪些文件，以及有没有未认领的脏文件。
+   - 认领自己要动的文件：`python tools/agent_board.py claim <你的id> -t "任务" -f 文件1 文件2`（若别人已认领会直接报冲突并拦截；跨客户端通用，声明落在 `.agent_board/<id>.json`，已进 `.gitignore`）。
+   - 看到别人正在改的文件（看板已认领或 `M` 状态未说明）就别动它，换文件、先做别的、或者去问。
+2. **一个文件一个写者**。DSH 的 task `write_scopes` 只是声明，**不是锁**；`agent_board.py` 的认领同样依赖自觉，但能在开工/加文件前自动提醒撞车。
+3. 非改同一个文件不可：一个人写，另一个人给 diff/patch 由写者应用，或用 `agent_board.py note <id> "留言" --to 对方id` 协调。
 4. 优先小范围 `edit` + **唯一锚点**，改完立刻 `git diff <file>` 复查；避免 `write` 全量覆盖。
 5. 提交时 `git add -p` 只挑自己那几段，别把别人未完成的改动一起提交。
-6. **小步、勤提交**，缩短"未提交窗口"；合并后跑 `python tools/run_all.py`（按文件分进程，
-   退出码可信）。
-7. 发现别人动了自己正在改的文件：**先停、先问**，不要硬写；把冲突点记进交接说明。
+6. **小步、勤提交**，缩短"未提交窗口"；收工时跑 `python tools/agent_board.py done <你的id> --note "交接说明"` 释放认领，合并后跑 `python tools/run_all.py`（按文件分进程，退出码可信）。
+7. 发现别人动了自己正在改的文件：**先停、先问**，不要硬写；把冲突点记进交接说明或看板留言。
 
 ### 真实案例（本仓库）
 

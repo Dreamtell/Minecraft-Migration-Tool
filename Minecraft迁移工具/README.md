@@ -1,5 +1,8 @@
 # 🧳 Minecraft 存档迁移工具（迁移工坊）
 
+> **说明**：仓库根的 [README.zh-CN.md](../README.zh-CN.md) 与 [README.md](../README.md) 是对外发布的权威总览；
+> 本文件保留作为产品子目录内的详细中文功能与开发记录（部分早期段落仍记录旧版特性，如「四步迁移流程含 `options.txt`」现已改为「三步 + 其它文件清单」，冲突时以仓库根 `README.zh-CN.md` 和 `docs/HANDOFF.md` 为准）。
+
 一款用于在不同 Minecraft 整合包实例之间迁移 **模组、配置文件、存档和设置** 的图形化工具。
 
 纯 Python 实现，默认 Tkinter 主界面，也可在设置里切到 PySide6 的 Qt 主界面（配置键 `main_window_backend`，总开关 `qt_enabled`，缺省仍是 tk）；**完全免费、开源、内置中文 / English 双语界面**，无需联网即可完成核心迁移（模组联网搜索为可选用途）。

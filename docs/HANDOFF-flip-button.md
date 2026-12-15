@@ -111,8 +111,7 @@ Qt 主界面用的是另一份实现（699 行），**参数与 Tk 同值、实�
 
 - Python 3.12.10；Pillow / PySide6 6.12 / tkinterdnd2 0.6.4 / PyInstaller 6.22.3
 - 控制台是 GBK：跑脚本前 `export PYTHONIOENCODING=utf-8`，别打印 ✓ 之类符号
-- 产品源码 CRLF；根目录原型脚本与 `docs/*.md` 用 LF（`core.autocrlf=true`，
-  checkout 后可能变 CRLF，需要严格 LF 就加 `.gitattributes` —— 目前还没加）
+- 行尾契约已由仓库根 `.gitattributes`（`* text=auto eol=crlf`）统一管理，不要手改行尾（早期撰写本记录时仓库尚未引入 `.gitattributes`）
 - 主进程绝不 import Qt：所以要画像素只能用 PIL，不能用 QtGui
 - 探针：`MCTOOL_CONFIG` 指向真实配置的副本 → `SetProcessDpiAwareness(2)` →
   直接 `MW.MigrationGUI(root)`（绕开单实例锁与闪屏）→ PrintWindow + GetDIBits 抓图。
