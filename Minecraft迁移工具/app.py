@@ -6,6 +6,13 @@ import ctypes
 import tempfile
 from pathlib import Path
 
+# PyInstaller 打包后 multiprocessing 的子进程会带着 --multiprocessing-fork 重新执行
+# 本入口；必须赶在 Tk/Qt/单实例锁之前把它接住，否则区块扫描的进程池会在子进程里
+# 递归建窗口。源码运行时这一行是空操作。
+import multiprocessing
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
+
 # ⚠ 必须**在导入其它项目模块之前**就把临时目录定好：只要有任何一个模块在 import 期
 #   调用了 tempfile.mkdtemp()，Python 就会把"解析出来的临时目录"缓存下来，之后再改
 #   tempfile.tempdir 也救不回来（用户 m15432 的 tmpXXXX 目录就是这么掉进程序目录的）。
@@ -93,7 +100,10 @@ def _enable_fatal_log():
         return None
 
 
-_FATAL_LOG = _enable_fatal_log()
+_IS_MP_CHILD = multiprocessing.parent_process() is not None
+# 源码模式下 spawn 子进程会重新执行本模块顶层（frozen 模式由 freeze_support 提前
+# 截住）。子进程不要打开第二份 fatal 日志，也不要去清理程序目录的临时文件夹。
+_FATAL_LOG = None if _IS_MP_CHILD else _enable_fatal_log()
 
 
 def send_toast(title, msg):
@@ -167,10 +177,13 @@ def _准备干净临时目录():
 
 
 # 导入期就执行（见上面的注释）：失败也不抛，留 None 走 Python 默认行为
-try:
-    _启动临时目录 = _准备干净临时目录()
-except Exception:
+if _IS_MP_CHILD:
     _启动临时目录 = None
+else:
+    try:
+        _启动临时目录 = _准备干净临时目录()
+    except Exception:
+        _启动临时目录 = None
 
 
 def _清理程序目录里的空临时目录():
@@ -209,13 +222,14 @@ def _清理程序目录里的空临时目录():
     return 删
 
 
-try:
-    _清理程序目录里的空临时目录()
-    import atexit as _atexit
+if not _IS_MP_CHILD:
+    try:
+        _清理程序目录里的空临时目录()
+        import atexit as _atexit
 
-    _atexit.register(_清理程序目录里的空临时目录)
-except Exception:
-    pass
+        _atexit.register(_清理程序目录里的空临时目录)
+    except Exception:
+        pass
 
 
 def _想用Qt主界面():

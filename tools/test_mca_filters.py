@@ -191,21 +191,22 @@ class ExtraFieldTests(unittest.TestCase):
     # ---- LightPopulated --------------------------------------------------
 
     def test_light_populated_modern_root(self):
-        root = modern_chunk().root
+        # 构造函数返回的就是 nbtlib.File（File 继承 Compound，本身就是 dict），没有 .root
+        root = modern_chunk()
         root["isLightOn"] = tag.Byte(1)
         d = chunk_data(nbtlib.File(root, root_name=""))
         self.assertTrue(matches("LightPopulated = 1", d))
         self.assertFalse(matches("LightPopulated = 0", d))
 
     def test_light_populated_flattened_level(self):
-        root = flattened_chunk().root
+        root = flattened_chunk()
         root["Level"]["isLightOn"] = tag.Byte(0)
         d = chunk_data(nbtlib.File(root, root_name=""))
         self.assertTrue(matches("LightPopulated = 0", d))
         self.assertTrue(matches("LightPopulated != 1", d))
 
     def test_light_populated_old_name(self):
-        root = legacy_chunk().root
+        root = legacy_chunk()
         root["Level"]["LightPopulated"] = tag.Byte(1)
         d = chunk_data(nbtlib.File(root, root_name=""))
         self.assertTrue(matches("LightPopulated = 1", d))
@@ -216,8 +217,10 @@ class ExtraFieldTests(unittest.TestCase):
         self.assertFalse(matches("LightPopulated = 1", d))
 
     def test_light_populated_rejects_other_values(self):
+        # 字段级的值错误会被 parse() 包成 ParseError（带字段名和位置），
+        # 与文件里 "DataVersion = abc" 那条既有约定一致；FilterError 是内层异常。
         for raw in ("2", "-1", "true"):
-            with self.assertRaises(FilterError, msg=raw):
+            with self.assertRaises(ParseError, msg=raw):
                 parse("LightPopulated = " + raw)
 
     def test_new_fields_round_trip_through_query(self):
