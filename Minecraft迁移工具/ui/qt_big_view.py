@@ -1004,8 +1004,8 @@ class AnimButton(QtWidgets.QPushButton):
 
     QSS 的 `:hover` 是瞬变、没有惯性，这里用三个 FrameAnim（跟随刷新率）驱动自绘：
     - _a  悬停进度：190ms OutBack（末端带过冲，就是"灵动"的来源）
-    - _sweep 扫光：进悬停时从左到右扫一次（320ms），只在自绘里画一条渐变亮带
-    - _press 按下：80ms 沉下去，松开 200ms OutBack 弹回来
+    - _sweep 扫光：进悬停时从左到右扫一次（340ms），只在自绘里画一条渐变亮带
+    - _press 按下：90ms 沉下去，松开 200ms OutBack 弹回来
     全程只重绘这一个按钮（30×~90 px），实测单帧 0.1ms 级。
     """
 
@@ -1024,7 +1024,7 @@ class AnimButton(QtWidgets.QPushButton):
         self._a = FrameAnim(self)
         self._a.valueChanged.connect(self._on_val)
         self._sw = FrameAnim(self)
-        self._sw.setEasingCurve(QtCore.QEasingCurve.OutCubic)
+        self._sw.setEasingCurve(QtCore.QEasingCurve.InOutSine)
         self._sw.valueChanged.connect(self._on_sweep)
         self._sw.finished.connect(self._sweep_done)
         self._pa = FrameAnim(self)
@@ -1055,10 +1055,11 @@ class AnimButton(QtWidgets.QPushButton):
     def _animate(self, anim, target, duration, curve=None):
         # 和主窗口一致，按压、回弹和悬停按固定时长反馈。
         anim.stop()
+        # 改时长或曲线会重新计算当前值，快速反向时先记住屏幕上的位置。
+        cur = anim.currentValue()
         anim.setDuration(duration)
         if curve is not None:
             anim.setEasingCurve(curve)
-        cur = anim.currentValue()
         anim.setStartValue(0.0 if cur is None or anim is self._sw else float(cur))
         anim.setEndValue(float(target))
         anim.start()
@@ -1087,8 +1088,9 @@ class AnimButton(QtWidgets.QPushButton):
         t = self._t
         press = self._press
         # 悬停浮起 1.6px、按下沉 1.4px（按下时浮起量收掉一半，像真的被按下去）
-        lift = -1.6 * min(1.0, max(0.0, t)) * (1.0 - press * 0.5) + 1.4 * press
-        r = QtCore.QRectF(1.5, 2.0 + lift, self.width() - 3, self.height() - 4)
+        lift = -1.6 * t * (1.0 - press * 0.5) + 1.4 * press
+        inset = 1.5 + 1.4 * press - .6 * t
+        r = QtCore.QRectF(inset, 2.0 + lift, self.width() - 2 * inset, self.height() - 4)
         if self.c1 is None:
             bg = self.theme["bg"]
             ink = self.theme["fg"]
@@ -1974,10 +1976,11 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
             self.actions = (CardDelegate.ACTIONS if store.is_mod
                             else tuple(a for a in CardDelegate.ACTIONS if a[0] != "info"))
         self._hover_row = self._leaving = -1
-        self._leave_start = 0.0
+        self._enter_start = self._leave_start = 0.0
         self._hover_t = self._intro_t = 1.0
+        self._spring = QtCore.QEasingCurve(QtCore.QEasingCurve.OutBack)
+        self._spring.setOvershoot(2.2)
         self._hover_anim = FrameAnim(parent)
-        self._hover_anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
         self._hover_anim.valueChanged.connect(self._hover_frame)
         self._intro = FrameAnim(parent)
         self._intro.valueChanged.connect(self._intro_frame)
@@ -1994,6 +1997,16 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
     def _get_hover_row(self):
         return self._hover_row
 
+    def _hover_amount(self, row):
+        if row < 0:
+            return 0.0
+        if row == self._hover_row:
+            spring = self._spring.valueForProgress(self._hover_t)
+            return self._enter_start + (1 - self._enter_start) * spring
+        if row == self._leaving:
+            return self._leave_start * (1 - self._hover_t) ** 3
+        return 0.0
+
     def _set_hover_row(self, row):
         if self._hover_row == row:
             return
@@ -2001,9 +2014,12 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
         view = self.parent()
         if view is not None and self._leaving >= 0 and self._hover_t < 1:
             view.update(view.model().index(self._leaving, 0))
+        # 快速划回上一行时，两张卡都从当前画面续播。
+        entering = self._hover_amount(row)
+        self._leave_start = self._hover_amount(self._hover_row)
+        self._enter_start = entering
         self._leaving, self._hover_row = self._hover_row, row
-        self._leave_start = self._hover_t
-        duration = fx.ms(145, floor=0)
+        duration = fx.ms(215 if row >= 0 else 150, floor=0)
         if view is None:
             return
         if not duration:
@@ -2012,6 +2028,8 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
         self._hover_anim.setDuration(duration)
         self._hover_anim.setStartValue(0.0)
         self._hover_anim.setEndValue(1.0)
+        # 同一帧内再次反向时，Qt 可能因插值器仍在零点而跳过首帧信号。
+        self._hover_frame(0.0)
         self._hover_anim.start()
 
     hover_row = property(_get_hover_row, _set_hover_row)
@@ -2150,15 +2168,16 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
         if it is None:
             return
         row = index.row()
-        hover = self._hover_t if row == self.hover_row else 0.0
-        if row == self._leaving:
-            hover = (1.0 - self._hover_t) * self._leave_start
+        lift = self._hover_amount(row)
+        hover = min(1.0, lift)
         sel = min(1.0, max(0.0, float(it.sel_t)))
         pop = float(getattr(it, "pop_t", 1.0))
         painter.save()
         painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        arrival = 1.0
         if row < 10 and self._intro_t < 1:
             progress = min(1.0, max(0.0, (self._intro_t - row * .04) / .64))
+            arrival = self._spring.valueForProgress(progress)
             offset = (1 - progress) ** 3
             painter.setOpacity(1 - .82 * offset)
         if pop < 1:
@@ -2174,21 +2193,28 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
         muted = _mix(fill, fg, .69)
         edge = _mix(fill, fg, .10)
         painter.setPen(QtCore.Qt.NoPen)
+        # 仅移动底板和插图，文字排版、行高、点击区域始终使用原始坐标。
+        surface = rect.translated(0, -1.5 * lift)
         painter.setBrush(_qcolor("#000000", int(12 + 22 * hover)))
         painter.drawRoundedRect(rect.translated(0, 1 + hover), RADIUS, RADIUS)
         border = _mix(edge, accent, max(.55 * hover, sel))
         painter.setPen(QtGui.QPen(QtGui.QColor(border), 1 + sel * .6))
         painter.setBrush(QtGui.QColor(fill))
-        painter.drawRoundedRect(rect, RADIUS, RADIUS)
+        painter.drawRoundedRect(surface, RADIUS, RADIUS)
 
         icon = QtCore.QRectF(rect.left() + 13, rect.center().y() - ICON_PX / 2,
                              ICON_PX, ICON_PX)
         pm = self._icon(it) if self.store.is_mod else self._config_icon(it)
-        mod_style.draw_icon(painter, icon, pm or self._fallback_icon(it.title))
+        grow = 2 * lift - 5 * (1 - arrival)
+        artwork = icon.adjusted(-grow, -grow, grow, grow)
+        artwork.translate(0, 8 * (1 - arrival) - 3 * lift)
+        mod_style.draw_icon(painter, artwork, pm or self._fallback_icon(it.title))
         if sel > .01:
             painter.save()
-            painter.translate(icon.bottomRight() - QtCore.QPointF(3, 3))
-            painter.scale(sel, sel)
+            painter.translate(artwork.bottomRight() - QtCore.QPointF(3, 3))
+            # 选中底色沿用原进度，勾标单独弹出再收回到原尺寸。
+            badge = sel + 2 * sel * (1 - sel)
+            painter.scale(badge, badge)
             painter.setPen(QtGui.QPen(QtGui.QColor(fill), 2))
             painter.setBrush(QtGui.QColor("#236aca"))
             painter.drawEllipse(QtCore.QPointF(), 10, 10)

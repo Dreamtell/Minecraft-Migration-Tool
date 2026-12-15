@@ -103,15 +103,40 @@ class ModStyleTests(unittest.TestCase):
         option.rect = view.QtCore.QRect(0, 0, 920, view.CARD_H)
         canvas = view.QtGui.QPixmap(option.rect.size())
         positions = {}
-        with TextPainter(canvas) as painter:
+        with TextPainter(canvas) as painter, patch.object(view.mod_style, "draw_icon") as draw:
             delegate.paint(painter, option, p.card_model.index(0, 0))
+            rest = draw.call_args.args[1]
             self.assertIn("Example", positions)
             before = positions.copy()
-            positions.clear()
             delegate.hover_row = 0
-            delegate._hover_frame(1.0)
-            delegate.paint(painter, option, p.card_model.index(0, 0))
-        self.assertEqual(positions, before)
+            frames = []
+            for progress in (.5, 1.0):
+                positions.clear()
+                delegate._hover_frame(progress)
+                delegate.paint(painter, option, p.card_model.index(0, 0))
+                frames.append(draw.call_args.args[1])
+                self.assertEqual(positions, before)
+            peak, settled = frames
+            self.assertLess(peak.top(), settled.top())
+            self.assertLess(settled.top(), rest.top())
+            self.assertGreater(settled.width(), rest.width())
+
+    def test_reverse_hover_continues_both_rows(self):
+        p = self.panel
+        p._on_results([dict(title="A"), dict(title="B")], "", "")
+        delegate = p.card_delegate
+        delegate.hover_row = 0
+        delegate._hover_frame(.5)
+        delegate.hover_row = 1
+        delegate._hover_frame(.2)
+        before = [delegate._hover_amount(i) for i in (0, 1)]
+        self.assertTrue(all(value > 0 for value in before))
+        delegate.hover_row = 0
+        for row, value in enumerate(before):
+            self.assertAlmostEqual(delegate._hover_amount(row), value, delta=.03)
+        delegate._hover_frame(1)
+        self.assertAlmostEqual(delegate._hover_amount(0), 1)
+        self.assertEqual(delegate._hover_amount(1), 0)
 
     def test_window_icons_and_toolbar_feedback(self):
         self.addCleanup(app.setWindowIcon, app.windowIcon())
@@ -133,6 +158,10 @@ class ModStyleTests(unittest.TestCase):
         button._sw._calc.setCurrentTime(80)
         self.assertGreater(button._sweep, 0)
         self.assertLess(button._sweep, 1)
+        button._a._calc.setCurrentTime(60)
+        height = button._t
+        app.sendEvent(button, view.QtCore.QEvent(view.QtCore.QEvent.Leave))
+        self.assertAlmostEqual(button._t, height, delta=.03)
 
     def test_off_and_repeated_search(self):
         fx.set_level("off")
