@@ -1,0 +1,153 @@
+"""模组卡片、详情和搜索之间的状态与动画回归。"""
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
+
+
+def setUpModule():
+    global app, view, fx, LIGHT_THEME, DARK_THEME, QTest
+    from _testcfg import use_temp_config, install_qt_autorelease
+    use_temp_config("mctool-mod-style-")
+    os.environ.update(QT_QPA_PLATFORM="offscreen", MCTOOL_LANG="zh")
+    from ui import qt_big_view as view
+    from utils import fx
+    from utils.theme import LIGHT_THEME, DARK_THEME
+    from PySide6.QtTest import QTest
+    app = view.QtWidgets.QApplication.instance() or view.QtWidgets.QApplication([])
+    install_qt_autorelease()
+
+
+class ModStyleTests(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(fx.set_level, fx.current())
+        fx.set_level("standard")
+        item = view.Entry("my-mod.jar")
+        item.apply(dict(disp="Test " * 100, version="1.2.0", modid="my-mod",
+                        status="✅ 存在", tags=["Fabric", "客户端"],
+                        path="D:/" + "long folder/" * 100 + "my-mod.jar"))
+        self.item = item
+        self.reveal = Mock()
+        self.dialog = view.DetailDialog(item, LIGHT_THEME, self.reveal)
+        self.addCleanup(self.dialog.close)
+        self.panel = self.dialog._search_panel
+        self.panel._auto_searched = True
+        self.dialog.resize(720, 520)
+        self.dialog.show()
+        app.processEvents()
+
+    def test_small_detail_and_theme(self):
+        d = self.dialog
+        self.assertEqual(d.width(), 720)
+        d.path_field.selectAll()
+        self.assertEqual(d.path_field.selectedText(), self.item.path)
+        d.reveal.click()
+        self.reveal.assert_called_once_with(self.item.path)
+        before = d.banner.grab().toImage()
+        d.set_theme(DARK_THEME)
+        self.assertNotEqual(before, d.banner.grab().toImage())
+        self.assertEqual(self.panel.card_delegate.theme, DARK_THEME)
+        self.assertEqual(self.panel.btn.theme, DARK_THEME)
+        self.assertGreater(d._desc.height(), 50)
+
+    def test_interrupt_tab_and_hover(self):
+        tabs, p = self.dialog.tabs, self.panel
+        for index in (1, 0, 1):
+            tabs.setCurrentIndex(index)
+            app.processEvents()
+        p._on_results([dict(title=str(i)) for i in range(12)], "", "")
+        for row in (1, 0, 2, -1):
+            p._card_hover(row)
+            app.processEvents()
+        self.assertIsNotNone(p.graphicsEffect())
+        QTest.qWait(460)
+        self.assertIsNone(p.graphicsEffect())
+        self.assertIsNone(tabs.widget(0).graphicsEffect())
+        self.assertEqual(p.card_delegate._intro_t, 1)
+        self.assertEqual(p.card_delegate._hover_t, 1)
+        self.assertEqual(p.card_delegate.hover_row, -1)
+        self.assertEqual(p.cards.verticalScrollBar().value(), 0)
+
+    def test_off_and_repeated_search(self):
+        fx.set_level("off")
+        self.dialog.tabs.setCurrentIndex(1)
+        p = self.panel
+        self.assertIsNone(p.graphicsEffect())
+        self.assertIs(p.stack.currentWidget(), p.placeholder)
+        p._on_results([dict(title="Alpha"), dict(title="Beta", source="curseforge")],
+                      "alpha", "Alpha")
+        self.assertIs(p.stack.currentWidget(), p.cards)
+        self.assertEqual(p.card_delegate._intro_t, 1)
+        self.assertTrue(p.sources["CurseForge"].text().endswith("1"))
+        p._on_card_click(p.card_model.index(0, 0))
+        self.assertEqual(p.card_store.at(0).sel_t, 1)
+        self.assertTrue(p.btn_page.isEnabled())
+        with patch.object(view.QtCore.QThreadPool, "globalInstance") as pool:
+            p.entry.setText("Gamma")
+            p.search()
+            pool.return_value.start.assert_called_once()
+            self.assertFalse(p.search_bar.shown())
+            self.assertIs(p.stack.currentWidget(), p.cards)
+            p._on_results([], "", "Gamma")
+        self.assertIs(p.stack.currentWidget(), p.placeholder)
+        self.assertFalse(p.btn_page.isEnabled())
+        self.assertFalse(p._current())
+        p._on_error("offline")
+        self.assertIn("offline", p.placeholder.message.text())
+
+    def test_no_matches_from_worker_widens_once_and_shows_empty_state(self):
+        p = self.panel
+        p.entry.setText("missing")
+        p.cb_mc.setEditText("1.20.4")
+        with patch.object(view.QtCore.QThreadPool, "globalInstance") as pool, \
+                patch.object(view, "search_modrinth", return_value=[]), \
+                patch("utils.secrets.get_key", return_value=""):
+            start = pool.return_value.start
+            p.search()
+            first = start.call_args.args[0]
+            self.assertEqual(first.mc_version, "1.20.4")
+            first.run()
+            retry = start.call_args.args[0]
+            self.assertEqual(retry.mc_version, "")
+            retry.run()
+            self.assertEqual(start.call_count, 2)
+        self.assertIs(p.stack.currentWidget(), p.placeholder)
+        self.assertIn("没有找到", p.placeholder.message.text())
+        self.assertTrue(p.btn.isEnabled())
+        self.assertFalse(p.search_bar.shown())
+
+    def test_version_updates_only_own_results(self):
+        p = self.panel
+        with patch.object(view.QtCore.QThreadPool, "globalInstance") as pool:
+            p._on_results([dict(title="Alpha", project_id="a")], "", "Alpha")
+            old = pool.return_value.start.call_args.args[0]
+            p._on_results([dict(title="Beta", project_id="b")], "", "Beta")
+            current = pool.return_value.start.call_args.args[0]
+        with patch.object(view, "fetch_project_latest",
+                          return_value=dict(latest_version="1.3.0", download_url="link")):
+            old.run()
+            self.assertEqual(p.card_store.at(0).version, "")
+            self.assertEqual(p._versions_done, 0)
+            current.run()
+        self.assertEqual(p._versions_done, 1)
+        self.assertEqual(p.card_store.at(0).version, "1.3.0")
+        self.assertEqual(p.model.rows[0]["download_url"], "link")
+
+    def test_diff_actions_and_status(self):
+        from ui.qt_diff_view import DiffStore
+        store = DiffStore([("example.jar", "新增", "", "10", "", "m", "1", "Fabric")],
+                          LIGHT_THEME)
+        cards = view.SmoothCards()
+        cards.setModel(view.CardModel(store, cards))
+        delegate = view.CardDelegate(store, DARK_THEME, cards)
+        cards.setItemDelegate(delegate)
+        self.assertEqual([name for name, _ in delegate.actions], ["info", "reveal"])
+        self.assertEqual(delegate._status_chip(store.at(0))[0], "新增")
+        self.assertFalse(cards.grab().isNull())
+
+
+if __name__ == "__main__":
+    unittest.main()

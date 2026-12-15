@@ -1,0 +1,274 @@
+"""Qt 模组卡片与详情共用的绘制和短过渡。"""
+from __future__ import annotations
+
+from html import escape
+
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from ui.qt_frame_anim import FrameAnim
+from utils import fx
+
+Qt = QtCore.Qt
+
+
+def cards_qss(theme, edge):
+    return f"""
+        QListView {{ background:{theme['bg']}; border:none; outline:none; }}
+        QScrollBar:vertical {{ background:transparent; width:10px; margin:2px; }}
+        QScrollBar::handle:vertical {{ background:{edge}; min-height:24px; border-radius:3px; }}
+        QScrollBar::handle:vertical:hover {{ background:{theme['card_sel_bar']}; }}
+        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height:0; }}
+        QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background:transparent; }}
+    """
+
+
+def fallback_icon(title):
+    """同名条目在列表和详情中使用相同的像素方块。"""
+    name = str(title or "M").strip() or "M"
+    colors = ("#298478", "#5964be", "#af5a44", "#3876b7", "#9060b3", "#397b50")
+    base = QtGui.QColor(colors[sum(map(ord, name)) % len(colors)])
+    pm = QtGui.QPixmap(112, 112)
+    pm.fill(Qt.transparent)
+    p = QtGui.QPainter(pm)
+    p.setRenderHint(QtGui.QPainter.Antialiasing)
+    path = QtGui.QPainterPath()
+    path.addRoundedRect(QtCore.QRectF(pm.rect()), 24, 24)
+    p.setClipPath(path)
+    gradient = QtGui.QLinearGradient(0, 0, 90, 112)
+    gradient.setColorAt(0, base.lighter(130))
+    gradient.setColorAt(1, base.darker(140))
+    p.fillRect(pm.rect(), gradient)
+    for x, y in ((0, 1), (1, 0), (2, 0), (5, 7), (6, 6), (7, 5), (7, 7)):
+        p.fillRect(x * 14, y * 14, 14, 14, QtGui.QColor(255, 255, 255, 34))
+    p.setPen(Qt.white)
+    p.setFont(QtGui.QFont("Microsoft YaHei", 36, QtGui.QFont.Bold))
+    p.drawText(pm.rect(), Qt.AlignCenter, name[0].upper()[:1])
+    p.end()
+    return pm
+
+
+def draw_icon(p, rect, pm):
+    path = QtGui.QPainterPath()
+    path.addRoundedRect(rect, rect.width() / 5, rect.height() / 5)
+    p.save()
+    p.setClipPath(path, Qt.IntersectClip)
+    p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
+    p.fillRect(rect, QtGui.QColor(255, 255, 255, 32))
+    size = QtCore.QSizeF(pm.size()).scaled(rect.size(), Qt.KeepAspectRatio)
+    target = QtCore.QRectF(QtCore.QPointF(), size)
+    target.moveCenter(rect.center())
+    p.drawPixmap(target, pm, QtCore.QRectF(pm.rect()))
+    p.restore()
+
+
+class SingleLineLabel(QtWidgets.QLabel):
+    """长文件名、搜索提示不撑宽弹窗；悬停能查看完整内容。"""
+
+    def __init__(self, text=""):
+        super().__init__()
+        self.setTextFormat(Qt.PlainText)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
+        self.setText(text)
+
+    def setText(self, text):
+        super().setText(text)
+        self.setToolTip(f"<p>{escape(text)}</p>" if text else "")
+
+    def clear(self):
+        self.setText("")
+
+    def paintEvent(self, event):
+        p = QtGui.QPainter(self)
+        p.setPen(self.palette().windowText().color())
+        line = self.fontMetrics().elidedText(self.text(), Qt.ElideRight, self.width())
+        p.drawText(self.rect(), self.alignment(), line)
+        p.end()
+
+
+class FilterCombo(QtWidgets.QComboBox):
+    """圆角下拉区覆盖原生边框时，补回方向指示。"""
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        p.setPen(QtGui.QPen(self.palette().buttonText().color(), 1.5,
+                            Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.translate(self.width() - 13, self.height() / 2)
+        p.drawPolyline([QtCore.QPointF(-4, -2), QtCore.QPointF(0, 2), QtCore.QPointF(4, -2)])
+        p.end()
+
+
+class SearchPlaceholder(QtWidgets.QWidget):
+    """首次搜索或没有结果时占用列表位置。已有结果时继续显示原列表。"""
+
+    def __init__(self, theme):
+        super().__init__()
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.addStretch()
+        self.icon = QtWidgets.QLabel()
+        self.icon.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.icon)
+        self.message = QtWidgets.QLabel()
+        self.message.setAlignment(Qt.AlignCenter)
+        self.message.setTextFormat(Qt.PlainText)
+        self.message.setWordWrap(True)
+        layout.addWidget(self.message)
+        layout.addStretch()
+        self.set_theme(theme)
+
+    def set_theme(self, theme):
+        self.message.setStyleSheet("color:%s; font-size:10pt;" % theme["muted_fg"])
+        pm = QtGui.QPixmap(86, 74)
+        pm.fill(Qt.transparent)
+        p = QtGui.QPainter(pm)
+        color = QtGui.QColor(theme["card_sel_bar"])
+        for y, line in enumerate(("  ####", " #    #", "# #    #", "#      #",
+                                  "#      #", "#      #", " #    ##", "  #######",
+                                  "       ###", "        ##")):
+            for x, block in enumerate(line):
+                if block != " ":
+                    p.fillRect(11 + x * 6, 4 + y * 6, 6, 6, color)
+        p.end()
+        self.icon.setPixmap(pm)
+
+
+class ModBanner(QtWidgets.QWidget):
+    """分层像素山景。按尺寸缓存，日月在首次展示时升起。"""
+
+    def __init__(self, item, dark):
+        super().__init__()
+        self.dark = dark
+        self.title = str(item.title)
+        self.filename = str(item.name)
+        self.setToolTip(self.filename)
+        self.setAccessibleName(self.title)
+        self.icon = QtGui.QPixmap(item.icon_path) if item.icon_path else QtGui.QPixmap()
+        if self.icon.isNull():
+            self.icon = fallback_icon(self.title)
+        self.setFixedHeight(110)
+        self._landscape = None
+        self._rise = 1.0
+        self._anim = FrameAnim(self)
+        self._anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
+        self._anim.valueChanged.connect(self._step)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._anim.stop()
+        duration = fx.ms(440, floor=0)
+        if duration:
+            self._anim.setDuration(duration)
+            self._anim.setStartValue(0.0)
+            self._anim.setEndValue(1.0)
+            self._anim.start()
+        else:
+            self._step(1.0)
+
+    def _step(self, progress):
+        self._rise = progress
+        self.update()
+
+    def _mountains(self):
+        pm = QtGui.QPixmap(self.size())
+        pm.fill(Qt.transparent)
+        p = QtGui.QPainter(pm)
+        width, height = self.width(), self.height()
+        colors = (("#53609b", "#334477", "#162e50") if self.dark
+                  else ("#67b9bd", "#398e96", "#176972"))
+        # 沿山脊按 5px 台阶采样，近景再叠松林。
+        for color, peaks in zip(colors, (
+                (70, 58, 81, 51, 65, 24, 66, 79, 39, 64, 31),
+                (80, 72, 88, 67, 42, 76, 84, 56, 81, 61, 50),
+                (95, 85, 96, 89, 77, 94, 80, 100, 92, 83, 77))):
+            for x in range(0, width, 5):
+                pos = x * 10 / width
+                i = int(pos)
+                y = peaks[i] + (peaks[i + 1] - peaks[i]) * (pos - i)
+                p.fillRect(x, int(y // 5) * 5, 5, height, QtGui.QColor(color))
+        for offset, scale in ((18, 6), (55, 4), (79, 5), (120, 3), (218, 3),
+                              (248, 4), (290, 6), (319, 4), (359, 3)):
+            x = width - offset
+            for i, half in enumerate((0, 1, 1, 2, 1, 2, 3, 0, 0, 0)):
+                p.fillRect(x - half * scale, height - (10 - i) * scale - 10,
+                           (2 * half + 1) * scale, scale, QtGui.QColor(colors[-1]))
+        p.end()
+        return pm
+
+    def paintEvent(self, event):
+        key = self.width(), self.dark
+        if self._landscape is None or self._key != key:
+            self._landscape = self._mountains()
+            self._key = key
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        clip = QtGui.QPainterPath()
+        clip.addRoundedRect(QtCore.QRectF(self.rect()), 14, 14)
+        p.setClipPath(clip)
+        sky = QtGui.QLinearGradient(0, 0, 0, self.height())
+        sky.setColorAt(0, QtGui.QColor("#212e66" if self.dark else "#50b8dc"))
+        sky.setColorAt(1, QtGui.QColor("#db91a0" if self.dark else "#ffdd9c"))
+        p.fillRect(self.rect(), sky)
+        for x, y in ((46, 15), (116, 32), (206, 12), (258, 34), (320, 14), (401, 24)):
+            p.fillRect(self.width() - x, y, 3 if self.dark else 42,
+                       3 if self.dark else 5, QtGui.QColor(255, 255, 255, 164))
+        x, y = self.width() - 181, 17 + round(34 * (1 - self._rise))
+        for pad in (6, 12):
+            p.fillRect(x - pad, y - pad, 30 + pad * 2, 30 + pad * 2,
+                       QtGui.QColor(255, 244, 192, 30))
+        p.fillRect(x, y, 30, 30, QtGui.QColor("#ffefbf"))
+        p.drawPixmap(0, 0, self._landscape)
+        shade = QtGui.QLinearGradient(0, 0, self.width(), 0)
+        shade.setColorAt(0, QtGui.QColor("#192643" if self.dark else "#10536a"))
+        shade.setColorAt(.48, QtGui.QColor(13, 36, 62, 192))
+        shade.setColorAt(.80, Qt.transparent)
+        p.fillRect(self.rect(), shade)
+        draw_icon(p, QtCore.QRectF(22, 23, 64, 64), self.icon)
+        for text, top, size, color, mode in (
+                (self.title, 23, 17, "#ffffff", Qt.ElideRight),
+                (self.filename, 56, 10, "#dceaf8", Qt.ElideMiddle)):
+            font = QtGui.QFont("Microsoft YaHei", size)
+            font.setBold(size == 17)
+            p.setFont(font)
+            p.setPen(QtGui.QColor(color))
+            rect = QtCore.QRect(104, top, int(self.width() * .67) - 104, 32)
+            p.drawText(rect, Qt.AlignVCenter | Qt.AlignLeft,
+                       p.fontMetrics().elidedText(text, mode, rect.width()))
+        p.end()
+
+
+class ModTabs(QtWidgets.QTabWidget):
+    """切页期间短暂淡入，完成或中断就释放离屏绘制层。"""
+
+    def __init__(self):
+        super().__init__()
+        self.setDocumentMode(True)
+        self.tabBar().setDrawBase(False)
+        self._fade = FrameAnim(self)
+        self._fade.setEasingCurve(QtCore.QEasingCurve.OutCubic)
+        self._fade.valueChanged.connect(self._opacity)
+        self._fade.finished.connect(self._clear)
+        self._page = None
+        self.currentChanged.connect(self._transition)
+
+    def _clear(self):
+        self._fade.stop()
+        if self._page is not None:
+            self._page.setGraphicsEffect(None)
+            self._page = None
+
+    def _opacity(self, value):
+        if self._page is not None:
+            self._page.graphicsEffect().setOpacity(value)
+
+    def _transition(self, index):
+        self._clear()
+        duration = fx.ms(190, floor=0)
+        if index < 0 or not self.isVisible() or not duration:
+            return
+        self._page = self.widget(index)
+        self._page.setGraphicsEffect(QtWidgets.QGraphicsOpacityEffect(self._page))
+        self._fade.setDuration(duration)
+        self._fade.setStartValue(.35)
+        self._fade.setEndValue(1.0)
+        self._fade.start()

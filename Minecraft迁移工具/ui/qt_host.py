@@ -147,6 +147,10 @@ def run_host(argv):
             pass
 
     from PySide6 import QtCore          # 只在子进程里加载 Qt
+    # --qt-host 在 app.py 初始化主界面之前分流，单独读取特效档位。
+    from utils import fx
+    from utils.config import load_raw_config
+    fx.bootstrap(load_raw_config())
 
     # 界面语言：子进程不装 Tk 那一层（这里没有 Tk，也不许有），只激活翻译 + 包 Qt 控件。
     # 语言取自同一个配置（MCTOOL_CONFIG 环境变量/用户主目录），主进程和子进程一致。
