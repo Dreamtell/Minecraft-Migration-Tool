@@ -18,6 +18,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from shiboken6 import isValid
 
 from ui import qt_big_view as Q
+from ui.qt_win import fit_window
 from ui.qt_big_view import (AnimButton, CardDelegate, CardModel, DetailDialog,
                             Entry, OverviewBar, ScrollProgress, SmoothCards,
                             SmoothTable, TableDelegate, _header_qss, _mix,
@@ -316,8 +317,8 @@ class QtDiffView(QtWidgets.QWidget):
         self._start_cards = True
         self.store = DiffStore(data, theme, parent=self)
         self.setWindowTitle(tr("智能模组差异扫描（元数据级）"))
-        self.setMinimumSize(1120, 520)
-        self.resize(1280, 640)
+        fit_window(self, 900, 480, 1040, 580,
+                   screen=QtWidgets.QApplication.screenAt(QtGui.QCursor.pos()))
         self._dc_row = None
         self._card_hit = (-1, None)   # 卡片上悬停图标的命中结果（点击时复用）
         self._dialogs = []
@@ -379,8 +380,9 @@ class QtDiffView(QtWidgets.QWidget):
         self.search.setPlaceholderText(tr("🔍 搜索（文件名 / Mod ID / 版本 / 类型 / 备注）"))
         self.search.setFixedHeight(30)
         self.search.setClearButtonEnabled(True)
-        self.search.setMinimumWidth(260)
-        tools.addWidget(self.search)
+        self.search.setMinimumWidth(150)
+        self.search.setMaximumWidth(320)
+        tools.addWidget(self.search, 10)
         lay.addLayout(tools)
 
         self.btn_new.clicked.connect(lambda: self._by_status("新增"))
@@ -416,8 +418,8 @@ class QtDiffView(QtWidgets.QWidget):
         mid.setSpacing(6)
         self.summary = QtWidgets.QLabel("")
         self.summary.setTextFormat(QtCore.Qt.RichText)
-        mid.addWidget(self.summary)
-        mid.addStretch(1)
+        self.summary.setWordWrap(True)
+        mid.addWidget(self.summary, 1)
         mid.addWidget(QtWidgets.QLabel(tr("排序依据：")))
         self.sort_combo = QtWidgets.QComboBox()
         for key, label in (("name", tr("文件名")), ("status", tr("状态")), ("type", tr("类型")),
@@ -955,6 +957,8 @@ class QtDiffView(QtWidgets.QWidget):
         bad = th.get("fail_fg", "#c62828")
 
         def num(text, color, bold=False):
+            # 窄窗口换行时，把计数和它的标签放在一起。
+            text = text.replace(" ", "&nbsp;")
             body = "<b>%s</b>" % text if bold else text
             return '<span style="color:%s;">%s</span>' % (color, body)
 
@@ -971,7 +975,7 @@ class QtDiffView(QtWidgets.QWidget):
                 # 比较用原文（数据），显示时才翻
                 段.append(num("%s %d" % (tr(名), n), 色 if n else muted, bool(n)))
         段.append(num(tr("已选 %d") % picked, accent if picked else muted, bool(picked)))
-        html = label(" ｜ ").join(段)
+        html = label("｜").join(段)
         if html != getattr(self, "_summary_html", None):
             self._summary_html = html
             self.summary.setText(html)
