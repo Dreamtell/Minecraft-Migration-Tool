@@ -404,7 +404,7 @@ class ChunkTools:
         from .chunk_page import _LIVE_THREADS
         if not self._metric or not self._has_target_map() or self._closing or self._busy:
             return
-        coords = self.preview_map.visible_regions()
+        coords = self.preview_map.terrain_regions()
         tiles = self.preview_map.overlay_tiles
         visible = set(coords)
         for coord in set(tiles) - visible:

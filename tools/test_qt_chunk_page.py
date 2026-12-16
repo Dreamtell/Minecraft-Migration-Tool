@@ -610,6 +610,79 @@ class WindowTests(TmpBase):
         finally:
             w.preview_map.accept_tile = original
 
+    def test_far_zoom_reuses_preview_headers_without_disk_or_terrain_jobs(self):
+        from core.mca import maprender
+        w = self.win
+        w.set_world_dir(self.world)
+        w.start_scan()
+        self._wait_for_map()
+        view = w.preview_map
+        self.assertEqual(set(view._occupancy), {(0, 0)})
+        view.set_show_region_grid(False)
+        with mock.patch.object(maprender, "region_stamp", return_value=None) as stat, \
+                mock.patch.object(maprender, "load_region_tile", return_value=None) as load, \
+                mock.patch.object(w, "_on_region_needed") as need:
+            for scale in (16, 32, 48, page.MAX_SCALE, 16):
+                view.set_scale(scale)
+                view.go_to(0, 0)
+                image = view.grab().toImage()
+                origin = (view.region_rect(0, 0).topLeft() * image.devicePixelRatio()).toPoint()
+                self.assertEqual(image.pixelColor(origin).rgb(), maprender.HEADER_COLOR)
+                self.assertFalse(w._terrain_queue)
+            stat.assert_not_called()
+            load.assert_not_called()
+            need.assert_not_called()
+        view.set_scale(1)
+        self._wait_for_map()
+        self.assertIsNotNone(view._region_image(0, 0))
+
+    def test_mid_zoom_reads_cache_off_gui_thread_and_replaces_stale_queue(self):
+        from core.mca import maprender
+        w = self.win
+        w.set_world_dir(self.world)
+        w.start_scan()
+        self._wait_for_map()
+        view = w.preview_map
+        calls = []
+        load = maprender.load_region_tile
+
+        def track(*args, **kwargs):
+            calls.append(QtCore.QThread.currentThread() == APP.thread())
+            return load(*args, **kwargs)
+
+        with mock.patch.object(maprender, "load_region_tile", side_effect=track):
+            view.set_scale(4)
+            view.go_to(0, 0)
+            self.assertEqual(w._terrain_queue, {(0, 0)})
+            view.go_to(10**6, 10**6)
+            self.assertFalse(w._terrain_queue)
+            view.go_to(0, 0)
+            self._wait_for_map()
+            self.assertEqual(view._region_image(0, 0).width(), 128)
+            self.assertEqual(calls, [False])
+            view.set_scale(8)
+            view.set_scale(32)
+            self.assertFalse(w._terrain_queue)
+            view.set_scale(4)
+            self.assertFalse(w._terrain_queue)
+            self.assertEqual(view._region_image(0, 0).width(), 128)
+
+    def test_far_zoom_after_expression_scan_fetches_only_visible_headers(self):
+        w = self.win
+        w.set_world_dir(self.world)
+        w._on_scan_done(page.scan_selection(self.world), "preview")
+        view = w.preview_map
+        view.set_scale(32)
+        view.go_to(0, 0)
+        with mock.patch.object(w._height_cache, "render") as render:
+            self._wait_for_map()
+            render.assert_not_called()
+        self.assertEqual(view._occupancy[(0, 0)][0], 0b11100000)
+        self.assertTrue(view._pages)
+        view.set_dimension(self.tmp / "other")
+        self.assertFalse(view._occupancy)
+        self.assertFalse(view._pages)
+
     def test_height_drag_updates_while_held_and_reuses_recent_tiles(self):
         from unittest.mock import patch
         w = self.win
@@ -1262,6 +1335,67 @@ class PreviewMapTests(unittest.TestCase):
             self.assertEqual(widget.zoom_level(), expected, scale)
         widget.set_scale(16.0)
         self.assertEqual(widget._tile_zoom(), 16)      # header-only
+
+    def test_overview_negative_pages_sparse_blocks_and_selection(self):
+        from core.mca import maprender
+        widget = self.make_widget(512)
+        widget.set_dimension("overview")
+        widget.set_show_region_grid(False)
+        widget.invalidate_tiles({(-1, -1): bytes(127) + b"\x01", (0, 0): b"\x80" + bytes(127)})
+        for scale in (16, 32):
+            widget.set_scale(scale)
+            widget.go_to(0, 0)
+            img = widget.grab().toImage()
+            self.assertEqual(img.pixelColor(255, 255).rgb(), maprender.HEADER_COLOR)
+            self.assertEqual(img.pixelColor(256, 256).rgb(), maprender.HEADER_COLOR)
+            self.assertEqual(img.pixelColor(257, 257), page.BACKGROUND_COLOR)
+            self.assertEqual(img.pixelColor(254, 258), page.EMPTY_COLOR)
+        widget.set_scale(16)
+        widget.go_to(0, 0)
+        sel = Selection.from_chunks([(0, 0)])
+        widget.set_selection_obj(sel)
+        normal = widget.grab().toImage()
+        widget.set_selection_obj(sel.inverted_selection())
+        inverse = widget.grab().toImage()
+        self.assertGreater(normal.pixelColor(256, 256).red(), inverse.pixelColor(256, 256).red())
+        self.assertLess(normal.pixelColor(255, 255).red(), inverse.pixelColor(255, 255).red())
+
+    def test_large_selection_uses_cached_pages_and_invalidates_on_edit(self):
+        widget = self.make_widget(512)
+        widget.set_dimension("overview")
+        widget.set_show_region_grid(False)
+        coords = [(x, z) for x in range(-8, 8) for z in range(-8, 8)]
+        widget.invalidate_tiles({c: bytes(128) for c in coords})
+        widget.set_scale(16)
+        widget.go_to(0, 0)
+        selection = Selection.from_chunks([(x * 32, z * 32) for x, z in coords])
+        widget.set_selection_obj(selection)
+        with mock.patch.object(widget, "_marked_image", wraps=widget._marked_image) as mark:
+            first = widget.grab().toImage()
+            cached = widget._selection_pages[0, 0]
+            widget.grab()
+            self.assertIs(cached, widget._selection_pages[0, 0])
+            mark.assert_not_called()
+        self.assertGreater(first.pixelColor(256, 256).red(), first.pixelColor(257, 256).red())
+        widget.set_selection_obj(selection.inverted_selection())
+        self.assertFalse(widget._selection_pages)
+        inverse = widget.grab().toImage()
+        self.assertLess(inverse.pixelColor(256, 256).red(), inverse.pixelColor(257, 256).red())
+
+    def test_dense_overview_keeps_full_view_in_cache(self):
+        widget = self.make_widget()
+        widget.resize(1920, 1080)
+        widget.set_dimension("dense")
+        widget.set_scale(page.MAX_SCALE)
+        widget.go_to(0, 0)
+        widget.invalidate_tiles(dict.fromkeys(widget.visible_regions(), b"\xff" * 128))
+        widget.grab()
+        before = dict(widget._pages)
+        self.assertGreater(len(before), 512)
+        widget.grab()
+        self.assertEqual(len(before), len(widget._pages))
+        self.assertTrue(all(widget._pages[k] is v for k, v in before.items()))
+        self.assertLessEqual(sum(p.sizeInBytes() for p in before.values()), 64 << 20)
 
     def test_wheel_zoom_keeps_the_block_under_the_cursor(self):
         from core.mca.selection import Selection

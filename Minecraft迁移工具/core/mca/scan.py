@@ -62,29 +62,24 @@ def scan_payload(dim_dir, expression) -> dict:
     }
 
 
-def _header_chunk_count(path):
-    """只读 4 KiB header 数区块；不打开 Region、不碰 NBT。"""
+def header_occupancy(path):
+    """按槽位顺序返回 128 字节位图，供计数和远景共用。"""
     try:
         with open(path, "rb") as handle:
             header = handle.read(4096)
     except OSError:
-        return 0
+        return b""
     if len(header) < 4096:
-        return 0
-    count = 0
-    for slot in range(1024):
-        chunk_offset = header[slot * 4:slot * 4 + 3]
-        sectors = header[slot * 4 + 3]
-        if _sector_count(chunk_offset, sectors):
-            count += 1
-    return count
+        return b""
+    # 高 24 位是扇区偏移，低 8 位是长度，两者均非零才存在。
+    bits = bytearray(128)
+    for index, (slot,) in enumerate(struct.iter_unpack(">I", header)):
+        if slot >= 256 and slot & 255:
+            bits[index >> 3] |= 128 >> (index & 7)
+    return bytes(bits)
 
 
-def _sector_count(chunk_offset, sectors):
-    return bool(sectors) and int.from_bytes(chunk_offset, "big") != 0
-
-
-def count_chunks(dim_dir, progress=None, cancel=None) -> dict:
+def count_chunks(dim_dir, progress=None, cancel=None, *, occupancy=None) -> dict:
     """只数区块，不解析 NBT：每个区域只读 4 KiB header。
 
     空表达式的「预览」只需要把地图画出来，不应该为了一个数字把 18 万个区块
@@ -117,7 +112,10 @@ def count_chunks(dim_dir, progress=None, cancel=None) -> dict:
                                    elapsed=time.time() - started)
                     return payload
                 path = dim / "region" / ("r.%d.%d.mca" % (region_x, region_z))
-                total += _header_chunk_count(path)
+                bits = header_occupancy(path)
+                total += int.from_bytes(bits, "big").bit_count()
+                if occupancy is not None:
+                    occupancy[region_x, region_z] = bits
                 scanned += 1
                 _emit(progress, position + 1, len(coords))
     except (McaError, OSError, RuntimeError) as exc:

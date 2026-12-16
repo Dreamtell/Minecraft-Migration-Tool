@@ -612,8 +612,11 @@ class ChunkTerrainPreviewWorker(_ChunkWorkerBase):
 
     def _work(self):
         from core.mca.scan import count_chunks
-        return count_chunks(self.dim_dir, progress=self.progress.emit,
-                            cancel=self.cancel)
+        occupancy = {}
+        result = count_chunks(self.dim_dir, progress=self.progress.emit,
+                              cancel=self.cancel, occupancy=occupancy)
+        result["occupancy"] = occupancy
+        return result
 
 
 class ChunkTerrainWorker(_ChunkWorkerBase):
@@ -633,18 +636,62 @@ class ChunkTerrainWorker(_ChunkWorkerBase):
         self.cancel = cancel if cancel is not None else threading.Event()
 
     def _work(self):
+        if self.zoom == 16:
+            # 表达式扫描、导入来源和清缓存后没有预览位图，后台补读文件头。
+            from core.mca.scan import header_occupancy
+            root = Path(self.dim_dir) / "region"
+            occupancy = {}
+            for coord in self.region_coords:
+                if self.cancel.is_set():
+                    break
+                occupancy[coord] = header_occupancy(root / ("r.%d.%d.mca" % coord))
+            return {"occupancy": occupancy}
+        if self.zoom > 1:
+            # 中景可能同时覆盖上千个区域。在工作线程里命中磁盘缓存，
+            # 未命中才解析地形，界面线程只接收当前比例的像素。
+            from core.mca import maprender
+            root = Path(self.dim_dir) / "region"
+            key = maprender.render_key(self.render_height, self.render_layer_only,
+                                       self.render_caves)
+            missing = []
+            for coord in self.region_coords:
+                if self.cancel.is_set():
+                    return {}
+                path = root / ("r.%d.%d.mca" % coord)
+                pixels = maprender.load_region_tile(maprender.cache_dir(), self.dim_dir,
+                                                    *coord, self.zoom, key, path)
+                if pixels is None:
+                    missing.append(coord)
+                else:
+                    self.progress.emit(dict(rendered=[coord], pixels=pixels,
+                                            zoom=self.zoom, key=key))
+            if not missing:
+                return {}
+        else:
+            missing = self.region_coords
         if self.height_cache is not None:
             return self.height_cache.render(
-                self.dim_dir, self.region_coords, self.render_height,
+                self.dim_dir, missing, self.render_height,
                 self.render_layer_only, self.render_caves, self.zoom,
                 self.cancel, self.progress.emit)
         from core.mca.scan import render_regions
-        return render_regions(
-            self.dim_dir, self.region_coords,
+        result = render_regions(
+            self.dim_dir, missing,
             render_height=self.render_height,
             render_layer_only=self.render_layer_only,
             render_caves=self.render_caves,
             cancel=self.cancel)
+        if self.zoom > 1:
+            for x, z in result.get("rendered", ()):
+                if self.cancel.is_set():
+                    break
+                path = root / ("r.%d.%d.mca" % (x, z))
+                pixels = maprender.load_region_tile(maprender.cache_dir(), self.dim_dir,
+                                                    x, z, self.zoom, key, path)
+                if pixels is not None:
+                    self.progress.emit(dict(rendered=[(x, z)], pixels=pixels,
+                                            zoom=self.zoom, key=key))
+        return result
 
 
 class ChunkDeleteWorker(_ChunkWorkerBase):
@@ -802,6 +849,7 @@ class ChunkPreview(QtWidgets.QWidget):
 
     EMPTY_TEXT = "先选择世界和维度，再点「预览」"
     MAX_TILE_CACHE = 160
+    PAGE = 8  # 远景每页 8×8 个区域，每个区块对应一个像素。
 
     strokeFinished = QtCore.Signal()
     chunksSelected = QtCore.Signal(int, int, int, int, bool)
@@ -832,9 +880,20 @@ class ChunkPreview(QtWidgets.QWidget):
         self._render_key = maprender.render_key(self._render_height)
         self._requested = set()           # 已请求懒渲染的 (rx,rz,key)
         self._tiles = {}                 # (rx,rz,zoom,key) -> QPixmap | None
+        self._managed_tiles = False       # 窗口负责中景异步加载
+        self._tile_cost = 0
         self._reference = {}             # 仅保留同维度视野内上次画出的真实贴图
         self._tile_states = {}           # 当前模式下缺图的原因，按区域记录
         self._recent_tiles = {}          # 同维度最近切过的高度，最多 64 MiB
+        self._region_index = None
+        self._occupancy = {}
+        self._page_keys = set()
+        self._pages = {}
+        self._selection_pages = {}
+        self._selection_keys = set()
+        self._page_step = 1
+        self._page_rgb = False
+        self._view_key = None
         self._marked = {}                # (rx,rz,bits) -> QPixmap
         self._show_region_grid = True
         self._show_chunk_grid = True
@@ -861,6 +920,7 @@ class ChunkPreview(QtWidgets.QWidget):
         self.finish_stroke()
         self._dim_dir = ""
         self._selection = None
+        self._selection_keys.clear()
         self.invalidate_tiles()
         self._offset = None
         self._scale = 1.0
@@ -869,14 +929,14 @@ class ChunkPreview(QtWidgets.QWidget):
         self._editable = False
         self.update()
 
-    def set_dimension(self, dim_dir):
+    def set_dimension(self, dim_dir, *, occupancy=None):
         """换维度：清空贴图缓存并按原版把视角重置到方块 (0,0)。"""
         text = str(dim_dir or "")
         if text == self._dim_dir:
             return
         self.finish_stroke()
         self._dim_dir = text
-        self.invalidate_tiles()
+        self.invalidate_tiles(occupancy)
         self._offset = None
         self._scale = 1.0
         self._first_pos = self._last_pos = None
@@ -917,21 +977,43 @@ class ChunkPreview(QtWidgets.QWidget):
         self._render_layer_only = bool(layer_only)
         self._render_caves = bool(caves)
         self._render_key = key
+        self._view_key = None
         self._tile_states.clear()
         self._tiles.clear()
+        self._tile_cost = 0
         self._requested.clear()
         self.update()
         return True
 
-    def invalidate_tiles(self):
+    def invalidate_tiles(self, occupancy=None):
         """重新扫描后强制重读磁盘缓存（包括之前没渲染出来的区域）。"""
+        self._region_index = set(occupancy) if occupancy is not None else None
+        self._occupancy = occupancy if occupancy is not None else {}
+        self._page_keys = {(x // self.PAGE, z // self.PAGE) for x, z in self._occupancy}
+        self._pages.clear()
+        self._selection_pages.clear()
+        self._view_key = None
         self._tiles.clear()
+        self._tile_cost = 0
         self._reference.clear()
         self._recent_tiles.clear()
         self._tile_states.clear()
         self._requested.clear()
         self._marked.clear()
         self.update()
+
+    def _cache_image(self, key, image):
+        # 按实际像素预算淘汰。64×64 的远处贴图不应占用整张 512×512 的额度。
+        previous = self._tiles.pop(key, None)
+        if previous is not None:
+            self._tile_cost -= previous.width() * previous.height()
+        self._tiles[key] = image
+        if image is not None:
+            self._tile_cost += image.width() * image.height()
+        while self._tile_cost > self.MAX_TILE_CACHE * 512**2 or len(self._tiles) > 10000:
+            old = self._tiles.pop(next(iter(self._tiles)))
+            if old is not None:
+                self._tile_cost -= old.width() * old.height()
 
     def reuse_tile(self, coord, zoom, stamp):
         key = (*coord, zoom, self._render_key, stamp)
@@ -950,19 +1032,18 @@ class ChunkPreview(QtWidgets.QWidget):
         self._recent_tiles[source] = self._recent_tiles.pop(source)
         image, _ = cached
         self._requested.discard((*coord, self._render_key))
-        self._tiles[key[:-1]] = image
-        if len(self._tiles) > self.MAX_TILE_CACHE:
-            self._tiles.pop(next(iter(self._tiles)))
+        self._cache_image(key[:-1], image)
         self.update()
         return True
 
     def accept_tile(self, coord, zoom, pixels, stamp, ceiling=None):
         # 只在 GUI 线程建 QPixmap；同一高度换缩放后仍可重新请求。
-        self.refresh_region(*coord)
+        self._tile_states.pop(coord, None)
         self._requested.discard((*coord, self._render_key))
         key = (*coord, zoom, self._render_key)
         image = self._pixmap(pixels)
-        self._tiles[key] = image
+        self._cache_image(key, image)
+        self.update()
         if stamp:
             if (self._render_layer_only or self._render_caves
                     or ceiling is None or self._render_height < ceiling):
@@ -970,8 +1051,6 @@ class ChunkPreview(QtWidgets.QWidget):
             self._recent_tiles[(*key, stamp)] = (image, ceiling)
             if len(self._recent_tiles) > 64:
                 self._recent_tiles.pop(next(iter(self._recent_tiles)))
-        if len(self._tiles) > self.MAX_TILE_CACHE:
-            self._tiles.pop(next(iter(self._tiles)))
 
     @staticmethod
     def _pixmap(data):
@@ -988,9 +1067,10 @@ class ChunkPreview(QtWidgets.QWidget):
     def refresh_region(self, region_x, region_z):
         """懒渲染完成后只丢这一区域的贴图，避免整屏闪烁。"""
         self._tile_states.pop((region_x, region_z), None)
-        for key in list(self._tiles):
-            if key[0] == int(region_x) and key[1] == int(region_z):
-                self._tiles.pop(key, None)
+        for zoom in (1, 2, 4, 8, 16):
+            old = self._tiles.pop((region_x, region_z, zoom, self._render_key), None)
+            if old is not None:
+                self._tile_cost -= old.width() * old.height()
         self.update()
 
     def set_selection_obj(self, selection, label=""):
@@ -1001,6 +1081,9 @@ class ChunkPreview(QtWidgets.QWidget):
             except (TypeError, ValueError):
                 selection = None
         self._selection = selection if selection is not None else None
+        self._selection_pages.clear()
+        self._selection_keys = ({(x // self.PAGE, z // self.PAGE) for x, z in selection.regions}
+                                if selection and len(selection.regions) > 128 else set())
         self._marked.clear()
         self.update()
 
@@ -1121,6 +1204,23 @@ class ChunkPreview(QtWidgets.QWidget):
         """当前屏幕上能看到的区域坐标 [(rx, rz), ...]。"""
         return [(rx, rz) for rz, rx in self._visible_regions()]
 
+    def terrain_regions(self):
+        """只查询当前维度实际存在的区域，不为屏幕上的每格空地访问磁盘。"""
+        if self._region_index is None:
+            from core.mca.region import parse_region_name
+            try:
+                names = os.listdir(Path(self._dim_dir) / "region") if self._dim_dir else []
+                self._region_index = {c for name in names if (c := parse_region_name(name))}
+            except OSError:
+                self._region_index = set()
+        return self._in_view(self._region_index)
+
+    def _in_view(self, coords):
+        x0, z0, x1, z1 = self._region_bounds()
+        if len(coords) < (x1 - x0 + 1) * (z1 - z0 + 1):
+            return {c for c in coords if x0 <= c[0] <= x1 and z0 <= c[1] <= z1}
+        return {c for c in self.visible_regions() if c in coords}
+
     def _region_image(self, region_x, region_z):
         if not self._dim_dir:
             return None
@@ -1130,6 +1230,8 @@ class ChunkPreview(QtWidgets.QWidget):
             image = self._tiles.pop(key)
             self._tiles[key] = image
             return image
+        if zoom > 1 and self._managed_tiles:
+            return None
         image = None
         try:
             from core.mca import maprender
@@ -1155,9 +1257,7 @@ class ChunkPreview(QtWidgets.QWidget):
                     0, self, lambda dim=self._dim_dir:
                     self.regionNeeded.emit(region_x, region_z)
                     if dim == self._dim_dir and token in self._requested else None)
-        self._tiles[key] = image
-        if len(self._tiles) > self.MAX_TILE_CACHE:
-            self._tiles.pop(next(iter(self._tiles)), None)
+        self._cache_image(key, image)
         return image
 
     def _marked_image(self, region_x, region_z, bits):
@@ -1166,12 +1266,9 @@ class ChunkPreview(QtWidgets.QWidget):
         if cached is not None:
             return cached
         image = QtGui.QImage(32, 32, QtGui.QImage.Format_ARGB32)
-        image.fill(0)
-        color = QtGui.QColor(SELECT_COLOR)
-        value = int(bits)
-        for index in range(1024):
-            if (value >> index) & 1:
-                image.setPixelColor(index & 31, index >> 5, color)
+        raw = np.frombuffer(int(bits).to_bytes(128, "little"), np.uint8)
+        pixels = np.frombuffer(image.bits(), np.uint32)
+        pixels[:] = np.unpackbits(raw, bitorder="little") * np.uint32(SELECT_COLOR.rgba())
         pixmap = QtGui.QPixmap.fromImage(image)
         self._marked[key] = pixmap
         if len(self._marked) > 512:
@@ -1259,6 +1356,110 @@ class ChunkPreview(QtWidgets.QWidget):
                             buffer=alpha.constBits(), strides=(alpha.bytesPerLine(), 1))
         return pixels[bounds.top():bounds.bottom() + 1, bounds.left():bounds.right() + 1].any()
 
+    def add_occupancy(self, data):
+        self._occupancy.update(data)
+        for x, z in data:
+            key = x // self.PAGE, z // self.PAGE
+            self._page_keys.add(key)
+            self._pages.pop(key, None)
+            self._selection_pages.pop(key, None)
+        self.update()
+
+    def _overview_page(self, px, pz, selected=False):
+        from core.mca.maprender import HEADER_COLOR
+        cache = self._selection_pages if selected else self._pages
+        key = px, pz
+        if key in cache:
+            cache[key] = cache.pop(key)
+            return cache[key]
+        n = self.PAGE
+        size = 32 // self._page_step
+        image = QtGui.QImage(n * size, n * size, QtGui.QImage.Format_Indexed8)
+        pixels = np.frombuffer(image.bits(), np.uint8).reshape(n, size, n, size)
+        coords = [(px * n + x, pz * n + z) for z in range(n) for x in range(n)]
+        if selected:
+            image.setColorTable([0, SELECT_COLOR.rgba()])
+            regions = self._selection.regions
+            packed = b"".join(regions[c].bits.to_bytes(128, "little")
+                              if c in regions and (not self._selection.inverted or c in self._occupancy)
+                              else bytes(128) for c in coords)
+            values = np.unpackbits(np.frombuffer(packed, np.uint8), bitorder="little")
+            if self._selection.inverted:
+                values ^= 1
+        else:
+            image.setColorTable([EMPTY_COLOR.rgba(), BACKGROUND_COLOR.rgba(), HEADER_COLOR])
+            blocks = [self._occupancy.get(c) for c in coords]
+            packed = b"".join(bits or bytes(128) for bits in blocks)
+            values = np.unpackbits(np.frombuffer(packed, np.uint8))
+        values = values.reshape(n, n, 32, 32)
+        if self._page_step == 2:
+            # 一个屏幕像素覆盖至少 2×2 个区块。四格取并集，避免孤立区块被抽样丢掉。
+            rows = values[:, :, 0::2] | values[:, :, 1::2]
+            values = rows[:, :, :, 0::2] | rows[:, :, :, 1::2]
+        if not selected:
+            if self._show_nonexistent:
+                values += np.array(blocks, dtype=bool).reshape(n, n, 1, 1)
+            else:
+                values += 1
+        pixels[:] = values.transpose(0, 2, 1, 3)
+        # 常用窗口直接缓存原生 RGB，避免每次平移都让 Qt 重新转换调色板。
+        # 高分辨率下保留索引色，使整屏能放进同一份 64 MiB 预算。
+        if self._page_rgb:
+            image = image.convertToFormat(QtGui.QImage.Format_ARGB32_Premultiplied
+                                          if selected else QtGui.QImage.Format_RGB32)
+        cache[key] = image
+        if len(cache) > (64 << 20) // image.sizeInBytes():
+            cache.pop(next(iter(cache)))
+        return image
+
+    def _draw_overview(self, painter, selected=False):
+        step = 2 if self._scale >= 32 * self.devicePixelRatioF() else 1
+        rgb = self.width() * self.height() * self.devicePixelRatioF()**2 <= 2600000
+        if step != self._page_step or rgb != self._page_rgb:
+            self._page_step = step
+            self._page_rgb = rgb
+            self._pages.clear()
+            self._selection_pages.clear()
+        n = self.PAGE
+        keys = self._selection_keys if selected else self._page_keys
+        inverted = selected and self._selection.inverted
+        x0, z0, x1, z1 = self._region_bounds()
+        for pz in range(z0 // n, z1 // n + 1):
+            for px in range(x0 // n, x1 // n + 1):
+                if not inverted and (px, pz) not in keys:
+                    continue
+                rect = self.region_rect(px * n, pz * n)
+                rect.setSize(rect.size() * n)
+                if inverted and (px, pz) not in keys:
+                    painter.fillRect(rect, SELECT_COLOR)
+                else:
+                    painter.drawImage(rect, self._overview_page(px, pz, selected))
+
+    def _draw_overlays(self, painter, present):
+        for coord in self._in_view(self.overlay_tiles):
+            tile = self.overlay_tiles[coord]
+            if tile and tile[0] is not None:
+                painter.drawPixmap(self.region_rect(*coord), tile[0], QtCore.QRectF(0, 0, 32, 32))
+        selection = self._selection
+        if selection is None:
+            return
+        if self._selection_keys and self._tile_zoom() == 16:
+            self._draw_overview(painter, selected=True)
+            return
+        coords = self._in_view(selection.regions)
+        if selection.inverted:
+            # 反选的空白背景一次填充，排除有局部例外的区域。
+            coords = {c for c in coords if present.get(c) is not None}
+            outside = QtGui.QRegion(self.rect())
+            for coord in coords:
+                outside -= QtGui.QRegion(self.region_rect(*coord).toRect())
+            painter.save()
+            painter.setClipRegion(outside)
+            painter.fillRect(self.rect(), SELECT_COLOR)
+            painter.restore()
+        for coord in coords:
+            self._draw_selection(painter, *coord, self.region_rect(*coord), False)
+
     # ---------------- 绘制 ----------------
     def paintEvent(self, event):
         self._ensure_offset()
@@ -1273,8 +1474,35 @@ class ChunkPreview(QtWidgets.QWidget):
             painter.end()
             return
 
+        painter.setRenderHint(QtGui.QPainter.Antialiasing, False)
+        if self._show_nonexistent:
+            painter.fillRect(self.rect(), EMPTY_COLOR)
+        if self._tile_zoom() == 16:
+            self._draw_overview(painter)
+            self._draw_overlays(painter, self._occupancy)
+            notice = ""
+        else:
+            notice = self._draw_terrain(painter)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing, self._scale < 16)
+        if self._show_chunk_grid and self._scale <= CHUNK_GRID_SCALE:
+            self._draw_grid(painter, chunk_step=CHUNK_BLOCKS,
+                            color=CHUNK_GRID_COLOR)
+        if self._show_region_grid:
+            self._draw_grid(painter, chunk_step=REGION_BLOCKS,
+                            color=REGION_GRID_COLOR)
+        if notice:
+            box = painter.fontMetrics().boundingRect(notice).adjusted(-12, -6, 12, 6)
+            box.moveCenter(QtCore.QPoint(self.width() // 2, 12 + box.height() // 2))
+            painter.setPen(QtCore.Qt.NoPen)
+            painter.setBrush(QtGui.QColor(22, 31, 43, 230))
+            painter.drawRoundedRect(box, 8, 8)
+            painter.setPen(QtGui.QColor("#f7fafc"))
+            painter.drawText(box, QtCore.Qt.AlignCenter, notice)
+        painter.end()
+
+    def _draw_terrain(self, painter):
         # 先确定整屏是否为空。部分为空时不能用别的高度填补空洞。
-        tiles = {coord: self._region_image(*coord) for coord in self.visible_regions()}
+        tiles = {coord: self._region_image(*coord) for coord in self.terrain_regions()}
         has_image = any(image is not None for image in tiles.values())
         states = set()
         if has_image and (self._render_height != 319 or self._render_layer_only
@@ -1287,8 +1515,6 @@ class ChunkPreview(QtWidgets.QWidget):
         for coord, image in tiles.items():
             rect = self.region_rect(*coord)
             if image is None or not has_image:
-                if self._show_nonexistent:
-                    painter.fillRect(rect, QtGui.QColor(EMPTY_COLOR))
                 old = self._reference.get(coord)
                 state = self._tile_states.get(coord)
                 states.add(state)
@@ -1299,29 +1525,12 @@ class ChunkPreview(QtWidgets.QWidget):
                     painter.setOpacity(1.0)
             else:
                 reference[coord] = image
+                if self._show_nonexistent and image.hasAlphaChannel():
+                    painter.fillRect(rect, BACKGROUND_COLOR)
                 painter.drawPixmap(rect, image, QtCore.QRectF(image.rect()))
-            overlay = self.overlay_tiles.get(coord)
-            if overlay and overlay[0] is not None:
-                painter.drawPixmap(rect, overlay[0], QtCore.QRectF(0, 0, 32, 32))
-            self._draw_selection(painter, *coord, rect, image is None)
         self._reference = reference
-
-        if self._show_chunk_grid and self._scale <= CHUNK_GRID_SCALE:
-            self._draw_grid(painter, chunk_step=CHUNK_BLOCKS,
-                            color=CHUNK_GRID_COLOR)
-        if self._show_region_grid:
-            self._draw_grid(painter, chunk_step=REGION_BLOCKS,
-                            color=REGION_GRID_COLOR)
-        notice = self._terrain_notice(states, has_image)
-        if notice:
-            box = painter.fontMetrics().boundingRect(notice).adjusted(-12, -6, 12, 6)
-            box.moveCenter(QtCore.QPoint(self.width() // 2, 12 + box.height() // 2))
-            painter.setPen(QtCore.Qt.NoPen)
-            painter.setBrush(QtGui.QColor(22, 31, 43, 230))
-            painter.drawRoundedRect(box, 8, 8)
-            painter.setPen(QtGui.QColor("#f7fafc"))
-            painter.drawText(box, QtCore.Qt.AlignCenter, notice)
-        painter.end()
+        self._draw_overlays(painter, tiles)
+        return self._terrain_notice(states, has_image)
 
     def _terrain_notice(self, states, has_image):
         if "pending" in states:
@@ -1334,7 +1543,7 @@ class ChunkPreview(QtWidgets.QWidget):
             return trp("Y={0} 无可见方块 · 淡色为上次地图 · 点「地表」恢复", self._render_height)
         return ""
 
-    def _visible_regions(self):
+    def _region_bounds(self):
         self._ensure_offset()
         ox, oz = self._offset.x(), self._offset.y()
         s = self._scale
@@ -1342,6 +1551,10 @@ class ChunkPreview(QtWidgets.QWidget):
         min_rz = int(math.floor(oz / REGION_BLOCKS))
         max_rx = int(math.floor((ox + self.width() * s) / REGION_BLOCKS))
         max_rz = int(math.floor((oz + self.height() * s) / REGION_BLOCKS))
+        return min_rx, min_rz, max_rx, max_rz
+
+    def _visible_regions(self):
+        min_rx, min_rz, max_rx, max_rz = self._region_bounds()
         for rz in range(min_rz, max_rz + 1):
             for rx in range(min_rx, max_rx + 1):
                 yield rz, rx
@@ -1708,6 +1921,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         self._terrain_pending_results.clear()
         self._terrain_queue.clear()
         self._terrain_skipped.clear()
+        self.preview_map._view_key = None
 
     def _apply_render_settings(self):
         height = int(self.y_spin.value())
@@ -1753,12 +1967,44 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             self._terrain_dim = str(dim_dir)
         if not self._terrain_dim:
             self._terrain_dim = str(self._scan_dim or "")
-        for coord in self.preview_map.visible_regions():
+        view = self.preview_map
+        zoom = view._tile_zoom()
+        key = (self._terrain_dim, zoom, view._region_bounds(), view._render_key)
+        if key == view._view_key:
+            return
+        if view._view_key is not None and view._view_key[:2] != key[:2]:
+            self._reset_terrain_requests()
+            view._tile_states.clear()
+        view._view_key = key
+        if (zoom == 16 and view._region_index is not None
+                and len(view._occupancy) == len(view._region_index)):
+            self._terrain_queue.clear()
+            return
+        visible = view.terrain_regions()
+        self._terrain_queue.intersection_update(visible)
+        worker = self._terrain_worker
+        if worker and not worker.cancel.is_set():
+            visible.difference_update(worker.region_coords)
+        if zoom > 1:
+            if zoom == 16:
+                self._terrain_queue = {c for c in visible if c not in view._occupancy}
+            else:
+                self._terrain_queue = {c for c in visible
+                                       if view._tiles.get((*c, zoom, view._render_key)) is None
+                                       and (*c, view._render_key) not in self._terrain_skipped}
+                for coord in self._terrain_queue:
+                    view._tile_states[coord] = "pending"
+            if self._terrain_queue and not self._busy:
+                self._schedule_render_refresh()
+            return
+        for coord in visible:
+            if view._tiles.get((*coord, zoom, view._render_key)) is not None:
+                continue
             self._on_region_needed(*coord)
 
     def _on_region_needed(self, region_x, region_z):
         coord = (region_x, region_z)
-        if not self._terrain_dim or coord in self._terrain_queue:
+        if not self._terrain_dim or coord in self._terrain_queue or self.preview_map._tile_zoom() > 1:
             return
         worker = self._terrain_worker
         if worker and not worker.cancel.is_set() and coord in worker.region_coords:
@@ -1785,17 +2031,16 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         if not self._terrain_queue:
             return
         self._terrain_timer.stop()
-        center = self.preview_map.rect().center()
+        center = self.preview_map.region_at(self.preview_map.rect().center())
 
         def distance(coord):
-            p = self.preview_map.region_rect(*coord).center()
-            return (p.x() - center.x()) ** 2 + (p.y() - center.y()) ** 2
+            return (coord[0] - center[0]) ** 2 + (coord[1] - center[1]) ** 2
 
         zoom = self.preview_map._tile_zoom()
         # 切层时分小批从视野中心出图，避免大视野拖动时等待进程池。
         interactive = (self._render_height != 319 or self._render_layer_only
                        or self._render_caves)
-        batch_size = 4 if interactive else 24
+        batch_size = 256 if zoom == 16 else (4 if interactive else 24)
         coords = sorted(self._terrain_queue, key=distance)[:batch_size]
         self._terrain_queue.difference_update(coords)
         worker = ChunkTerrainWorker(
@@ -1850,6 +2095,9 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             self._terrain_pending_results.clear()
             return
         results = self._commit_terrain_pending()
+        if isinstance(payload, dict) and "occupancy" in payload:
+            self.preview_map.add_occupancy(payload["occupancy"])
+            return
         if isinstance(payload, dict) and payload.get("attempted"):
             results.append(payload)
         rendered = {tuple(item) for result in results
@@ -2083,6 +2331,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         map_layout = self._card_body(self.map_card)
         self._build_render_controls(map_layout)
         self.preview_map = ChunkPreview(self._theme, self.map_card)
+        self.preview_map._managed_tiles = True
         self._build_map_tools(map_layout)
         self._build_menu_bar(root)
         map_layout.addWidget(self.preview_map, 1)
@@ -2910,7 +3159,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
 
     def _on_map_view_changed(self):
         # 缩放/平移后新露出来的区域，缓存里可能还没有：排进懒渲染队列
-        if self.preview_map.has_dimension() and not self._busy:
+        if self.preview_map.has_dimension():
             self._queue_visible_regions(self.preview_map.dimension())
 
     def _on_map_hover(self, block_x, block_z):
@@ -3285,7 +3534,6 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             self.import_count_label.setText(trp("源维度命中 {0} 个区块", count))
             source_dim = str(data.get("dim_dir") or "")
             self.preview_map.set_dimension(source_dim)
-            self.preview_map.invalidate_tiles()
             self.preview_map.set_selection(
                 data.get("selection"),
                 trp("来源：{0} · {1} 个区块", self._import_source_label(), count),
@@ -3314,10 +3562,12 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             text += tr("（有区块用了 LZ4，请安装 lz4 后重试）")
         label = self._dim_label_for_dir(self._scan_dim)
         # 重新扫描保留当前视角/缩放；换维度时 set_dimension 自己会重新居中。
-        self.preview_map.set_dimension(self._scan_dim)
-        self.preview_map.invalidate_tiles()
         self._reset_terrain_requests()
         self._terrain_dim = self._scan_dim
+        if self.preview_map.dimension() == self._scan_dim:
+            self.preview_map.invalidate_tiles(data.get("occupancy"))
+        else:
+            self.preview_map.set_dimension(self._scan_dim, occupancy=data.get("occupancy"))
         self._show_selection(selection)
         self._reset_overlay()
         if action == "terrain":
