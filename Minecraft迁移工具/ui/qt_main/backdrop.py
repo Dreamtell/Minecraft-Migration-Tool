@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
 """主窗口背景（静态图片 / GIF 动图 / 动态视频）。
 
-一张图或视频帧铺在主界面最底层,上面压一层主题底色的纱(暗纱/亮纱)。挂法是把 Backdrop
+图片和动图叠加主题底色的纱，视频按解码帧的原亮度显示。挂法是把 Backdrop
 当成 central widget 的**第一层子控件**:所有卡片(look.SectionFrame)都只画边线、
 不填底色,输入框和日志框各有自己的半透明底色,所以背景会从卡片内部透出来,
 文字和日志区仍然清楚。
 
 为什么视频不用 QVideoWidget: 原生视频子窗口会压住上层所有 Qt 半透明卡片和文字。
 这里走 QMediaPlayer + QVideoSink.videoFrameChanged → QImage,在 Backdrop.paintEvent
-里直接绘制并叠加 VEIL_ALPHA 主题纱,整套毛玻璃面板/底栏全透明/按钮圆角/取景偏移/
+里直接绘制视频帧,整套毛玻璃面板/底栏全透明/按钮圆角/取景偏移/
 切页透明快照零改动复用。默认不挂 QAudioOutput,确保绝对静音。
 
 为什么不改窗口的 paintEvent: central widget 与它下面的布局都是透明控件,
@@ -1361,7 +1361,7 @@ class Backdrop(QtWidgets.QWidget):
         return None
 
     def grab_foreground(self):
-        """截取带主题纱的透明前景，让揭示动画能在下方持续合成新视频帧。"""
+        """截取透明前景，让揭示动画能在下方持续合成新视频帧。"""
         win = self.window()
         dpr = win.devicePixelRatioF()
         shot = QtGui.QPixmap(win.size() * dpr)
@@ -1378,12 +1378,13 @@ class Backdrop(QtWidgets.QWidget):
         dirty = ev.rect() if ev is not None else self.rect()
         p = QtGui.QPainter(self)
         if self._capturing_foreground:
-            # 清掉父窗口已经画好的不透明底色，仅保留当前主题的纱。
+            # 清掉父窗口已画好的底色，让圆内外的前景都能透出原始视频。
             p.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
+            p.fillRect(dirty, QtCore.Qt.transparent)
             drawn = True
         else:
             drawn = self.draw_media(p, dirty)
-        if drawn:
+        if drawn and not self.is_video():
             veil = self._bg_color()
             veil.setAlpha(VEIL_ALPHA)
             p.fillRect(dirty, veil)
@@ -1411,7 +1412,7 @@ class Backdrop(QtWidgets.QWidget):
                     sub_dst.height() * ry,
                 )
                 # 动态视频帧 cover 100% 铺满 dirty 区域：跳过底色填充，只采样 dirty 子块，
-                # 先用 Source 模式直接写入（零背景 alpha 混合），再按需交叉淡化并叠加主题纱。
+                # 先用 Source 模式直接写入（零背景 alpha 混合），再按需交叉淡化。
                 p.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
                 if not self.is_video():
                     p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)

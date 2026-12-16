@@ -440,9 +440,8 @@ class ThemeRevealTests(_Win):
         bg._video_img.fill(QtCore.Qt.blue)
         blue = cover.grab().toImage()
         for x in (3, red.width() - 4):
-            self.assertGreater(red.pixelColor(x, 3).red(), blue.pixelColor(x, 3).red())
-            self.assertGreater(blue.pixelColor(x, 3).blue(), red.pixelColor(x, 3).blue())
-        self.assertNotEqual(blue.pixelColor(3, 3), blue.pixelColor(blue.width() - 4, 3))
+            self.assertEqual(red.pixelColor(x, 3), QtGui.QColor(QtCore.Qt.red))
+            self.assertEqual(blue.pixelColor(x, 3), QtGui.QColor(QtCore.Qt.blue))
         # 在揭示还未结束时从设置页修改主题色，旧前景不能继续覆盖新配色。
         self.w._apply_settings({"theme_accent": "#8056de"}, silent=True)
         self.assertFalse(any(c.isVisible() for c in self.w.findChildren(_LiveThemeCover)))

@@ -389,12 +389,14 @@ class AnimatedBackdropTests(unittest.TestCase):
             self.assertFalse(player.audio_called, "动态壁纸必须默认静音，不能挂 QAudioOutput")
             self.assertEqual(player.loops, _FakePlayer.Infinite)
 
-            # 推送一帧纯绿视频帧，验证 paintEvent 能画出绿色（被主题纱压暗但 G 明显高于 R/B）
-            player.sink.videoFrameChanged.emit(_FakeFrame("#00ff00"))
+            # 深浅主题下都应保留视频中间调和各通道的原始值。
+            frame = _FakeFrame("#397bc2")
+            player.sink.videoFrameChanged.emit(frame)
             img = QtGui.QImage(bd.size(), QtGui.QImage.Format_ARGB32)
-            bd.render(img)
-            c = QtGui.QColor(img.pixel(bd.width() // 2, bd.height() // 2))
-            self.assertGreater(c.green(), c.red() + 40, "视频帧应该绘制在 Backdrop 上")
+            for bg in ("#2e2e2e", "#f0f0f0"):
+                bd.set_theme({"bg": bg})
+                bd.render(img)
+                self.assertEqual(img.pixelColor(bd.rect().center()), frame.toImage().pixelColor(0, 0))
 
             # fx="off" 立即暂停；切回 standard 续播（在激活窗口状态下）
             fx.set_level("off")
