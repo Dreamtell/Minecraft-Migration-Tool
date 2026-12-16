@@ -587,6 +587,23 @@ class WindowTests(TmpBase):
             or w._terrain_timer.isActive())))
         w.preview_map.grab()
 
+    def test_terrain_batch_commits_tiles_together(self):
+        w = self.win
+        calls = []
+        original = w.preview_map.accept_tile
+        w.preview_map.accept_tile = lambda *args: calls.append(args)
+        try:
+            w._on_terrain_progress({"rendered": [[0, 0]], "pixels": [[1]],
+                                    "zoom": 1, "stamp": "a", "key": "k"})
+            self.assertEqual(calls, [])
+            w._on_terrain_progress({"rendered": [[1, 0]], "pixels": [[2]],
+                                    "zoom": 1, "stamp": "b", "key": "k"})
+            self.assertEqual(calls, [])
+            w._on_terrain_done({})
+            self.assertEqual([item[0] for item in calls], [(0, 0), (1, 0)])
+        finally:
+            w.preview_map.accept_tile = original
+
     def test_height_drag_updates_while_held_and_reuses_recent_tiles(self):
         from unittest.mock import patch
         w = self.win

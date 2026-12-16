@@ -1547,6 +1547,8 @@ class ChunkWindow(QtWidgets.QDialog):
         self._terrain_dim = ""         # 地图当前显示/需要渲染的维度（可与选区维度不同）
         self._terrain_thread = None
         self._terrain_worker = None
+        self._terrain_pending_tiles = {}
+        self._terrain_pending_results = []
         from core.mca.height_render import HeightCache
         self._height_cache = HeightCache()
         self._syncing_y = False
@@ -1665,6 +1667,8 @@ class ChunkWindow(QtWidgets.QDialog):
     def _reset_terrain_requests(self):
         if self._terrain_worker is not None:
             self._terrain_worker.cancel.set()
+        self._terrain_pending_tiles.clear()
+        self._terrain_pending_results.clear()
         self._terrain_queue.clear()
         self._terrain_skipped.clear()
 
@@ -1763,7 +1767,7 @@ class ChunkWindow(QtWidgets.QDialog):
         thread = QtCore.QThread()                  # 无 parent，窗口关闭也能收尾
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        worker.progress.connect(self._on_terrain_done)
+        worker.progress.connect(self._on_terrain_progress)
         worker.finished.connect(self._on_terrain_done)
         worker.failed.connect(self._on_terrain_failed)
         # quit 是线程安全的。退出时主线程可能正在 wait，不能再等它派发 quit。
@@ -1777,31 +1781,54 @@ class ChunkWindow(QtWidgets.QDialog):
         self._terrain_thread, self._terrain_worker = thread, worker
         thread.start()
 
-    def _on_terrain_done(self, payload):
+    def _on_terrain_progress(self, payload):
+        """收集一批区域的结果，整批完成后一次性替换。"""
+        if not isinstance(payload, dict):
+            return
         if self._terrain_worker and self._terrain_worker.cancel.is_set():
             return
-        if isinstance(payload, dict):
-            rendered = {tuple(item) for item in (payload.get("rendered") or ())}
-            for coord in rendered:
-                if payload.get("pixels") is not None:
-                    self.preview_map.accept_tile(coord, payload["zoom"], payload["pixels"],
-                                                 payload.get("stamp"), payload.get("ceiling"))
-                else:
-                    self.preview_map.refresh_region(*coord)
-            key = str(payload.get("key") or "")
-            for region_x, region_z in payload.get("attempted") or ():
+        self._terrain_pending_results.append(payload)
+        for coord in payload.get("rendered") or ():
+            self._terrain_pending_tiles[tuple(coord)] = payload
+
+    def _commit_terrain_pending(self):
+        pending = self._terrain_pending_tiles
+        results = list(self._terrain_pending_results)
+        self._terrain_pending_tiles = {}
+        self._terrain_pending_results = []
+        for coord, tile in pending.items():
+            if tile.get("pixels") is not None:
+                self.preview_map.accept_tile(coord, tile["zoom"], tile["pixels"],
+                                             tile.get("stamp"), tile.get("ceiling"))
+            else:
+                self.preview_map.refresh_region(*coord)
+        return results
+
+    def _on_terrain_done(self, payload):
+        if self._terrain_worker and self._terrain_worker.cancel.is_set():
+            self._terrain_pending_tiles.clear()
+            self._terrain_pending_results.clear()
+            return
+        results = self._commit_terrain_pending()
+        if isinstance(payload, dict) and payload.get("attempted"):
+            results.append(payload)
+        rendered = {tuple(item) for result in results
+                    for item in (result.get("rendered") or ())}
+        for result in results:
+            key = str(result.get("key") or "")
+            for region_x, region_z in result.get("attempted") or ():
                 coord = (region_x, region_z)
-                if coord in rendered or payload.get("error"):
+                if coord in rendered or result.get("error"):
                     continue
-                if payload.get("failures"):
+                if result.get("failures"):
                     self.preview_map.set_tile_state(coord, "failed")
                 else:
                     self._terrain_skipped.add((*coord, key))
                     self.preview_map.set_tile_state(coord, "empty")
-            if payload.get("error"):
-                self._on_terrain_failed(payload["error"])
-            elif payload.get("failures"):
-                self._log(trp("地图局部渲染失败 {0} 次", int(payload["failures"])), "WARN")
+            if result.get("error"):
+                self._on_terrain_failed(result["error"])
+            elif result.get("failures"):
+                self._log(trp("地图局部渲染失败 {0} 次", int(result["failures"])), "WARN")
         self.preview_map.update()
 
     def _on_terrain_failed(self, message):
