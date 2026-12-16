@@ -429,6 +429,7 @@ class ThemeRevealTests(_Win):
         bg._video_active = True
         bg._video_img = QtGui.QImage(64, 36, QtGui.QImage.Format_RGB32)
         bg._video_img.fill(QtCore.Qt.red)
+        old_red = bg.grab().toImage().pixelColor(3, 3)
         self.w._toggle_theme()
         cover = self.w.findChild(_LiveThemeCover)
         self.assertIsNotNone(cover)
@@ -437,11 +438,16 @@ class ThemeRevealTests(_Win):
         # 圆心放在左上边距，右上边距仍是旧主题，两边都应显示后续帧。
         cover._reveal.update(cx=4, cy=4, r=30)
         red = cover.grab().toImage()
+        new_red = bg.grab().toImage().pixelColor(3, 3)
+        self.assertNotEqual(old_red, new_red)
+        self.assertEqual(red.pixelColor(3, 3), new_red)
+        self.assertEqual(red.pixelColor(red.width() - 4, 3), old_red)
         bg._video_img.fill(QtCore.Qt.blue)
         blue = cover.grab().toImage()
         for x in (3, red.width() - 4):
-            self.assertEqual(red.pixelColor(x, 3), QtGui.QColor(QtCore.Qt.red))
-            self.assertEqual(blue.pixelColor(x, 3), QtGui.QColor(QtCore.Qt.blue))
+            self.assertGreater(red.pixelColor(x, 3).red(), 210)
+            self.assertGreater(blue.pixelColor(x, 3).blue(), 210)
+            self.assertEqual(red.pixelColor(x, 3).green(), blue.pixelColor(x, 3).green())
         # 在揭示还未结束时从设置页修改主题色，旧前景不能继续覆盖新配色。
         self.w._apply_settings({"theme_accent": "#8056de"}, silent=True)
         self.assertFalse(any(c.isVisible() for c in self.w.findChildren(_LiveThemeCover)))

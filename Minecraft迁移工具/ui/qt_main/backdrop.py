@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """主窗口背景（静态图片 / GIF 动图 / 动态视频）。
 
-图片和动图叠加主题底色的纱，视频按解码帧的原亮度显示。挂法是把 Backdrop
+背景叠加一层主题底色的纱，视频使用较淡的纱来保留画面亮度。挂法是把 Backdrop
 当成 central widget 的**第一层子控件**:所有卡片(look.SectionFrame)都只画边线、
 不填底色,输入框和日志框各有自己的半透明底色,所以背景会从卡片内部透出来,
 文字和日志区仍然清楚。
@@ -34,6 +34,7 @@ from utils.config import load_raw_config, save_raw_config
 #: 纱的浓度(0-255)。0 = 原图,255 = 完全是主题底色。55% 的图 + 45% 的底色,
 #: 和四版效果图里被选中的 D 版一致。
 VEIL_ALPHA = 120
+VIDEO_VEIL_ALPHA = 40  # 约 16% 的主题底色，视频保留约 84% 的原色。
 
 #: 面板自己那层「半透明底」的浓度(0-255)。0 = 面板完全消失,255 = 实色。
 #: 实测 QSS 的 rgba() 在控件/它的 viewport 上是**分档**的(alpha 40/90/140/190/230
@@ -1378,15 +1379,14 @@ class Backdrop(QtWidgets.QWidget):
         dirty = ev.rect() if ev is not None else self.rect()
         p = QtGui.QPainter(self)
         if self._capturing_foreground:
-            # 清掉父窗口已画好的底色，让圆内外的前景都能透出原始视频。
+            # 用半透明主题纱替换父窗口底色，圆内外各自只叠加一次。
             p.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
-            p.fillRect(dirty, QtCore.Qt.transparent)
             drawn = True
         else:
             drawn = self.draw_media(p, dirty)
-        if drawn and not self.is_video():
+        if drawn:
             veil = self._bg_color()
-            veil.setAlpha(VEIL_ALPHA)
+            veil.setAlpha(VIDEO_VEIL_ALPHA if self.is_video() else VEIL_ALPHA)
             p.fillRect(dirty, veil)
         p.end()
 
