@@ -162,6 +162,8 @@ class _Motion(C.QObject):
             elif isinstance(widget, W.QTextEdit) and getattr(widget, "_on_files", None):
                 widget.viewport().installEventFilter(self.input)
         elif isinstance(widget, W.QAbstractItemView) and not isinstance(widget, W.QHeaderView):
+            if widget.property("customRowHighlight"):
+                return
             widget.clicked.connect(self._row)
             widget.activated.connect(self._row)
             widget.installEventFilter(self.input)

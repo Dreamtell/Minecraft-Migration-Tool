@@ -85,6 +85,20 @@ class Feedback(unittest.TestCase):
         QTest.mouseClick(btn, C.Qt.LeftButton)
         self.assertFalse(any(a.isVisible() for a in self.win.findChildren(qt_motion._Accent)))
 
+    def test_history_cards_use_only_their_rounded_selection_border(self):
+        from ui.qt_main.history import ArchiveListWidget, HistoryCardDelegate
+        view = ArchiveListWidget()
+        view.setItemDelegate(HistoryCardDelegate(dict, view))
+        view.addItems(["first", "second"])
+        self.show(view)
+        QTest.mouseClick(view.viewport(), C.Qt.LeftButton,
+                         pos=view.visualItemRect(view.item(0)).center())
+        self.assertEqual(view.currentRow(), 0)
+        self.assertIsNone(getattr(view.viewport(), "_interaction_accent", None))
+        QTest.keyClick(view, C.Qt.Key_Down)
+        self.assertEqual(view.currentRow(), 1)
+        self.assertIsNone(getattr(view.viewport(), "_interaction_accent", None))
+
     def test_keyboard_scroll_and_reopen(self):
         view = W.QTreeWidget()
         for i in range(50):

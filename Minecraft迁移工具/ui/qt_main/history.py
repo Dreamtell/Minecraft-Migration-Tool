@@ -318,6 +318,8 @@ class ArchiveListWidget(_SmoothWheel, QtWidgets.QListWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        # 卡片已有完整的圆角选中框，通用竖线会穿过卡片下方的间隙。
+        self.setProperty("customRowHighlight", True)
         self.setMouseTracking(True)          # 不跟踪就只能等按键才收到 mouseMove
         self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
         # Tk 版是逐像素平滑滚动;按行跳在 92px 的卡片上看得出"跳格"
