@@ -10,6 +10,18 @@
 
 ## 先读这里：Qt 主界面（v5 之后的主线）
 
+### 2026-12-16 Qt 交互动效
+
+- `ui/qt_main/app_qt.py` 和独立 Qt 宿主 `ui/qt_host.py` 在创建应用后调用一次
+  `ui.qt_motion.install(app)`。普通按钮、输入框、菜单、行选择、进度完成和拖放反馈
+  共用鼠标穿透的临时绘制层，按 `utils.fx` 档位调整时长。自绘翻转、渐变和区块按钮保留原动效。
+- 设置页的滑杆、选项卡片在 `ui/qt_main/settings_widgets.py` 内用 `FrameAnim` 绘制。
+  滑杆仍在松手时提交，卡片切换立即改值。不要给地图画布或 Y 切层结果做延迟过渡。
+- 关闭区块窗口会暂停后续地形渲染派发，避免等待工作线程结束后定时器又启动线程。
+  重开时恢复队列。回归见 `tools/test_qt_motion.py` 和 `tools/test_qt_chunk_tools.py`。
+
+### 主界面结构
+
 v5 之后**开发主线是 Qt 主界面**（`Minecraft迁移工具/ui/qt_main/`，38 个 `.py`：32 个正式模块
 + 3 个 `*_demo` 预览入口 + 1 个孤儿 `star_slider.py`，外加 `__init__` / `__main__`），但**运行
 缺省仍是 Tk 后端**；Tk 版仍在，做修复与打磨。两套界面共用同一份 `core/` 与 `utils/`，也共用

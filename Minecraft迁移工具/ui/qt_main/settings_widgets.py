@@ -12,6 +12,7 @@ Qt 版原来用的是 QComboBox / QCheckBox / QSpinBox,观感和 Tk 差得很远
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ui.qt_frame_anim import FrameAnim
+from utils import fx
 
 from utils.i18n import tr
 
@@ -274,20 +275,43 @@ class SliderRow(QtWidgets.QWidget):
         self._theme = dict(theme or {})
         self._dragging = False
         self._hover = False
+        self._glow = FrameAnim(self)
+        self._glow.setEasingCurve(QtCore.QEasingCurve.OutBack)
+        self._glow.valueChanged.connect(self._update_glow)
         self.setMinimumWidth(int(width_hint))
         self.setFixedHeight(34)
         self.setCursor(QtCore.Qt.PointingHandCursor)
         self.setFocusPolicy(QtCore.Qt.StrongFocus)
         self.setMouseTracking(True)
 
+    def _update_glow(self, _value):
+        self.update()
+
+    def _animate_knob(self):
+        self._glow.stop()
+        if fx.anim_scale():
+            start = self._glow.currentValue() or 0.
+            self._glow.setDuration(fx.ms(225))
+            self._glow.setStartValue(start)
+            self._glow.setEndValue(1.7 if self._dragging else float(self._hover))
+            self._glow.start()
+        self.update()
+
+    def hideEvent(self, event):
+        self._glow.stop()
+        self._dragging = self._hover = False
+        self._glow.setStartValue(0.)
+        self._glow.setEndValue(0.)
+        super().hideEvent(event)
+
     def enterEvent(self, e):
         self._hover = True
-        self.update()
+        self._animate_knob()
         super().enterEvent(e)
 
     def leaveEvent(self, e):
         self._hover = False
-        self.update()
+        self._animate_knob()
         super().leaveEvent(e)
 
     def value(self):
@@ -339,7 +363,7 @@ class SliderRow(QtWidgets.QWidget):
         if e.button() == QtCore.Qt.LeftButton:
             self._dragging = True
             self.setValue(self._value_at(e.position().x()))
-            self.update()
+            self._animate_knob()
 
     def mouseMoveEvent(self, e):
         if self._dragging:
@@ -348,6 +372,7 @@ class SliderRow(QtWidgets.QWidget):
     def mouseReleaseEvent(self, e):
         if self._dragging:
             self._dragging = False
+            self._animate_knob()
             self.valueChanged.emit(self._value)     # 松手才回调,同 Tk
 
     def wheelEvent(self, e):
@@ -382,7 +407,16 @@ class SliderRow(QtWidgets.QWidget):
             p.drawRoundedRect(QtCore.QRectF(t.x(), t.y(), 填宽, t.height()),
                               min(圆角, 填宽 / 2.0), min(圆角, 填宽 / 2.0))
         # 圆点：实心主色球,与轨道同心；悬停/拖动时放大一档(同 Tk 的 14→16px)
-        radius = 8.0 if (self._hover or self._dragging) else 7.0
+        glow = 1.7 if self._dragging else float(self._hover)
+        if fx.anim_scale() and self._glow.state() == QtCore.QAbstractAnimation.Running:
+            glow = max(0., self._glow.currentValue())
+        radius = 7. + glow
+        if glow and fx.anim_scale():
+            halo = _c(th, "switch_on", "#4da3f0")
+            halo.setAlpha(min(95, int(38 * glow)))
+            p.setBrush(halo)
+            outer = radius + 3.5 * glow
+            p.drawEllipse(QtCore.QPointF(cx, t.center().y()), outer, outer)
         p.setPen(QtCore.Qt.NoPen)
         p.setBrush(_c(th, "switch_on", "#4da3f0"))
         p.drawEllipse(QtCore.QPointF(cx, t.center().y()), radius, radius)
@@ -459,6 +493,9 @@ class OptionCards(QtWidgets.QWidget):
         """cards: [(value, title, subtitle)]"""
         super().__init__(parent)
         self._cards = [(str(v), str(t), str(s)) for v, t, s in cards]
+        self._slide = FrameAnim(self)
+        self._slide.setEasingCurve(QtCore.QEasingCurve.OutCubic)
+        self._slide.valueChanged.connect(self._repaint_card)
         self._value = value if value is not None else (self._cards[0][0] if self._cards else None)
         self._theme = dict(theme or {})
         self._hover = -1
@@ -472,10 +509,26 @@ class OptionCards(QtWidgets.QWidget):
     def setValue(self, v, emit=False):
         if v == self._value:
             return
+        keys = [card[0] for card in self._cards]
+        moving = self._slide.state() == QtCore.QAbstractAnimation.Running
+        start = self._slide.currentValue() if moving else None
+        self._slide.stop()
+        if emit and self.isVisible() and fx.anim_scale() and self._value in keys and v in keys:
+            self._slide.setDuration(fx.ms(235))
+            self._slide.setStartValue(float(keys.index(self._value)) if start is None else start)
+            self._slide.setEndValue(float(keys.index(v)))
+            self._slide.start()
         self._value = v
         self.update()
         if emit:
             self.valueChanged.emit(v)
+
+    def _repaint_card(self, _value):
+        self.update()
+
+    def hideEvent(self, event):
+        self._slide.stop()
+        super().hideEvent(event)
 
     def set_theme(self, theme):
         self._theme = dict(theme or {})
@@ -515,17 +568,21 @@ class OptionCards(QtWidgets.QWidget):
         th = self._theme
         w = self._card_w()
         accent = _c(th, "card_sel_bar", th.get("switch_on") or "#2f7fd1")
+        moving = self._slide.state() == QtCore.QAbstractAnimation.Running and fx.anim_scale()
+        pos = self._slide.currentValue() if moving else None
         for i, (v, title, sub) in enumerate(self._cards):
             r = QtCore.QRectF(i * (w + 8), 1, w, self.height() - 2)
             on = v == self._value
             base = _c(th, "entry_bg", "#ffffff")
-            if on:
+            if moving:
+                face = _mix(base, accent, .14 * max(0., 1 - abs(i - pos)))
+            elif on:
                 face = _mix(base, accent, 0.14)          # 同 Tk：选中卡混 14% 主色
             elif i == self._hover:
                 face = _mix(base, QtGui.QColor("#808080"), 0.05)   # 悬停：往灰混 5%
             else:
                 face = base
-            edge = accent if on else _mix(base, _c(th, "bg", "#f0f0f0"), 0.6)
+            edge = accent if on and not moving else _mix(base, _c(th, "bg", "#f0f0f0"), 0.6)
             p.setPen(QtGui.QPen(edge, 2 if on else 1))
             p.setBrush(face)
             p.drawRoundedRect(r, 8, 8)
@@ -543,6 +600,10 @@ class OptionCards(QtWidgets.QWidget):
             p.setPen(_c(th, "muted_fg", "#888888"))
             p.drawText(QtCore.QRectF(r.x() + 12, r.y() + 28, r.width() - 20, 20),
                        QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, sub)
+        if moving:
+            p.setBrush(QtCore.Qt.NoBrush)
+            p.setPen(QtGui.QPen(accent, 2))
+            p.drawRoundedRect(QtCore.QRectF(pos * (w + 8), 1, w, self.height() - 2), 8, 8)
 
 
 class SettingsSection(QtWidgets.QWidget):

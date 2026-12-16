@@ -109,6 +109,8 @@ def run(icon_path=None):
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
     from ui.qt_main import fonts          # 字体分层：全局基准 9pt，具体控件按角色覆写
     fonts.install(app)
+    from ui import qt_motion
+    qt_motion.install(app)
     if icon_path:
         app.setWindowIcon(QtGui.QIcon(icon_path))
 

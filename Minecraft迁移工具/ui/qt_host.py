@@ -165,6 +165,8 @@ def run_host(argv):
     try:
         from ui import qt_big_view as Q
         app = Q.ensure_app(主题 or None)
+        from ui import qt_motion
+        qt_motion.install(app)
     except Exception as e:
         try:
             Path(str(结果路径) + ".err").write_text(
