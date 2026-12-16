@@ -819,7 +819,6 @@ class ChunkPreview(QtWidgets.QWidget):
         self.setSizePolicy(QtWidgets.QSizePolicy.Expanding,
                            QtWidgets.QSizePolicy.Expanding)
 
-    # ---------------- 对外 ----------------
     def set_theme(self, theme):
         self._theme = dict(theme or {})
         self._marked.clear()
@@ -1950,7 +1949,6 @@ class ChunkWindow(QtWidgets.QDialog):
         root = QtWidgets.QVBoxLayout(self)
         root.setContentsMargins(12, 12, 12, 10)
         root.setSpacing(8)
-
         # 左栏放配置与操作，右栏整列留给地图：地图高度不再被上面的卡片挤成一条。
         body = QtWidgets.QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
@@ -2045,6 +2043,7 @@ class ChunkWindow(QtWidgets.QDialog):
         self._build_render_controls(map_layout)
         self.preview_map = ChunkPreview(self._theme, self.map_card)
         self._build_map_tools(map_layout)
+        self._build_menu_bar(root)
         map_layout.addWidget(self.preview_map, 1)
         readout = QtWidgets.QHBoxLayout()
         self.mode_label = QtWidgets.QLabel(tr("等待预览"), self.map_card)
@@ -2258,6 +2257,48 @@ class ChunkWindow(QtWidgets.QDialog):
         self.overwrite_check.toggled.connect(lambda _=False: self._refresh_actions())
         self.import_src_combo.currentIndexChanged.connect(lambda _=0: self._on_import_src_changed())
         self.expr_edit.returnPressed.connect(self.start_scan)
+
+    def _build_menu_bar(self, root):
+        """恢复 MCA Selector 风格的顶部菜单，并复用窗口已有操作。"""
+        self.menu_bar = QtWidgets.QMenuBar(self)
+        self.menu_bar.setNativeMenuBar(False)
+        self.menu_bar.setObjectName("chunkMenuBar")
+        view = self.menu_bar.addMenu(tr("查看"))
+        action = view.addAction(tr("重新加载预览"))
+        action.setShortcut(QtGui.QKeySequence("F5"))
+        action.triggered.connect(lambda _=False: self.start_scan())
+        view.addSeparator()
+        for text, widget in ((tr("区块网格"), self.chunk_grid),
+                             (tr("区域网格"), self.region_grid)):
+            action = view.addAction(text)
+            action.setCheckable(True)
+            action.setChecked(True)
+            action.toggled.connect(widget.setChecked)
+        view.addSeparator()
+        action = view.addAction(tr("地表"))
+        action.triggered.connect(lambda _=False: self._restore_surface())
+        action = view.addAction(tr("重置视图"))
+        action.setShortcut(QtGui.QKeySequence("Ctrl+0"))
+        action.triggered.connect(lambda _=False: self.preview_map.reset_view())
+
+        selection = self.menu_bar.addMenu(tr("选区"))
+        for text, slot in ((tr("撤销"), self.undo_selection),
+                           (tr("重做"), self.redo_selection),
+                           (tr("全选"), lambda: self.start_scan(select_all=True)),
+                           (tr("清空"), self._clear_selection),
+                           (tr("坐标框选"), self._open_rectangle),
+                           (tr("打开选区"), self._choose_selection),
+                           (tr("保存选区"), lambda: self._choose_selection(save=True))):
+            action = selection.addAction(text)
+            action.triggered.connect(lambda _=False, slot=slot: slot())
+        tools = self.menu_bar.addMenu(tr("工具"))
+        for text, slot in ((tr("预览"), self.start_scan),
+                           (tr("删除选中"), self.start_delete),
+                           (tr("导出选中"), self.start_export),
+                           (tr("导入"), self.start_import)):
+            action = tools.addAction(text)
+            action.triggered.connect(lambda _=False, slot=slot: slot())
+        root.insertWidget(0, self.menu_bar)
 
     # ---------------- 对外 ----------------
     def set_world_dir(self, path):

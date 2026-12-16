@@ -478,8 +478,14 @@ class WindowTests(TmpBase):
                      "select_all_btn", "clear_sel_btn", "delete_btn", "export_btn",
                      "export_edit", "import_btn", "import_src_combo", "offset_x",
                      "offset_y", "offset_z", "overwrite_check", "backup_check",
-                     "log_view", "status_label", "selection_label"):
+                     "log_view", "status_label", "selection_label", "menu_bar"):
             self.assertTrue(hasattr(self.win, name), name)
+
+    def test_menu_bar_restores_view_selection_and_tools(self):
+        menus = [menu.title() for menu in self.win.menu_bar.findChildren(QtWidgets.QMenu)]
+        self.assertEqual(menus[:3], ["查看", "选区", "工具"])
+        self.assertIn("区块网格", [a.text() for a in self.win.menu_bar.actions()[0].menu().actions()])
+        self.assertIn("坐标框选", [a.text() for a in self.win.menu_bar.actions()[1].menu().actions()])
 
     def test_world_dir_fills_dimensions(self):
         self.win.set_world_dir(self.world)
