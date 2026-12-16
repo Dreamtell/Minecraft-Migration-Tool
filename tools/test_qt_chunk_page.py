@@ -78,7 +78,7 @@ def modern_chunk(x, z, blocks=("minecraft:stone",), dv=3465):
     })
     return nbtlib.File({
         "DataVersion": tag.Int(dv),
-        "xPos": tag.Int(x), "zPos": tag.Int(z), "yPos": tag.Int(64),
+        "xPos": tag.Int(x), "zPos": tag.Int(z), "yPos": tag.Int(-4),
         "Status": tag.String("minecraft:full"),
         "sections": tag.List[tag.Compound]([section]),
     }, root_name="")
@@ -378,11 +378,15 @@ class ImportTests(TmpBase):
 
     def test_block_offset_moves_chunk(self):
         report = page.do_import(self.source, self.target, self.source_selection(),
-                                offset=(16, 0, 0), dry_run=False)
+                                offset=(16, 16, 0), dry_run=False)
         self.assertTrue(report["ok"], report.get("error"))
         indices = Region.open(self.target / "region" / "r.0.0.mca").indices()
         self.assertEqual(indices, [1])
         self.assertTrue(block_names(self.target / "region" / "r.0.0.mca", 1, 0))
+        terrain = Region.open(self.target / "region" / "r.0.0.mca").get_chunk(1)
+        entities = Region.open(self.target / "entities" / "r.0.0.mca").get_chunk(1)
+        self.assertEqual(int(terrain["sections"][0]["Y"]), 1)
+        self.assertEqual(float(entities["Entities"][0]["Pos"][1]), 80.0)
 
     def test_existing_target_is_skipped_without_overwrite(self):
         write_region(self.target / "region" / "r.0.0.mca",
@@ -394,6 +398,32 @@ class ImportTests(TmpBase):
         self.assertEqual(report["imported"], 0)
         self.assertEqual(block_names(self.target / "region" / "r.0.0.mca", 0, 0),
                          {"minecraft:dirt"})
+        self.assertEqual(report["files"], [])
+        self.assertFalse((self.target / "entities" / "r.0.0.mca").exists())
+        self.assertFalse((self.target / "poi" / "r.0.0.mca").exists())
+
+    def test_side_data_alone_blocks_whole_import(self):
+        path = self.target / "poi" / "r.0.0.mca"
+        write_region(path, {0: (poi_chunk(), C.ZLIB, 1)})
+        before = path.read_bytes()
+        backup = self.tmp / "backup"
+        for dry_run in (True, False):
+            report = page.do_import(self.source, self.target, self.source_selection(),
+                                    dry_run=dry_run, overwrite=False, backup_root=backup)
+            self.assertTrue(report["ok"], report)
+            self.assertEqual((report["imported"], report["skipped"]), (0, 1))
+            self.assertEqual(report["files"], [])
+            self.assertEqual(report["backups"], [])
+        self.assertEqual(list(self.target.rglob("*.mca")), [path])
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse(backup.exists())
+
+    def test_backup_must_stay_outside_both_dimensions(self):
+        for backup in (self.source, self.source / "bk", self.target, self.target / "bk"):
+            with self.subTest(backup=backup), self.assertRaises(ValueError):
+                page.do_import(self.source, self.target, self.source_selection(),
+                               backup_root=backup, dry_run=False)
+        self.assertEqual(list(self.target.rglob("*.mca")), [])
 
     def test_overwrite_replaces_existing(self):
         write_region(self.target / "region" / "r.0.0.mca",
@@ -414,8 +444,9 @@ class ImportTests(TmpBase):
             page.do_import(self.source, self.target, Selection(inverted=True), dry_run=True)
 
     def test_non_multiple_of_16_offset_is_refused(self):
-        """x/z 不是 16 的倍数时实体与方块会错位，必须直接拒绝而不是悄悄取整。"""
-        for offset in ((1, 0, 0), (0, 0, -1), (15, 0, 0), (16, 0, 17)):
+        """三个方向必须对齐区段。"""
+        for offset in ((1, 0, 0), (0, 0, -1), (15, 0, 0), (16, 0, 17),
+                       (0, -1, 0), (0, 16.5, 0)):
             with self.assertRaises(ValueError, msg=offset):
                 page.do_import(self.source, self.target, self.source_selection(),
                                offset=offset, dry_run=True)
@@ -623,7 +654,19 @@ class WindowTests(TmpBase):
 
     def test_offset_spinboxes_step_by_chunk(self):
         self.assertEqual(self.win.offset_x.singleStep(), 16)
+        self.assertEqual(self.win.offset_y.singleStep(), 16)
         self.assertEqual(self.win.offset_z.singleStep(), 16)
+
+    def test_import_blocks_unaligned_y_before_planning(self):
+        self.win.set_world_dir(self.world)
+        source = make_world(self.tmp / "other")
+        self.assertTrue(self.win.add_import_source(str(source)))
+        self.win._import_scan = page.scan_selection(source)
+        self.win.offset_y.setValue(-1)
+        with mock.patch.object(self.win, "_start_worker") as start:
+            self.win.start_import()
+        start.assert_not_called()
+        self.assertIn("16", self.win.status_label.text())
 
     def test_editing_world_path_invalidates_old_dimensions(self):
         """改成另一个路径后，旧维度必须立刻作废，否则删除会打到上一个存档。"""
@@ -647,6 +690,29 @@ class WindowTests(TmpBase):
         self.assertIsNone(self.win._import_scan)
         self.assertEqual(self.win.import_count_label.text(), "")
         self.assertFalse(self.win.import_btn.isEnabled())
+
+    def test_source_map_cannot_delete_or_export_previous_target_selection(self):
+        self.win.set_world_dir(self.world)
+        self.win.export_edit.setText(str(self.tmp / "out"))
+        self.win._on_scan_done(page.scan_selection(self.world), "select_all")
+        self.assertTrue(self.win.delete_btn.isEnabled())
+        source = make_world(self.tmp / "source", [(5, 5, ("minecraft:stone",))])
+        self.assertTrue(self.win.add_import_source(str(source)))
+        self.win._on_scan_done(page.scan_selection(source), "import_scan")
+        self.assertFalse(self.win.delete_btn.isEnabled())
+        self.assertFalse(self.win.export_btn.isEnabled())
+        self.assertFalse(self.win.clear_sel_btn.isEnabled())
+        self.assertTrue(self.win.import_btn.isEnabled())
+        self.win._on_map_selection(5, 5, 5, 5, True)
+        self.assertIsNone(self.win.selection_dump())
+
+    def test_rendered_or_failed_tiles_are_not_cached_as_empty(self):
+        self.win._on_terrain_done({"attempted": [[0, 0], [1, 1]], "rendered": [[0, 0]],
+                                   "key": "test"})
+        self.assertEqual(self.win._terrain_skipped, {(1, 1, "test")})
+        self.win._on_terrain_done({"attempted": [[2, 2]], "key": "test", "error": "missing lz4"})
+        self.assertNotIn((2, 2, "test"), self.win._terrain_skipped)
+        self.assertIn("missing lz4", self.win.log_view.toPlainText())
 
     def test_pending_chain_dropped_on_close_clears_busy(self):
         """关窗后排队任务被丢掉时，busy 必须复位，否则下次打开全是灰按钮。"""
@@ -761,6 +827,38 @@ class WindowTests(TmpBase):
         self.assertIn("不会写入任何区块", text)
         self.assertIn("覆盖已有", text)
 
+    def test_plans_explain_backup_and_whole_chunk_policy(self):
+        self.win.set_world_dir(self.world)
+        self.win.backup_check.setChecked(True)
+        self.win.backup_edit.setText(str(self.tmp / "backup"))
+        self.win.offset_y.setValue(16)
+        plan = self.win._import_plan_text({"imported": 1, "skipped": 1})
+        self.assertIn("整块跳过", plan)
+        self.assertIn("同时移动方块", plan)
+        self.assertIn(".mcc", plan)
+        self.win.overwrite_check.setChecked(True)
+        overwrite = self.win._import_plan_text({"imported": 1})
+        self.assertIn("保留目标", overwrite)
+        self.assertNotIn("整块跳过", overwrite)
+        delete = self.win._delete_plan_text({"deleted": 1, "corrupt": [[1, 2, 3]],
+                                             "errors": [(1, 2, "corrupt")]})
+        self.assertIn(".mcc", delete)
+        self.assertIn("跳过", delete)
+        self.assertIn("r.1.2.mca", delete)
+
+    def test_failed_import_is_not_reported_as_empty_selection(self):
+        self.win.set_world_dir(self.world)
+        report = {"imported": 0, "skipped": 1, "errors": [(1, 2, "invalid NBT")]}
+        with mock.patch.object(self.win, "_build_real_worker") as worker, \
+                mock.patch.object(page.QtWidgets.QMessageBox, "information") as info:
+            self.win._on_plan_done(report, "import_plan")
+            worker.assert_not_called()
+            self.assertIn("失败", info.call_args.args[2])
+            self.assertNotIn("覆盖已有", info.call_args.args[2])
+            self.win._on_op_done(report, "import")
+        self.assertIn("失败", self.win.status_label.text())
+        self.assertIn("invalid NBT", self.win.log_view.toPlainText())
+
     def test_import_all_skipped_explains_nothing_was_written(self):
         """目标已有同名区块且没勾覆盖时会写入 0 个；必须弹窗说明，并确实没改文件。"""
         self.win.set_world_dir(self.world)                 # 已有区块 (0,0)
@@ -771,16 +869,38 @@ class WindowTests(TmpBase):
         pump(60)
         path = self.world / "region" / "r.0.0.mca"
         before = path.read_bytes()
-        self.win._ask_plan = lambda *a, **k: True
+        self.win._ask_plan = mock.Mock(return_value=True)
         shown = []
         with mock.patch.object(page.QtWidgets.QMessageBox, "information",
                                lambda *a, **k: shown.append(a)):
             self.win.start_import()
             self.assertTrue(pump_until(lambda: not self.win.is_busy(), 30))
             pump(50)
+        self.win._ask_plan.assert_not_called()
+        self.assertIsNotNone(self.win._import_scan)
         self.assertEqual(len(shown), 1)
         self.assertIn("没有写入任何区块", self.win.status_label.text())
         self.assertEqual(path.read_bytes(), before)
+
+    def test_delete_plan_with_only_errors_does_not_write(self):
+        self.win.set_world_dir(self.world)
+        self.win._set_busy(True, "delete_plan")
+        data = {"deleted": 0, "errors": [(1, 2, "corrupt region")]}
+        with mock.patch.object(self.win, "_ask_plan") as ask:
+            self.win._on_plan_done(data, "delete_plan")
+        ask.assert_not_called()
+        self.assertFalse(self.win.is_busy())
+        self.assertIn("未执行删除", self.win.status_label.text())
+        self.assertIn("corrupt region", self.win.log_view.toPlainText())
+
+    def test_empty_export_plan_never_starts_writing(self):
+        self.win.set_world_dir(self.world)
+        self.win._set_busy(True, "export_plan")
+        with mock.patch.object(self.win, "_ask_plan") as ask:
+            self.win._on_plan_done({"exported": 0, "errors": [(1, 2, "corrupt")]}, "export_plan")
+        ask.assert_not_called()
+        self.assertFalse(self.win.is_busy())
+        self.assertIn("未执行导出", self.win.status_label.text())
 
     def test_delete_flow_confirms_then_writes(self):
         """完整链路：全选 → 出计划 → 确认 → 真删 → 自动重扫。"""
@@ -880,14 +1000,16 @@ class PreviewMapTests(unittest.TestCase):
         self.assertEqual(requests, [(3, 4)])
 
     def test_set_render_mode_clears_tile_cache(self):
+        from core.mca import maprender
         widget = self.make_widget()
+        self.assertEqual(widget._render_key, maprender.render_key())
         widget.set_dimension(r"C:\tmp\cache-dim")
         widget._tiles[("x",)] = "stale"
         widget._requested.add((0, 0, "old"))
         self.assertTrue(widget.set_render_mode(64, True, False))
         self.assertFalse(widget._tiles)
         self.assertFalse(widget._requested)
-        self.assertEqual(widget._render_key, "v2_h64_l")
+        self.assertEqual(widget._render_key, maprender.render_key(64, True, False))
         self.assertFalse(widget.set_render_mode(64, True, False))   # 没变
         self.assertEqual(widget.visible_regions()[0][0], -1)         # 初始视角在 (0,0)
 

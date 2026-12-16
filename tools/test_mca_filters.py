@@ -273,6 +273,21 @@ class TextFieldTests(unittest.TestCase):
         d = chunk_data(modern_chunk(blocks=("minecraft:stone",)))
         self.assertTrue(matches("Palette contains minecraft:stone", d))
 
+    def test_5009_palette_understands_id_and_empty_key(self):
+        nbt = modern_chunk(dv=5009)
+        section = nbt["sections"][0]
+        section["block_states"]["palette"] = tag.List[tag.Compound]([
+            tag.Compound({"": tag.String("minecraft:stone")}),
+            tag.Compound({"id": tag.String("minecraft:dirt")}),
+        ])
+        section["biomes"]["palette"] = tag.List[tag.Compound]([
+            tag.Compound({"id": tag.String("minecraft:swamp")}),
+        ])
+        d = chunk_data(nbt)
+        self.assertTrue(matches('Palette = "minecraft:stone,minecraft:dirt"', d))
+        self.assertTrue(matches("Biome contains minecraft:swamp", d))
+        self.assertFalse(matches("Palette contains minecraft:air", d))
+
     def test_palette_equality_compares_the_whole_set(self):
         exact = chunk_data(modern_chunk(blocks=("minecraft:stone", "minecraft:dirt")))
         self.assertTrue(matches('Palette = "minecraft:dirt,minecraft:stone"', exact))

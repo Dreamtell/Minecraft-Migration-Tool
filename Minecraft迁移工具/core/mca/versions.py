@@ -60,14 +60,15 @@ def _int_or_none(value):
         return None
 
 
-def _name_of(entry):
-    """调色板里的一项：字符串本身，或 {"Name": "..."} 的复合标签。"""
+def palette_name(entry):
+    """方块和群系共用。5009 起复合标签用空键或 id，旧版用 Name。"""
     if isinstance(entry, str):
         return str(entry)
     if hasattr(entry, "get"):
-        name = entry.get("Name")
-        if name is not None:
-            return str(name)
+        for key in ("", "id", "Name"):
+            name = entry.get(key)
+            if isinstance(name, str) and name:
+                return str(name)
     return None
 
 
@@ -163,7 +164,7 @@ class _Modern(Access):
             block_states = section.get("block_states") if hasattr(section, "get") else None
             palette = block_states.get("palette") if block_states is not None else None
             for entry in _list(palette):
-                name = _name_of(entry)
+                name = palette_name(entry)
                 if name is not None:
                     names.add(name)
         return frozenset(names)
@@ -177,7 +178,7 @@ class _Modern(Access):
             biomes = section.get("biomes") if hasattr(section, "get") else None
             palette = biomes.get("palette") if biomes is not None else None
             for entry in _list(palette):
-                name = _name_of(entry)
+                name = palette_name(entry)
                 if name is not None:
                     names.add(name)
         return frozenset(names)
@@ -203,7 +204,7 @@ class _Flattened(_Modern):
         for section in sections:
             palette = section.get("Palette") if hasattr(section, "get") else None
             for entry in _list(palette):
-                name = _name_of(entry)
+                name = palette_name(entry)
                 if name is not None:
                     names.add(name)
         return frozenset(names)

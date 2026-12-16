@@ -11,9 +11,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
 
 import numpy as np                              # noqa: E402
+import nbtlib                                   # noqa: E402
 from nbtlib import tag                          # noqa: E402
 
-from core.mca import maprender, terrain         # noqa: E402
+from core.mca import maprender, nbtio, terrain  # noqa: E402
 
 
 def _entry(name, properties=None):
@@ -46,12 +47,18 @@ def _pack(blocks):
     return data
 
 
+def _byte_array(words):
+    """5009 的 NBT ByteArray 以大端序保存 long，包括最高位为 1 的字节。"""
+    return tag.ByteArray(np.asarray(words, dtype=">i8").view(np.int8))
+
+
 def biome_compound(names, values=None):
     data = {}
     if values is not None:
-        # 1.18 biomes：data 长度 = bits（64 个群系 × bits / 64）
+        # 每个 long 留出不足一个索引的尾部空间。
         bits = max(1, (len(names) - 1).bit_length())
-        words = np.zeros(bits, dtype=np.int64)
+        per = 64 // bits
+        words = np.zeros((64 + per - 1) // per, dtype=np.int64)
         for index, value in enumerate(values):
             words[index // (64 // bits)] |= np.int64(value) << (
                 (index % (64 // bits)) * bits)
@@ -171,6 +178,54 @@ class ColorTests(unittest.TestCase):
         self.assertEqual(int(bufs.terrain_h[0, 0]), 63)
         self.assertEqual(int(bufs.water_h[0, 0]), 64)
         self.assertEqual(int(bufs.water_rgb[0, 0]), 0xFF7D7D7D)
+
+    def test_byte_palette_colours_and_biome_tint(self):
+        biomes = biome_compound(["minecraft:plains", "minecraft:swamp"])
+        biomes["data"] = _byte_array([1])
+        section = packed_section(4, ["minecraft:air", "minecraft:grass_block"],
+                                 {(0, 0, 0): 1, (8, 0, 8): 1}, biomes)
+        states = section["block_states"]
+        states["data"] = _byte_array(states["data"])
+        states["palette"] = tag.List[tag.Compound]([
+            tag.Compound({"": tag.String("minecraft:air")}),
+            tag.Compound({"id": tag.String("minecraft:grass_block")}),
+        ])
+        nbt = chunk([section])
+        nbt["DataVersion"] = tag.Int(5009)
+        nbt = nbtio.parse_nbt(nbtio.serialize_nbt(nbtlib.File(nbt)))
+        bufs, count = self.render(nbt)
+        self.assertEqual(count, 2)
+        self.assertEqual(int(bufs.color[0, 0]), 0xFF3C702C)  # 沼泽
+        self.assertEqual(int(bufs.color[8, 8]), 0xFF536C33)  # 平原
+        self.assertEqual(terrain.chunk_terrain_color(nbt), 0x536C33)
+
+    def test_lowercase_properties_and_empty_id_key(self):
+        nbt = flat()
+        nbt["DataVersion"] = tag.Int(5009)
+        states = nbt["sections"][0]["block_states"]
+        states["palette"][1] = tag.Compound({
+            "": tag.String("minecraft:stone"),
+            "properties": tag.Compound({"waterlogged": tag.String("true")}),
+        })
+        states["data"] = _byte_array(states["data"])
+        bufs, _ = self.render(nbt)
+        self.assertEqual(int(bufs.color[0, 0]), 0xFF2B519C)
+        self.assertEqual(int(bufs.water_rgb[0, 0]), 0xFF7D7D7D)
+
+    def test_bad_byte_arrays_are_isolated(self):
+        good = packed_section(4, ["minecraft:air", "minecraft:grass_block"],
+                              {(8, 0, 8): 1}, biome_compound(["minecraft:swamp"]))
+        good["biomes"]["data"] = tag.ByteArray([1, 2, 3])
+        bad = packed_section(5, ["minecraft:air", "minecraft:dirt"], {})
+        nbt = chunk([bad, good])
+        nbt["DataVersion"] = tag.Int(5009)
+        for length in (0, 8, 2040, 2047, 2049, 2056):
+            with self.subTest(length=length):
+                bad["block_states"]["data"] = tag.ByteArray(np.zeros(length, dtype=np.int8))
+                bufs, count = self.render(nbt)
+                self.assertEqual(count, 1)
+                self.assertEqual(int(bufs.color[8, 8]), 0xFF536C33)
+                self.assertEqual(terrain.chunk_terrain_color(nbt), 0x536C33)
 
 
 class ShadeTests(unittest.TestCase):
@@ -313,6 +368,40 @@ class UnpackTests(unittest.TestCase):
             got = maprender.unpack_indices(data, 4096, bits=bits)
             self.assertEqual(got.tolist(), values, "bits=%d" % bits)
 
+    def test_signed_byte_array_matches_long_array(self):
+        for bits in (4, 5, 6, 7, 8):
+            with self.subTest(bits=bits):
+                values = self._sample(bits)
+                words = self._packed_longs(values, bits)
+                data = _byte_array(words)
+                self.assertTrue(np.any(np.asarray(data) < 0))
+                self.assertEqual(maprender.unpack_indices(data, 4096).tolist(), values)
+                self.assertEqual(maprender.unpack_indices(tag.LongArray(words), 4096).tolist(),
+                                 values)
+
+    def test_biome_byte_array_preserves_high_and_low_bits(self):
+        biomes = biome_compound(["minecraft:plains", "minecraft:swamp"])
+        biomes["data"] = tag.ByteArray([-128, 0, 0, 0, 0, 0, 0, 1])
+        values = maprender._biome_volume({"biomes": biomes}).reshape(-1)
+        self.assertEqual(np.flatnonzero(values == "minecraft:swamp").tolist(), [0, 63])
+
+    def test_biome_three_and_four_bit_palettes_both_have_four_words(self):
+        for size in (5, 9):
+            names = ["test:biome_%d" % i for i in range(size)]
+            expected = [i % size for i in range(64)]
+            biomes = biome_compound(names, expected)
+            self.assertEqual(len(biomes["data"]), 4)
+            for data in (biomes["data"], _byte_array(biomes["data"])):
+                biomes["data"] = data
+                values = maprender._biome_volume({"biomes": biomes}).reshape(-1)
+                self.assertEqual(values.tolist(), [names[i] for i in expected])
+
+    def test_invalid_storage_type_or_incomplete_words(self):
+        for data in (tag.IntArray(np.zeros(256, dtype=np.int32)),
+                     tag.ByteArray([1]), tag.LongArray([0])):
+            with self.assertRaises(ValueError):
+                maprender.unpack_indices(data, 4096)
+
     def test_continuous_legacy_is_different_at_bit_5(self):
         """同样的 long 数组，用错布局解出来的值必须不同（防止回归到连续位流）。"""
         values = self._sample(5)
@@ -328,6 +417,27 @@ class UnpackTests(unittest.TestCase):
             got = maprender.unpack_indices(data, 4096, bits=bits,
                                            legacy_continuous=True)
             self.assertEqual(got.tolist(), values, "bits=%d" % bits)
+
+    def test_legacy_map_and_thumbnail_share_continuous_layout(self):
+        for bits in (5, 6, 7):
+            with self.subTest(bits=bits):
+                index = 1 << (bits - 1)
+                names = [_entry("minecraft:air") for _ in range(index)]
+                names.append(_entry("minecraft:stone"))
+                values = [0] * 4096
+                values[15 * 256 + 4 * 16 + 12] = index
+                section = tag.Compound({
+                    "Y": tag.Byte(0), "Palette": tag.List[tag.Compound](names),
+                    "BlockStates": tag.LongArray(self._continuous_longs(values, bits)),
+                })
+                nbt = tag.Compound({
+                    "DataVersion": tag.Int(2230),
+                    "Level": tag.Compound({"Sections": tag.List[tag.Compound]([section])}),
+                })
+                bufs = maprender.new_buffers()
+                self.assertEqual(maprender.render_chunk(nbt, 0, 0, bufs), 1)
+                self.assertEqual(int(bufs.color[4, 12]), 0xFF7D7D7D)
+                self.assertEqual(terrain.chunk_terrain_color(nbt), 0x7D7D7D)
 
     def test_four_bit_fast_path(self):
         data = np.zeros(256, dtype=np.int64)
@@ -405,6 +515,7 @@ class RenderModeTests(unittest.TestCase):
             maprender.render_key(319, False, True),
         }
         self.assertEqual(len(keys), 4)
+        self.assertNotIn("v2_h319_t", keys)  # 旧版错误解码的 ByteArray 贴图不能复用
 
     def test_stops_after_all_columns_filled(self):
         """地表已经铺满、没有待找水底的列时，下面的 section 不必再解。"""

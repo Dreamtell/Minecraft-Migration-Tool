@@ -335,18 +335,18 @@ v5 之后**开发主线是 Qt 主界面**（`Minecraft迁移工具/ui/qt_main/`�
 - 细节见 `docs/CRASH_ANALYSER_INTEGRATION.md`；回归 `tools/test_crash_*.py` 与
   `tools/test_qt_crash_page.py`。
 
-### `core/mca`（存档区块读写，尚无界面入口）
+### `core/mca` 与 Qt 区块管理（2026-12-16）
 
-- 12 个模块、2,600 行，移植自 MCA Selector 的 `io/mca` / `selection` / `filter`：读写
-  `r.<x>.<z>.mca`（含 entities / poi 与外置 `.mcc`）、解析区块 NBT、过滤表达式
-  （Java 原样语义）、删除 / 导出 / 导入。
-- **产品代码零 import**：全仓消费者只有 `tools/test_mca_*.py`（5 个文件）和夹具
-  `tools/_mca_truth.py`；没有界面入口，ops 也没有进度回调 / 取消。
-- 依赖是「用到时才必需」：`nbtlib` + `numpy` 是 `nbtio.py` / `ops.py` 的顶层 import；`lz4` 与
-  `xxhash` 在 `lz4block.py` 里是 try/except 的可选 import（`xxhash` 缺了走纯 Python 后备）。
-  所以**哪天顶层 `import core.mca`，`nbtlib` / `numpy` 就从可选变硬依赖**，启动路径要重新量；
-  `lz4` 缺了不会优雅降级，而是读写 LZ4 区块时抛 `RuntimeError`（不是 `McaError`）。
-- 回归：`python tools/run_all.py mca` 只跑那 5 个测试文件。
+- Qt 主窗口顶栏「⛏ 区块管理」打开 `ui/qt_main/chunk_page.py`。核心层负责读写、选区、过滤、
+  地图、删除、导出和偏移导入。使用时需要 `nbtlib`、`numpy`，LZ4Block 编解码需要 `lz4`。
+- `ops.py` 按目标区域准备写入。默认导入时目标任一同坐标数据已存在就整块跳过。
+  允许覆盖时源中缺少的实体或 POI 沿用目标数据。预览不改缓存，遇到目标容器坏槽时跳过相应区域。
+- `backup.py` 在开启备份后复制将被改写的旧区域文件和全部外置引用，回读检查后才开始写盘。
+  保存中途失败会停止后续写入，跨文件没有自动回滚。手动恢复见 [MCA 模块说明第 7 节](MCA_MODULE.md#7-备份与手动恢复)。
+- `relocate.py` 处理常见原版坐标与整节 Y 偏移。实体 UUID 保留，高度范围按源数据推算。
+  新旧调色板和地图缓存变更见 [Qt 交接第 20 节](HANDOFF-qt-main.md#20-区块管理与存档写入2026-12-16)。
+- 回归运行 `python tools/run_all.py mca` 与 `python tools/run_all.py qt_chunk_page`。
+  下一步在离线世界副本检查跨维度高度、重复实体标识和恢复后的游戏载入。
 
 ### Qt 主界面 2026-11~12 新增的模块
 

@@ -9,8 +9,8 @@
      界面用 ``load_region_tile`` 直接读，不在 UI 线程解析 NBT。
 
 位解包严格按 Java 的 long 索引：每个 long 从最低位开始存 index，
-``index = y*256 + z*16 + x``。nbtlib 的 LongArray 是 ``>i8``，必须先
-``astype(np.uint64)`` 转成本机字节序，否则整体位序会反。
+``index = y*256 + z*16 + x``。LongArray 和 5009 起的 ByteArray 都先按
+大端 long 读取，再转成本机字节序。
 """
 
 import functools
@@ -22,6 +22,8 @@ from pathlib import Path
 import numpy as np
 
 from . import terrain
+from .terrain import unpack_indices
+from .versions import palette_name
 
 REGION_PX = 512
 CHUNK_PX = 16
@@ -48,59 +50,6 @@ def new_buffers():
     return RegionBuffers()
 
 
-# ------------------------------------------------------------------ 位解包
-
-
-def _as_u64(data):
-    if data is None:
-        return np.zeros(0, dtype=np.uint64)
-    array = np.asarray(data, dtype=np.int64).reshape(-1)
-    # LongArray 是 >i8；astype 会按数值转换成本机 uint64，.view(uint8) 才是小端。
-    return array.astype(np.uint64)
-
-
-def unpack_indices(data, count, bits=None, *, legacy_continuous=False):
-    """LongArray -> count 个索引。
-
-    ``legacy_continuous`` 对应 1.13–1.15（DataVersion < 2529）的连续位流：
-    一个索引可以跨两个 long。1.16+ 之后（包括 1.18/1.20）改成“每个 long
-    只放 floor(64/bits) 个索引，绝不跨 long”，必须用 ``index // per`` 和
-    ``(index % per) * bits`` 取值；两者在 5/6/7 bit 时结果完全不同。
-    """
-    array = _as_u64(data)
-    if count <= 0:
-        return np.zeros(0, dtype=np.uint16)
-    if bits is None:
-        bits = max(4, array.size * 64 // count) if array.size else 4
-    if array.size == 0 or bits <= 0:
-        return np.zeros(count, dtype=np.uint16)
-    if bits == 4 and count == 4096 and array.size * 8 == count // 2:
-        raw = array.view(np.uint8)
-        out = np.empty((raw.size, 2), dtype=np.uint8)
-        out[:, 0] = raw & 0x0F
-        out[:, 1] = raw >> 4
-        return out.reshape(-1).astype(np.uint16)
-    if legacy_continuous:
-        raw = array.view(np.uint8)
-        stream = np.unpackbits(raw, bitorder="little")
-        need = count * bits
-        if stream.size < need:
-            stream = np.concatenate(
-                [stream, np.zeros(need - stream.size, dtype=np.uint8)])
-        stream = stream[:need].reshape(count, bits).astype(np.uint32)
-        weights = (np.uint32(1) << np.arange(bits, dtype=np.uint32))
-        return (stream * weights).sum(axis=1).astype(np.uint16)
-
-    per_long = 64 // bits
-    if per_long <= 0:                      # 超过 64 位的调色板不可能存在
-        return np.zeros(count, dtype=np.uint16)
-    index = np.arange(count, dtype=np.int64)
-    shifts = ((index % per_long) * bits).astype(np.uint64)
-    mask = np.uint64((1 << bits) - 1)
-    values = (array[index // per_long] >> shifts) & mask
-    return values.astype(np.uint16)
-
-
 # ------------------------------------------------------------------ section
 
 
@@ -110,16 +59,15 @@ def _biome_volume(section):
     if compound is None:
         return np.full((4, 4, 4), "", dtype=object)
     palette = compound.get("palette")
-    names = [str(entry) for entry in (palette or ())]
+    names = [palette_name(entry) or "" for entry in (palette or ())]
     if not names:
         names = [""]
     data = compound.get("data")
-    if data is None:
-        indices = np.zeros(64, dtype=np.uint16)
-    else:
-        arr = _as_u64(data)
-        biome_bits = int(arr.size)              # Java: biomes.length >> 3 = long 数
-        indices = unpack_indices(data, 64, bits=biome_bits)
+    try:
+        indices = unpack_indices(data, 64, palette_size=len(names))
+    except ValueError:
+        # 坏掉的群系数据只影响染色，不丢整节地形。
+        return np.full((4, 4, 4), "", dtype=object)
     position = np.clip(indices.reshape(4, 4, 4), 0, len(names) - 1)
     lookup = np.asarray(names, dtype=object)
     return lookup[position]
@@ -142,7 +90,11 @@ def _section_arrays(section, palette, legacy_continuous=False):
                 return None
         indices = np.zeros(4096, dtype=np.uint16)
     else:
-        indices = unpack_indices(data, 4096, legacy_continuous=legacy_continuous)
+        try:
+            indices = unpack_indices(data, 4096, legacy_continuous=legacy_continuous,
+                                     palette_size=len(names))
+        except ValueError:
+            return None                   # 跳过损坏的方块数据，仍能渲染其它节
     indices = indices.reshape(16, 16, 16)       # (y, z, x)
     transparent = np.asarray([name in palette.transparent for name in names], dtype=bool)
     water = np.asarray([name in palette.water for name in names], dtype=bool)
@@ -234,15 +186,6 @@ def _write_bottom(bufs, chunk_x, chunk_z, xs, zs, terrain_h, water_rgb):
     py = (int(chunk_z) & 31) * CHUNK_PX + zs
     bufs.terrain_h[py, px] = np.asarray(terrain_h, dtype=np.int16)
     bufs.water_rgb[py, px] = np.asarray(water_rgb, dtype=np.uint32)
-
-
-def _legacy_continuous(nbt):
-    """1.13–1.15 的调色板是连续位流；1.16（2529）起按 long 对齐。"""
-    try:
-        data_version = int(nbt.get("DataVersion") or 0)
-    except (TypeError, ValueError):
-        data_version = 0
-    return 0 < data_version < 2529
 
 
 def _render_layer(nbt, chunk_x, chunk_z, bufs, palette, height, legacy):
@@ -352,7 +295,7 @@ def render_chunk(nbt, chunk_x, chunk_z, bufs, palette=None,
     palette = palette or terrain.load_palette()
     if palette is None or nbt is None:
         return 0
-    legacy = _legacy_continuous(nbt)
+    legacy = terrain.legacy_continuous(nbt)
     if caves:
         return _render_caves(nbt, chunk_x, chunk_z, bufs, palette, height, legacy)
     if layer_only:
@@ -595,7 +538,7 @@ def _dimension_key_cached(dim_dir):
 def render_key(height=DEFAULT_HEIGHT, layer_only=False, caves=False):
     """渲染模式键：Y / 仅此层 / 洞穴任一变化都必须换一套缓存。"""
     mode = "c" if caves else ("l" if layer_only else "t")
-    return "v2_h%d_%s" % (int(height), mode)
+    return "v3_h%d_%s" % (int(height), mode)
 
 
 def region_stamp(region_path):

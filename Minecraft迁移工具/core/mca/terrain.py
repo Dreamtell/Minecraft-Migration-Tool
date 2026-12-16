@@ -22,6 +22,10 @@ import json
 import struct
 from pathlib import Path
 
+import numpy as np
+
+from .versions import palette_name
+
 # Java 版 BlockColor 的属性位
 TRANSPARENT = 0x01
 GRASS_TINT = 0x02
@@ -191,15 +195,84 @@ def _sections(nbt):
 
 def _palette_entry(entry):
     """调色板的一项 -> (方块名, {属性: 值})。兼容 1.13 的字符串调色板。"""
-    if hasattr(entry, "get"):
-        name = str(entry.get("Name", ""))
-        properties = entry.get("Properties")
-        props = {}
-        if properties is not None:
-            for key in properties:
-                props[str(key)] = str(properties[key])
-        return name, props
-    return str(entry), {}
+    name = palette_name(entry) or ""
+    if not hasattr(entry, "get"):
+        return name, {}
+    properties = entry.get("properties", entry.get("Properties"))
+    if not hasattr(properties, "items"):
+        return name, {}
+    return name, {str(key): str(value) for key, value in properties.items()}
+
+
+def _palette_words(data):
+    """按 NBT 数组类型兼容旧 LongArray 和 5009 起的大端 ByteArray。"""
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        data = np.frombuffer(data, dtype=np.uint8)
+    words = np.asarray(data)
+    if words.ndim != 1 or words.dtype.kind not in "iu" or words.itemsize not in (1, 8):
+        raise ValueError("调色板数据应为 ByteArray 或 LongArray")
+    if words.itemsize == 1:
+        # 与 Java ByteBuffer.wrap(data).asLongBuffer() 一致，保留负字节的位模式。
+        if words.size % 8:
+            raise ValueError("调色板字节数不是 8 的倍数")
+        words = np.ascontiguousarray(words).view(">u8")
+    return words.astype(np.uint64, copy=False)
+
+
+def legacy_continuous(nbt):
+    """1.13–1.15 的调色板是连续位流；1.16（2529）起按 long 对齐。"""
+    try:
+        data_version = int(nbt.get("DataVersion") or 0)
+    except (TypeError, ValueError):
+        data_version = 0
+    return 0 < data_version < 2529
+
+
+def unpack_indices(data, count, bits=None, *, legacy_continuous=False, palette_size=None):
+    """LongArray / ByteArray -> count 个索引。
+
+    ``legacy_continuous`` 对应 1.13–1.15（DataVersion < 2529）的连续位流：
+    一个索引可以跨两个 long。1.16+ 之后（包括 1.18/1.20）改成“每个 long
+    只放 floor(64/bits) 个索引，绝不跨 long”，必须用 ``index // per`` 和
+    ``(index % per) * bits`` 取值；两者在 5/6/7 bit 时结果完全不同。
+    """
+    if count <= 0:
+        return np.zeros(0, dtype=np.uint16)
+    if data is None:
+        return np.zeros(count, dtype=np.uint16)
+    array = _palette_words(data)
+    if bits is None:
+        # 3 位和 4 位的群系都占 4 个 long。调用方有调色板时优先用其大小。
+        minimum = 1 if count == 64 else 4
+        width = ((palette_size - 1).bit_length() if palette_size
+                 else array.size * 64 // count)
+        bits = max(minimum, width)
+    if not 1 <= bits <= 16:
+        raise ValueError("调色板位宽无效")
+    if bits == 4 and count == 4096 and array.size * 8 == count // 2:
+        raw = array.view(np.uint8)
+        out = np.empty((raw.size, 2), dtype=np.uint8)
+        out[:, 0] = raw & 0x0F
+        out[:, 1] = raw >> 4
+        return out.reshape(-1).astype(np.uint16)
+    if legacy_continuous:
+        if array.size * 64 < count * bits:
+            raise ValueError("连续调色板数据不足")
+        raw = array.view(np.uint8)
+        stream = np.unpackbits(raw, bitorder="little")
+        need = count * bits
+        stream = stream[:need].reshape(count, bits).astype(np.uint32)
+        weights = (np.uint32(1) << np.arange(bits, dtype=np.uint32))
+        return (stream * weights).sum(axis=1).astype(np.uint16)
+
+    per_long = 64 // bits
+    if len(array) != (count + per_long - 1) // per_long:
+        raise ValueError("调色板数据长度与位宽不符")
+    index = np.arange(count, dtype=np.int64)
+    shifts = ((index % per_long) * bits).astype(np.uint64)
+    mask = np.uint64((1 << bits) - 1)
+    values = (array[index // per_long] >> shifts) & mask
+    return values.astype(np.uint16)
 
 
 def _section_data(section):
@@ -229,6 +302,7 @@ def chunk_terrain_color(nbt, palette=None):
     sections.sort(key=lambda item: item[0], reverse=True)
 
     pending = list(_SAMPLES)
+    legacy = legacy_continuous(nbt)
     colors = []
     for _, section in sections:
         if not pending:
@@ -245,15 +319,17 @@ def chunk_terrain_color(nbt, palette=None):
             pending.clear()
             break
         lookup = _color_lookup(palette, entries)
-        bits = max(4, len(data) * 64 // 4096)
-        per_long = 64 // bits
-        mask = (1 << bits) - 1
+        try:
+            indices = unpack_indices(data, 4096, legacy_continuous=legacy,
+                                     palette_size=len(entries))
+        except ValueError:
+            continue
         still = []
         for x, z in pending:
             found = None
             for local_y in range(15, -1, -1):
                 index = (local_y * 256) + ((z & 15) * 16) + (x & 15)
-                value = (int(data[index // per_long]) >> ((index % per_long) * bits)) & mask
+                value = int(indices[index])
                 if value < len(lookup):
                     found = lookup[value]
                     if found is not None:

@@ -9,27 +9,26 @@
 
 共同约定：
   * dry_run=True 时只统计、不落盘，可以用它先给用户看计划
-  * backup_root 给定时，修改前把要动的原文件复制到 <backup_root>/<region|entities|poi>/ 下
-    （按整个区域文件备份，不是按区块；颗粒粗但简单可靠）
-  * 单个区块读不出来只记进 report.errors，其它区块照常处理
-  * 不带偏移的导入是字节级搬运（压缩数据原样写回）；带偏移时解压、改坐标、按原压缩类型重压
-  * 带偏移的导入会更新区块的 xPos/zPos 和实体的 Position / Pos；Java 版还处理了海豚、
-    乌龟、末影水晶等实体的特殊坐标字段，这里没有做，偏移导入这些实体会留下旧坐标
+  * 指定备份目录时，删除和导入在第一次写入前备份整批 .mca 和引用的 .mcc
+  * 导入按区块决定是否跳过，地形、实体和兴趣点全部准备好后才允许写入
+  * 不带偏移时原样搬运压缩数据，带偏移时解压、重定位、按原压缩类型重压
 """
 
-import shutil
+import struct
+import tempfile
+from contextlib import nullcontext
+from operator import index as integer_index
 from pathlib import Path
 
-import numpy as np
-from nbtlib import tag
-
 from . import compression as comp_mod
-from . import versions
-from .errors import ChunkReadError, RegionFormatError
-from .region import Region, Slot, chunk_index
-from .selection import chunk_to_region
-
-KIND_DIRS = ("region", "entities", "poi")
+from .backup import backup_regions
+from .chunkdata import KINDS, DimensionRegions
+from .errors import ChunkReadError, McaError, OversizedChunkError, RegionFormatError
+from .nbtio import data_version, parse_nbt, serialize_nbt
+from .region import MAX_INLINE_PAYLOAD, OVERSIZE_MIN_DATA_VERSION, Slot, chunk_index
+from .relocate import (relocate_entities_chunk, relocate_poi_chunk, relocate_region_chunk,
+                       section_range)
+from .selection import Selection, chunk_to_region
 
 
 class OpReport:
@@ -61,113 +60,130 @@ def _check_simple(selection):
         raise ValueError("反选状态下没有有限的区块集合；请先取消反选再执行")
 
 
-def _backup(paths, backup_root, report):
-    if backup_root is None:
-        return
-    backup_root = Path(backup_root)
-    for path in paths:
-        path = Path(path)
-        if not path.exists():
+def _target_files(target, coords, kinds, report):
+    """不能重写含坏槽的目标文件，Region.save 只会保留可读槽。"""
+    try:
+        files = {}
+        for kind in kinds:
+            region = target.region(kind, *coords)
+            if region.corrupt:
+                index, reason = next(iter(region.corrupt.items()))
+                raise RegionFormatError("区块 %s 损坏，跳过整组区域文件：%s"
+                                        % (region.chunk_coords(index), reason))
+            files[kind] = region
+        return files
+    except (McaError, OSError) as exc:
+        report.errors.append((coords[0] * 32, coords[1] * 32, "%s: %s" % (kind, exc)))
+        return None
+
+
+# 暂存文件只在一次导入中顺序读写，记录槽序号、压缩类型、时间戳和载荷长度。
+_SLOT_HEADER = struct.Struct(">HBIQ")
+_SPOOL_LIMIT = 8 * 1024 * 1024
+
+
+def _stage_changes(changes, spool):
+    """导入只在内存保留每个区域的槽数，删除只需记住槽序号。"""
+    for coords, group in changes:
+        if spool is None:
+            yield coords, group
             continue
-        dest = backup_root / path.parent.name / path.name
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, dest)
-        report.backups.append(dest)
+        counts = {}
+        for kind, slots in group.items():
+            counts[kind] = len(slots)
+            for index, slot in slots.items():
+                spool.write(_SLOT_HEADER.pack(index, slot.compression, slot.timestamp,
+                                              len(slot.data)))
+                spool.write(slot.data)
+        yield coords, counts
 
 
-def _record_file(report, path):
-    path = Path(path)
-    if path.exists():
-        report.files.append(path)
+def _read_slots(spool, count):
+    slots = {}
+    for _ in range(count):
+        header = spool.read(_SLOT_HEADER.size)
+        if len(header) != _SLOT_HEADER.size:
+            raise OSError("导入暂存文件头不完整")
+        index, compression, timestamp, size = _SLOT_HEADER.unpack(header)
+        data = spool.read(size)
+        if len(data) != size:
+            raise OSError("导入暂存区块数据不完整")
+        slots[index] = Slot(compression, data, timestamp)
+    return slots
 
 
-def _level_or_root(nbt):
-    """1.18 之前坐标在 Level 里，之后在根上。返回该写入的复合标签。"""
-    level = nbt.get("Level")
-    return level if level is not None else nbt
+def _apply_changes(target, changes, report, backup_root, *, deleting=False):
+    """预览或未开启备份时逐区域处理。开启备份时先准备整批再写盘。"""
+    if report.dry_run or backup_root is None:
+        return _write_changes(target, changes, report, deleting)
+    with (nullcontext() if deleting else
+          tempfile.SpooledTemporaryFile(max_size=_SPOOL_LIMIT)) as spool:
+        plan = list(_stage_changes(changes, spool))
+        if spool is not None:
+            spool.seek(0)
+        originals = (target.region(kind, *coords)
+                     for coords, group in plan for kind in group)
+        report.backups = backup_regions(originals, backup_root)
+        return _write_changes(target, plan, report, deleting, spool)
 
 
-def relocate_region_chunk(nbt, offset_blocks):
-    """按方块偏移改写区块的 xPos/zPos。缺坐标字段时返回 False（Java 版同样跳过）。"""
-    dx, dz = offset_blocks[0] // 16, offset_blocks[2] // 16
-    if dx == 0 and dz == 0:
-        return True
-    target = _level_or_root(nbt)
-    x = target.get("xPos")
-    z = target.get("zPos")
-    if x is None or z is None:
-        return False
-    target["xPos"] = tag.Int(int(x) + dx)
-    target["zPos"] = tag.Int(int(z) + dz)
-    return True
-
-
-def relocate_entities_chunk(nbt, offset_blocks):
-    """改写实体区块的 Position 和每个实体的 Pos（1.17 起实体坐标是绝对的）。"""
-    ox, oy, oz = offset_blocks
-    if ox == 0 and oy == 0 and oz == 0:
-        return True
-    target = _level_or_root(nbt)
-    position = target.get("Position")
-    if position is not None and len(position) >= 2:
-        # nbtlib 的数组是 numpy 只读视图，只能整体换一个新数组
-        target["Position"] = tag.IntArray(np.array(
-            [int(position[0]) + ox // 16, int(position[1]) + oz // 16], dtype=np.int32))
-    for entity in target.get("Entities") or ():
-        pos = entity.get("Pos") if hasattr(entity, "get") else None
-        if pos is not None and len(pos) == 3:
-            entity["Pos"] = tag.List[tag.Double]([
-                tag.Double(float(pos[0]) + ox),
-                tag.Double(float(pos[1]) + oy),
-                tag.Double(float(pos[2]) + oz),
-            ])
-    return True
+def _write_changes(target, changes, report, deleting, spool=None):
+    for coords, group in changes:
+        affected = set()
+        try:
+            if spool is not None:
+                # 同一目标区域内的所有数据读齐后再落第一个文件。
+                kind = "暂存区块"
+                group = {name: _read_slots(spool, count) for name, count in group.items()}
+            for kind, slots in group.items():
+                region = target.region(kind, *coords)
+                if not report.dry_run:
+                    for index, slot in slots.items():
+                        if slot is None:
+                            region.delete_chunk(index)
+                        else:
+                            region.set_slot(index, slot)
+                    region.path.parent.mkdir(parents=True, exist_ok=True)
+                    region.save()
+                if deleting or not report.dry_run:
+                    report.files.append(region.path)  # 包括删空后已移除的文件
+                affected.update(slots)
+        except (McaError, OSError) as exc:
+            # 不让保存失败的内存镜像混进下一次调用。已保存的文件保留在报告里。
+            target.close()
+            report.errors.append((coords[0] * 32, coords[1] * 32,
+                                  "%s 写入失败，已停止后续写入：%s" % (kind, exc)))
+            break
+        if deleting:
+            report.deleted += len(affected)
+        else:
+            report.imported += len(affected)
+    return report
 
 
 # ----------------------------------------------------------------- 删除
 
-def delete_chunks(regions, selection, *, dry_run=False, backup_root=None):
-    """删除选区内的区块（region、entities、poi 同时删）。
+def _deletions(regions, selection, report):
+    for coords in selection.region_coords():
+        files = _target_files(regions, coords, KINDS, report)
+        if files is None:
+            continue
+        selected = selection.chunks_in_region(*coords)
+        group = {}
+        for kind, region in files.items():
+            slots = dict.fromkeys(i for i in region.slots if i in selected)
+            if slots:
+                group[kind] = slots
+        if group:
+            yield coords, group
 
-    regions 是 DimensionRegions；selection 的坐标是区块坐标。
-    没有该区块的地方跳过，不算错误。
-    """
+
+def delete_chunks(regions, selection, *, dry_run=False, backup_root=None):
+    """删除所选位置的地形、实体和兴趣点，同一位置只计一次。"""
     _check_simple(selection)
     report = OpReport(dry_run)
-    per_region = {}
-    for chunk_x, chunk_z in selection.iter_chunks():
-        region = chunk_to_region(chunk_x, chunk_z)
-        per_region.setdefault(region, []).append(chunk_index(chunk_x, chunk_z))
-
-    for (region_x, region_z), indices in sorted(per_region.items()):
-        for kind in KIND_DIRS:
-            try:
-                region = regions.region(kind, region_x, region_z)
-            except (RegionFormatError, OSError) as exc:
-                report.errors.append((region_x * 32, region_z * 32, "%s: %s" % (kind, exc)))
-                continue
-            touched = False
-            for index in indices:
-                if region.get_slot(index) is None:
-                    continue
-                region.delete_chunk(index)
-                touched = True
-                if kind == "region":
-                    report.deleted += 1
-            if not touched:
-                continue
-            path = region.path
-            if not dry_run:
-                _backup([path], backup_root, report)
-                try:
-                    region.save()
-                except OSError as exc:
-                    report.errors.append((region_x * 32, region_z * 32, str(exc)))
-                    continue
-                _record_file(report, path)
-            else:
-                _record_file(report, path)
-    return report
+    changes = _deletions(regions, selection, report)
+    return _apply_changes(regions, changes, report, backup_root, deleting=True)
 
 
 # ----------------------------------------------------------------- 导出
@@ -178,46 +194,10 @@ def export_chunks(regions, selection, out_root, *, copy_entities=True, copy_poi=
 
     保留原来的压缩类型和时间戳；entities / poi 只有选区里确实有数据时才写。
     """
-    _check_simple(selection)
-    report = OpReport(dry_run)
-    out_root = Path(out_root)
-    kinds = ["region"]
-    if copy_entities:
-        kinds.append("entities")
-    if copy_poi:
-        kinds.append("poi")
-
-    per_region = {}
-    for chunk_x, chunk_z in selection.iter_chunks():
-        region = chunk_to_region(chunk_x, chunk_z)
-        per_region.setdefault(region, []).append(chunk_index(chunk_x, chunk_z))
-
-    for (region_x, region_z), indices in sorted(per_region.items()):
-        for kind in kinds:
-            try:
-                source = regions.region(kind, region_x, region_z)
-            except (RegionFormatError, OSError) as exc:
-                report.errors.append((region_x * 32, region_z * 32, "%s: %s" % (kind, exc)))
-                continue
-            picked = [index for index in indices if source.get_slot(index) is not None]
-            if not picked:
-                continue
-            if not dry_run:
-                (out_root / kind).mkdir(parents=True, exist_ok=True)
-            # 用 open 而不是新建：目标目录里已有别的区块时保留它们（可重复导出到同一目录）
-            dest = Region.open(out_root / kind / source.path.name)
-            for index in picked:
-                dest.set_slot(index, source.get_slot(index))
-                if kind == "region":
-                    report.exported += 1
-            if dry_run:
-                continue
-            try:
-                dest.save()
-            except OSError as exc:
-                report.errors.append((region_x * 32, region_z * 32, str(exc)))
-                continue
-            _record_file(report, dest.path)
+    with DimensionRegions(out_root) as target:
+        report = import_chunks(regions, target, selection, overwrite=True, dry_run=dry_run,
+                               copy_entities=copy_entities, copy_poi=copy_poi)
+    report.exported, report.imported = report.imported, 0
     return report
 
 
@@ -225,92 +205,93 @@ def export_chunks(regions, selection, out_root, *, copy_entities=True, copy_poi=
 
 def import_chunks(source, target, selection, *, offset=(0, 0, 0), overwrite=False,
                   dry_run=False, copy_entities=True, copy_poi=True, backup_root=None):
-    """把 source 选区里的区块导入 target，可带方块偏移。
+    """按地形区块导入，默认目标位置的任一组成部分已存在就整块跳过。
 
-    offset 是 (x, y, z) 方块数；x/z 换算成区块偏移用向下取整（与 Java 的 >>4 一致）。
-    目标位置已有区块且 overwrite=False 时跳过。
-    返回的 report.imported 是真正写入的目标区块数。
+    offset 单位为方块。保留核心 API 对 X/Z 向下取整的约定，实体和 POI
+    同步使用取整后的方块偏移。Y 必须整节移动，Qt 入口三轴均要求整节。
     """
     _check_simple(selection)
-    if len(offset) != 3:
-        raise ValueError("offset 必须是 (x, y, z) 三个方块数")
-    report = OpReport(dry_run)
+    try:
+        x, y, z = map(integer_index, offset)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("偏移必须是三个整数（方块）") from exc
+    if y % 16:
+        raise ValueError("Y 偏移必须是 16 的倍数")
+    if source.root.resolve() == target.root.resolve():
+        raise ValueError("源维度和目标维度不能是同一个目录")
+    if backup_root is not None and Path(backup_root).resolve().is_relative_to(source.root.resolve()):
+        raise ValueError("备份目录不能放在源维度里")
+
+    offset = (x // 16 * 16, y, z // 16 * 16)
     kinds = ["region"]
     if copy_entities:
         kinds.append("entities")
     if copy_poi:
         kinds.append("poi")
-    zero_offset = tuple(offset) == (0, 0, 0)
-
-    # 先把目标区域文件读进来（覆盖判断和写入都靠它），按区域归并
-    pending = {}          # (kind, region) -> {index: (nbt_executor, slot)}
-    for chunk_x, chunk_z in selection.iter_chunks():
-        target_x = chunk_x + offset[0] // 16
-        target_z = chunk_z + offset[2] // 16
-        for kind in kinds:
-            try:
-                source_region = source.region(kind, *chunk_to_region(chunk_x, chunk_z))
-            except (RegionFormatError, OSError) as exc:
-                report.errors.append((chunk_x, chunk_z, "%s: %s" % (kind, exc)))
-                continue
-            source_index = chunk_index(chunk_x, chunk_z)
-            slot = source_region.get_slot(source_index)
-            if slot is None:
-                continue
-            region = chunk_to_region(target_x, target_z)
-            index = chunk_index(target_x, target_z)
-            try:
-                target_region = target.region(kind, *region)
-            except (RegionFormatError, OSError) as exc:
-                report.errors.append((target_x, target_z, "目标区域打不开：%s" % exc))
-                continue
-            if target_region.get_slot(index) is not None and not overwrite:
-                if kind == "region":
-                    report.skipped += 1
-                continue
-            pending.setdefault((kind, region), {})[index] = (chunk_x, chunk_z, slot)
-
-    for (kind, region), entries in sorted(pending.items(), key=lambda item: (item[0][0], item[0][1])):
-        target_region = target.region(kind, *region)
-        if not dry_run:
-            _backup([target_region.path], backup_root, report)
-        touched = False
-        for index, (chunk_x, chunk_z, slot) in sorted(entries.items()):
-            try:
-                new_slot = _prepare_slot(kind, slot, offset, zero_offset)
-            except ChunkReadError as exc:
-                report.errors.append((chunk_x, chunk_z, str(exc)))
-                continue
-            if new_slot is None:
-                report.errors.append((chunk_x, chunk_z, "重定位失败：区块缺坐标字段"))
-                continue
-            target_region.set_slot(index, new_slot)
-            touched = True
-            if kind == "region":
-                report.imported += 1
-        if touched and not dry_run:
-            try:
-                target_region.path.parent.mkdir(parents=True, exist_ok=True)
-                target_region.save()
-            except OSError as exc:
-                report.errors.append((region[0] * 32, region[1] * 32, str(exc)))
-                continue
-            _record_file(report, target_region.path)
-    return report
+    report = OpReport(dry_run)
+    changes = _imports(source, target, selection, offset, overwrite, kinds, report)
+    return _apply_changes(target, changes, report, backup_root)
 
 
-def _prepare_slot(kind, slot, offset, zero_offset):
-    """返回要写进目标文件的 Slot；重定位失败返回 None。"""
-    if zero_offset or kind == "poi":
-        return Slot(slot.compression, slot.data, slot.timestamp)
-    from .nbtio import parse_nbt, serialize_nbt
+def _imports(source, target, selection, offset, overwrite, kinds, report):
+    dx, dz = offset[0] // 16, offset[2] // 16
+    # 一个目标区域可能跨四个源区域。只按目标聚合，避免多次写回同一文件。
+    dest = selection if not (dx or dz) else Selection.from_chunks(
+        (cx + dx, cz + dz) for cx, cz in selection.iter_chunks())
+    for coords in dest.region_coords():
+        files = _target_files(target, coords, kinds if overwrite else KINDS, report)
+        if files is None:
+            continue
+        group = {}
+        for index in dest.chunks_in_region(*coords):
+            tx, tz = files["region"].chunk_coords(index)
+            cx, cz = tx - dx, tz - dz
+            src_coords = chunk_to_region(cx, cz)
+            src_index = chunk_index(cx, cz)
+            prepared = {}
+            bounds = None
+            try:
+                for kind in kinds:
+                    region = source.region(kind, *src_coords)
+                    if src_index in region.corrupt:
+                        raise ChunkReadError(region.corrupt[src_index])
+                    slot = region.get_slot(src_index)
+                    if kind == "region":
+                        if slot is None:
+                            break  # 缺少源地形，不能单独导入实体或 POI
+                        if not overwrite and any(f.has_chunk(index) for f in files.values()):
+                            report.skipped += 1
+                            break
+                    if slot is not None:
+                        prepared[kind], bounds = _prepare_slot(kind, slot, offset, bounds)
+            except (McaError, OSError, ValueError, TypeError, KeyError, AttributeError,
+                    IndexError, OverflowError, struct.error, RuntimeError) as exc:
+                report.errors.append((cx, cz, "%s: %s" % (kind, exc)))
+                continue
+            # 只有该坐标的所有数据都可用时才纳入写入计划。
+            for kind, slot in prepared.items():
+                group.setdefault(kind, {})[index] = slot
+        if group:
+            yield coords, group
+
+
+def _prepare_slot(kind, slot, offset, bounds):
+    """地形先于实体和 POI 处理，同一坐标共用地形给出的高度范围。"""
+    if not any(offset):
+        return slot, bounds
     nbt = parse_nbt(comp_mod.decompress(slot.compression, slot.data))
     if kind == "region":
-        if not relocate_region_chunk(nbt, offset):
-            return None
+        if offset[1]:
+            bounds = section_range(nbt)
+        moved = relocate_region_chunk(nbt, offset)
     elif kind == "entities":
-        if not relocate_entities_chunk(nbt, offset):
-            return None
+        moved = relocate_entities_chunk(nbt, offset)
+    else:
+        moved = relocate_poi_chunk(nbt, offset, bounds=bounds)
+    if not moved:
+        raise ChunkReadError("重定位失败，区块缺少坐标或区段数据")
     compression = slot.compression if slot.compression in comp_mod.WRITABLE else comp_mod.ZLIB
     payload = comp_mod.compress(compression, serialize_nbt(nbt))
-    return Slot(compression, payload, slot.timestamp)
+    if len(payload) > MAX_INLINE_PAYLOAD and data_version(nbt) < OVERSIZE_MIN_DATA_VERSION:
+        raise OversizedChunkError("重定位后的区块过大，当前版本不支持外置 .mcc")
+    return Slot(compression, payload, slot.timestamp), bounds

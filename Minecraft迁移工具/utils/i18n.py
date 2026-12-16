@@ -2681,6 +2681,86 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "{0:.1f} 秒": "{0:.1f}s",
     "⚠ 目标目录不存在:{0}": "⚠ Target folder does not exist: {0}",
     "⚠ 打不开目标文件夹:{0}": "⚠ Could not open the target folder: {0}",
+    # Qt 区块管理
+    "导入会保留实体 UUID。同一世界内复制可能产生重复的实体标识。":
+        "Imports preserve entity UUIDs. Copying within a world can create duplicate entity IDs.",
+    "将导出 {0} 个区块到：{1}": "Export {0} chunks to {1}.",
+    "目标目录已有同名区域文件时会合并，同序号区块会被直接覆盖。导出不会自动备份。":
+        "Existing region files are merged. Matching chunks are overwritten without a backup.",
+    "导出计划中有 {0} 个错误，受影响的区块将跳过，详情见日志。":
+        "Errors in the export plan: {0}. Affected chunks will be skipped. See the log for details.",
+    "导出计划中有 {0} 个错误，未执行导出，详情见日志。":
+        "Errors in the export plan: {0}. No chunks were exported. See the log for details.",
+    "选区中没有可导出的地形区块。": "The selection contains no terrain chunks to export.",
+    "已变更区域文件 {0} 个": "Region files changed: {0}",
+    "已变更：{0}": "Changed: {0}",
+    "已备份 {0} 个文件，日志仅列出前 5 个。":
+        "Backed up {0} files. Only the first 5 are listed here.",
+    "部分文件已变更，操作不会自动回滚。请核对日志，必要时手动恢复。":
+        "Some files changed. There is no automatic rollback. Check the log and restore manually if needed.",
+    "主世界": "Overworld",
+    "下界": "Nether",
+    "末地": "End",
+    "{0}（外部）": "{0} (external)",
+    "（{0} 个区域文件）": " (region files: {0})",
+    "（无 region/，扫描结果为 0）": " (no region/ folder, no terrain chunks)",
+    "先备份": "Back up first",
+    "覆盖已有": "Overwrite existing",
+    "偏移 x/y/z": "Offset x/y/z",
+    "偏移必须是三个整数（方块）": "Enter three whole numbers for the block offsets.",
+    "X、Y、Z 偏移都必须是 16 的倍数。":
+        "X, Y, and Z offsets must all be multiples of 16.",
+    "备份目录不能放在源维度或目标维度内。":
+        "The backup folder cannot be inside the source or target dimension.",
+    "写入前备份原 .mca 和关联的 .mcc。已有备份会保留，恢复需手动操作。":
+        "The original .mca and related .mcc files will be backed up before writing. "
+        "Existing backups are kept. Restore files manually.",
+    "目标位置已有地形、实体或兴趣点数据时，整块跳过。":
+        "A chunk is skipped when terrain, entity, or POI data already exists at its target.",
+    "源区块缺少实体或兴趣点数据时，会保留目标中对应的数据。":
+        "When the source has no entity or POI data, the corresponding target data is kept.",
+    "Y 偏移会同时移动方块、实体和兴趣点。":
+        "Y offsets move blocks, entities, and points of interest together.",
+    "不备份": "No backup",
+    "备份：{0}": "Backup: {0}",
+    "备份目录无效": "Invalid backup folder",
+    "勾选了「先备份」但还没选备份目录": "Select a backup folder or turn off backups.",
+    "没有导入区块": "No chunks imported",
+    "导入": "Import",
+    "导出": "Export",
+    "确认导入": "Confirm import",
+    "确认删除": "Confirm deletion",
+    "将把「{0}」的 {1} 个区块导入「{2}」。": "Import from {0} to {2}. Chunks to import: {1}.",
+    "方块偏移：({0}, {1}, {2}) → 区块偏移 ({3}, {4})":
+        "Block offset ({0}, {1}, {2}) → chunk offset ({3}, {4})",
+    "目标已有区块：{0}": "Existing target chunks: {0}",
+    "计划跳过 {0} 个已存在的目标区块。": "Existing target chunks to skip: {0}.",
+    "将删除 {0} 个区块，涉及 {1} 个区域文件。": "Chunks to delete: {0}. Affected region files: {1}.",
+    "维度：{0}": "Dimension: {0}",
+    "⚠ 部分区域文件删空后会直接消失。": "⚠ Empty region files will be removed.",
+    "检测到 session.lock，游戏可能正在运行，请先退出游戏。":
+        "Found session.lock. The game may be running. Quit the game before proceeding.",
+    "是否继续？": "Continue?",
+    "以下地形文件含坏块，删除时会跳过需要改写这些文件的区域。":
+        "The terrain files below contain corrupt chunks. Regions that would rewrite them are skipped.",
+    "删除计划中有 {0} 个错误，受影响的区域将跳过，详情见日志。":
+        "Errors in the delete plan: {0}. Affected regions will be skipped. See the log for details.",
+    "删除计划中有 {0} 个错误，未执行删除，详情见日志。":
+        "Errors in the delete plan: {0}. No chunks were deleted. See the log for details.",
+    "选区中没有可删除的区块。": "No chunks to delete in this selection.",
+    "导入计划中有 {0} 个错误，受影响的区块将跳过，详情见日志。":
+        "Errors in the import plan: {0}. Affected chunks will be skipped. See the log for details.",
+    "这次不会写入任何区块。": "No chunks will be written this time.",
+    "没有写入任何区块。": "No chunks were written.",
+    "目标已有数据，已跳过 {0} 个区块。请勾选「覆盖已有」或调整偏移。":
+        "Chunks skipped due to existing data: {0}. Enable overwrite or adjust the offset.",
+    "源选区中没有可导入的地形区块。": "The source selection contains no terrain chunks to import.",
+    "导入计划失败，共 {0} 个错误，未执行导入，详情见日志。":
+        "Errors in the import plan: {0}. No chunks were imported. See the log for details.",
+    "导入失败，共 {0} 个错误，详情见日志。":
+        "Import failed. Errors: {0}. See the log for details.",
+    "{0}部分失败，共 {1} 个错误，请重新预览。":
+        "{0} partially failed. Errors: {1}. Preview again.",
 }
 
 

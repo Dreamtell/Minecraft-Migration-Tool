@@ -19,6 +19,7 @@
 """
 import logging
 import math
+import operator
 import os
 import re
 import sys
@@ -266,8 +267,8 @@ def do_delete(dim_dir, selection, *, backup_root=None, dry_run=True, detect_corr
               progress=None) -> dict:
     """删除选区区块。dry_run=True 只出计划，不落盘。
 
-    detect_corrupt=True 时（只给 dry-run 计划用）会先打开了选区涉及的
-    区域文件，统计 region.corrupt（读不出的坏块）——保存会把它们从文件里丢掉。
+    detect_corrupt=True 时（只给 dry-run 计划用）先统计地形文件的坏块。
+    核心层会跳过需要改写损坏文件的区域，并在 errors 中报告。
     """
     started = time.time()
     sel = _as_selection(selection)
@@ -336,9 +337,7 @@ def do_import(source_dir, target_dir, selection, *, offset=(0, 0, 0), overwrite=
               progress=None) -> dict:
     """把源维度选区块导入目标维度。offset 是 (x, y, z) 方块数。
 
-    目标区块 = 源区块 + (x // 16, z // 16)；y 只移动实体 Pos，不移动方块。
-    x/z 必须是 16 的倍数：区块按整格移动，而实体的 Pos 按方块平移，
-    不是 16 的倍数会让实体和地形错开（Java 版的 offset 单位本来就是区块）。
+    三轴按 16 方块的整段移动。默认只向空位置写入，遇到已有数据则整块跳过。
     """
     started = time.time()
     sel = _as_selection(selection)
@@ -347,11 +346,13 @@ def do_import(source_dir, target_dir, selection, *, offset=(0, 0, 0), overwrite=
     if _same_path(src, dst):
         raise ValueError("源维度和目标维度不能是同一个目录")
     try:
-        ox, oy, oz = (int(value) for value in offset)
+        ox, oy, oz = (int(value) if isinstance(value, str) else operator.index(value)
+                      for value in offset)
     except (TypeError, ValueError):
-        raise ValueError("偏移必须是三个整数（方块）")
-    if ox % 16 or oz % 16:
-        raise ValueError("x/z 偏移必须是 16 的倍数（一个区块 16 方块），否则实体和地形会错位")
+        raise ValueError(tr("偏移必须是三个整数（方块）"))
+    if ox % 16 or oy % 16 or oz % 16:
+        raise ValueError(tr("X、Y、Z 偏移都必须是 16 的倍数。"))
+    _check_backup_root(src, backup_root)
     _check_backup_root(dst, backup_root)
 
     from core.mca import DimensionRegions, McaError, import_chunks
@@ -417,7 +418,7 @@ def _check_backup_root(dim_dir, backup_root):
         return
     if not _same_path(text, dim_dir) and not _is_within(text, dim_dir):
         return
-    raise ValueError("备份目录不能放在维度目录里")
+    raise ValueError(tr("备份目录不能放在源维度或目标维度内。"))
 
 
 def _same_path(a, b) -> bool:
@@ -695,7 +696,8 @@ class ChunkPreview(QtWidgets.QWidget):
         self._render_height = 319
         self._render_layer_only = False
         self._render_caves = False
-        self._render_key = "v2_h319_t"
+        from core.mca import maprender
+        self._render_key = maprender.render_key(self._render_height)
         self._requested = set()           # 已请求懒渲染的 (rx,rz,key)
         self._tiles = {}                 # (rx,rz,zoom,key) -> QPixmap | None
         self._marked = {}                # (rx,rz,bits) -> QPixmap
@@ -1478,10 +1480,12 @@ class ChunkWindow(QtWidgets.QDialog):
             key = str(payload.get("key") or "")
             for region_x, region_z in payload.get("attempted") or ():
                 token = (int(region_x), int(region_z), key)
-                if token not in rendered:
+                if (region_x, region_z) not in rendered and not payload.get("error"):
                     # 0 字节/全空气：记成负缓存，平移回来不再反复重试
                     self._terrain_skipped.add(token)
-            if payload.get("failures"):
+            if payload.get("error"):
+                self._on_terrain_failed(payload["error"])
+            elif payload.get("failures"):
                 self._log(trp("地图局部渲染失败 {0} 次", int(payload["failures"])), "WARN")
         self.preview_map.update()
 
@@ -1688,13 +1692,14 @@ class ChunkWindow(QtWidgets.QDialog):
         import_row2.addWidget(self._row_label(tr("偏移 x/y/z"), self.action_card, 84))
         self.offset_x = QtWidgets.QSpinBox(self.action_card)
         self.offset_x.setRange(-30000000, 30000000)
-        # x/z 只按区块整格移动；不是 16 的倍数会让实体和地形错位
+        # 水平方向按区块，垂直方向按区段移动
         self.offset_x.setSingleStep(16)
         self.offset_x.setMinimumWidth(78)
         self.offset_x.setMaximumWidth(88)
         import_row2.addWidget(self.offset_x)
         self.offset_y = QtWidgets.QSpinBox(self.action_card)
         self.offset_y.setRange(-2048, 2048)
+        self.offset_y.setSingleStep(16)
         self.offset_y.setMinimumWidth(60)
         self.offset_y.setMaximumWidth(70)
         import_row2.addWidget(self.offset_y)
@@ -1704,6 +1709,8 @@ class ChunkWindow(QtWidgets.QDialog):
         self.offset_z.setMinimumWidth(78)
         self.offset_z.setMaximumWidth(88)
         import_row2.addWidget(self.offset_z)
+        for spin in (self.offset_x, self.offset_y, self.offset_z):
+            spin.setToolTip(tr("X、Y、Z 偏移都必须是 16 的倍数。"))
         import_row2.addStretch(1)
         action_layout.addLayout(import_row2)
 
@@ -2482,17 +2489,20 @@ class ChunkWindow(QtWidgets.QDialog):
         unreadable = int(data.get("unreadable_total") or 0)
         broken = int(data.get("broken_total") or 0)
         if action == "import_scan":
+            # 地图即将切换为只读来源。此时不能沿用旧的目标选区删除或导出。
+            self._clear_selection(silent=True, keep_map=False)
+            self._terrain_queue.clear()
             self._import_scan = data
             self.import_count_label.setText(trp("源维度命中 {0} 个区块", count))
             source_dim = str(data.get("dim_dir") or "")
             self.preview_map.set_dimension(source_dim)
             self.preview_map.invalidate_tiles()
             self._terrain_skipped.clear()
-            self._queue_visible_regions(source_dim)
             self.preview_map.set_selection(
                 data.get("selection"),
                 trp("来源：{0} · {1} 个区块", self._import_source_label(), count),
                 editable=False)
+            self._queue_visible_regions(source_dim)
             self._log(trp("源维度扫描：命中 {0} 个区块 · 不可读 {1} 个 · 坏区域 {2} 个",
                           count, unreadable, broken))
             self._log_scan_problems(data)
@@ -2591,21 +2601,28 @@ class ChunkWindow(QtWidgets.QDialog):
         except OSError:
             return False
 
-    def _delete_plan_text(self, plan):
+    def _backup_plan_text(self):
         backup = self.backup_edit.text().strip() if self.backup_check.isChecked() else ""
+        if not backup:
+            return tr("不备份")
+        return trp("备份：{0}", backup) + "\n" + tr(
+            "写入前备份原 .mca 和关联的 .mcc。已有备份会保留，恢复需手动操作。")
+
+    def _delete_plan_text(self, plan):
         dim_label = self._current_dim_label()
         lines = [
             trp("将删除 {0} 个区块，涉及 {1} 个区域文件。",
                 int(plan.get("deleted") or 0), len(plan.get("files") or [])),
             trp("维度：{0}", dim_label),
-            trp("备份：{0}", backup or tr("不备份")),
+            self._backup_plan_text(),
             tr("⚠ 部分区域文件删空后会直接消失。"),
         ]
-        if backup:
-            lines.append(tr("备份只复制 .mca，不含外置 .mcc；不同维度的同名文件会互相覆盖，仅供手动恢复。"))
+        if plan.get("errors"):
+            lines.append(trp("删除计划中有 {0} 个错误，受影响的区域将跳过，详情见日志。",
+                             len(plan["errors"])))
         corrupt = list(plan.get("corrupt") or ())
         if corrupt:
-            lines.append(tr("⚠ 以下区域文件含读不出的坏块，保存后这些坏块会从文件中消失："))
+            lines.append(tr("以下地形文件含坏块，删除时会跳过需要改写这些文件的区域。"))
             for item in corrupt[:10]:
                 try:
                     region_x, region_z, count = item
@@ -2621,16 +2638,20 @@ class ChunkWindow(QtWidgets.QDialog):
         lines = [
             trp("将导出 {0} 个区块到：{1}", int(plan.get("exported") or 0),
                 self.export_edit.text().strip()),
-            tr("目标目录已有同名区域文件时会合并，同序号区块会被直接覆盖；导出不会自动备份。"),
+            tr("目标目录已有同名区域文件时会合并，同序号区块会被直接覆盖。导出不会自动备份。"),
         ]
+        if plan.get("errors"):
+            lines.append(trp("导出计划中有 {0} 个错误，受影响的区块将跳过，详情见日志。",
+                             len(plan["errors"])))
         if self._session_lock_present():
             lines.append(tr("检测到 session.lock，游戏可能正在运行，请先退出游戏。"))
         lines.append(tr("是否继续？"))
         return "\n".join(lines)
 
     def _import_plan_text(self, plan):
+        if not plan.get("imported"):
+            return self._empty_import_text(plan, preview=True)
         offset = self._offset()
-        backup = self.backup_edit.text().strip() if self.backup_check.isChecked() else ""
         overwrite = self.overwrite_check.isChecked()
         lines = [
             trp("将把「{0}」的 {1} 个区块导入「{2}」。",
@@ -2638,32 +2659,38 @@ class ChunkWindow(QtWidgets.QDialog):
                 self._current_dim_label()),
             trp("方块偏移：({0}, {1}, {2}) → 区块偏移 ({3}, {4})",
                 offset[0], offset[1], offset[2], offset[0] // 16, offset[2] // 16),
-            tr("y 偏移只移动实体位置，不移动方块数据。"),
+            tr("Y 偏移会同时移动方块、实体和兴趣点。"),
+            tr("导入会保留实体 UUID。同一世界内复制可能产生重复的实体标识。"),
             trp("目标已有区块：{0}", tr("覆盖") if overwrite else tr("跳过")),
             trp("计划跳过 {0} 个已存在的目标区块。", int(plan.get("skipped") or 0)),
         ]
-        skipped = int(plan.get("skipped") or 0)
-        if int(plan.get("imported") or 0) == 0:
-            if skipped:
-                lines.insert(0, trp(
-                    "⚠ 这次不会写入任何区块：目标位置已有全部 {0} 个同名区块。"
-                    "要覆盖请勾选「覆盖已有」，或设置偏移后再导入。", skipped))
-            else:
-                lines.insert(0, tr("⚠ 这次不会写入任何区块：源选区里没有可写入的区块，"
-                                   "详情见日志。"))
-        if not overwrite:
-            lines.append(tr("「跳过」按 region / entities / poi 三类文件分别判断，"
-                            "可能只跳过其中一部分。"))
-        lines += [
-            trp("备份：{0}", backup or tr("不备份")),
-        ]
+        if overwrite:
+            lines.append(tr("源区块缺少实体或兴趣点数据时，会保留目标中对应的数据。"))
+        else:
+            lines.append(tr("目标位置已有地形、实体或兴趣点数据时，整块跳过。"))
+        lines.append(self._backup_plan_text())
         if plan.get("errors"):
-            lines.append(trp("⚠ 计划里有 {0} 个区块重定位失败或目标区域打不开，详情见日志。",
-                             len(plan.get("errors") or ())))
+            lines.append(trp("导入计划中有 {0} 个错误，受影响的区块将跳过，详情见日志。",
+                             len(plan["errors"])))
         if self._session_lock_present():
             lines.append(tr("检测到 session.lock，游戏可能正在运行，请先退出游戏。"))
         lines.append(tr("是否继续？"))
         return "\n".join(lines)
+
+    @staticmethod
+    def _empty_import_text(data, *, preview=False):
+        if data.get("errors"):
+            if preview:
+                return trp("导入计划失败，共 {0} 个错误，未执行导入，详情见日志。",
+                           len(data["errors"]))
+            return trp("导入失败，共 {0} 个错误，详情见日志。", len(data["errors"]))
+        text = tr("这次不会写入任何区块。") if preview else tr("没有写入任何区块。")
+        if data.get("skipped"):
+            reason = trp("目标已有数据，已跳过 {0} 个区块。请勾选「覆盖已有」或调整偏移。",
+                         data["skipped"])
+        else:
+            reason = tr("源选区中没有可导入的地形区块。")
+        return text + " " + reason
 
     def _on_plan_done(self, data, action):
         kind = str(action).split("_", 1)[0]
@@ -2682,6 +2709,28 @@ class ChunkWindow(QtWidgets.QDialog):
             except (TypeError, ValueError):
                 continue
             self._log("  (%s, %s) %s" % (x, z, reason), "WARN")
+        if kind == "export" and not data.get("exported"):
+            self._set_busy(False)
+            text = (trp("导出计划中有 {0} 个错误，未执行导出，详情见日志。", len(data["errors"]))
+                    if data.get("errors") else tr("选区中没有可导出的地形区块。"))
+            self._set_status(text, "error" if data.get("errors") else None)
+            self._log(text, "ERROR" if data.get("errors") else "INFO")
+            return
+        if kind == "delete" and not data.get("deleted"):
+            self._set_busy(False)
+            text = (trp("删除计划中有 {0} 个错误，未执行删除，详情见日志。", len(data["errors"]))
+                    if data.get("errors") else tr("选区中没有可删除的区块。"))
+            self._set_status(text, "error" if data.get("errors") else None)
+            self._log(text, "ERROR" if data.get("errors") else "INFO")
+            return
+        if kind == "import" and not data.get("imported"):
+            # 计划为空时保留扫描结果，允许修改覆盖策略或偏移后重新预览。
+            self._set_busy(False)
+            text = self._empty_import_text(data)
+            self._set_status(text, "error" if data.get("errors") else None)
+            self._log(text, "ERROR" if data.get("errors") else "WARN")
+            QtWidgets.QMessageBox.information(self, tr("没有导入区块"), self._import_plan_text(data))
+            return
         if kind == "delete":
             ok = self._ask_plan(tr("确认删除"), self._delete_plan_text(data))
         elif kind == "export":
@@ -2720,7 +2769,7 @@ class ChunkWindow(QtWidgets.QDialog):
             dump = (self._import_scan or {}).get("selection")
             if not dim or not source or not dump:
                 return None
-            backup = self._checked_backup_root()
+            backup = self._checked_backup_root(source)
             if backup[0] is False:
                 return None
             return ChunkImportWorker(source, dim, dump,
@@ -2749,19 +2798,19 @@ class ChunkWindow(QtWidgets.QDialog):
         exported = int(data.get("exported") or 0)
         imported = int(data.get("imported") or 0)
         skipped = int(data.get("skipped") or 0)
-        if kind == "import" and imported == 0:
-            if skipped:
-                text = trp("没有写入任何区块：目标位置已有 {0} 个同名区块。"
-                           "要覆盖请勾选「覆盖已有」，或设置偏移后再导入。", skipped)
-            else:
-                text = tr("没有写入任何区块：源选区里没有可写入的区块，详情见日志。")
+        if kind == "import" and imported == 0 and not errors:
+            text = self._empty_import_text(data)
             self._set_status(text, "error")
             self._log("⚠ " + text, "ERROR")
             QtWidgets.QMessageBox.information(self, tr("没有导入区块"), text)
         elif errors:
-            self._set_status(trp("部分失败：{0} 个错误，请重新预览", len(errors)), "error")
-            self._log(trp("⚠ {0}部分失败：{1} 个错误",
-                          self._action_name(kind), len(errors)), "ERROR")
+            if kind == "import" and imported == 0:
+                text = self._empty_import_text(data)
+            else:
+                text = trp("{0}部分失败，共 {1} 个错误，请重新预览。",
+                           self._action_name(kind), len(errors))
+            self._set_status(text, "error")
+            self._log(text, "ERROR")
             for item in errors[:20]:
                 try:
                     x, z, reason = item
@@ -2774,18 +2823,23 @@ class ChunkWindow(QtWidgets.QDialog):
             self._set_status(text, "ok")
             self._log(trp("{0}完成：删除 {1} / 导出 {2} / 导入 {3} / 跳过 {4}",
                           self._action_name(kind), deleted, exported, imported, skipped))
-        self._log(trp("区域文件 {0} 个", len(data.get("files") or ())))
+        self._log(trp("已变更区域文件 {0} 个", len(data.get("files") or ())))
         for path in list(data.get("files") or ())[:5]:
-            self._log(trp("写入：{0}", path))
-        for path in data.get("backups") or ():
+            self._log(trp("已变更：{0}", path))
+        backups = data.get("backups") or ()
+        for path in backups[:5]:
             self._log(trp("备份：{0}", path))
+        if len(backups) > 5:
+            self._log(trp("已备份 {0} 个文件，日志仅列出前 5 个。", len(backups)))
+        if errors and data.get("files"):
+            self._log(tr("部分文件已变更，操作不会自动回滚。请核对日志，必要时手动恢复。"), "WARN")
 
         if kind == "import":
             self._import_scan = None
             self.import_count_label.setText("")
         self.refresh_dimensions()
-        # 一个区块都没写进去时不用重扫：重扫会把「没有写入任何区块」的提示盖掉
-        if not (kind == "import" and imported == 0):
+        # 写入失败前可能已经保存部分文件，必须让地图重新读取磁盘内容。
+        if kind != "import" or imported or data.get("files"):
             self._auto_rescan()
 
     def _auto_rescan(self):
@@ -2812,7 +2866,7 @@ class ChunkWindow(QtWidgets.QDialog):
         return (int(self.offset_x.value()), int(self.offset_y.value()),
                 int(self.offset_z.value()))
 
-    def _checked_backup_root(self):
+    def _checked_backup_root(self, source=None):
         """返回 (ok, 备份目录文本)；勾了备份但目录无效时已经弹过警告。"""
         if not self.backup_check.isChecked():
             return True, ""
@@ -2822,15 +2876,14 @@ class ChunkWindow(QtWidgets.QDialog):
                 self, tr("备份目录无效"), tr("勾选了「先备份」但还没选备份目录"))
             return False, ""
         world = self.path_edit.text().strip()
-        if world:
-            try:
-                inside = _same_path(text, world) or _is_within(text, world)
-            except (OSError, TypeError, ValueError):
-                inside = False
-            if inside:
-                QtWidgets.QMessageBox.warning(
-                    self, tr("备份目录无效"), tr("备份目录不能放在世界目录里"))
-                return False, ""
+        try:
+            if world:
+                _check_backup_root(world, text)
+            if source:
+                _check_backup_root(source, text)
+        except ValueError as error:
+            QtWidgets.QMessageBox.warning(self, tr("备份目录无效"), str(error))
+            return False, ""
         return True, text
 
     def _check_expression(self):
@@ -2933,12 +2986,12 @@ class ChunkWindow(QtWidgets.QDialog):
         if not self._import_scan or int(self._import_scan.get("count") or 0) <= 0 or not dump:
             self._set_status(tr("请先点「扫描源」得到要导入的区块"))
             return
-        checked = self._checked_backup_root()
+        checked = self._checked_backup_root(source)
         if checked[0] is False:
             return
         offset = self._offset()
-        if offset[0] % 16 or offset[2] % 16:
-            self._set_status(tr("x/z 偏移必须是 16 的倍数（一个区块 16 方块）"))
+        if any(value % 16 for value in offset):
+            self._set_status(tr("X、Y、Z 偏移都必须是 16 的倍数。"), "error")
             return
         worker = ChunkImportWorker(source, target, dump,
                                    offset=offset,
