@@ -580,6 +580,81 @@ class WindowTests(TmpBase):
         self.assertFalse(self.win.layer_check.isChecked())
         self.assertFalse(self.win.caves_check.isChecked())
 
+    def _wait_for_map(self):
+        w = self.win
+        self.assertTrue(pump_until(lambda: not (
+            w.is_busy() or w._thread or w._terrain_thread or w._terrain_queue
+            or w._terrain_timer.isActive())))
+        w.preview_map.grab()
+
+    def test_y_change_keeps_pixels_while_busy_then_renders(self):
+        w = self.win
+        w.set_world_dir(self.world)
+        w.start_scan()
+        self._wait_for_map()
+        view = w.preview_map
+        view.go_to(8, 8)
+        center = view.rect().center()
+        self.assertIsNotNone(view._region_image(0, 0))
+        w._set_busy(True, "save_selection")
+        w.y_slider.setValue(8)
+        self.assertTrue(pump_until(lambda: view._render_height == 8))
+        self.assertEqual(w._terrain_queue, {(0, 0)})
+        self.assertIsNone(view._region_image(0, 0))
+        image = view.grab().toImage()
+        self.assertNotEqual(image.pixelColor(center), QtGui.QColor(page.EMPTY_COLOR))
+        w._set_busy(False)
+        self._wait_for_map()
+        self.assertIsNotNone(view._region_image(0, 0))
+        self.assertNotIn((0, 0), view._tile_states)
+
+    def test_empty_layer_and_surface_preserve_selection_and_view(self):
+        w = self.win
+        w.set_world_dir(self.world)
+        w.start_scan(select_all=True)
+        self._wait_for_map()
+        view = w.preview_map
+        view.set_scale(0.5)
+        view.go_to(21, 9)
+        selection = w.selection_dump()
+        offset = QtCore.QPointF(view._offset)
+        w.caves_check.setChecked(True)
+        w.layer_check.setChecked(True)
+        self.assertFalse(w.caves_check.isChecked())
+        w.y_spin.setValue(-20)
+        self._wait_for_map()
+        self.assertEqual(view._tile_states[(0, 0)], "empty")
+        self.assertIn("-20", view._terrain_notice({"empty"}, False))
+        self.assertFalse(view._terrain_notice({"empty"}, True))
+        self.assertIn((0, 0), view._reference)
+        self.assertIsNone(view._region_image(0, 0))
+        w.surface_btn.click()
+        self._wait_for_map()
+        self.assertEqual(w.y_slider.value(), 319)
+        self.assertEqual(w.y_spin.value(), 319)
+        self.assertFalse(w.layer_check.isChecked())
+        self.assertIsNotNone(view._region_image(0, 0))
+        self.assertEqual(w.selection_dump(), selection)
+        self.assertEqual(view._offset, offset)
+        self.assertEqual(view.scale(), 0.5)
+        view.set_dimension(self.tmp / "different")
+        self.assertFalse(view._reference)
+
+    def test_old_y_result_cannot_mark_new_layer_empty(self):
+        w = self.win
+        worker = page.ChunkTerrainWorker(self.world, [(0, 0)])
+        w._terrain_worker = worker
+        w.y_spin.setValue(7)
+        w._apply_render_settings()
+        self.assertTrue(worker.cancel.is_set())
+        w._on_terrain_done({"attempted": [[0, 0]], "key": "old"})
+        self.assertFalse(w._terrain_skipped)
+        self.assertFalse(w.preview_map._tile_states)
+        w._terrain_worker = None
+        w._on_terrain_done({"attempted": [[0, 0]], "failures": 1})
+        self.assertFalse(w._terrain_skipped)
+        self.assertEqual(w.preview_map._tile_states[(0, 0)], "failed")
+
     def test_y_spin_updates_render_mode_after_debounce(self):
         self.win.set_world_dir(self.world)
         self.win.start_scan()
@@ -998,6 +1073,19 @@ class PreviewMapTests(unittest.TestCase):
         self.assertIsNone(widget._region_image(3, 4))   # 已请求过，不重复排队
         pump(20)
         self.assertEqual(requests, [(3, 4)])
+
+    def test_zoomed_slice_checks_only_pixels_inside_view(self):
+        widget = self.make_widget()
+        widget.set_dimension("slice")
+        widget.set_scale(0.1)
+        image = QtGui.QImage(512, 512, QtGui.QImage.Format_ARGB32)
+        image.fill(QtCore.Qt.transparent)
+        image.setPixelColor(9, 9, QtGui.QColor("green"))
+        pixmap = QtGui.QPixmap.fromImage(image)
+        widget.go_to(250, 250)
+        self.assertFalse(widget._visible_pixels((0, 0), pixmap))
+        widget.go_to(9, 9)
+        self.assertTrue(widget._visible_pixels((0, 0), pixmap))
 
     def test_set_render_mode_clears_tile_cache(self):
         from core.mca import maprender

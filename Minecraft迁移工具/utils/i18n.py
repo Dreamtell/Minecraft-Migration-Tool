@@ -2698,6 +2698,12 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "洞穴": "Caves",
     "跳过表层，画第一处空气下方的方块（Java: renderCaves）":
         "Skip the surface and draw the blocks below the first air pocket.",
+    "地表": "Surface",
+    "恢复普通模式和 Y=319，保留视角与选区": "Reset to normal mode at Y=319 and keep the view and selection",
+    "正在渲染 Y={0} · 淡色为上次地图": "Rendering Y={0} · Faded tiles show the previous map",
+    "Y={0} 部分区域加载失败 · 请重新预览": "Y={0} · Some regions failed to load. Preview again.",
+    "当前视野无可见方块": "No visible blocks in this view",
+    "Y={0} 无可见方块 · 淡色为上次地图 · 点「地表」恢复": "Y={0} · Empty view. Faded map is previous terrain. Click Surface.",
     "地图局部渲染失败 {0} 次": "Failed to render {0} map tiles.",
     "地图局部渲染失败：{0}": "Map rendering failed. {0}",
     "撤销": "Undo",

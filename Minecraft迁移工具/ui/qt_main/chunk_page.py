@@ -791,6 +791,8 @@ class ChunkPreview(QtWidgets.QWidget):
         self._render_key = maprender.render_key(self._render_height)
         self._requested = set()           # 已请求懒渲染的 (rx,rz,key)
         self._tiles = {}                 # (rx,rz,zoom,key) -> QPixmap | None
+        self._reference = {}             # 仅保留同维度视野内上次画出的真实贴图
+        self._tile_states = {}           # 当前模式下缺图的原因，按区域记录
         self._marked = {}                # (rx,rz,bits) -> QPixmap
         self._show_region_grid = True
         self._show_chunk_grid = True
@@ -818,8 +820,7 @@ class ChunkPreview(QtWidgets.QWidget):
         self.finish_stroke()
         self._dim_dir = ""
         self._selection = None
-        self._tiles.clear()
-        self._marked.clear()
+        self.invalidate_tiles()
         self._offset = None
         self._scale = 1.0
         self._first_pos = self._last_pos = None
@@ -834,9 +835,7 @@ class ChunkPreview(QtWidgets.QWidget):
             return
         self.finish_stroke()
         self._dim_dir = text
-        self._tiles.clear()
-        self._requested.clear()
-        self._marked.clear()
+        self.invalidate_tiles()
         self._offset = None
         self._scale = 1.0
         self._first_pos = self._last_pos = None
@@ -877,6 +876,7 @@ class ChunkPreview(QtWidgets.QWidget):
         self._render_layer_only = bool(layer_only)
         self._render_caves = bool(caves)
         self._render_key = key
+        self._tile_states.clear()
         self._tiles.clear()
         self._requested.clear()
         self.update()
@@ -885,12 +885,19 @@ class ChunkPreview(QtWidgets.QWidget):
     def invalidate_tiles(self):
         """重新扫描后强制重读磁盘缓存（包括之前没渲染出来的区域）。"""
         self._tiles.clear()
+        self._reference.clear()
+        self._tile_states.clear()
         self._requested.clear()
         self._marked.clear()
         self.update()
 
+    def set_tile_state(self, coord, state):
+        self._tile_states[coord] = state
+        self.update()
+
     def refresh_region(self, region_x, region_z):
         """懒渲染完成后只丢这一区域的贴图，避免整屏闪烁。"""
+        self._tile_states.pop((region_x, region_z), None)
         for key in list(self._tiles):
             if key[0] == int(region_x) and key[1] == int(region_z):
                 self._tiles.pop(key, None)
@@ -1060,7 +1067,8 @@ class ChunkPreview(QtWidgets.QWidget):
                 # 把回调绑定到地图，销毁或换维度后不再投递旧贴图请求。
                 QtCore.QTimer.singleShot(
                     0, self, lambda dim=self._dim_dir:
-                    self.regionNeeded.emit(region_x, region_z) if dim == self._dim_dir else None)
+                    self.regionNeeded.emit(region_x, region_z)
+                    if dim == self._dim_dir and token in self._requested else None)
         self._tiles[key] = image
         if len(self._tiles) > self.MAX_TILE_CACHE:
             self._tiles.pop(next(iter(self._tiles)), None)
@@ -1150,6 +1158,21 @@ class ChunkPreview(QtWidgets.QWidget):
                          tr(self.EMPTY_TEXT))
         painter.restore()
 
+    def _visible_pixels(self, coord, pixmap):
+        """放大后，区域有方块不代表落在视野里的部分也有方块。"""
+        rect = self.region_rect(*coord)
+        clip = rect.intersected(QtCore.QRectF(self.rect()))
+        if clip.isEmpty():
+            return False
+        scale = pixmap.width() / rect.width()
+        source = clip.translated(-rect.topLeft())
+        bounds = QtCore.QRectF(source.x() * scale, source.y() * scale,
+                               source.width() * scale, source.height() * scale).toAlignedRect()
+        alpha = pixmap.toImage().convertToFormat(QtGui.QImage.Format_Alpha8)
+        pixels = np.ndarray((alpha.height(), alpha.width()), dtype=np.uint8,
+                            buffer=alpha.constBits(), strides=(alpha.bytesPerLine(), 1))
+        return pixels[bounds.top():bounds.bottom() + 1, bounds.left():bounds.right() + 1].any()
+
     # ---------------- 绘制 ----------------
     def paintEvent(self, event):
         self._ensure_offset()
@@ -1164,16 +1187,35 @@ class ChunkPreview(QtWidgets.QWidget):
             painter.end()
             return
 
-        for region_z, region_x in self._visible_regions():
-            rect = self.region_rect(region_x, region_z)
-            image = self._region_image(region_x, region_z)
-            if image is None:
+        # 先确定整屏是否为空。部分为空时不能用别的高度填补空洞。
+        tiles = {coord: self._region_image(*coord) for coord in self.visible_regions()}
+        has_image = any(image is not None for image in tiles.values())
+        states = set()
+        if has_image and (self._render_height != 319 or self._render_layer_only
+                          or self._render_caves):
+            has_image = any(self._visible_pixels(coord, image)
+                            for coord, image in tiles.items() if image is not None)
+            if not has_image:
+                states.add("empty")
+        reference = {}
+        for coord, image in tiles.items():
+            rect = self.region_rect(*coord)
+            if image is None or not has_image:
                 if self._show_nonexistent:
                     painter.fillRect(rect, QtGui.QColor(EMPTY_COLOR))
+                old = self._reference.get(coord)
+                state = self._tile_states.get(coord)
+                states.add(state)
+                if old is not None and (state == "pending" or not has_image):
+                    reference[coord] = old
+                    painter.setOpacity(0.68 if state == "pending" else 0.35)
+                    painter.drawPixmap(rect, old, QtCore.QRectF(old.rect()))
+                    painter.setOpacity(1.0)
             else:
+                reference[coord] = image
                 painter.drawPixmap(rect, image, QtCore.QRectF(image.rect()))
-            self._draw_selection(painter, region_x, region_z, rect,
-                                 image is None)
+            self._draw_selection(painter, *coord, rect, image is None)
+        self._reference = reference
 
         if self._show_chunk_grid and self._scale <= CHUNK_GRID_SCALE:
             self._draw_grid(painter, chunk_step=CHUNK_BLOCKS,
@@ -1181,7 +1223,27 @@ class ChunkPreview(QtWidgets.QWidget):
         if self._show_region_grid:
             self._draw_grid(painter, chunk_step=REGION_BLOCKS,
                             color=REGION_GRID_COLOR)
+        notice = self._terrain_notice(states, has_image)
+        if notice:
+            box = painter.fontMetrics().boundingRect(notice).adjusted(-12, -6, 12, 6)
+            box.moveCenter(QtCore.QPoint(self.width() // 2, 12 + box.height() // 2))
+            painter.setPen(QtCore.Qt.NoPen)
+            painter.setBrush(QtGui.QColor(22, 31, 43, 230))
+            painter.drawRoundedRect(box, 8, 8)
+            painter.setPen(QtGui.QColor("#f7fafc"))
+            painter.drawText(box, QtCore.Qt.AlignCenter, notice)
         painter.end()
+
+    def _terrain_notice(self, states, has_image):
+        if "pending" in states:
+            return trp("正在渲染 Y={0} · 淡色为上次地图", self._render_height)
+        if "failed" in states:
+            return trp("Y={0} 部分区域加载失败 · 请重新预览", self._render_height)
+        if "empty" in states and not has_image:
+            if self._render_height == 319 and not self._render_layer_only and not self._render_caves:
+                return tr("当前视野无可见方块")
+            return trp("Y={0} 无可见方块 · 淡色为上次地图 · 点「地表」恢复", self._render_height)
+        return ""
 
     def _visible_regions(self):
         self._ensure_offset()
@@ -1495,12 +1557,22 @@ class ChunkWindow(QtWidgets.QDialog):
         self.caves_check = QtWidgets.QCheckBox(tr("洞穴"), self.map_card)
         self.caves_check.setToolTip(tr("跳过表层，画第一处空气下方的方块（Java: renderCaves）"))
         row.addWidget(self.caves_check)
+        self.surface_btn = _button("地表", self.map_card)
+        self.surface_btn.setToolTip(tr("恢复普通模式和 Y=319，保留视角与选区"))
+        self.surface_btn.clicked.connect(self._restore_surface)
+        row.addWidget(self.surface_btn)
         parent_layout.addLayout(row)
 
         self.y_slider.valueChanged.connect(self._on_y_slider)
         self.y_spin.valueChanged.connect(self._on_y_spin)
         self.layer_check.toggled.connect(self._on_render_mode_toggled)
         self.caves_check.toggled.connect(self._on_render_mode_toggled)
+
+    def _restore_surface(self):
+        self.layer_check.setChecked(False)
+        self.caves_check.setChecked(False)
+        self.y_spin.setValue(319)
+        self._apply_render_settings()
 
     def _on_y_slider(self, value):
         if self._syncing_y:
@@ -1522,12 +1594,21 @@ class ChunkWindow(QtWidgets.QDialog):
             self._syncing_y = False
         self._schedule_render_refresh()
 
-    def _on_render_mode_toggled(self, _checked=False):
+    def _on_render_mode_toggled(self, checked=False):
+        if checked:
+            other = self.layer_check if self.sender() is self.caves_check else self.caves_check
+            other.setChecked(False)
         self._schedule_render_refresh()
 
     def _schedule_render_refresh(self):
         """拖动 Y 时防抖，松手/停顿后只重渲染可见区域。"""
         self._terrain_timer.start()
+
+    def _reset_terrain_requests(self):
+        if self._terrain_worker is not None:
+            self._terrain_worker.cancel.set()
+        self._terrain_queue.clear()
+        self._terrain_skipped.clear()
 
     def _apply_render_settings(self):
         height = int(self.y_spin.value())
@@ -1539,8 +1620,7 @@ class ChunkWindow(QtWidgets.QDialog):
         self._render_height = height
         self._render_layer_only = layer_only
         self._render_caves = caves
-        self._terrain_queue.clear()
-        self._terrain_skipped.clear()
+        self._reset_terrain_requests()
         self._terrain_timer.stop()
         self.preview_map.set_render_mode(height, layer_only, caves)
         dim = self._terrain_dim or self._scan_dim
@@ -1560,7 +1640,7 @@ class ChunkWindow(QtWidgets.QDialog):
             return False
         region_path = (Path(dim_dir) / "region"
                        / ("r.%d.%d.mca" % (int(region_x), int(region_z))))
-        return not maprender.has_fresh_tile(
+        return region_path.is_file() and not maprender.has_fresh_tile(
             maprender.cache_dir(), dim_dir, region_x, region_z, 1,
             token[2], region_path)
 
@@ -1569,21 +1649,22 @@ class ChunkWindow(QtWidgets.QDialog):
             self._terrain_dim = str(dim_dir)
         if not self._terrain_dim:
             self._terrain_dim = str(self._scan_dim or "")
-        if not self._terrain_dim or self._busy:
-            return
-        for region_x, region_z in self.preview_map.visible_regions():
-            if self._needs_render(region_x, region_z, self._terrain_dim):
-                self._terrain_queue.add((int(region_x), int(region_z)))
-        if self._terrain_queue and self._terrain_thread is None:
-            self._terrain_timer.start()
+        for coord in self.preview_map.visible_regions():
+            self._on_region_needed(*coord)
 
     def _on_region_needed(self, region_x, region_z):
-        if self._busy or not self._terrain_dim:
+        coord = (region_x, region_z)
+        if not self._terrain_dim or coord in self._terrain_queue:
+            return
+        worker = self._terrain_worker
+        if worker and not worker.cancel.is_set() and coord in worker.region_coords:
             return
         if not self._needs_render(region_x, region_z, self._terrain_dim):
             return
-        self._terrain_queue.add((int(region_x), int(region_z)))
-        if self._terrain_thread is None:
+        # 忙时也要记下请求：地图的同一令牌只会发一次。
+        self._terrain_queue.add(coord)
+        self.preview_map.set_tile_state(coord, "pending")
+        if self._terrain_thread is None and not self._busy:
             self._terrain_timer.start()
 
     def _flush_terrain_queue(self):
@@ -1594,6 +1675,7 @@ class ChunkWindow(QtWidgets.QDialog):
             return
         if not self._terrain_queue:
             return
+        self._terrain_timer.stop()
         coords = []
         # 一次多取几块区域，摊薄进程池的 spawn 开销；进程内再按 4 路并行
         while self._terrain_queue and len(coords) < 24:
@@ -1619,16 +1701,22 @@ class ChunkWindow(QtWidgets.QDialog):
         thread.start()
 
     def _on_terrain_done(self, payload):
+        if self._terrain_worker and self._terrain_worker.cancel.is_set():
+            return
         if isinstance(payload, dict):
             rendered = {tuple(item) for item in (payload.get("rendered") or ())}
             for region_x, region_z in rendered:
                 self.preview_map.refresh_region(region_x, region_z)
             key = str(payload.get("key") or "")
             for region_x, region_z in payload.get("attempted") or ():
-                token = (int(region_x), int(region_z), key)
-                if (region_x, region_z) not in rendered and not payload.get("error"):
-                    # 0 字节/全空气：记成负缓存，平移回来不再反复重试
-                    self._terrain_skipped.add(token)
+                coord = (region_x, region_z)
+                if coord in rendered or payload.get("error"):
+                    continue
+                if payload.get("failures"):
+                    self.preview_map.set_tile_state(coord, "failed")
+                else:
+                    self._terrain_skipped.add((*coord, key))
+                    self.preview_map.set_tile_state(coord, "empty")
             if payload.get("error"):
                 self._on_terrain_failed(payload["error"])
             elif payload.get("failures"):
@@ -1636,6 +1724,11 @@ class ChunkWindow(QtWidgets.QDialog):
         self.preview_map.update()
 
     def _on_terrain_failed(self, message):
+        if self._terrain_worker:
+            if self._terrain_worker.cancel.is_set():
+                return
+            for coord in self._terrain_worker.region_coords:
+                self.preview_map.set_tile_state(coord, "failed")
         self._log(trp("地图局部渲染失败：{0}", message), "WARN")
 
     @QtCore.Slot()
@@ -2404,7 +2497,7 @@ class ChunkWindow(QtWidgets.QDialog):
         else:
             self._reset_history()
             self._scan_dim = self._terrain_dim = ""
-            self._terrain_queue.clear()
+            self._reset_terrain_requests()
             self._hover_block = None
             self.preview_map.clear()
             self._show_selection(None)
@@ -2643,6 +2736,8 @@ class ChunkWindow(QtWidgets.QDialog):
         else:
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(0)
+            if self._terrain_queue and self._terrain_thread is None:
+                self._terrain_timer.start()
         self._refresh_actions()
         if busy:
             self._set_status(tr(_PHASE_TEXT.get(action, "正在处理…")))
@@ -2880,13 +2975,11 @@ class ChunkWindow(QtWidgets.QDialog):
         if action == "import_scan":
             # 地图即将切换为只读来源。此时不能沿用旧的目标选区删除或导出。
             self._clear_selection(silent=True, keep_map=False)
-            self._terrain_queue.clear()
             self._import_scan = data
             self.import_count_label.setText(trp("源维度命中 {0} 个区块", count))
             source_dim = str(data.get("dim_dir") or "")
             self.preview_map.set_dimension(source_dim)
             self.preview_map.invalidate_tiles()
-            self._terrain_skipped.clear()
             self.preview_map.set_selection(
                 data.get("selection"),
                 trp("来源：{0} · {1} 个区块", self._import_source_label(), count),
@@ -2917,7 +3010,7 @@ class ChunkWindow(QtWidgets.QDialog):
         # 重新扫描保留当前视角/缩放；换维度时 set_dimension 自己会重新居中。
         self.preview_map.set_dimension(self._scan_dim)
         self.preview_map.invalidate_tiles()
-        self._terrain_skipped.clear()
+        self._reset_terrain_requests()
         self._terrain_dim = self._scan_dim
         self._show_selection(selection)
         if action == "terrain":

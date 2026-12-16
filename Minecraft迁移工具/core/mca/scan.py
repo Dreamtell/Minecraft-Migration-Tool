@@ -533,6 +533,10 @@ def _render_regions_serial(dim_text, region_coords, height, layer_only, caves,
                                 caves=caves)
                         except Exception:
                             failures += 1
+                    # 切换高度中断时，半张图不能写成新鲜缓存，也不能算作空区域。
+                    if cancel is not None and cancel.is_set():
+                        attempted.pop()
+                        break
                     maprender.compose_region(
                         bufs, caves=caves, layer_only=layer_only)
                     if bufs.touched.any():

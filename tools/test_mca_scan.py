@@ -230,6 +230,26 @@ class RenderModeScanTests(unittest.TestCase):
         self.assertTrue(again["ok"], again.get("error"))
         self.assertEqual(again["rendered"], [[0, 0]])
 
+    def test_cancel_mid_region_never_caches_partial_tile(self):
+        import threading
+        from unittest import mock
+        write_region(self.world / "region" / "r.0.0.mca",
+                     {0: modern_chunk(0, 0), 1: modern_chunk(1, 0)})
+        cancel = threading.Event()
+        render = maprender.render_chunk
+
+        def stop_after_first(*args, **kwargs):
+            render(*args, **kwargs)
+            cancel.set()
+
+        with mock.patch.object(maprender, "render_chunk", side_effect=stop_after_first):
+            result = scan_mod.render_regions(self.world, [(0, 0)], workers=1,
+                                             cache_dir=self.cache, cancel=cancel)
+        self.assertTrue(cancel.is_set())
+        self.assertEqual(result["attempted"], [])
+        self.assertEqual(result["rendered"], [])
+        self.assertIsNone(self.cache_file(maprender.render_key()))
+
     def test_render_regions_writes_the_requested_key(self):
         key = maprender.render_key(319, False, False)
         result = scan_mod.render_regions(self.world, [(0, 0)], cache_dir=self.cache)
