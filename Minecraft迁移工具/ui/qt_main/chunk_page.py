@@ -25,6 +25,7 @@ import re
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -35,19 +36,18 @@ if _QT_DIR.is_dir() and str(_QT_DIR) not in sys.path:
 
 from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
-from ui.qt_frame_anim import FrameAnim  # noqa: E402  （本窗口不做卡片淡入，可不引用）
 from ui.qt_main import look  # noqa: E402
 from ui.qt_main.dialog_style import theme_for  # noqa: E402
 from ui.qt_main.folder_picker import pick_folders  # noqa: E402
-from ui.qt_main.grad_button import GradientButton  # noqa: E402
-from ui.qt_main.rounded_edit import RoundedLineEdit  # noqa: E402
 from ui.qt_main.smooth import SmoothScrollArea  # noqa: E402
 from ui.qt_win import fit_window  # noqa: E402
-from utils.i18n import tr, trf, trp  # noqa: E402
+from utils.i18n import tr, trp  # noqa: E402
 
 _LIVE_THREADS = set()                 # 同 crash_page.py:60
 _LOG = logging.getLogger(__name__)
 MAX_LOG_LINES = 2000                  # 日志框最多保留的行数
+MAX_RECT_REGIONS = 16384              # 巨大坐标跨度不能在界面线程中无限分配区域
+SELECTION_HISTORY = 32
 _REGION_FILE_RE = re.compile(r"^r\.(-?\d+)\.(-?\d+)\.mca$")
 _KIND_DIRS = ("region", "entities", "poi")
 
@@ -59,9 +59,9 @@ MAX_SCALE = 63.9999            # Config.java
 CHUNK_GRID_SCALE = 1.5         # TileMap.java: scale > 1.5 时按整区域选择
 ALL_CHUNK_BITS = (1 << 1024) - 1
 REGION_GRID_COLOR = QtGui.QColor(0, 0, 0, 128)
-CHUNK_GRID_COLOR = QtGui.QColor(169, 169, 169, 128)
+CHUNK_GRID_COLOR = QtGui.QColor(225, 233, 240, 72)
 EMPTY_COLOR = QtGui.QColor(51, 51, 51, 255)
-SELECT_COLOR = QtGui.QColor(255, 115, 0, 204)
+SELECT_COLOR = QtGui.QColor(255, 115, 0, 165)
 BACKGROUND_COLOR = QtGui.QColor(0, 0, 0, 255)
 
 # 动作名 → 日志里显示的中文（纯函数/已校验入口都会用到）
@@ -70,6 +70,8 @@ _ACTION_NAMES = {
     "terrain": "加载地图",
     "select_all": "全选",
     "import_scan": "扫描源",
+    "load_selection": "打开选区",
+    "save_selection": "保存选区",
     "delete_plan": "删除",
     "delete": "删除",
     "export_plan": "导出",
@@ -84,6 +86,8 @@ _PHASE_TEXT = {
     "terrain": "正在加载地图…",
     "select_all": "正在扫描…",
     "import_scan": "正在扫描源维度…",
+    "load_selection": "正在读取选区…",
+    "save_selection": "正在保存选区…",
     "delete_plan": "正在统计要删除的区块…",
     "delete": "正在删除…",
     "export_plan": "正在统计要导出的区块…",
@@ -522,6 +526,26 @@ class _ChunkWorkerBase(QtCore.QObject):
         raise NotImplementedError
 
 
+class _SelectionFileWorker(_ChunkWorkerBase):
+    """选区交换文件可能有数百万行，读取、校验和原子写入均放在后台。"""
+
+    def __init__(self, dim_dir, path, selection=None):
+        super().__init__()
+        self.dim_dir = dim_dir
+        self.path = Path(path)
+        self.selection = selection
+
+    def _work(self):
+        from core.mca import Selection
+        from core.mca.selection_io import load_selection, save_selection
+        result = {"dim_dir": self.dim_dir, "path": str(self.path)}
+        if self.selection is None:
+            result["selection"] = load_selection(self.path).dump()
+        else:
+            save_selection(Selection.load(self.selection), self.path)
+        return result
+
+
 class ChunkScanWorker(_ChunkWorkerBase):
     """扫描一个维度目录（预览 / 全选 / 扫描源）。"""
 
@@ -659,6 +683,71 @@ def _forget_thread(thread):
 # ======================================================================
 # 区块分布图
 # ======================================================================
+def _colors(theme):
+    """本窗口的地图与卡片共享一套色阶。"""
+    if look.is_dark(theme):
+        return dict(bg="#101820", card="#1a2531", edge="#314150", fg="#edf4fb",
+                    muted="#a4b6c8", field="#111c27", button="#253545", hover="#33495c",
+                    accent="#56d9bc", tint="#1c403e", danger="#ff978d", warn="#472d35",
+                    disabled="#7b91a5", canvas="#101e2a", dot="#283c4a")
+    return dict(bg="#ecf1f5", card="#ffffff", edge="#d4dfe8", fg="#182d40",
+                muted="#536e83", field="#f5f8fb", button="#f1f5f9", hover="#dfeaf3",
+                accent="#007663", tint="#ddf6ed", danger="#b73039", warn="#ffecec",
+                disabled="#768a9b", canvas="#e9f2f7", dot="#c4d6e0")
+
+
+class _ChunkCard(look.SectionFrame):
+    def _fit_margins(self):
+        # 外框和内部布局各承担一半留白。
+        self.setContentsMargins(7, 9 + self._title_h() // 2, 7, 7)
+
+    def paintEvent(self, event):
+        colors = _colors(self._theme)
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        p.setBrush(QtGui.QColor(colors["card"]))
+        p.setPen(QtGui.QColor(colors["edge"]))
+        p.drawRoundedRect(QtCore.QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 12, 12)
+        top = self.contentsMargins().top()
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(QtGui.QColor(colors["accent"]))
+        p.drawRoundedRect(QtCore.QRectF(14, top - 6, 4, 13), 2, 2)
+        font = self.font()
+        font.setBold(True)
+        p.setFont(font)
+        p.setPen(QtGui.QColor(colors["fg"]))
+        p.drawText(26, 0, self.width() - 40, top * 2,
+                   QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft, self.title())
+        p.end()
+
+
+class _ChunkSpin(QtWidgets.QSpinBox):
+    """Windows 原生箭头在深色输入框上可能不可见，沿用样式给出的点击区域。"""
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        option = QtWidgets.QStyleOptionSpinBox()
+        self.initStyleOption(option)
+        style = QtWidgets.QStyle
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        painter.setPen(QtGui.QPen(self.palette().text(), 1.3))
+        for control, sign in ((style.SC_SpinBoxUp, 1), (style.SC_SpinBoxDown, -1)):
+            rect = self.style().subControlRect(style.CC_SpinBox, option, control, self)
+            x, y = rect.center().toTuple()
+            painter.drawPolyline([QtCore.QPointF(x - 3, y + sign), QtCore.QPointF(x, y - sign),
+                                  QtCore.QPointF(x + 3, y + sign)])
+        painter.end()
+
+
+def _button(text, parent, kind="normal"):
+    button = QtWidgets.QPushButton(tr(text), parent)
+    button.setAutoDefault(False)
+    button.setProperty("kind", kind)
+    button.setCursor(QtCore.Qt.PointingHandCursor)
+    return button
+
+
 class ChunkPreview(QtWidgets.QWidget):
     """MCA Selector 风格的地图视图。
 
@@ -674,6 +763,7 @@ class ChunkPreview(QtWidgets.QWidget):
     EMPTY_TEXT = "先选择世界和维度，再点「预览」"
     MAX_TILE_CACHE = 160
 
+    strokeFinished = QtCore.Signal()
     chunksSelected = QtCore.Signal(int, int, int, int, bool)
     regionsMarked = QtCore.Signal(int, int, int, int, bool)
     hovered = QtCore.Signal(int, int)
@@ -686,6 +776,7 @@ class ChunkPreview(QtWidgets.QWidget):
         self._dim_dir = ""
         self._scale = 1.0
         self._offset = None              # QPointF，方块坐标
+        self._drawing = False
         self._first_pos = None           # 选择锚点（屏幕坐标）
         self._last_pos = None            # 平移上一帧（屏幕坐标）
         self._hover_block = None
@@ -724,6 +815,7 @@ class ChunkPreview(QtWidgets.QWidget):
         self.update()
 
     def clear(self, note=""):
+        self.finish_stroke()
         self._dim_dir = ""
         self._selection = None
         self._tiles.clear()
@@ -740,6 +832,7 @@ class ChunkPreview(QtWidgets.QWidget):
         text = str(dim_dir or "")
         if text == self._dim_dir:
             return
+        self.finish_stroke()
         self._dim_dir = text
         self._tiles.clear()
         self._requested.clear()
@@ -759,6 +852,17 @@ class ChunkPreview(QtWidgets.QWidget):
 
     def set_editable(self, editable):
         self._editable = bool(editable)
+        if not self._editable:
+            self.finish_stroke()
+
+    def is_drawing(self):
+        return self._drawing
+
+    def finish_stroke(self):
+        self._last_pos = self._first_pos = None
+        if self._drawing:
+            self._drawing = False
+            self.strokeFinished.emit()
 
     def set_render_mode(self, height=319, layer_only=False, caves=False):
         """切换 Y/仅此层/洞穴；返回是否真的变了。"""
@@ -953,9 +1057,10 @@ class ChunkPreview(QtWidgets.QWidget):
             token = (region_x, region_z, self._render_key)
             if token not in self._requested:
                 self._requested.add(token)
+                # 把回调绑定到地图，销毁或换维度后不再投递旧贴图请求。
                 QtCore.QTimer.singleShot(
-                    0, lambda rx=region_x, rz=region_z:
-                    self.regionNeeded.emit(rx, rz))
+                    0, self, lambda dim=self._dim_dir:
+                    self.regionNeeded.emit(region_x, region_z) if dim == self._dim_dir else None)
         self._tiles[key] = image
         if len(self._tiles) > self.MAX_TILE_CACHE:
             self._tiles.pop(next(iter(self._tiles)), None)
@@ -1001,6 +1106,50 @@ class ChunkPreview(QtWidgets.QWidget):
             self.chunksSelected.emit(x1, z1, x2, z2, bool(add))
         self.update()
 
+    def _draw_placeholder(self, painter):
+        colors = _colors(self._theme)
+        painter.fillRect(self.rect(), QtGui.QColor(colors["canvas"]))
+        painter.save()
+        painter.translate(self.width() // 2, self.height() // 2 - 16)
+        point = QtCore.QPointF
+        dots = QtGui.QPen(QtGui.QColor(colors["dot"]), 2)
+        dots.setCapStyle(QtCore.Qt.RoundCap)
+        painter.setPen(dots)
+        painter.drawPoints([point(x, y)
+                            for x in range(-self.width() // 40 * 20, self.width() // 2, 20)
+                            for y in range(-self.height() // 40 * 20, self.height() // 2 + 20, 20)
+                            if abs(x) > 160 or y < -90 or y > 90])
+        # 空地图的等轴测小岛，全部在逻辑像素中绘制，随 DPI 缩放。
+        painter.setPen(QtCore.Qt.NoPen)
+
+        def block(x, y, radius, height, top, left, right):
+            a, b = point(x - radius, y), point(x, y + radius / 2)
+            c, d = point(x + radius, y), point(x, y - radius / 2)
+            h = point(0, height)
+            for color, face in ((left, [a, b, b + h, a + h]),
+                                (right, [b, c, c + h, b + h]), (top, [a, b, c, d])):
+                painter.setBrush(QtGui.QColor(color))
+                painter.drawPolygon(QtGui.QPolygonF(face))
+
+        block(0, -9, 48, 16, "#c99163", "#b17b55", "#865646")
+        block(0, -16, 48, 8, "#96d86c", "#60ab54", "#408453")
+        block(-10, -39, 7, 23, "#f6cb8d", "#ab7049", "#814c37")
+        block(-10, -51, 21, 16, "#67d99c", "#20ad86", "#168671")
+        block(-10, -62, 15, 12, "#92e8ab", "#44c691", "#23997a")
+        block(18, -19, 9, 7, "#e1ecea", "#aec5cd", "#7596a5")
+        block(6, -11, 6, 5, "#e1ecea", "#aec5cd", "#7596a5")
+        font = self.font()
+        font.setBold(True)
+        font.setPixelSize(18)
+        painter.setFont(font)
+        painter.setPen(QtGui.QColor(colors["fg"]))
+        painter.drawText(-200, 42, 400, 28, QtCore.Qt.AlignCenter, tr("打开存档地图"))
+        painter.setFont(self.font())
+        painter.setPen(QtGui.QColor(colors["muted"]))
+        painter.drawText(-self.width() // 2, 74, self.width(), 24, QtCore.Qt.AlignCenter,
+                         tr(self.EMPTY_TEXT))
+        painter.restore()
+
     # ---------------- 绘制 ----------------
     def paintEvent(self, event):
         self._ensure_offset()
@@ -1011,9 +1160,7 @@ class ChunkPreview(QtWidgets.QWidget):
         painter.setClipRect(self.rect())
 
         if not self._dim_dir:
-            painter.setPen(QtGui.QColor("#888888"))
-            painter.drawText(self.rect(), QtCore.Qt.AlignCenter,
-                             tr(self.EMPTY_TEXT))
+            self._draw_placeholder(painter)
             painter.end()
             return
 
@@ -1096,15 +1243,15 @@ class ChunkPreview(QtWidgets.QWidget):
     def mousePressEvent(self, event):
         self.setFocus()
         pos = QtCore.QPointF(event.position())
+        self.finish_stroke()
         self._first_pos = pos
-        self._last_pos = None
         button = event.button()
         if button == QtCore.Qt.LeftButton and self._is_command(event.modifiers()):
             self._last_pos = QtCore.QPointF(pos)
-        elif button == QtCore.Qt.LeftButton:
-            self._mark(pos, True)
-        elif button == QtCore.Qt.RightButton:
-            self._mark(pos, False)
+        elif (button in (QtCore.Qt.LeftButton, QtCore.Qt.RightButton)
+              and not self._disabled and self._editable):
+            self._drawing = True
+            self._mark(pos, button == QtCore.Qt.LeftButton)
         elif button == QtCore.Qt.MiddleButton:
             self._last_pos = QtCore.QPointF(pos)
         event.accept()
@@ -1129,15 +1276,14 @@ class ChunkPreview(QtWidgets.QWidget):
             self._last_pos = QtCore.QPointF(pos)
             self.viewChanged.emit()
             self.update()
-        elif buttons & QtCore.Qt.LeftButton:
+        elif self._drawing and buttons & QtCore.Qt.LeftButton:
             self._mark(pos, True)
-        elif buttons & QtCore.Qt.RightButton:
+        elif self._drawing and buttons & QtCore.Qt.RightButton:
             self._mark(pos, False)
         event.accept()
 
     def mouseReleaseEvent(self, event):
-        self._last_pos = None
-        self._first_pos = None
+        self.finish_stroke()
         event.accept()
 
     def leaveEvent(self, event):
@@ -1210,6 +1356,7 @@ class ChunkPreview(QtWidgets.QWidget):
         super().keyReleaseEvent(event)
 
     def focusOutEvent(self, event):
+        self.finish_stroke()
         self._keys.clear()
         self._key_timer.stop()
         super().focusOutEvent(event)
@@ -1267,7 +1414,10 @@ class ChunkWindow(QtWidgets.QDialog):
         self._selection_count = 0
         self._selection_inverted = False
         self._scan_dim = ""            # 当前选区所属维度目录
-        self._selection_obj = None     # 活的 Selection 对象（地图直接原地改）
+        self._selection_obj = None     # 地图与历史共用快照，编辑时复制
+        self._undo = deque(maxlen=SELECTION_HISTORY)
+        self._redo = deque(maxlen=SELECTION_HISTORY)
+        self._stroke_saved = False
         self._hover_block = None       # 鼠标所在方块坐标（状态栏用）
         self._import_scan = None       # 源维度扫描结果（dict，含 selection）
         self._external_sources = []    # 用户通过「选择存档」加进来的外部维度条目
@@ -1288,14 +1438,14 @@ class ChunkWindow(QtWidgets.QDialog):
         self._terrain_timer.setInterval(120)
         self._terrain_timer.timeout.connect(self._flush_terrain_queue)
 
-        self.setWindowTitle(tr("⛏ 区块管理"))
+        self.setWindowTitle(tr("区块管理"))
         self.setModal(False)
-        fit_window(self, 1100, 720, 1400, 1000)
+        fit_window(self, 980, 620, 1400, 1000)
 
         self._build_ui()
         self._apply_style()
         self._refresh_actions()
-        self._log(tr("先选世界目录和维度，再点「预览」。所有写操作都会先出计划、确认后才执行。"))
+        self._log(tr("存档写入前会显示计划，请核对后再确认。"))
         if world_dir is None or not str(world_dir).strip():
             self.refresh_dimensions()
         else:
@@ -1304,11 +1454,7 @@ class ChunkWindow(QtWidgets.QDialog):
     # ---------------- 界面搭建 ----------------
     @staticmethod
     def _card_body(card, horizontal=False, spacing=6):
-        """给 SectionFrame 铺内容布局，并沿用卡片自己的边距。
-
-        SectionFrame 的标题和 3D 边是靠 contentsMargins 让位的；如果这里再把布局边距
-        设成 0，内容会盖住标题、贴住左边框（用户截图里标签被输入框压住就是这个原因）。
-        """
+        """标题由卡片绘制，内部布局与卡片保持相同的留白。"""
         if horizontal:
             layout = QtWidgets.QHBoxLayout(card)
         else:
@@ -1338,7 +1484,7 @@ class ChunkWindow(QtWidgets.QDialog):
         self.y_slider.setMinimumWidth(150)
         self.y_slider.setToolTip(tr("渲染高度：普通模式只看该 Y 及以下；仅此层/洞穴模式以它为切片"))
         row.addWidget(self.y_slider, 1)
-        self.y_spin = QtWidgets.QSpinBox(self.map_card)
+        self.y_spin = _ChunkSpin(self.map_card)
         self.y_spin.setRange(-64, 2047)
         self.y_spin.setValue(319)
         self.y_spin.setFixedWidth(68)
@@ -1465,8 +1611,8 @@ class ChunkWindow(QtWidgets.QDialog):
         worker.finished.connect(thread.quit)
         worker.failed.connect(thread.quit)
         thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
         thread.finished.connect(self._on_terrain_thread_finished)
+        thread.finished.connect(thread.deleteLater)
         thread.finished.connect(lambda t=thread: _forget_thread(t))
         _LIVE_THREADS.add(thread)
         self._terrain_thread, self._terrain_worker = thread, worker
@@ -1492,13 +1638,112 @@ class ChunkWindow(QtWidgets.QDialog):
     def _on_terrain_failed(self, message):
         self._log(trp("地图局部渲染失败：{0}", message), "WARN")
 
+    @QtCore.Slot()
     def _on_terrain_thread_finished(self):
+        if self._terrain_thread is not None:
+            self._terrain_thread.wait()
         self._terrain_thread = None
         self._terrain_worker = None
         if self._terrain_queue and not self._busy:
             self._terrain_timer.start()
 
     # ---------------- 界面 ----------------
+    def _build_map_tools(self, layout):
+        row = QtWidgets.QHBoxLayout()
+        self.undo_sel_btn = _button("撤销", self.map_card)
+        self.undo_sel_btn.setToolTip(tr("撤销选区修改（地图内 Ctrl+Z），无法撤销存档写入。"))
+        self.redo_sel_btn = _button("重做", self.map_card)
+        self.redo_sel_btn.setToolTip(tr("重做选区修改（地图内 Ctrl+Y）"))
+        self.rect_btn = _button("坐标框选", self.map_card)
+        self.reset_btn = _button("回到原点", self.map_card)
+        self.undo_sel_btn.clicked.connect(self.undo_selection)
+        self.redo_sel_btn.clicked.connect(self.redo_selection)
+        self.rect_btn.clicked.connect(self._open_rectangle)
+        self.reset_btn.clicked.connect(self.preview_map.reset_view)
+        for key, action in (("Ctrl+Z", self.undo_selection), ("Ctrl+Y", self.redo_selection),
+                            ("Ctrl+Shift+Z", self.redo_selection)):
+            shortcut = QtGui.QShortcut(QtGui.QKeySequence(key), self.preview_map)
+            shortcut.setContext(QtCore.Qt.WidgetShortcut)
+            shortcut.activated.connect(action)
+        for button in (self.undo_sel_btn, self.redo_sel_btn, self.rect_btn, self.reset_btn):
+            row.addWidget(button)
+        row.addStretch()
+        self.chunk_grid = QtWidgets.QCheckBox(tr("区块网格"), self.map_card)
+        self.region_grid = QtWidgets.QCheckBox(tr("区域网格"), self.map_card)
+        for check, setter in ((self.chunk_grid, self.preview_map.set_show_chunk_grid),
+                              (self.region_grid, self.preview_map.set_show_region_grid)):
+            check.setChecked(True)
+            check.toggled.connect(setter)
+            row.addWidget(check)
+        layout.addLayout(row)
+
+    def _open_rectangle(self):
+        if self.is_busy() or not self._has_target_map():
+            return
+        dim = self._scan_dim
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle(tr("坐标框选"))
+        layout = QtWidgets.QVBoxLayout(dialog)
+        layout.setContentsMargins(20, 20, 20, 18)
+        layout.setSpacing(12)
+        layout.addWidget(QtWidgets.QLabel(tr("输入区块坐标 X、Z，范围包含两个端点。"), dialog))
+        grid = QtWidgets.QGridLayout()
+        layout.addLayout(grid)
+        center = self.preview_map.chunk_at(QtCore.QPointF(
+            self.preview_map.width() / 2, self.preview_map.height() / 2))
+        fields = []
+        for row, name in enumerate((tr("起点"), tr("终点"))):
+            grid.addWidget(QtWidgets.QLabel(name, dialog), row, 0)
+            for column, axis in enumerate(("X", "Z")):
+                spin = _ChunkSpin(dialog)
+                spin.setRange(-1875000, 1875000)
+                spin.setValue(center[column])
+                spin.setPrefix(axis + "  ")
+                spin.setAccessibleName(name + " " + axis)
+                spin.setMinimumWidth(124)
+                fields.append(spin)
+                grid.addWidget(spin, row, column + 1)
+        summary = QtWidgets.QLabel(dialog)
+        layout.addWidget(summary)
+        actions = QtWidgets.QHBoxLayout()
+        layout.addLayout(actions)
+        locate = _button("仅定位", dialog)
+        cancel = _button("取消", dialog)
+        subtract = _button("减选", dialog)
+        add = _button("加选", dialog, "primary")
+        actions.addWidget(locate)
+        actions.addStretch()
+        for button in (cancel, subtract, add):
+            actions.addWidget(button)
+
+        def update_count():
+            x1, z1, x2, z2 = (spin.value() for spin in fields)
+            valid = self._rect_fits(x1, z1, x2, z2)
+            add.setEnabled(valid)
+            subtract.setEnabled(valid)
+            w, h = abs(x1 - x2) + 1, abs(z1 - z2) + 1
+            summary.setText(trp("{0} × {1} · 共 {2} 个区块", w, h, w * h) if valid else
+                            trp("单次最多框选 {0} 个区域，请缩小范围。", MAX_RECT_REGIONS))
+
+        def apply_rect(selected):
+            if self._has_target_map() and self._scan_dim == dim and not self.is_busy():
+                x1, z1, x2, z2 = (spin.value() for spin in fields)
+                if selected is not None:
+                    self.select_rect(x1, z1, x2, z2, selected)
+                self.preview_map.go_to((x1 + x2 + 1) * 8, (z1 + z2 + 1) * 8)
+            dialog.accept()
+
+        for spin in fields:
+            spin.valueChanged.connect(update_count)
+        update_count()
+        cancel.clicked.connect(dialog.reject)
+        locate.clicked.connect(lambda: apply_rect(None))
+        add.clicked.connect(lambda: apply_rect(True))
+        subtract.clicked.connect(lambda: apply_rect(False))
+        fields[0].selectAll()
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.open()
+
     def _build_ui(self):
         root = QtWidgets.QVBoxLayout(self)
         root.setContentsMargins(12, 12, 12, 10)
@@ -1513,7 +1758,7 @@ class ChunkWindow(QtWidgets.QDialog):
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-        self.scroll.setMinimumWidth(380)
+        self.scroll.setMinimumWidth(392)
         self.inner = QtWidgets.QWidget()
         self.inner.setObjectName("chunkInner")
         inner_layout = QtWidgets.QVBoxLayout(self.inner)
@@ -1524,17 +1769,17 @@ class ChunkWindow(QtWidgets.QDialog):
         root.addLayout(body, 1)
 
         # ---- 存档与维度 ----
-        self.dim_card = look.SectionFrame(tr("📁 存档与维度"), self._theme, self.inner)
+        self.dim_card = _ChunkCard(tr("存档与维度"), self._theme, self.inner)
         dim_layout = self._card_body(self.dim_card)
 
         world_row = QtWidgets.QHBoxLayout()
         world_row.setContentsMargins(0, 0, 0, 0)
         world_row.setSpacing(6)
         world_row.addWidget(self._row_label(tr("世界目录"), self.dim_card, 62))
-        self.path_edit = RoundedLineEdit("", theme=self._theme, parent=self.dim_card)
-        self.path_edit.setPlaceholderText(tr("存档里含 region/ 的那一层（通常是 saves/<世界名>）"))
+        self.path_edit = QtWidgets.QLineEdit(self.dim_card)
+        self.path_edit.setPlaceholderText(tr("选择含 region/ 的世界目录"))
         world_row.addWidget(self.path_edit, 1)
-        self.browse_btn = GradientButton("📂", kind="neutral", theme=self._theme, height=30)
+        self.browse_btn = _button("浏览", self.dim_card, "primary")
         self.browse_btn.setToolTip(tr("选择世界目录"))
         world_row.addWidget(self.browse_btn)
         dim_layout.addLayout(world_row)
@@ -1544,10 +1789,9 @@ class ChunkWindow(QtWidgets.QDialog):
         dim_row.setSpacing(6)
         dim_row.addWidget(self._row_label(tr("维度"), self.dim_card, 62))
         self.dim_combo = QtWidgets.QComboBox(self.dim_card)
-        self.dim_combo.setMinimumWidth(180)
+        self.dim_combo.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
         dim_row.addWidget(self.dim_combo, 1)
-        self.refresh_dims_btn = GradientButton("🔄", kind="neutral", theme=self._theme,
-                                               height=30)
+        self.refresh_dims_btn = _button("刷新", self.dim_card)
         self.refresh_dims_btn.setToolTip(tr("重新发现这个存档里的维度"))
         dim_row.addWidget(self.refresh_dims_btn)
         dim_layout.addLayout(dim_row)
@@ -1563,87 +1807,101 @@ class ChunkWindow(QtWidgets.QDialog):
         inner_layout.addWidget(self.dim_card)
 
         # ---- 过滤与预览 ----
-        self.filter_card = look.SectionFrame(tr("🔎 过滤与预览"), self._theme, self.inner)
+        self.filter_card = _ChunkCard(tr("过滤与预览"), self._theme, self.inner)
         filter_layout = self._card_body(self.filter_card)
 
         expr_row = QtWidgets.QHBoxLayout()
         expr_row.setContentsMargins(0, 0, 0, 0)
         expr_row.setSpacing(6)
-        expr_row.addWidget(self._row_label(tr("表达式"), self.filter_card))
-        self.expr_edit = RoundedLineEdit("", theme=self._theme, parent=self.filter_card)
+        expr_row.addWidget(self._row_label(tr("表达式"), self.filter_card, 62))
+        self.expr_edit = QtWidgets.QLineEdit(self.filter_card)
         self.expr_edit.setPlaceholderText(tr("留空 = 只加载地形，不选中区块"))
         expr_row.addWidget(self.expr_edit, 1)
-        self.preview_btn = GradientButton(tr("🔍 预览"), kind="add", theme=self._theme,
-                                          height=30)
+        self.preview_btn = _button("预览", self.filter_card, "primary")
         self.preview_btn.setToolTip(tr("按表达式扫描这个维度，命中数写进下方统计"))
         expr_row.addWidget(self.preview_btn)
         filter_layout.addLayout(expr_row)
 
         self.expr_hint = QtWidgets.QLabel(self.filter_card)
         self.expr_hint.setWordWrap(True)
-        self.expr_hint.setText(tr(
+        self.expr_hint.setText(tr("示例  InhabitedTime > 30m   ·   悬停查看语法"))
+        self.expr_hint.setToolTip(tr(
             '示例：DataVersion >= 3465 · Status = full · #Entities > 0 · '
             'InhabitedTime > 30m · Palette contains "minecraft:oak_log"；'
             '运算符只认大写 AND/OR，字段与比较符之间必须有空格，名字含下划线要加双引号。'
             '空表达式 = 只加载地形，不选中任何区块（要全选用「全选」）。'))
         filter_layout.addWidget(self.expr_hint)
 
-        self.status_label = QtWidgets.QLabel(self.filter_card)
+        self.status_label = QtWidgets.QLabel(self)
+        self.status_label.setTextFormat(QtCore.Qt.PlainText)
         self.status_label.setWordWrap(True)
-        filter_layout.addWidget(self.status_label)
         inner_layout.addWidget(self.filter_card)
 
         # ---- 区块分布 ----
-        self.map_card = look.SectionFrame(tr("🗺 区块分布"), self._theme, self)
+        self.map_card = _ChunkCard(tr("区块地图"), self._theme, self)
         map_layout = self._card_body(self.map_card)
         self._build_render_controls(map_layout)
         self.preview_map = ChunkPreview(self._theme, self.map_card)
+        self._build_map_tools(map_layout)
         map_layout.addWidget(self.preview_map, 1)
+        readout = QtWidgets.QHBoxLayout()
+        self.mode_label = QtWidgets.QLabel(tr("等待预览"), self.map_card)
+        self.mode_label.setObjectName("modeLabel")
+        readout.addWidget(self.mode_label)
         self.map_status = QtWidgets.QLabel(self.map_card)
-        self.map_status.setText(tr("方块: -, - · 区块: -, - · 区域: -, - · 比例: 1.00 · 已选: 0"))
         self.map_status.setWordWrap(True)
-        map_layout.addWidget(self.map_status)
-        legend = QtWidgets.QLabel(self.map_card)
-        legend.setText(tr("白色 = 颜色表里没有的模组方块（与 MCA Selector 一致）"))
-        legend.setWordWrap(True)
-        map_layout.addWidget(legend)
-        self.preview_map.setToolTip(
-            tr("滚轮缩放 · 中键/Ctrl+左键平移 · 左键加选 · 右键取消 · Shift 连选"))
+        readout.addWidget(self.map_status, 1)
+        map_layout.addLayout(readout)
+        self._update_map_status()
+        self.legend = QtWidgets.QLabel(
+            tr("左键加选 · 右键取消 · Shift 涂刷 · 中键平移 · 滚轮缩放"), self.map_card)
+        self.legend.setWordWrap(True)
+        map_layout.addWidget(self.legend)
+        self.legend.setToolTip(tr("白色 = 颜色表里没有的模组方块（与 MCA Selector 一致）"))
         self.map_card.setMinimumWidth(480)
         body.addWidget(self.map_card, 5)
 
         # ---- 选择 ----
-        self.select_card = look.SectionFrame(tr("☑ 选择"), self._theme, self.inner)
-        select_layout = self._card_body(self.select_card, horizontal=True)
-        self.select_all_btn = GradientButton(tr("全选"), kind="neutral", theme=self._theme,
-                                             height=28)
-        self.select_all_btn.setToolTip(tr("把该维度所有已登记区块都选上（忽略表达式）"))
-        select_layout.addWidget(self.select_all_btn)
-        self.clear_sel_btn = GradientButton(tr("清空"), kind="neutral", theme=self._theme,
-                                            height=28)
-        select_layout.addWidget(self.clear_sel_btn)
+        self.select_card = _ChunkCard(tr("当前选区"), self._theme, self.inner)
+        select_layout = self._card_body(self.select_card)
         self.selection_label = QtWidgets.QLabel(tr("还没有选区"), self.select_card)
-        select_layout.addWidget(self.selection_label, 1)
+        self.selection_label.setWordWrap(True)
+        selection_info = QtWidgets.QHBoxLayout()
+        selection_info.addWidget(self.selection_label, 1)
+        self.locate_btn = _button("定位首块", self.select_card)
+        self.locate_btn.setToolTip(tr("将地图移到选区中的第一个区块。"))
+        self.locate_btn.clicked.connect(self._locate_first_chunk)
+        selection_info.addWidget(self.locate_btn)
+        select_layout.addLayout(selection_info)
+        selection_tools = QtWidgets.QHBoxLayout()
+        self.select_all_btn = _button("全选", self.select_card)
+        self.select_all_btn.setToolTip(tr("把该维度所有已登记区块都选上（忽略表达式）"))
+        self.clear_sel_btn = _button("清空", self.select_card)
+        self.load_sel_btn = _button("打开选区", self.select_card)
+        self.load_sel_btn.setToolTip(tr("用 JSON 或 CSV 坐标替换当前选区，可撤销。请核对世界和维度。"))
+        self.save_sel_btn = _button("保存选区", self.select_card)
+        self.save_sel_btn.setToolTip(tr("仅保存区块坐标，不含地形、世界名或维度。"))
+        for button in (self.select_all_btn, self.clear_sel_btn, self.load_sel_btn, self.save_sel_btn):
+            selection_tools.addWidget(button)
+        select_layout.addLayout(selection_tools)
         inner_layout.addWidget(self.select_card)
 
         # ---- 操作 ----
-        self.action_card = look.SectionFrame(tr("🛠 操作"), self._theme, self.inner)
+        self.action_card = _ChunkCard(tr("备份与写入"), self._theme, self.inner)
         action_layout = self._card_body(self.action_card)
 
         delete_row = QtWidgets.QHBoxLayout()
         delete_row.setContentsMargins(0, 0, 0, 0)
         delete_row.setSpacing(6)
-        self.delete_btn = GradientButton(tr("🗑 删除选中"), kind="danger", theme=self._theme,
-                                         height=30)
-        self.delete_btn.setToolTip(tr("先出计划再确认；可以顺便备份原区域文件"))
-        delete_row.addWidget(self.delete_btn)
+        self.delete_btn = _button("删除选中", self.action_card, "danger")
+        self.delete_btn.setToolTip(tr("删除区块无法撤销，请先备份。确认计划后才会写入。"))
         self.backup_check = QtWidgets.QCheckBox(tr("先备份"), self.action_card)
+        self.backup_check.setMinimumWidth(76)
         delete_row.addWidget(self.backup_check)
-        self.backup_edit = RoundedLineEdit("", theme=self._theme, parent=self.action_card)
+        self.backup_edit = QtWidgets.QLineEdit(self.action_card)
         self.backup_edit.setPlaceholderText(tr("备份目录（不能放在世界目录里）"))
         delete_row.addWidget(self.backup_edit, 1)
-        self.backup_browse_btn = GradientButton("📂", kind="neutral", theme=self._theme,
-                                                height=28)
+        self.backup_browse_btn = _button("浏览", self.action_card)
         self.backup_browse_btn.setToolTip(tr("选择备份目录"))
         delete_row.addWidget(self.backup_browse_btn)
         action_layout.addLayout(delete_row)
@@ -1651,15 +1909,14 @@ class ChunkWindow(QtWidgets.QDialog):
         export_row = QtWidgets.QHBoxLayout()
         export_row.setContentsMargins(0, 0, 0, 0)
         export_row.setSpacing(6)
-        self.export_btn = GradientButton(tr("📤 导出选中"), kind="neutral", theme=self._theme,
-                                         height=30)
+        self.export_btn = _button("导出选中", self.action_card)
         self.export_btn.setToolTip(tr("导出成一个新的维度目录（out/region、entities、poi）"))
+        self.export_btn.setMinimumWidth(76)
         export_row.addWidget(self.export_btn)
-        self.export_edit = RoundedLineEdit("", theme=self._theme, parent=self.action_card)
-        self.export_edit.setPlaceholderText(tr("导出目标目录（会被当成一个新的维度目录）"))
+        self.export_edit = QtWidgets.QLineEdit(self.action_card)
+        self.export_edit.setPlaceholderText(tr("导出目标目录，建议选空目录"))
         export_row.addWidget(self.export_edit, 1)
-        self.export_browse_btn = GradientButton("📂", kind="neutral", theme=self._theme,
-                                                height=28)
+        self.export_browse_btn = _button("浏览", self.action_card)
         self.export_browse_btn.setToolTip(tr("选择导出目录"))
         export_row.addWidget(self.export_browse_btn)
         action_layout.addLayout(export_row)
@@ -1667,61 +1924,61 @@ class ChunkWindow(QtWidgets.QDialog):
         import_row = QtWidgets.QHBoxLayout()
         import_row.setContentsMargins(0, 0, 0, 0)
         import_row.setSpacing(6)
-        import_row.addWidget(self._row_label(tr("来源"), self.action_card, 60))
+        import_row.addWidget(self._row_label(tr("来源"), self.action_card, 76))
         self.import_src_combo = QtWidgets.QComboBox(self.action_card)
-        self.import_src_combo.setMinimumWidth(120)
+        self.import_src_combo.setMinimumWidth(80)
+        self.import_src_combo.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
         self.import_src_combo.setToolTip(
-            tr("本存档里的维度；也可以用右侧「选择存档」挑外部目录"))
+            tr("选择本存档的维度，或点「浏览」添加外部存档。"))
         import_row.addWidget(self.import_src_combo, 1)
-        self.import_src_browse_btn = GradientButton(tr("📂"), kind="neutral",
-                                                    theme=self._theme, height=28)
+        self.import_src_browse_btn = _button("浏览", self.action_card)
         self.import_src_browse_btn.setToolTip(
             tr("选择已导出的维度目录，或另一个存档的世界目录"))
         import_row.addWidget(self.import_src_browse_btn)
-        self.import_scan_btn = GradientButton(tr("扫描源"), kind="neutral", theme=self._theme,
-                                              height=28)
+        self.import_scan_btn = _button("扫描源", self.action_card)
         self.import_scan_btn.setToolTip(tr("按上面的表达式扫描源维度，得到要导入的区块"))
         import_row.addWidget(self.import_scan_btn)
         self.import_count_label = QtWidgets.QLabel("", self.action_card)
-        import_row.addWidget(self.import_count_label)
         action_layout.addLayout(import_row)
 
         import_row2 = QtWidgets.QHBoxLayout()
         import_row2.setContentsMargins(0, 0, 0, 0)
         import_row2.setSpacing(6)
-        import_row2.addWidget(self._row_label(tr("偏移 x/y/z"), self.action_card, 84))
-        self.offset_x = QtWidgets.QSpinBox(self.action_card)
+        import_row2.addWidget(self._row_label(tr("偏移 x/y/z"), self.action_card, 76))
+        self.offset_x = _ChunkSpin(self.action_card)
         self.offset_x.setRange(-30000000, 30000000)
         # 水平方向按区块，垂直方向按区段移动
         self.offset_x.setSingleStep(16)
-        self.offset_x.setMinimumWidth(78)
-        self.offset_x.setMaximumWidth(88)
+        self.offset_x.setMinimumWidth(72)
+        self.offset_x.setMaximumWidth(116)
         import_row2.addWidget(self.offset_x)
-        self.offset_y = QtWidgets.QSpinBox(self.action_card)
+        self.offset_y = _ChunkSpin(self.action_card)
         self.offset_y.setRange(-2048, 2048)
         self.offset_y.setSingleStep(16)
         self.offset_y.setMinimumWidth(60)
         self.offset_y.setMaximumWidth(70)
         import_row2.addWidget(self.offset_y)
-        self.offset_z = QtWidgets.QSpinBox(self.action_card)
+        self.offset_z = _ChunkSpin(self.action_card)
         self.offset_z.setRange(-30000000, 30000000)
         self.offset_z.setSingleStep(16)
-        self.offset_z.setMinimumWidth(78)
-        self.offset_z.setMaximumWidth(88)
+        self.offset_z.setMinimumWidth(72)
+        self.offset_z.setMaximumWidth(116)
         import_row2.addWidget(self.offset_z)
         for spin in (self.offset_x, self.offset_y, self.offset_z):
+            spin.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
             spin.setToolTip(tr("X、Y、Z 偏移都必须是 16 的倍数。"))
-        import_row2.addStretch(1)
+
         action_layout.addLayout(import_row2)
 
         import_row3 = QtWidgets.QHBoxLayout()
         import_row3.setContentsMargins(0, 0, 0, 0)
         import_row3.setSpacing(6)
         self.overwrite_check = QtWidgets.QCheckBox(tr("覆盖已有"), self.action_card)
+        import_row3.addWidget(self.delete_btn)
         import_row3.addWidget(self.overwrite_check)
-        import_row3.addStretch(1)
-        self.import_btn = GradientButton(tr("📥 导入"), kind="add", theme=self._theme,
-                                         height=30)
+        import_row3.addWidget(self.import_count_label, 1)
+        self.import_count_label.setWordWrap(True)
+        self.import_btn = _button("导入", self.action_card, "primary")
         self.import_btn.setToolTip(tr("把源维度扫描到的区块导入当前维度"))
         import_row3.addWidget(self.import_btn)
         action_layout.addLayout(import_row3)
@@ -1742,20 +1999,21 @@ class ChunkWindow(QtWidgets.QDialog):
         self.log_view.setUndoRedoEnabled(False)
         self.log_view.setLineWrapMode(QtWidgets.QPlainTextEdit.WidgetWidth)
         self.log_view.setMaximumBlockCount(MAX_LOG_LINES)
-        self.log_view.setMinimumHeight(90)
-        self.log_view.setMaximumHeight(150)
-        log_font = QtGui.QFont(self.log_view.font())
-        log_font.setFamily("Consolas")
-        log_font.setPointSizeF(9.0)
-        self.log_view.setFont(log_font)
-        inner_layout.addWidget(self.log_view)
+        self.log_view.setMinimumHeight(68)
+        self.log_view.setMaximumHeight(130)
+        self.log_view.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Ignored)
+        self.log_view.setPlaceholderText(tr("操作日志"))
+        inner_layout.addWidget(self.log_view, 1)
+        inner_layout.setAlignment(QtCore.Qt.AlignTop)
 
         # ---- 底栏 ----
         bar = QtWidgets.QHBoxLayout()
         bar.setContentsMargins(0, 0, 0, 0)
-        bar.addStretch(1)
-        self.close_btn = QtWidgets.QPushButton(tr("✕ 关闭"), self)
-        look.style_button(self.close_btn, "neutral")
+        bar.addWidget(self.status_label, 1)
+        self.cancel_btn = _button("取消扫描", self)
+        self.cancel_btn.clicked.connect(self.cancel_scan)
+        bar.addWidget(self.cancel_btn)
+        self.close_btn = _button("关闭窗口", self)
         self.close_btn.clicked.connect(self.close)
         bar.addWidget(self.close_btn)
         root.addLayout(bar)
@@ -1769,6 +2027,9 @@ class ChunkWindow(QtWidgets.QDialog):
         self.preview_btn.clicked.connect(lambda _=False: self.start_scan())
         self.select_all_btn.clicked.connect(lambda _=False: self.start_scan(select_all=True))
         self.clear_sel_btn.clicked.connect(lambda _=False: self._clear_selection())
+        self.load_sel_btn.clicked.connect(lambda: self._choose_selection())
+        self.save_sel_btn.clicked.connect(lambda: self._choose_selection(save=True))
+        self.preview_map.strokeFinished.connect(self._end_stroke)
         self.preview_map.chunksSelected.connect(
             lambda x1, z1, x2, z2, on: self._on_map_selection(
                 x1, z1, x2, z2, on, unit="chunk"))
@@ -1813,15 +2074,10 @@ class ChunkWindow(QtWidgets.QDialog):
             return
         self._theme = dict(theme)
         self._apply_style()
-        for widget in self.findChildren(GradientButton):
-            widget.set_theme(self._theme)
-        for widget in self.findChildren(RoundedLineEdit):
-            widget.set_theme(self._theme)
         for widget in self.findChildren(look.SectionFrame):
             widget.set_theme(self._theme)
         self.preview_map.set_theme(self._theme)
         self._sync_card_margins()
-        self._restyle_labels()
 
     def _sync_card_margins(self):
         """字体变化会重算 SectionFrame 的 contentsMargins，卡片布局要跟着走一遍。"""
@@ -1900,7 +2156,7 @@ class ChunkWindow(QtWidgets.QDialog):
         keep = self.current_dim_dir() if preserve else ""
         if not text:
             self._reset_dimensions()
-            self._show_world_hint(tr("⚠ 请选择世界目录（含 region/ 的那一层）"))
+            self._show_world_hint(tr("选择世界后会自动列出可用维度。"))
             return
         try:
             is_dir = Path(text).is_dir()
@@ -1908,47 +2164,75 @@ class ChunkWindow(QtWidgets.QDialog):
             is_dir = False
         if not is_dir:
             self._reset_dimensions()
-            self._show_world_hint(trp("⚠ 世界目录不存在：{0}", text))
+            self._show_world_hint(trp("世界目录不存在：{0}", text))
             return
         entries = discover_dimensions(text)
         self._dimensions = list(entries or ())
         if not entries:
             self._reset_dimensions()
-            self._show_world_hint(tr("⚠ 这个目录里没找到 region/、entities/ 或 poi/，请选存档里世界的那一层"))
+            self._show_world_hint(tr("这个目录里没找到 region/、entities/ 或 poi/，请选存档里世界的那一层"))
             return
         self.world_hint.hide()
+        self.dim_hint.show()
         self._fill_dimensions(entries, keep)
 
     # ---------------- 样式 ----------------
     def _apply_style(self):
-        th = self._theme
-        bg, fg = th.get("bg", "#f0f0f0"), th.get("fg", "#000000")
-        entry_bg, entry_fg = th.get("entry_bg", "#ffffff"), th.get("entry_fg", "#000000")
-        edge = look.entry_border(th)
-        self.setStyleSheet(look.button_rules(th) + f"""
-            QDialog {{ background: {bg}; }}
-            QLabel {{ color: {fg}; }}
-            QScrollArea {{ background: transparent; }}
-            QWidget#chunkInner {{ background: transparent; }}
-            QComboBox, QSpinBox {{
-                background: {entry_bg}; color: {entry_fg};
-                border: 1px solid {edge}; border-radius: 8px; padding: 0 6px; min-height: 24px;
-            }}
-            QCheckBox {{ color: {fg}; background: transparent; }}
-            QPlainTextEdit#chunkLog {{
-                background: {entry_bg}; color: {entry_fg};
-                border: 1px solid {edge}; border-radius: 8px;
-                font-family: Consolas, "Courier New", monospace; font-size: 9pt;
-            }}
-        """)
+        c = _colors(self._theme)
+        self.setStyleSheet("""
+            QDialog { background: %(bg)s; }
+            QLabel, QCheckBox { color: %(fg)s; background: transparent; }
+            QLabel#modeLabel {
+                background: %(tint)s; color: %(accent)s; font-weight: bold;
+                border-radius: 6px; padding: 4px 9px;
+            }
+            QScrollArea, QWidget#chunkInner { background: transparent; }
+            QComboBox, QSpinBox, QLineEdit, QPlainTextEdit#chunkLog {
+                background: %(field)s; color: %(fg)s; selection-background-color: #237e81;
+                border: 1px solid %(edge)s; border-radius: 6px; padding: 0 6px; min-height: 26px;
+            }
+            QComboBox:focus, QSpinBox:focus, QLineEdit:focus { border-color: %(accent)s; }
+            QSpinBox::up-button, QSpinBox::down-button { border: none; width: 16px; }
+            QCheckBox::indicator { width: 12px; height: 12px; }
+            QCheckBox::indicator:unchecked { border: 1px solid %(muted)s; border-radius: 4px; }
+            QCheckBox::indicator:unchecked:hover { border-color: %(accent)s; }
+            QComboBox QAbstractItemView { background: %(field)s; color: %(fg)s; }
+            QPlainTextEdit#chunkLog { color: %(muted)s; padding: 6px; }
+            QLineEdit:disabled, QCheckBox:disabled, QSpinBox:disabled, QComboBox:disabled {
+                color: %(disabled)s;
+            }
+            QPushButton {
+                background: %(button)s; color: %(fg)s; border: 1px solid %(edge)s;
+                border-radius: 7px; padding: 4px 10px; min-height: 18px;
+            }
+            QPushButton[kind="primary"] { background: #087967; border-color: #087967; color: white; }
+            QPushButton[kind="danger"] { color: %(danger)s; background: %(warn)s; border-color: %(warn)s; }
+            QPushButton:hover { border-color: %(accent)s; background: %(hover)s; }
+            QPushButton[kind="primary"]:hover { background: #096855; }
+            QPushButton[kind="danger"]:hover { background: #b8313e; border-color: #b8313e; color: white; }
+            QPushButton:focus { border-color: %(accent)s; }
+            QPushButton:pressed { padding: 5px 10px 3px; }
+            QPushButton:disabled { background: %(field)s; color: %(disabled)s; border-color: %(edge)s; }
+            QSlider:horizontal { min-height: 20px; }
+            QSlider::groove:horizontal { height: 4px; border-radius: 2px; background: %(edge)s; }
+            QSlider::sub-page:horizontal { background: %(accent)s; border-radius: 2px; }
+            QSlider::handle:horizontal { background: %(accent)s; width: 14px; border-radius: 7px; margin: -5px 0; }
+            QScrollBar:vertical { background: transparent; width: 8px; margin: 0; }
+            QScrollBar::handle:vertical { background: %(edge)s; min-height: 32px; border-radius: 4px; }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+            QProgressBar { background: %(edge)s; border: none; border-radius: 3px; }
+            QProgressBar::chunk { background: %(accent)s; border-radius: 3px; }
+        """ % c)
         self._restyle_labels()
 
     def _restyle_labels(self):
-        muted = self._theme.get("muted_fg", "#6b6b6b")
-        for label in (self.dim_hint, self.expr_hint, self.status_label, self.selection_label,
-                      self.world_hint, self.import_count_label, self.map_status):
-            label.setStyleSheet(
-                "color: %s; background: transparent; font-size: 9pt;" % muted)
+        c = _colors(self._theme)
+        for label in (self.dim_hint, self.expr_hint, self.world_hint, self.legend,
+                      self.import_count_label, self.map_status):
+            label.setStyleSheet("color: %s;" % c["muted"])
+        self.selection_label.setStyleSheet("color: %s; font-weight: bold;" % c["accent"])
+        self._set_status(self.status_label.text(), getattr(self, "_status_kind", None))
 
     # ---------------- 维度列表 ----------------
     def _reset_dimensions(self):
@@ -1962,7 +2246,7 @@ class ChunkWindow(QtWidgets.QDialog):
     def _show_world_hint(self, text):
         self.world_hint.setText(str(text))
         self.world_hint.show()
-        self.dim_hint.setText(tr("还没有可用的维度"))
+        self.dim_hint.hide()
         self._refresh_actions()
 
     def _fill_dimensions(self, entries, keep_dim):
@@ -2065,7 +2349,8 @@ class ChunkWindow(QtWidgets.QDialog):
                 text += trp(" · 另有 {0}", " / ".join(extra))
             self.dim_hint.setText(text)
         dim_dir = self.current_dim_dir()
-        if self._scan_dim and dim_dir and not _same_path(self._scan_dim, dim_dir):
+        if ((self._scan_dim and (not dim_dir or not _same_path(self._scan_dim, dim_dir)))
+                or (not self._scan_dim and self.preview_map.has_dimension())):
             self._clear_selection(silent=True, keep_map=False)
         if self._import_scan is not None:
             self._import_scan = None
@@ -2075,7 +2360,9 @@ class ChunkWindow(QtWidgets.QDialog):
     def _on_import_src_changed(self):
         if self._filling_dims:
             return
-        # 换源之后旧扫描结果不能再用：它的 selection 来自另一个维度
+        # 换源后也移走旧的只读地图，避免把之前的高亮误认为新来源。
+        if not self._scan_dim and self.preview_map.has_dimension():
+            self._clear_selection(silent=True, keep_map=False)
         self._import_scan = None
         self.import_count_label.setText("")
         self._refresh_actions()
@@ -2088,9 +2375,9 @@ class ChunkWindow(QtWidgets.QDialog):
             self._loaded_world = text
             self._reset_dimensions()
             if text:
-                self._show_world_hint(tr("世界目录已修改，按回车或点 🔄 重新发现维度"))
+                self._show_world_hint(tr("世界目录已修改，按回车或点「刷新」重新发现维度"))
             else:
-                self._show_world_hint(tr("⚠ 请选择世界目录（含 region/ 的那一层）"))
+                self._show_world_hint(tr("选择世界后会自动列出可用维度。"))
         self._refresh_actions()
 
     # ---------------- 选择状态 ----------------
@@ -2098,80 +2385,162 @@ class ChunkWindow(QtWidgets.QDialog):
         return (bool(self._selection_dump) and self._selection_count > 0
                 and not self._selection_inverted)
 
-    def _clear_selection(self, silent=False, keep_map=True):
-        """清空选区。
+    def _has_target_map(self):
+        return (bool(self._scan_dim) and self._selection_obj is not None
+                and self.preview_map.dimension() == self._scan_dim
+                and self.current_dim_dir() == self._scan_dim)
 
-        keep_map=True（用户点「清空」）：保留维度与贴图缓存，地图仍可直接框选；
-        换维度 / 换世界时必须 keep_map=False，否则会拿上一个维度的地图继续编辑。
-        """
-        has_map = bool(keep_map and self._scan_dim)
-        self._selection_dump = None
-        self._selection_count = 0
-        self._selection_inverted = False
-        self.selection_label.setText(tr("还没有选区"))
-        if has_map:
+    def _reset_history(self):
+        self.preview_map.finish_stroke()
+        self._undo.clear()
+        self._redo.clear()
+
+    def _clear_selection(self, silent=False, keep_map=True):
+        if keep_map:
+            if self.is_busy() or not self._has_target_map():
+                return
             from core.mca import Selection
-            self._selection_obj = Selection()
-            self.preview_map.set_editable(True)
-            self.preview_map.set_selection_obj(self._selection_obj)
+            self._edit_selection(Selection())
         else:
-            self._scan_dim = ""
-            self._selection_obj = None
+            self._reset_history()
+            self._scan_dim = self._terrain_dim = ""
+            self._terrain_queue.clear()
+            self._hover_block = None
             self.preview_map.clear()
-        self._update_map_status()
-        self._refresh_actions()
+            self._show_selection(None)
         if not silent:
             self._log(tr("已清空选区"))
 
-    def _on_map_selection(self, x1, z1, x2, z2, selected, unit="chunk"):
-        """地图上直接改选区：按下即写，拖动持续写，松手不提交。
-
-        unit="region" 时 scale > 1.5，矩形两端是区域坐标；否则是区块坐标。
-        """
-        if self._busy or not self._scan_dim:
-            return
-        from core.mca import ChunkSet, Selection
-
-        selection = self._selection_obj
-        if selection is None:
-            dump = self._selection_dump
-            try:
-                selection = Selection.load(dump) if isinstance(dump, dict) else Selection()
-            except (TypeError, ValueError):
-                selection = Selection()
-        x1, x2 = sorted((int(x1), int(x2)))
-        z1, z2 = sorted((int(z1), int(z2)))
-        if unit == "region":
-            for region_x in range(x1, x2 + 1):
-                for region_z in range(z1, z2 + 1):
-                    bits = ALL_CHUNK_BITS if selected != selection.inverted else 0
-                    if bits:
-                        selection.regions[(region_x, region_z)] = ChunkSet(bits)
-                    else:
-                        selection.regions.pop((region_x, region_z), None)
-        else:
-            selection.select_area(x1, z1, x2, z2, selected)
-
+    def _show_selection(self, selection):
         self._selection_obj = selection
-        self._selection_dump = selection.dump()
-        self._selection_inverted = bool(selection.inverted)
-        self._selection_count = int(selection.count()) if not selection.inverted else 0
-        label = self._dim_label_for_dir(self._scan_dim)
-        if selection.inverted:
-            self.selection_label.setText(trp("已选 ∞（反选，{0}）", label))
+        self._selection_inverted = selection is not None and selection.inverted
+        self._selection_count = 0 if selection is None or selection.inverted else selection.count()
+        self._selection_dump = (selection.dump() if self._selection_count or self._selection_inverted
+                                else None)
+        if self._selection_inverted:
+            text = trp("已选 ∞（反选，{0}）", self._dim_label_for_dir(self._scan_dim))
         elif self._selection_count:
-            self.selection_label.setText(
-                trp("已选 {0} 个区块（{1}）", self._selection_count, label))
+            text = trp("已选 {0} 个区块", self._selection_count)
         else:
-            self.selection_label.setText(tr("还没有选区"))
+            text = tr("还没有选区")
+        self.selection_label.setText(text)
         self.preview_map.set_selection_obj(selection)
         self._update_map_status()
+        self._set_status(tr("选区可以撤销，存档写入前请先备份。"))
         self._refresh_actions()
+
+    def _edit_selection(self, selection):
+        old = self._selection_obj
+        if old.inverted == selection.inverted and old.regions == selection.regions:
+            return False
+        # 拖动时每次移动都更新地图，但只在第一笔真实变化前保留快照。
+        if not self._stroke_saved:
+            self._undo.append(old)
+            self._redo.clear()
+            self._stroke_saved = self.preview_map.is_drawing()
+        self._show_selection(selection)
+        return True
+
+    def _end_stroke(self):
+        self._stroke_saved = False
+
+    def _step_history(self, source, target):
+        if self.is_busy() or not self._has_target_map() or not source:
+            return
+        self.preview_map.finish_stroke()
+        target.append(self._selection_obj)
+        self._show_selection(source.pop())
+
+    def undo_selection(self):
+        self._step_history(self._undo, self._redo)
+
+    def redo_selection(self):
+        self._step_history(self._redo, self._undo)
+
+    @staticmethod
+    def _rect_fits(x1, z1, x2, z2):
+        width = abs(x2 // 32 - x1 // 32) + 1
+        depth = abs(z2 // 32 - z1 // 32) + 1
+        return width * depth <= MAX_RECT_REGIONS
+
+    def select_rect(self, x1, z1, x2, z2, selected=True):
+        """以区块为单位，含两个端点。不会创建或写入区域文件。"""
+        if self.is_busy() or not self._has_target_map():
+            return False
+        if not self._rect_fits(x1, z1, x2, z2):
+            self._set_status(trp("单次最多框选 {0} 个区域，请缩小范围。", MAX_RECT_REGIONS), "error")
+            return False
+        selection = self._selection_obj.copy()
+        selection.select_area(x1, z1, x2, z2, selected)
+        return self._edit_selection(selection)
+
+    def _on_map_selection(self, x1, z1, x2, z2, selected, unit="chunk"):
+        if unit == "region":
+            x1, x2 = sorted((x1, x2))
+            z1, z2 = sorted((z1, z2))
+            x1, z1, x2, z2 = x1 * 32, z1 * 32, x2 * 32 + 31, z2 * 32 + 31
+        self.select_rect(x1, z1, x2, z2, selected)
+
+    def _locate_first_chunk(self):
+        if self.is_busy() or not self._has_target_map() or not self._has_selection():
+            return
+        cx, cz = next(iter(self._selection_obj))
+        if max(abs(cx), abs(cz)) > 1875000:
+            self._set_status(tr("首个区块超出地图定位范围。"), "error")
+            return
+        if self.preview_map.scale() > 1:
+            self.preview_map.set_scale(1)
+        self.preview_map.go_to(cx * CHUNK_BLOCKS + 8, cz * CHUNK_BLOCKS + 8)
+        self.preview_map.setFocus()
+
+    def _choose_selection(self, save=False):
+        if self.is_busy() or not self._has_target_map():
+            return
+        if save:
+            name, kind = QtWidgets.QFileDialog.getSaveFileName(
+                self, tr("保存选区"), "selection", "JSON (*.json);;MCA Selector (*.csv)")
+            if name and not Path(name).suffix:
+                name += ".csv" if "*.csv" in kind else ".json"
+                if Path(name).exists() and QtWidgets.QMessageBox.question(
+                        self, tr("保存选区"), trp("替换已有选区文件 {0}？", name),
+                        QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                        QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
+                    return
+            if name:
+                self.save_selection_file(name)
+        else:
+            name, _ = QtWidgets.QFileDialog.getOpenFileName(
+                self, tr("打开选区"), "", tr("选区文件 (*.json *.csv)"))
+            if name:
+                self.load_selection_file(name)
+
+    def save_selection_file(self, path):
+        if not self.is_busy() and self._has_target_map() and self._has_selection():
+            self._start_worker(_SelectionFileWorker(self._scan_dim, path, self._selection_dump),
+                               "save_selection")
+
+    def load_selection_file(self, path):
+        if not self.is_busy() and self._has_target_map():
+            self._start_worker(_SelectionFileWorker(self._scan_dim, path), "load_selection")
+
+    def _on_selection_file_done(self, data):
+        if data["dim_dir"] != self._scan_dim or not self._has_target_map():
+            return
+        if "selection" in data:
+            from core.mca import Selection
+            if self._edit_selection(Selection.load(data["selection"])):
+                text = trp("已载入 {0} 个区块坐标，可撤销。", self._selection_count)
+            else:
+                text = tr("文件与当前选区相同，未做修改。")
+        else:
+            text = trp("已保存 {0} 个区块坐标。", self._selection_count)
+        self._set_status(text, "ok")
+        self._log(text + " " + data["path"])
 
     def _on_map_view_changed(self):
         # 缩放/平移后新露出来的区域，缓存里可能还没有：排进懒渲染队列
-        if self._scan_dim and not self._busy:
-            self._queue_visible_regions()
+        if self.preview_map.has_dimension() and not self._busy:
+            self._queue_visible_regions(self.preview_map.dimension())
 
     def _on_map_hover(self, block_x, block_z):
         if block_x < -(1 << 30):
@@ -2183,16 +2552,19 @@ class ChunkWindow(QtWidgets.QDialog):
     def _update_map_status(self):
         if not hasattr(self, "map_status"):
             return
-        if not self._scan_dim or self._hover_block is None:
+        if not self.preview_map.has_dimension() or self._hover_block is None:
             coords = tr("方块: -, - · 区块: -, - · 区域: -, -")
         else:
             bx, bz = self._hover_block
             coords = trp("方块: {0}, {1} · 区块: {2}, {3} · 区域: {4}, {5}",
                          bx, bz, bx >> 4, bz >> 4, bx >> 9, bz >> 9)
-        if self._selection_obj is not None and self._selection_obj.inverted:
-            chosen = "∞"
+        if self._scan_dim:
+            chosen = "∞" if self._selection_inverted else str(self._selection_count)
+            mode = tr("整区域选择") if self.preview_map.scale() > CHUNK_GRID_SCALE else tr("区块选择")
         else:
             chosen = str(self.preview_map.selection_count())
+            mode = tr("来源只读") if self.preview_map.has_dimension() else tr("等待预览")
+        self.mode_label.setText(mode)
         self.map_status.setText(
             trp("{0} · 比例: {1:.2f} · 已选: {2}",
                 coords, self.preview_map.scale(), chosen))
@@ -2215,13 +2587,26 @@ class ChunkWindow(QtWidgets.QDialog):
         self.refresh_dims_btn.setEnabled(not busy and has_world)
         self.preview_btn.setEnabled(not busy and has_dim)
         self.select_all_btn.setEnabled(not busy and has_dim)
-        self.clear_sel_btn.setEnabled(not busy and self._selection_dump is not None)
-        self.delete_btn.setEnabled(not busy and has_sel)
+        editable = not busy and self._has_target_map()
+        self.preview_map.set_editable(editable)
+        self.clear_sel_btn.setEnabled(editable and self._selection_dump is not None)
+        self.undo_sel_btn.setEnabled(editable and bool(self._undo))
+        self.redo_sel_btn.setEnabled(editable and bool(self._redo))
+        self.rect_btn.setEnabled(editable)
+        self.load_sel_btn.setEnabled(editable)
+        self.save_sel_btn.setEnabled(editable and has_sel)
+        self.locate_btn.setEnabled(editable and has_sel)
+        self.reset_btn.setEnabled(self.preview_map.has_dimension())
+        self.import_src_browse_btn.setEnabled(not busy)
+        self.progress_bar.setVisible(busy)
+        self.cancel_btn.setVisible(self._busy and self._busy_action in (
+            "preview", "terrain", "select_all", "import_scan"))
+        self.delete_btn.setEnabled(editable and has_sel)
         self.backup_check.setEnabled(not busy)
         self.backup_edit.setEnabled(not busy and self.backup_check.isChecked())
         self.backup_browse_btn.setEnabled(not busy and self.backup_check.isChecked())
         self.export_btn.setEnabled(
-            not busy and has_sel and bool(self.export_edit.text().strip()))
+            editable and has_sel and bool(self.export_edit.text().strip()))
         self.export_edit.setEnabled(not busy)
         self.export_browse_btn.setEnabled(not busy)
         self.import_src_combo.setEnabled(not busy)
@@ -2241,14 +2626,14 @@ class ChunkWindow(QtWidgets.QDialog):
     def _restore_button_labels(self):
         busy = bool(self._busy)
         action = str(self._busy_action or "")
-        scanning = busy and action in ("preview", "select_all", "import_scan")
-        self.preview_btn.setText(tr("扫描中…") if scanning else tr("🔍 预览"))
+        scanning = busy and action in ("preview", "terrain", "select_all", "import_scan")
+        self.preview_btn.setText(tr("扫描中…") if scanning else tr("预览"))
         self.delete_btn.setText(
-            tr("删除中…") if busy and action in ("delete_plan", "delete") else tr("🗑 删除选中"))
+            tr("删除中…") if busy and action in ("delete_plan", "delete") else tr("删除选中"))
         self.export_btn.setText(
-            tr("导出中…") if busy and action in ("export_plan", "export") else tr("📤 导出选中"))
+            tr("导出中…") if busy and action in ("export_plan", "export") else tr("导出选中"))
         self.import_btn.setText(
-            tr("导入中…") if busy and action in ("import_plan", "import") else tr("📥 导入"))
+            tr("导入中…") if busy and action in ("import_plan", "import") else tr("导入"))
 
     def _set_busy(self, busy, action=""):
         self._busy = bool(busy)
@@ -2265,13 +2650,10 @@ class ChunkWindow(QtWidgets.QDialog):
     # ---------------- 状态与日志 ----------------
     def _set_status(self, text, kind=None):
         self.status_label.setText(str(text))
-        color = self._theme.get("muted_fg", "#6b6b6b")
-        if kind == "error":
-            color = self._theme.get("fail_fg", "#c62828")
-        elif kind == "ok":
-            color = self._theme.get("ok_fg", self._theme.get("fg", "#000000"))
-        self.status_label.setStyleSheet(
-            "color: %s; background: transparent; font-size: 9pt;" % color)
+        self._status_kind = kind
+        c = _colors(self._theme)
+        color = c["danger"] if kind == "error" else c["accent"] if kind == "ok" else c["muted"]
+        self.status_label.setStyleSheet("color: %s;" % color)
 
     def _log(self, message, level="INFO"):
         text = str(message)
@@ -2370,9 +2752,7 @@ class ChunkWindow(QtWidgets.QDialog):
                 self.import_src_combo.setCurrentIndex(first)
         finally:
             self._filling_dims = False
-        self._import_scan = None
-        self.import_count_label.setText("")
-        self._refresh_actions()
+        self._on_import_src_changed()
         self._log(trp("导入来源已设为：{0}", self._import_source_label()))
         return True
 
@@ -2390,8 +2770,8 @@ class ChunkWindow(QtWidgets.QDialog):
         worker.finished.connect(thread.quit)
         worker.failed.connect(thread.quit)
         thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
         thread.finished.connect(self._on_thread_finished)
+        thread.finished.connect(thread.deleteLater)
         thread.finished.connect(lambda t=thread: _forget_thread(t))
         _LIVE_THREADS.add(thread)
         self._thread, self._worker = thread, worker
@@ -2417,7 +2797,12 @@ class ChunkWindow(QtWidgets.QDialog):
         else:
             self._queue_worker(lambda: self._launch_pending(worker, action))
 
+    @QtCore.Slot()
     def _on_thread_finished(self):
+        # finished 发出时，工作线程还可能在执行 worker 的延迟析构。
+        # 先等它收尾，再释放 Python 引用、串起下一次写入。
+        if self._thread is not None:
+            self._thread.wait()
         self._thread = None
         self._worker = None
         pending, self._pending = self._pending, None
@@ -2461,6 +2846,10 @@ class ChunkWindow(QtWidgets.QDialog):
             self._set_busy(False)
             self._on_scan_done(data, action)
             return
+        if action in ("load_selection", "save_selection"):
+            self._set_busy(False)
+            self._on_selection_file_done(data)
+            return
         if action.endswith("_plan"):
             self._on_plan_done(data, action)
             return
@@ -2503,24 +2892,22 @@ class ChunkWindow(QtWidgets.QDialog):
                 trp("来源：{0} · {1} 个区块", self._import_source_label(), count),
                 editable=False)
             self._queue_visible_regions(source_dim)
+            self._update_map_status()
+            self._set_status(self.import_count_label.text())
             self._log(trp("源维度扫描：命中 {0} 个区块 · 不可读 {1} 个 · 坏区域 {2} 个",
                           count, unreadable, broken))
             self._log_scan_problems(data)
             self._refresh_actions()
             return
 
-        selection = data.get("selection") or {}
-        self._scan_dim = str(data.get("dim_dir") or "")
-        self._selection_dump = dict(selection) if isinstance(selection, dict) else None
-        self._selection_count = count
-        self._selection_inverted = bool(self._selection_dump.get("inverted")) \
-            if self._selection_dump else False
         from core.mca import Selection
+        self._reset_history()
+        self._scan_dim = str(data.get("dim_dir") or "")
+        dump = data.get("selection")
         try:
-            self._selection_obj = (Selection.load(self._selection_dump)
-                                   if self._selection_dump else Selection())
+            selection = Selection.load(dump) if dump and action != "terrain" else Selection()
         except (TypeError, ValueError):
-            self._selection_obj = Selection()
+            selection = Selection()
 
         text = trp("命中 {0} 个区块 · 不可读 {1} 个 · 坏区域 {2} 个",
                    count, unreadable, broken)
@@ -2532,31 +2919,17 @@ class ChunkWindow(QtWidgets.QDialog):
         self.preview_map.invalidate_tiles()
         self._terrain_skipped.clear()
         self._terrain_dim = self._scan_dim
-        self.preview_map.set_editable(True)
+        self._show_selection(selection)
         if action == "terrain":
-            # 与 MCA Selector 一致：只是把地图画出来，不选中任何区块
-            self._selection_dump = None
-            self._selection_count = 0
-            self._selection_inverted = False
-            self._selection_obj = Selection()
-            self.preview_map.set_selection_obj(self._selection_obj)
             self._set_status(trp("地形已加载 · 共 {0} 个区块（未选中）", count))
-            self.selection_label.setText(tr("还没有选区"))
             self._log(trp("加载地图：{0} 个区块 · 不可读 {1} 个 · 坏区域 {2} 个",
                           count, unreadable, broken))
-            self._queue_visible_regions(self._scan_dim)
-            self._log_scan_problems(data)
-            self._refresh_actions()
-            return
-        self.preview_map.set_selection_obj(self._selection_obj)
-        if action == "select_all":
+        elif action == "select_all":
             self._set_status(tr("已全选") + " · " + text)
-            self.selection_label.setText(trp("已选 {0} 个区块（{1}）", count, tr("全选")))
             self._log(trp("已全选：命中 {0} 个区块 · 不可读 {1} 个 · 坏区域 {2} 个",
                           count, unreadable, broken))
         else:
             self._set_status(text)
-            self.selection_label.setText(trp("已选 {0} 个区块（{1}）", count, label))
             self._log(trp("预览「{0}」：命中 {1} 个区块 · 不可读 {2} 个 · 坏区域 {3} 个",
                           label, count, unreadable, broken))
         self._queue_visible_regions(self._scan_dim)
@@ -2834,13 +3207,19 @@ class ChunkWindow(QtWidgets.QDialog):
         if errors and data.get("files"):
             self._log(tr("部分文件已变更，操作不会自动回滚。请核对日志，必要时手动恢复。"), "WARN")
 
+        # 导出不改变当前维度。重新扫描会丢掉手工选区及其撤销历史。
+        if kind == "export":
+            return
         if kind == "import":
             self._import_scan = None
             self.import_count_label.setText("")
-        self.refresh_dimensions()
-        # 写入失败前可能已经保存部分文件，必须让地图重新读取磁盘内容。
-        if kind != "import" or imported or data.get("files"):
+        # 即使有部分错误，只要已改动目标世界就必须重新读取磁盘内容。
+        if deleted or imported or data.get("files"):
+            self._clear_selection(silent=True, keep_map=False)
+            self.refresh_dimensions()
             self._auto_rescan()
+        else:
+            self._refresh_actions()
 
     def _auto_rescan(self):
         """真跑完成后按当前表达式重新扫描，保证“当前选择”和磁盘一致。"""

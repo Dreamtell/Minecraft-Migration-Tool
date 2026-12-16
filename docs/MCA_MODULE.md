@@ -65,6 +65,26 @@ Qt 主窗口顶栏「⛏ 区块管理」通过 `window.py` 的 `_open_chunk_mana
 贴图约 48 ms、`has_fresh_tile` 9 次约 1 ms。剩下的主要成本是 `nbtlib` 解析（约 42%）
 和逐列 numpy 渲染（约 49%），只在冷缓存/换 Y 时发生。
 
+### 选区编辑与复用
+
+1. 选世界和目标维度，点击「预览」。空表达式只加载地形。可以切换区块和区域网格，
+   「回到原点」会把方块 (0, 0) 移回中央并重置比例。地图下方标明当前选取粒度或只读状态。
+2. 左键加选，右键减选，按住 Shift 涂刷。「坐标框选」使用**区块** X、Z，两个端点都包含，
+   支持负数和反向输入。举例，(-1, -1) 到 (0, 0) 覆盖四个区块。「仅定位」只移动视角。
+   单次矩形最多跨 16,384 个区域，矩形内部不逐块枚举。这里的单位与导入偏移使用的方块不同。
+3. 地图获得焦点后，Ctrl+Z 撤销，Ctrl+Y 或 Ctrl+Shift+Z 重做。一次拖动、清空或载入不同选区
+   各记一步，最多保留 32 步。重新扫描成功、切换世界或维度、进入只读来源、改写当前维度后
+   会清空历史。取消扫描和导出到其它目录会保留选区。**撤销只影响选区，无法恢复写入的存档。**
+4. 在「当前选区」里打开或保存选区文件，用「定位首块」查看选中位置。文件只含坐标，
+   不携带地形、实体、世界或维度信息。载入后替换当前选区。选中位置可能没有生成区块，
+   请先核对世界和维度，再以写入计划为准。迁移实际内容请使用「导出选中」和「扫描源」。
+
+`core.mca.selection_io.load_selection(path)` 和 `save_selection(selection, path)` 根据后缀选择格式。
+JSON 为 `Selection.dump()` 的版本 1 结构。MCA Selector CSV 使用 UTF-8，无表头，以分号分隔。
+整区域写 `rx;rz`，单区块写 `rx;rz;cx;cz`，例如 `-1;0;-1;3` 的区块绝对坐标为 (-1, 3)。
+两种格式只接受有限选区，区域展开后的区块坐标须为有符号 32 位整数。打开失败保留原选区。
+保存只替换能读回的普通选区文件，先在同目录完成临时文件写入，再复核目标状态并原子替换。
+
 ## 2. 模块地图
 
 | 文件 | 一句话 |
@@ -79,6 +99,7 @@ Qt 主窗口顶栏「⛏ 区块管理」通过 `window.py` 的 `_open_chunk_mana
 | `chunkdata.py` | `ChunkData`（一个区块的 region/entities/poi 三份 NBT + 时间戳 + 压缩类型）与 `DimensionRegions`（维度目录 + 最近使用缓存） |
 | `region.py` | `Region` / `Slot`：区域文件头解析与写出、坏块登记、外置 `.mcc`、原子保存 |
 | `selection.py` | `ChunkSet`（1024 位掩码）/ `Selection`（跨区域、可反选、半径扩展、并/差、JSON 持久化） |
+| `selection_io.py` | 有限选区 CSV 和 JSON 读写、格式校验、原子保存 |
 | `filters.py` | 过滤表达式的扫描 / 解析 / 求值（`parse` / `matches` / `Group` / `Filter`）与整维度批量过滤（`apply`） |
 | `scan.py` | 界面用的维度扫描：区域批处理 + `Selection`/`terrain` 合并；按 CPU 数自动用 `ProcessPoolExecutor`（spawn）并行，区域少于 8 个或区域文件总量小于 48MB 时走单进程；支持取消令牌，退出时在区块/区域边界停下 |
 | `terrain.py` | 加载 1.20 颜色表，解包新旧调色板，按 5 列采样生成缩略图颜色 |
@@ -111,7 +132,7 @@ Qt 主窗口顶栏「⛏ 区块管理」通过 `window.py` 的 `_open_chunk_mana
    `field.match` → `versions.access_for_chunk(data.region)`（`versions.py:223-224`）
    按 DataVersion 选访问器，取 `block_names` / `biome_names` / `status` / `inhabited_time` /
    `entity_ids` 等。
-6. 命中 → `result.selection.add_chunk(cx, cz)`（`selection.py:193`）；读不出的块进
+6. 命中 → `result.selection.add_chunk(cx, cz)`（`selection.py:196`），读不出的块进
    `result.unreadable`，打不开的区域文件进 `result.broken_regions`（`filters.py:593-607`）。
    `bounds` 先在区域级预筛（`_region_may_contain`，`filters.py:574-579`），再逐块
    `bounds.is_chunk_selected`。
@@ -229,14 +250,13 @@ Qt 主窗口顶栏「⛏ 区块管理」通过 `window.py` 的 `_open_chunk_mana
 
 | 操作 | 行为 | 证据 |
 |---|---|---|
-| `count()` | `ValueError` | `selection.py:374-378` |
-| `iter_chunks()` / `iter()` | `ValueError` | `selection.py:391-398` |
-| `add_radius()` | `ValueError` | `selection.py:265-268` |
+| `count()` | `ValueError` | `selection.py:390-394` |
+| `iter_chunks()` / `iter()` | `ValueError` | `selection.py:407-414` |
+| `add_radius()` | `ValueError` | `selection.py:281-284` |
 | `delete/export/import_chunks` | `ValueError` | `ops._check_simple` |
 
-可用替代：`count_in_area`（`selection.py:380-389`）、`is_chunk_selected`（`:188-191`）、
-`per_region_bits`（`:292-295`）。`merged` / `subtracted` 有完整的反选分支，测试用
-±40 区块窗口逐点对账四种组合（`test_mca_selection.py:278-349`）。
+反选时可用 `count_in_area`、`is_chunk_selected` 和 `per_region_bits`。`merged` / `subtracted`
+有完整的反选分支，`test_mca_selection.py` 的 `SelectionAlgebraTests` 用 ±40 区块窗口逐点对账四种组合。
 
 ### 5.9 NBT 数组与坐标
 
@@ -269,7 +289,7 @@ Qt 主窗口顶栏「⛏ 区块管理」通过 `window.py` 的 `_open_chunk_mana
 
 ## 6. 回归验证
 
-在仓库根执行 `python tools/run_all.py mca`、`python tools/run_all.py qt_chunk_page` 和
+在仓库根执行 `python tools/run_all.py mca`、`python tools/run_all.py qt_chunk` 和
 `python tools/run_all.py i18n`。测试清单由运行器收集，各文件在独立进程中执行。
 涉及存档写入和跨模块变更时可运行 `python tools/run_all.py` 复核全仓。
 
@@ -282,6 +302,8 @@ Qt 主窗口顶栏「⛏ 区块管理」通过 `window.py` 的 `_open_chunk_mana
 | `test_mca_ops.py` | 三类数据整块跳过、损坏目标保护、预览隔离、跨区域导入、临时盘不足和写入失败 |
 | `test_mca_relocate.py` | 结构引用、实体和乘客、POI、整节移动、高度图、越界保护 |
 | `test_qt_chunk_page.py` | 临时世界、离屏窗口、来源地图与目标选区隔离、计划确认、空计划、错误提示 |
+| `test_mca_selection_io.py` | 选区文件往返、错误坐标、无关文件保护、写入失败与目标变更 |
+| `test_qt_chunk_selection.py` | 拖动与撤销、快捷键、坐标框选、导出后保留选区、后台读写与只读保护 |
 
 ## 7. 备份与手动恢复
 

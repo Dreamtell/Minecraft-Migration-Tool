@@ -14,12 +14,15 @@
 """
 
 import json
+import operator
 from pathlib import Path
 
 CHUNKS_PER_REGION = 1024
 REGION_WIDTH = 32
 _ALL = (1 << CHUNKS_PER_REGION) - 1
 _BYTES = CHUNKS_PER_REGION // 8          # 128
+# 每行最低位为 1。乘以一个 32 位行掩码，就把它复制到区域的全部 32 行。
+_ROW_STARTS = sum(1 << (z * REGION_WIDTH) for z in range(REGION_WIDTH))
 
 
 def chunk_index(chunk_x, chunk_z):
@@ -236,20 +239,33 @@ class Selection:
 
     def select_area(self, x1, z1, x2, z2, selected=True):
         """把区块坐标矩形 [x1..x2] × [z1..z2]（含端点）设为 selected。"""
-        x1, x2 = sorted((x1, x2))
-        z1, z2 = sorted((z1, z2))
-        for rx in range(x1 >> 5, (x2 >> 5) + 1):
-            for rz in range(z1 >> 5, (z2 >> 5) + 1):
-                mask = 0
-                for x in range(max(x1, rx * 32), min(x2, rx * 32 + 31) + 1):
-                    for z in range(max(z1, rz * 32), min(z2, rz * 32 + 31) + 1):
-                        mask |= 1 << chunk_index(x, z)
-                if not mask:
-                    continue
-                current = self._raw((rx, rz))
-                # 反选时"选中"意味着清掉原始位
-                self._set_raw((rx, rz), current & ~mask if selected == self.inverted
-                              else current | mask)
+        x1, x2 = sorted((operator.index(x1), operator.index(x2)))
+        z1, z2 = sorted((operator.index(z1), operator.index(z2)))
+        rx1, left = divmod(x1, REGION_WIDTH)
+        rx2, right = divmod(x2, REGION_WIDTH)
+        rz1, top = divmod(z1, REGION_WIDTH)
+        rz2, bottom = divmod(z2, REGION_WIDTH)
+        first_rows = _ALL << (top * REGION_WIDTH)
+        last_rows = (1 << ((bottom + 1) * REGION_WIDTH)) - 1
+        clear_bits = selected == self.inverted  # 反选时选中区块要清掉原始位
+
+        for rx in range(rx1, rx2 + 1):
+            start = left if rx == rx1 else 0
+            stop = right + 1 if rx == rx2 else REGION_WIDTH
+            row = ((1 << (stop - start)) - 1) << start
+            columns = row * _ROW_STARTS
+            for rz in range(rz1, rz2 + 1):
+                mask = columns
+                # 同一个区域可能同时落在两条边上，需分别裁剪。
+                if rz == rz1:
+                    mask &= first_rows
+                if rz == rz2:
+                    mask &= last_rows
+                region = (rx, rz)
+                current = self._raw(region)
+                updated = current & ~mask if clear_bits else current | mask
+                if updated != current:
+                    self._set_raw(region, updated)
 
     def deselect_area(self, x1, z1, x2, z2):
         self.select_area(x1, z1, x2, z2, selected=False)

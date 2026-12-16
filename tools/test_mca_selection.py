@@ -3,6 +3,7 @@
 run: python tools/test_mca_selection.py
 """
 
+import random
 import sys
 import tempfile
 import unittest
@@ -182,6 +183,39 @@ class SelectionBasicsTests(unittest.TestCase):
 
 
 class SelectionAreaTests(unittest.TestCase):
+    def test_random_rectangles_match_point_edits_with_and_without_inversion(self):
+        rng = random.Random(321024)
+        for inverted in (False, True):
+            actual = Selection(inverted)
+            expected = Selection(inverted)
+            for _ in range(100):
+                x1, z1 = rng.randint(-64, 64), rng.randint(-64, 64)
+                x2, z2 = x1 + rng.randint(-48, 48), z1 + rng.randint(-48, 48)
+                selected = rng.choice((True, False))
+                with self.subTest(inverted=inverted, selected=selected, rect=(x1, z1, x2, z2)):
+                    actual.select_area(x1, z1, x2, z2, selected)
+                    for x in range(min(x1, x2), max(x1, x2) + 1):
+                        for z in range(min(z1, z2), max(z1, z2) + 1):
+                            expected.set_selected(x, z, selected)
+                    self.assertEqual(actual.inverted, expected.inverted)
+                    self.assertEqual(actual.regions, expected.regions)
+
+    def test_large_rectangles_preserve_border_and_unrelated_regions(self):
+        # 2048 × 4096 区块，删去内部后只留一圈边框，避免逐区块枚举。
+        untouched = (5000, -5000)
+        s = Selection.from_chunks([untouched])
+        s.select_area(-1024, -2048, 1023, 2047)
+        self.assertEqual(s.count(), 2048 * 4096 + 1)
+        self.assertEqual(len(s), 64 * 128 + 1)
+        s.deselect_area(1022, 2046, -1023, -2047)
+        self.assertEqual(s.count(), 2 * (2048 + 4096) - 4 + 1)
+        for edge in ((-1024, 0), (1023, 0), (0, -2048), (0, 2047), untouched):
+            self.assertIn(edge, s)
+        self.assertNotIn((0, 0), s)
+        self.assertNotIn((0, 0), s.regions)
+        s.deselect_area(-1024, -2048, 1023, 2047)
+        self.assertEqual(list(s), [untouched])
+
     def test_select_area_inclusive_and_reversed(self):
         s = Selection()
         s.select_area(2, 2, 4, 3)
