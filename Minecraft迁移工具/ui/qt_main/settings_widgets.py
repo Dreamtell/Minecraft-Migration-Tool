@@ -202,7 +202,7 @@ class SegmentedControl(QtWidgets.QWidget):
             p.setBrush(_mix(_c(th, "entry_bg", "#ffffff"), self._accent(), 0.16))
             p.drawRoundedRect(self._pill(self._hover), radius, radius)
         if cur >= 0:
-            p.setBrush(self._accent())
+            p.setBrush(_c(th, "accent_fill", self._accent()))
             p.drawRoundedRect(self._pill(self._t), radius, radius)
 
         p.setFont(self._font())

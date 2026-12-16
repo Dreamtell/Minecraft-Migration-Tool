@@ -207,6 +207,7 @@ def build_qss(theme):
     bd_focus = entry_border(t, focus=True)
     sel_bg = g("text_sel_bg", g("ttk_select_bg", "#d0d0d0"))
     sel_fg = g("text_sel_fg", g("ttk_select_fg", "#000000"))
+    accent_fill = g("accent_fill", g("card_sel_bar", "#2f7fd1"))
     return f"""
         QMainWindow {{
             background: {g("bg", "#f0f0f0")};
@@ -446,7 +447,7 @@ def build_qss(theme):
             background: {g("hover_bg", "#e9eef5")};
         }}
         QListWidget::item:selected, QTreeWidget::item:selected {{
-            background: {g("card_sel_bar", "#2f7fd1")};
+            background: {accent_fill};
             color: {g("accent_ink", "#ffffff")};
         }}
         QListWidget QScrollBar:vertical, QTreeWidget QScrollBar:vertical,
@@ -499,7 +500,7 @@ def build_qss(theme):
             background: {lighten(g("button_bg", "#e0e0e0"), 40)};
         }}
         QTabBar::tab:selected {{
-            background: {g("card_sel_bar", "#2f7fd1")};
+            background: {accent_fill};
             color: {g("accent_ink", "#ffffff")};
         }}
         QComboBox, QSpinBox, QDoubleSpinBox {{
@@ -518,7 +519,7 @@ def build_qss(theme):
             color: {g("entry_fg", "#000")};
             border: 1px solid {bd};
             border-radius: 8px;
-            selection-background-color: {g("card_sel_bar", "#2f7fd1")};
+            selection-background-color: {accent_fill};
             selection-color: {g("accent_ink", "#ffffff")};
         }}
     """
@@ -549,7 +550,7 @@ def menu_qss(theme):
             background: transparent;
         }}
         QMenu::item:selected {{
-            background: {g("card_sel_bar", "#2f7fd1")};
+            background: {g("accent_fill", g("card_sel_bar", "#2f7fd1"))};
             color: {g("accent_ink", "#ffffff")};
         }}
         QMenu::item:disabled {{

@@ -46,9 +46,14 @@ def palette(base, value):
         bar = _mix(raw, fg, step / 20)
         if _contrast(bar, bg) >= 3:
             break
-    ink = _ink(bar)
+    # 选中项固定白字，只压暗文字下的底色，描边、开关等仍用原强调色。
+    ink = "#ffffff"
+    for step in range(101):
+        fill = _mix(bar, "#000000", step / 100)
+        if _contrast(fill, ink) >= 4.5:
+            break
     tint = _mix(bg, bar, .20)
-    return dict(base, theme_accent=raw, accent_ink=ink, card_sel_bar=bar,
+    return dict(base, theme_accent=raw, accent_ink=ink, accent_fill=fill, card_sel_bar=bar,
                 switch_on=bar, card_sel_bg=tint, card_sel_fg=fg,
                 accent_bg=tint, highlight_bg=tint, ttk_select_bg=tint,
                 ttk_select_fg=fg, text_sel_bg=_mix(bg, bar, .32),
@@ -101,14 +106,11 @@ class AccentPicker(QtWidgets.QWidget):
         self._theme = theme
         self.custom.setText(self._value.upper() or tr("自定义…"))
         if self._value:
-            ink = _ink(self._value)
-            self.custom.setStyleSheet(
-                f"QPushButton {{background:{self._value}; color:{ink};"
-                "border:1px solid transparent; border-radius:8px; padding:0 9px;"
-                "min-height:28px;max-height:28px;}"
-                f"QPushButton:hover,QPushButton:focus {{border-color:{ink};}}")
+            preview = QtGui.QPixmap(14, 14)
+            preview.fill(QtGui.QColor(self._value))
+            self.custom.setIcon(QtGui.QIcon(preview))
         else:
-            self.custom.setStyleSheet("")
+            self.custom.setIcon(QtGui.QIcon())
         self.reset.setEnabled(bool(self._value))
         for color, button in self.swatches.items():
             selected = self._value == color

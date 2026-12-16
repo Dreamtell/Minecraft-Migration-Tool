@@ -41,7 +41,9 @@ class AccentTests(unittest.TestCase):
                 theme = accent.palette(base, color)
                 self.assertEqual(theme["theme_accent"], color.lower())
                 self.assertGreaterEqual(accent._contrast(theme["card_sel_bar"], base["entry_bg"]), 3)
-                self.assertGreaterEqual(accent._contrast(theme["card_sel_bar"], theme["accent_ink"]), 4.5)
+                self.assertEqual(theme["accent_ink"], "#ffffff")
+                self.assertEqual(theme["tab_num_sel_fg"], "#ffffff")
+                self.assertGreaterEqual(accent._contrast(theme["accent_fill"], theme["accent_ink"]), 4.5)
             self.assertEqual(original, base)
 
     def test_accent_preserves_button_states(self):
@@ -68,11 +70,19 @@ class AccentTests(unittest.TestCase):
         dialog = w._settings_dlg
         picker = dialog.accent_picker
         original_tab = w.tabs.theme["card_sel_bar"]
+        original_style = picker.custom.styleSheet()
         original = w.history_btn.colors()
         picker.swatches["#8056de"].click()
         self.assertEqual(dialog._theme, w.theme)
         self.assertEqual(w.tabs.theme["card_sel_bar"], w.theme["card_sel_bar"])
         self.assertNotEqual(w.tabs.theme["card_sel_bar"], original_tab)
+        _, _, fill, ink = w.tabs.bar._tab_colors()
+        self.assertEqual(ink.name(), "#ffffff")
+        self.assertEqual(fill.name(), w.theme["accent_fill"])
+        self.assertEqual(dialog._tabs.tabBar()._sel_fg, "#ffffff")
+        self.assertEqual(dialog._tabs.tabBar()._sel, fill)
+        self.assertEqual(picker.custom.styleSheet(), original_style)
+        self.assertFalse(picker.custom.icon().isNull())
         self.assertEqual(w.history_btn.colors(), original)
         self.assertEqual(w.theme_btn.colors(), look.BTN_THEME)
         self.assertEqual(w.fail_btn.colors(), look.BTN_DANGER)
@@ -93,6 +103,7 @@ class AccentTests(unittest.TestCase):
         picker = restarted._settings_dlg.accent_picker
         self.assertEqual(picker.value(), "#8056de")
         picker.reset.click()
+        self.assertTrue(picker.custom.icon().isNull())
         self.assertIs(restarted.theme, DARK_THEME)
         self.assertEqual(restarted.history_btn.colors(), original)
         self.assertEqual(config.load_raw_config()["theme_accent"], "")

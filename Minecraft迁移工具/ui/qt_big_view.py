@@ -2288,7 +2288,7 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
             badge = sel + 2 * sel * (1 - sel)
             painter.scale(badge, badge)
             painter.setPen(QtGui.QPen(QtGui.QColor(fill), 2))
-            painter.setBrush(QtGui.QColor(accent if th.get("theme_accent") else "#236aca"))
+            painter.setBrush(QtGui.QColor(th.get("accent_fill", "#236aca")))
             painter.drawEllipse(QtCore.QPointF(), 10, 10)
             painter.setPen(QtGui.QPen(QtGui.QColor(th.get("accent_ink", "#ffffff")), 2, QtCore.Qt.SolidLine,
                                       QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))

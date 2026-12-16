@@ -290,7 +290,7 @@ class _PillTabBar(QtWidgets.QTabBar):
         base = th.get("button_bg") or ("#3a3a3a" if 深 else "#e0e0e0")
         self._pill = QtGui.QColor(base)          # 未选中：button_bg
         self._hover_pill = _lighten(base)        # 悬停：lighten(button_bg)
-        sel = th.get("card_sel_bar") or th.get("switch_on") or th.get("accent_bg") or "#2f7fd1"
+        sel = th.get("accent_fill") or th.get("card_sel_bar") or th.get("switch_on") or th.get("accent_bg") or "#2f7fd1"
         self._sel = QtGui.QColor(sel)
         c = self._sel
         lum = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue() if c.isValid() else 0
