@@ -1532,26 +1532,21 @@ def install(win, path=None) -> "Backdrop | None":
 
 
 def _panel_fill(win):
-    """面板那层半透明底:主题底色 + PANEL_ALPHA。"""
-    try:
-        th = getattr(win, "theme", None) or {}
-        c = QtGui.QColor(str(th.get("bg") or "#2e2e2e"))
-    except Exception:
-        c = QtGui.QColor("#2e2e2e")
-    if not c.isValid():
-        c = QtGui.QColor("#2e2e2e")
-    return "rgba(%d, %d, %d, %d)" % (c.red(), c.green(), c.blue(), PANEL_ALPHA)
+    return "rgba(%d, %d, %d, %d)" % panel_color(win).getRgb()
 
 
 def panel_color(win):
-    """面板那层半透明底(颜色对象)。垫在 viewport 底下的 _GlassLayer 用它。"""
+    """路径、存档名、清单与日志共用的半透明输入底色。"""
     try:
         th = getattr(win, "theme", None) or {}
-        c = QtGui.QColor(str(th.get("bg") or "#2e2e2e"))
+        c = QtGui.QColor(str(th.get("entry_bg") or th.get("bg") or "#3e3e3e"))
     except Exception:
-        c = QtGui.QColor("#2e2e2e")
+        c = QtGui.QColor("#3e3e3e")
     if not c.isValid():
-        c = QtGui.QColor("#2e2e2e")
+        c = QtGui.QColor("#3e3e3e")
+    # 提亮深色底，保留遮盖强度，避免视频高光冲淡白字。
+    if c.lightness() < 128:
+        c = c.lighter(130)
     c.setAlpha(PANEL_ALPHA)
     return c
 
