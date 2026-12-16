@@ -330,6 +330,21 @@ class GradientButton(QtWidgets.QPushButton):
         self._t = float(v)
         self.update()
 
+    def _update_decoration(self, now):
+        # 视频已和前景分层。清单滚动时别让三个相距很远的装饰动画每帧都扩大
+        # 前景上传范围。相位照常推进，仅限制空闲装饰的重绘，交互和忙态不降频。
+        win = self.window()
+        if (not self.underMouse() and not self.isDown()
+                and not getattr(self, "_holo_scanning", False)
+                and not getattr(self, "_radar_scanning", False)
+                and any(getattr(getattr(win, name, None), "_sw_active", False)
+                        for name in ("mod_text", "config_text", "extra_text"))
+                and backdrop.gpu_video_for(win)):
+            if now - getattr(self, "_last_decoration", 0.0) < 1 / 30:
+                return
+        self._last_decoration = now
+        self.update()
+
     def _on_sweep(self, v):
         self._sweep = float(v)
         self.update()
@@ -563,7 +578,7 @@ class _ChunkTerrain(QtCore.QTimer):
         elapsed = self.clock.nsecsElapsed()
         self.clock.restart()
         self.phase = (self.phase + elapsed / 3_200_000_000) % 1.0
-        self.parent().update()
+        self.parent()._update_decoration(time.perf_counter())
 
     def paint(self, p, r, radius, hover, press):
         btn = self.parent()
@@ -763,7 +778,7 @@ class HoloGradientButton(GradientButton):
         star_spd = 4.2 if self._holo_scanning else 2.2
         self._holo_shift = (self._holo_shift + dt * spd) % 1.0
         self._holo_star_phase = (self._holo_star_phase + dt * star_spd) % (math.tau * 100.0)
-        self.update()
+        self._update_decoration(now)
 
     # ---- 事件 ----
     def showEvent(self, e):
@@ -1006,7 +1021,7 @@ class RadarGradientButton(GradientButton):
         self._radar_last = now
         spd = 0.85 if self._radar_scanning else 0.38
         self._radar_cycle = (self._radar_cycle + dt * spd) % 1.0
-        self.update()
+        self._update_decoration(now)
 
     # ---- 事件 ----
     def showEvent(self, e):

@@ -7,9 +7,8 @@
 文字和日志区仍然清楚。
 
 为什么视频不用 QVideoWidget: 原生视频子窗口会压住上层所有 Qt 半透明卡片和文字。
-这里走 QMediaPlayer + QVideoSink.videoFrameChanged → QImage,在 Backdrop.paintEvent
-里直接绘制视频帧,整套毛玻璃面板/底栏全透明/按钮圆角/取景偏移/
-切页透明快照零改动复用。默认不挂 QAudioOutput,确保绝对静音。
+QMediaPlayer + QVideoSink 将视频送到窗口底层。Windows 优先让 OpenGL 合成 YUV
+纹理，其他环境或不支持的视频回退到 QImage。默认不挂 QAudioOutput,确保绝对静音。
 
 为什么不改窗口的 paintEvent: central widget 与它下面的布局都是透明控件,
 只要在最底下放一个自己画图的子控件,就能拿到同样的效果,而不用碰
@@ -407,6 +406,11 @@ def is_active() -> bool:
     return _ACTIVE
 
 
+def gpu_video_for(win) -> bool:
+    """仅检查当前窗口，避免另一个窗口的壁纸影响本窗口的绘制节奏。"""
+    return any(w is win and bd._video_layer is not None for w, bd, _ in _INSTALLED)
+
+
 def is_active_for(win) -> bool:
     """这个窗口自己有没有背景图。
 
@@ -508,7 +512,7 @@ def _cover_crop(pm, tw, th):
 class _VideoWorker(QtCore.QObject):
     """独立后台 QThread 里的双播放器无缝循环视频解码器。
 
-    1) 把耗时 6~8ms 的 NV12→RGB 转换 (`frame.toImage()`) 彻底移出 UI 主线程，且不限制帧率；
+    1) 后台映射视频平面交给 GPU，普通绘制路径在这里完成 RGB 转换；
     2) 双 QMediaPlayer 预热交叉接力循环：主播放器距片尾还剩 450ms 时提前唤醒已停在 0ms
        的副播放器解码首帧，并在最后 320ms 内与主播放器平滑交叉淡化（crossfade），
        彻底消除单播放器 seek 回 0 时的停顿和片尾→片头硬切不连贯感。
@@ -542,9 +546,22 @@ class _VideoWorker(QtCore.QObject):
         self._stopped = False
         self._primed = [False, False]
         self._conv = _SwsFrameConverter(mm)
+        self.plane_reader = None
+
+    def _read_frame(self, frame):
+        reader = self.plane_reader
+        if reader is not None:
+            try:
+                planes = reader(frame, self._mm)
+                if planes is not None:
+                    return planes
+            except Exception:
+                pass
+            self.plane_reader = None
+        return self._conv.convert(frame)
 
     def take_latest(self):
-        """UI 主线程取走最新画面 (主帧 QImage, 叠加新帧 QImage, 叠加透明度 0..1)。"""
+        """主线程取走最新主帧、副帧（VideoPlanes 或 QImage）和叠加透明度。"""
         with self._lock:
             img = self._latest
             b_img = self._blend_img
@@ -683,7 +700,7 @@ class _VideoWorker(QtCore.QObject):
         try:
             # 1) 主播放器来帧
             if idx == self._active:
-                img = self._conv.convert(frame)
+                img = self._read_frame(frame)
                 if img.isNull():
                     return
                 p = self._players[idx]
@@ -726,7 +743,7 @@ class _VideoWorker(QtCore.QObject):
             #    b) 非预热接力期间丢弃，不转图
             if not self._preheating:
                 return
-            img = self._conv.convert(frame)
+            img = self._read_frame(frame)
             if img.isNull():
                 return
             self._last_blend = img
@@ -819,6 +836,7 @@ class Backdrop(QtWidgets.QWidget):
         self._sink = None
         self._video_thread = None
         self._video_worker = None
+        self._video_layer = None  # 仅真实视频使用，其他类型保持 QWidget 的绘制路径
         self._video_img = QtGui.QImage()
         self._video_blend_img = QtGui.QImage()
         self._video_blend_alpha = 0.0
@@ -877,12 +895,40 @@ class Backdrop(QtWidgets.QWidget):
         except Exception:
             self._prec_held = False
 
+    def _start_video_layer(self, worker):
+        if (QtGui.QGuiApplication.platformName() != "windows"
+                or os.environ.get("MCTOOL_VIDEO_GPU") == "0"):
+            return
+        try:
+            from ui.qt_main.video_gl import VideoLayer, VideoPlanes
+            # 不支持桌面 OpenGL 时不要让 Qt 把整个主窗切换到不可用的合成后端。
+            probe = QtGui.QOpenGLContext()
+            if not probe.create() or probe.isOpenGLES() or probe.format().version() < (3, 3):
+                return
+            self._video_layer = VideoLayer(self)
+            self._video_layer.show()
+            worker.plane_reader = VideoPlanes.copy_from
+        except Exception:
+            self._drop_video_layer()
+
+    def _drop_video_layer(self):
+        layer = self._video_layer
+        if layer is None:
+            return
+        self._video_layer = None
+        if self._video_worker is not None:
+            self._video_worker.plane_reader = None
+        layer.hide()
+        layer.release_resources()
+        layer.deleteLater()
+
     def stop_media(self):
         """停播并彻底释放动图/视频解码器，防止关窗或换图后后台线程残留。"""
         self._hold_timer_prec(False)
         self._playing = False
         self._want_first_frame = False
         self._video_active = False
+        self._drop_video_layer()
         self._video_failed = False
         self._video_img = QtGui.QImage()
         self._video_blend_img = QtGui.QImage()
@@ -1046,6 +1092,7 @@ class Backdrop(QtWidgets.QWidget):
             try:
                 thread = QtCore.QThread(self)
                 worker = _VideoWorker(mm)
+                self._start_video_layer(worker)
                 worker.moveToThread(thread)
                 worker.frameReady.connect(self._on_worker_frame, QtCore.Qt.QueuedConnection)
                 worker.failed.connect(self._on_video_error, QtCore.Qt.QueuedConnection)
@@ -1094,8 +1141,8 @@ class Backdrop(QtWidgets.QWidget):
             return False
 
     def _on_worker_frame(self):
-        if self.take_pending_frame():
-            # 始终刷新整窗视频，避免滚动时列表内外显示不同帧。
+        if self.take_pending_frame() and self._video_layer is None:
+            # 普通绘制需要同步刷新整窗，GPU 合成时只更新一张共享的背景纹理。
             self.update()
 
     def take_pending_frame(self):
@@ -1109,6 +1156,11 @@ class Backdrop(QtWidgets.QWidget):
         self._video_img = img
         self._video_blend_img = b_img
         self._video_blend_alpha = float(b_alpha)
+        if self._video_layer is not None:
+            if isinstance(img, QtGui.QImage) or (isinstance(b_img, QtGui.QImage) and not b_img.isNull()):
+                self._drop_video_layer()
+            else:
+                self._video_layer.request_frame()
         if self._want_first_frame:
             self._want_first_frame = False
             if not self._should_play():
@@ -1300,6 +1352,8 @@ class Backdrop(QtWidgets.QWidget):
         off = [_clamp_off(x), _clamp_off(y)]
         if off != self._off:
             self._off = off
+            if self._video_layer is not None:
+                self._video_layer.request_frame()
             self.update()
 
     def set_theme(self, theme):
@@ -1307,6 +1361,8 @@ class Backdrop(QtWidgets.QWidget):
         if theme != self._theme:
             self._theme = theme
             self._cache_key = None
+            if self._video_layer is not None:
+                self._video_layer.request_frame()
             self.update()
 
     def sync_from_window(self):
@@ -1356,7 +1412,7 @@ class Backdrop(QtWidgets.QWidget):
     def _current_anim_image(self):
         """返回当前动态帧 QImage（视频优先，其次动图）；尚无帧时返回 None。"""
         if self.is_video() and not self._video_img.isNull():
-            return self._video_img
+            return _as_image(self._video_img)
         if self._movie is not None and not self._movie_img.isNull():
             return self._movie_img
         return None
@@ -1369,13 +1425,20 @@ class Backdrop(QtWidgets.QWidget):
         shot.setDevicePixelRatio(dpr)
         shot.fill(QtCore.Qt.transparent)
         self._capturing_foreground = True
+        layer = self._video_layer
+        if layer is not None:
+            layer.hide()  # QWidget.render 也会抓取 GL 子控件，透明前景不能带上视频。
         try:
             win.render(shot)
         finally:
             self._capturing_foreground = False
+            if layer is not None:
+                layer.show()
         return shot
 
     def paintEvent(self, ev):
+        if self._video_layer is not None and not self._capturing_foreground:
+            return
         dirty = ev.rect() if ev is not None else self.rect()
         p = QtGui.QPainter(self)
         if self._capturing_foreground:
@@ -1423,7 +1486,7 @@ class Backdrop(QtWidgets.QWidget):
                     and self._video_blend_alpha > 0.0
                     and not self._video_blend_img.isNull()
                 ):
-                    b_img = self._video_blend_img
+                    b_img = _as_image(self._video_blend_img)
                     b_src, b_dst = _cover_draw_rects(
                         b_img.width(), b_img.height(),
                         self.width(), self.height(),
@@ -1456,6 +1519,8 @@ class Backdrop(QtWidgets.QWidget):
 
     def resizeEvent(self, e):
         self._cache_key = None
+        if self._video_layer is not None:
+            self._video_layer.setGeometry(self.rect())
         super().resizeEvent(e)
 
     def showEvent(self, e):
@@ -1469,6 +1534,10 @@ class Backdrop(QtWidgets.QWidget):
     def closeEvent(self, e):
         self.stop_media()
         super().closeEvent(e)
+
+
+def _as_image(frame):
+    return frame if isinstance(frame, QtGui.QImage) else frame.toImage()
 
 
 class _Fitter(QtCore.QObject):

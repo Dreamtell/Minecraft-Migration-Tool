@@ -1,0 +1,242 @@
+"""视频层回归。默认离屏，设置 QT_QPA_PLATFORM=windows 可实测 GPU 和合成。"""
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+_tmp = tempfile.TemporaryDirectory(prefix="mctool-video-gl-")
+_cfg = Path(_tmp.name) / "config.json"
+_cfg.write_text('{"language":"zh","theme":"dark","net_float_on":false}', encoding="utf-8")
+os.environ.update(MCTOOL_CONFIG=str(_cfg), MCTOOL_LANG="zh")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
+
+from _testcfg import install_qt_autorelease, use_config
+install_qt_autorelease()
+
+from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
+from ui.qt_main import backdrop
+
+
+def setUpModule():
+    use_config(str(_cfg))
+
+
+app = W.QApplication.instance() or W.QApplication([])
+try:
+    from PySide6 import QtMultimedia as mm
+    from ui.qt_main.video_gl import VideoPlanes
+except ImportError:
+    mm = None
+
+
+def _frame(y, u=128, v=128, planar=False, full=False):
+    # 非 16 对齐的宽度刻意覆盖行尾 padding，避免下行内容向右漂。
+    fmt = mm.QVideoFrameFormat
+    pf = fmt.PixelFormat.Format_YUV420P if planar else fmt.PixelFormat.Format_NV12
+    desc = fmt(C.QSize(126, 64), pf)
+    desc.setColorSpace(fmt.ColorSpace_BT709)
+    desc.setColorRange(fmt.ColorRange_Full if full else fmt.ColorRange_Video)
+    frame = mm.QVideoFrame(desc)
+    assert frame.map(mm.QVideoFrame.WriteOnly)
+    try:
+        for i in range(frame.planeCount()):
+            entry = bytes(([y], [u], [v])[i] if planar or i == 0 else [u, v])
+            buf = frame.bits(i)
+            buf[:] = entry * (len(buf) // len(entry))
+    finally:
+        frame.unmap()
+    return frame
+
+
+def _pump(ms=50):
+    loop = C.QEventLoop()
+    C.QTimer.singleShot(ms, loop.quit)
+    loop.exec()
+
+
+@unittest.skipUnless(mm, "未安装 QtMultimedia 或 QtOpenGL")
+class PlaneTests(unittest.TestCase):
+    def test_copy_unmaps_and_preserves_stride_and_chroma(self):
+        for planar in (False, True):
+            frame = _frame(50, 100, 170, planar, full=True)
+            data = VideoPlanes.copy_from(frame, mm)
+            self.assertFalse(frame.isMapped())
+            self.assertTrue(data.bt709 and data.full)
+            self.assertEqual(len(data.planes), 3 if planar else 2)
+            for w, h, channels, stride, buf in data.planes:
+                self.assertGreaterEqual(stride, w)
+                self.assertEqual(len(buf), ((h - 1)*stride + w)*channels)
+            self.assertEqual(data.planes[0][-1][-1], 50)
+            self.assertEqual(data.planes[1][-1][0], 100)
+            self.assertEqual(data.planes[-1][-1][-1], 170)
+            self.assertEqual(data.toImage().size(), C.QSize(126, 64))
+
+    def test_unsupported_frame_uses_existing_converter(self):
+        worker = backdrop._VideoWorker(mm)
+        worker.plane_reader = VideoPlanes.copy_from
+        image = G.QImage(80, 60, G.QImage.Format_RGB32)
+        image.fill(C.Qt.red)
+        result = worker._read_frame(mm.QVideoFrame(image))
+        self.assertIsNone(worker.plane_reader)
+        self.assertEqual(result.pixelColor(0, 0), G.QColor(C.Qt.red))
+
+    def test_opt_out_never_creates_a_gl_child(self):
+        bg = backdrop.Backdrop()
+        worker = backdrop._VideoWorker(mm)
+        with mock.patch.dict(os.environ, MCTOOL_VIDEO_GPU="0"):
+            bg._start_video_layer(worker)
+        self.assertIsNone(bg._video_layer)
+        self.assertIsNone(worker.plane_reader)
+        bg.deleteLater()
+
+    def test_failed_layer_start_leaves_worker_on_image_path(self):
+        bg = backdrop.Backdrop()
+        self.addCleanup(bg.deleteLater)
+        worker = backdrop._VideoWorker(mm)
+        with mock.patch.dict(os.environ, MCTOOL_VIDEO_GPU="1"), \
+                mock.patch.object(G.QGuiApplication, "platformName", return_value="windows"), \
+                mock.patch.object(G, "QOpenGLContext") as context, \
+                mock.patch("ui.qt_main.video_gl.VideoLayer") as layer:
+            context.return_value.isOpenGLES.return_value = False
+            context.return_value.format.return_value.version.return_value = (4, 6)
+            layer.return_value.show.side_effect = RuntimeError("GL startup failed")
+            bg._start_video_layer(worker)
+            layer.return_value.deleteLater.assert_called_once()
+        self.assertIsNone(bg._video_layer)
+        self.assertIsNone(worker.plane_reader)
+        self.assertIsInstance(worker._read_frame(_frame(100)), G.QImage)
+
+    def test_latest_frame_and_overlap_remain_paired(self):
+        worker = backdrop._VideoWorker(mm)
+        worker.plane_reader = VideoPlanes.copy_from
+        a, b = [worker._read_frame(_frame(y)) for y in (40, 200)]
+        worker._emit_latest(a)
+        worker._emit_latest(a, b, 0.5)
+        self.assertEqual(worker.take_latest(), (a, b, 0.5))
+        worker._emit_latest(b)
+        base, blend, opacity = worker.take_latest()
+        self.assertIs(base, b)
+        self.assertTrue(blend.isNull())
+        self.assertEqual(opacity, 0.0)
+
+    def test_only_idle_decorations_yield_to_scrolling_on_gpu(self):
+        from ui.qt_main.grad_button import GradientButton
+        win = W.QWidget()
+        self.addCleanup(win.deleteLater)
+        btn = GradientButton(parent=win)
+        win.config_text = mock.Mock(_sw_active=True)
+        with mock.patch.object(backdrop, "gpu_video_for", return_value=True) as active, \
+                mock.patch.object(btn, "underMouse", return_value=False) as hover, \
+                mock.patch.object(btn, "update") as update:
+            btn._update_decoration(1.0)
+            btn._update_decoration(1.007)
+            self.assertEqual(update.call_count, 1)
+            btn._update_decoration(1.04)
+            hover.return_value = True
+            btn._update_decoration(1.045)
+            hover.return_value = False
+            btn._holo_scanning = True
+            btn._update_decoration(1.05)
+            btn._holo_scanning = False
+            active.return_value = False
+            btn._update_decoration(1.055)
+            active.return_value = True
+            win.config_text._sw_active = False
+            btn._update_decoration(1.06)
+            self.assertEqual(update.call_count, 6)
+
+
+@unittest.skipUnless(mm and app.platformName() == "windows", "需要 Windows 桌面 OpenGL")
+class NativeTests(unittest.TestCase):
+    def setUp(self):
+        self.win = w = W.QMainWindow()
+        w.setAttribute(C.Qt.WA_ShowWithoutActivating)
+        w.setWindowFlags(C.Qt.Tool | C.Qt.FramelessWindowHint |
+                         C.Qt.WindowDoesNotAcceptFocus | C.Qt.WindowTransparentForInput)
+        screen = w.screen().availableGeometry()
+        w.move(screen.right() - 2, screen.bottom() - 2)
+        w.resize(160, 100)
+        w.setCentralWidget(W.QWidget())
+        self.bg = bg = backdrop.install(w, "")
+        self.addCleanup(self._dispose)
+        self.worker = backdrop._VideoWorker(mm)
+        bg._start_video_layer(self.worker)
+        w.show()
+        _pump(100)
+        self.assertIsNotNone(bg._video_layer)
+        self.assertTrue(bg._video_layer.isValid())
+        bg._video_worker = self.worker
+        bg._video_active = True
+
+    def _dispose(self):
+        self.bg._video_worker = None
+        backdrop.uninstall(self.win)
+        self.win.hide()
+        self.win.deleteLater()
+        _pump(20)
+
+    def _send(self, a, b=None, opacity=0.0):
+        self.worker._emit_latest(self.worker._read_frame(a),
+                                 self.worker._read_frame(b) if b is not None else None, opacity)
+        self.bg._on_worker_frame()
+        _pump()
+
+    def _pixel(self):
+        return self.bg._video_layer.grabFramebuffer().pixelColor(5, 5)
+
+    def test_blend_color_and_transparent_capture(self):
+        self._send(_frame(16))
+        black = self._pixel()
+        self._send(_frame(235, planar=True))
+        white = self._pixel()
+        self.assertGreater(white.red() - black.red(), 210)
+        self._send(_frame(16), _frame(235), 0.5)
+        mid = self._pixel()
+        self.assertAlmostEqual(mid.red(), (white.red() + black.red()) / 2, delta=2)
+        self.assertEqual(mid.alpha(), 255)
+        self.bg.set_theme({"bg": "#ffffff"})
+        _pump()
+        self.assertGreater(self._pixel().red(), mid.red())
+        shot = self.bg.grab_foreground().toImage()
+        self.assertEqual(shot.pixelColor(4, 4).alpha(), backdrop.VIDEO_VEIL_ALPHA)
+        self._send(_frame(88, 90, 210))
+        self.assertGreater(self._pixel().red(), self._pixel().blue() + 120)
+
+    def test_video_does_not_repaint_foreground(self):
+        class Counter(W.QWidget):
+            count = 0
+
+            def paintEvent(self, event):
+                self.count += 1
+
+        front = Counter(self.win.centralWidget())
+        front.setGeometry(30, 16, 70, 50)
+        front.show()
+        self._send(_frame(50))
+        self.assertGreater(front.count, 0)
+        start = front.count
+        for y in (90, 160, 190):
+            self._send(_frame(y))
+            self.assertFalse(self.bg._video_layer.pending)
+        self.assertEqual(front.count, start)
+        self.win.resize(182, 125)
+        _pump()
+        self.assertEqual(self.bg._video_layer.geometry(), self.bg.rect())
+
+    def test_gpu_failure_preserves_frame_and_returns_to_raster(self):
+        self._send(_frame(120))
+        self.bg._video_layer._fail()
+        _pump()
+        self.assertIsNone(self.bg._video_layer)
+        self.assertIsNone(self.worker.plane_reader)
+        self.assertFalse(self.bg._current_anim_image().isNull())
+        self.assertTrue(self.bg.is_video())
+        self._send(_frame(160))
+        self.assertIsInstance(self.bg._video_img, G.QImage)
+
+
+if __name__ == "__main__":
+    unittest.main()

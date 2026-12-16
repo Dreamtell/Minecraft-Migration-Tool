@@ -769,6 +769,18 @@ viewport 因此从 `(9, 3)` 才开始（实测 `modListEdit` 946×215、viewport
 - **切页动画透明快照**：`main_tabs.py` 的 `_Pages._snapshot()` 在 `backdrop.is_active_for(page.window())` 为真时将位图底色填成 `QtCore.Qt.transparent`（无图时仍填 `self._bg`），`_SnapSlide.paintEvent()` 同步改为按 `is_active_for(self.window())` 决定是否铺底，解决切换清单页签时背景图被死灰块遮住 150ms 的问题。
 - 回归：`tools/test_qt_backdrop.py::test_10_tab_snapshot_keeps_the_image_visible`（验证有图时快照带 alpha 透明像素、清图后恢复全不透明底）。
 
+### 17.11 Windows 视频壁纸与清单滚动（2026-12-16）
+
+Windows 主窗口默认尝试桌面 OpenGL 3.3。后台解码线程复制 NV12 / YUV420P 平面，
+`video_gl.VideoLayer` 在 GPU 上完成颜色转换、取景、主题遮罩和循环淡化。文字仍由 Qt 绘制。
+平台、格式或显卡不支持时回退到 QImage。启动前设 `MCTOOL_VIDEO_GPU=0` 可强制走原路径。
+
+- 视频帧只请求背景角落 1×1 的更新，在 `aboutToCompose` 刷新保留的帧缓冲。直接对 GL 控件
+  调用 `update()` 会在清单同时滚动时扩大前景重绘区域。换肤抓透明前景时要排除 GL 子控件。
+- GPU 视频播放期间，清单平滑滚动时三个空闲按钮装饰最多每秒重绘 30 次，悬停、按下和扫描照常。
+- 原生验证用 `$env:QT_QPA_PLATFORM='windows'` 后运行 `python tools/test_qt_video_gl.py -v`。
+  默认离屏测试跳过依赖真实显卡的用例。
+
 ## 18. 放大查看的存在性检测（2026-12-16）
 
 - `ui/qt_big_view.py` 先在后台分批返回文件状态，再由 `core/scanner.iter_mod_details` 处理详情和图标。16 个及以上现存 JAR 复用差异扫描的 spawn 进程逻辑，每批 8 个，进程不可用时在工作线程续扫。联网标签放在本地详情之后。关闭或重检会取消旧轮次，已经发出的旧信号也按取消标记丢弃。
