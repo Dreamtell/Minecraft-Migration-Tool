@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""扫描差异按钮实验台，离屏验证联动、共享时钟和实际绘制。"""
+"""工具栏按钮实验台，离屏验证联动、共享时钟和实际绘制。"""
 import os
 import sys
 import unittest
@@ -76,10 +76,100 @@ class FxDemoTests(unittest.TestCase):
             self.assertEqual(w._previews[6].isVisible(), index == 0)
         self.assertGreater(w._previews[6].height(), w._rows[6].height())
 
+    def test_target_picker_moves_all_eight_effects_and_restores_other_buttons(self):
+        w = self.w
+        labels = {"view": "放大查看", "add": "添加模组", "clear": "清空清单",
+                  "check": "检查存在", "scan": "扫描差异"}
+        picker = w._target_picker
+        self.assertEqual(w._target, "scan")
+        self.assertEqual(picker.currentData(), "scan")
+        self.assertCountEqual([picker.itemData(i) for i in range(picker.count())], labels)
+        w.select_variant(6)
+        for target, label in labels.items():
+            with self.subTest(target=target):
+                picker.setCurrentIndex(picker.findData(target))
+                self.assertEqual(w._target, target)
+                self.assertIs(w._current, w._live_buttons[target])
+                self.assertEqual(w._current._variant, demo.VARIANTS[6][0])
+                for i, (key, _, _) in enumerate(demo.VARIANTS):
+                    self.assertIs(w._rows[i], w._row_buttons[i][target])
+                    self.assertEqual(w._rows[i]._variant, key)
+                    self.assertEqual(w._previews[i]._variant, key)
+                    self.assertIn(label, w._previews[i].text())
+                for bar in [w._live_buttons, *w._row_buttons]:
+                    for name, title in labels.items():
+                        self.assertIn(title, bar[name].text())
+                        if name != target:
+                            self.assertIsNone(bar[name]._variant)
+
+    def test_toolbar_click_selects_then_pulses_the_new_target(self):
+        w = self.w
+        w._live_buttons["view"].click()
+        self.assertEqual(w._target_picker.currentData(), "view")
+        self.assertFalse(w._current._scanning)
+        w.set_view(1)
+        w._row_buttons[5]["add"].click()
+        self.assertEqual((w._selected, w._target), (5, "add"))
+        self.assertEqual(w._target_picker.currentData(), "add")
+        self.assertFalse(any(b._scanning for b in self.buttons()))
+        w._row_buttons[5]["add"].click()
+        self.advance(1.75)
+        w._toggle_theme()
+        for b in (w._previews[5], w._rows[5], w._current):
+            self.assertTrue(b._scanning)
+            self.assertNotIn("扫描", b.text())
+        self.advance(.375)
+        for b in self.buttons():
+            self.assertFalse(b._scanning)
+            self.assertIn("添加模组", b.text())
+
+    def test_changing_target_mid_pulse_restores_the_previous_label(self):
+        w = self.w
+        w._current.click()
+        self.assertTrue(w._current._scanning)
+        w.set_target("clear")
+        w._toggle_theme()
+        for bar in [w._live_buttons, *w._row_buttons]:
+            self.assertIsNone(bar["scan"]._variant)
+            self.assertIn("扫描差异", bar["scan"].text())
+        for b in self.buttons():
+            self.assertNotIn("扫描", b.text())
+        self.advance(2.125)
+        for b in self.buttons():
+            self.assertIn("清空清单", b.text())
+
+    def test_keep_effects_only_affects_live_toolbar_and_can_be_cleared(self):
+        w = self.w
+        w._keep.click()
+        w.select_variant(4)
+        w.set_target("check")
+        w.select_variant(7)
+        w.set_target("add")
+        w.select_variant(1)
+        w._toggle_theme()
+        self.advance(.25)
+        for name, index in (("scan", 4), ("check", 7), ("add", 1)):
+            button = w._live_buttons[name]
+            self.assertEqual(button._variant, demo.VARIANTS[index][0])
+            self.assertAlmostEqual(button._phase, w._previews[index]._phase)
+        for bar in w._row_buttons:
+            self.assertEqual([k for k, b in bar.items() if b._variant], ["add"])
+        w._live_buttons["check"].click()
+        self.assertEqual((w._target, w._selected), ("check", 7))
+        w._toggle_scanning()
+        self.assertIn("添加中", w._live_buttons["add"].text())
+        self.assertIn("检查中", w._current.text())
+        w._keep.click()
+        for key, button in w._live_buttons.items():
+            self.assertEqual(button._variant is not None, key == "check")
+            self.assertEqual(button._scanning, key == "check")
+        self.assertIn("添加模组", w._live_buttons["add"].text())
+
     def test_narrow_views_keep_buttons_centered_and_selection_in_sight(self):
         w = self.w
         w.resize(700, 560)
         APP.processEvents()
+        self.assertEqual(w.width(), 700)
         self.assertEqual(w._columns, 2)
         for card, button in zip(w._cards, w._previews):
             self.assertLessEqual(abs(card.rect().center().x() - button.geometry().center().x()), 1)

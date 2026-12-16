@@ -1,12 +1,13 @@
 # ui/qt_main/buttons_fx_demo.py
-"""扫描差异按钮实验台。仅模拟扫描，不读取模组或写入用户配置。
+"""工具栏按钮动效实验台。仅模拟操作，不读取模组或写入用户配置。
 
     python -m ui.qt_main.buttons_fx_demo
-    python -m ui.qt_main.buttons_fx_demo --light --variant H
+    python -m ui.qt_main.buttons_fx_demo --light --variant H --target add
     python -m ui.qt_main.buttons_fx_demo --toolbars --shot toolbar.png
 
-数字键 1–8 选方案，空格暂停或继续，T 切换主题，S 切换全部扫描。
-单击特效按钮模拟 2 秒扫描，持续时间跟随播放速度。
+在“应用到”或工具栏中选按钮，数字键 1–8 选方案。勾选“保留其他特效”可在
+底部工具栏组合多个方案。点击当前特效按钮模拟 2 秒操作，持续时间跟随播放速度。
+空格暂停或继续，T 切换主题，S 切换全部演示。
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import os
 from pathlib import Path
 import sys
 import time
+from typing import NamedTuple
 
 if not __package__:  # 支持直接从 IDE 运行这个文件
     root = Path(__file__).resolve().parents[2]
@@ -39,6 +41,22 @@ LIGHT = {
     "is_dark": False, "bg": "#f1f4f8", "card": "#ffffff", "fg": "#19253a",
     "muted": "#53647b", "border": "#d5dfe9", "accent": "#067a71",
     "active": "#d6f3ed", "hover": "#e5ecf4", "button": "#ffffff",
+}
+
+
+class _Target(NamedTuple):
+    symbol: str
+    label: str
+    busy: str
+    kind: str
+
+
+TARGETS = {
+    "view": _Target("📂", "放大查看", "打开中…", "neutral"),
+    "add": _Target("➕", "添加模组", "添加中…", "add"),
+    "scan": _Target("🔍", "扫描差异", "扫描中…", "add"),
+    "clear": _Target("🗑️", "清空清单", "清空中…", "danger"),
+    "check": _Target("🔎", "检查存在", "检查中…", "neutral"),
 }
 
 VARIANTS = (
@@ -248,7 +266,7 @@ _TEXTURES = {
 }
 
 
-def _draw_scan_diff_face(
+def _draw_effect_face(
     p: QtGui.QPainter,
     r: QtCore.QRectF,
     radius: float,
@@ -573,32 +591,54 @@ def _draw_scan_diff_face(
         p.drawRoundedRect(inset_r, ir, ir)
 
 
-class _ScanButton(GradientButton):
-    """两种尺寸共用一张按钮面。纹理时间由窗口驱动，悬停和按压沿用产品动画。"""
+class _EffectButton(GradientButton):
+    """同一按钮可以挂载或移除动效，保留原控件、信号和普通渐变外观。"""
 
-    def __init__(self, variant, theme, *, large=False):
-        width = 270 if large else max(measure_width(label) for label in ("🔍 扫描差异", "⏳ 扫描中…"))
-        super().__init__("🔍 扫描差异", kind="add", theme=theme, height=30, width=width)
+    def __init__(self, target, theme, *, large=False):
+        spec = TARGETS[target]
+        label = f"{spec.symbol} {spec.label}"
+        width = 270 if large else max(measure_width(label), measure_width("⏳ " + spec.busy))
+        super().__init__(label, kind=spec.kind, theme=theme, height=30, width=width,
+                         font_pt=min(9, tk(15)), click_guard_ms=0)
         self._large = large
-        self._variant = variant
+        self._target = target
+        self._variant = None
         self._phase = 0.0
         self._scanning = False
         self._progress = 0.0
         self._mouse_u = .5
         self.setMouseTracking(True)
         self.set_corner_bg("transparent")
-        self.setAccessibleName("扫描差异")
+        self.setAccessibleName(spec.label)
         if large:
             self.setMinimumWidth(168)
             self.setFixedHeight(66)
             self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
             self.setFont(_font(17, True))
+        else:
+            self.setMinimumWidth(82)
+
+    def set_effect(self, variant):
+        self._variant = variant
+        if variant is None:
+            self.set_scanning(False)
+        self.update()
+
+    def set_target(self, target):
+        self._target = target
+        self.set_kind(TARGETS[target].kind)
+        self._refresh_label()
+
+    def _refresh_label(self):
+        spec = TARGETS[self._target]
+        symbol, label = ("⏳", spec.busy) if self._scanning else (spec.symbol, spec.label)
+        self.setText(f"{symbol} {label}")
+        self.setAccessibleName(label)
 
     def set_scanning(self, on):
         if self._scanning != on:
             self._scanning = on
-            self.setText("⏳ 扫描中…" if on else "🔍 扫描差异")
-            self.setAccessibleName("扫描中" if on else "扫描差异")
+            self._refresh_label()
 
     def mouseMoveEvent(self, event):
         self._mouse_u = _clamp(event.position().x() / max(1, self.width()))
@@ -607,6 +647,8 @@ class _ScanButton(GradientButton):
         super().mouseMoveEvent(event)
 
     def paintEvent(self, event):
+        if self._variant is None or not self.isEnabled():
+            return super().paintEvent(event)
         with QtGui.QPainter(self) as p:
             p.setRenderHint(QtGui.QPainter.Antialiasing)
             hover, press = _clamp(self._t), _clamp(self._press)
@@ -618,8 +660,8 @@ class _ScanButton(GradientButton):
             for y, alpha in ((1, 38), (2, 26), (3, 14)):
                 p.setBrush(QtGui.QColor(0, 0, 0, alpha))
                 p.drawRoundedRect(r.translated(0, y * dy / 3), radius, radius)
-            _draw_scan_diff_face(p, r, radius, self._variant, self._phase, hover,
-                                 self._mouse_u, self._scanning, self._theme["is_dark"])
+            _draw_effect_face(p, r, radius, self._variant, self._phase, hover,
+                              self._mouse_u, self._scanning, self._theme["is_dark"])
             if self._scanning:
                 p.setPen(QtCore.Qt.NoPen)
                 p.setBrush(QtGui.QColor(255, 255, 255, 210))
@@ -631,7 +673,8 @@ class _ScanButton(GradientButton):
         # 使用矢量图标，两个尺寸的文字和图标都能对齐居中。
         size = 18 if self._large else min(13, r.height() * .62)
         gap = 9 if self._large else 5
-        text = "扫描中…" if self._scanning else "扫描差异"
+        spec = TARGETS[self._target]
+        text = spec.busy if self._scanning else spec.label
         font = self.font()
         if not self._large:
             font.setPixelSize(max(9, min(13, int(r.height() * .68))))
@@ -651,9 +694,34 @@ class _ScanButton(GradientButton):
                 start = int(-(self._phase % 1) * 360 * 16)
                 p.drawArc(QtCore.QRectF(x, top, size, size), start, 265 * 16)
             else:
-                p.drawEllipse(QtCore.QRectF(x, top, size * .73, size * .73))
-                p.drawLine(QtCore.QPointF(x + size * .64, top + size * .64),
-                           QtCore.QPointF(x + size * .97, top + size * .97))
+                p.save()
+                p.translate(x, top)
+                p.scale(size / 20, size / 20)
+                pen.setWidthF(2)
+                pen.setJoinStyle(QtCore.Qt.RoundJoin)
+                p.setPen(pen)
+                self._draw_symbol(p)
+                p.restore()
+
+    def _draw_symbol(self, p):
+        if self._target == "view":
+            p.drawPolygon(_polygon([(0, 4), (7, 4), (9, 6), (18, 6),
+                                     (18, 9), (4, 9), (1, 17), (0, 17)]))
+            p.drawPolyline(_polygon([(18, 9), (20, 9), (17, 17), (1, 17)]))
+        elif self._target == "add":
+            p.drawLine(10, 2, 10, 18)
+            p.drawLine(2, 10, 18, 10)
+        elif self._target == "clear":
+            p.drawLine(1, 4, 19, 4)
+            p.drawPolyline(_polygon([(7, 4), (7, 1), (13, 1), (13, 4)]))
+            p.drawPolyline(_polygon([(3, 4), (4, 19), (16, 19), (17, 4)]))
+            for x in (8, 12):
+                p.drawLine(x, 8, x, 15)
+        else:
+            p.drawEllipse(QtCore.QRectF(0, 0, 15, 15))
+            p.drawLine(13, 13, 19, 19)
+            if self._target == "check":
+                p.drawPolyline(_polygon([(4, 7), (7, 10), (11, 5)]))
 
 
 def _font(px, bold=False):
@@ -783,10 +851,25 @@ class _VariantPanel(QtWidgets.QWidget):
                     p.drawPolyline(_polygon([(-4, 0), (-1, 3), (4, -3)]))
 
 
+class _TargetPicker(QtWidgets.QComboBox):
+    """主题切换时使用文字同色的下拉箭头。"""
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        with QtGui.QPainter(self) as p:
+            p.setRenderHint(QtGui.QPainter.Antialiasing)
+            p.translate(self.width() - 18, self.height() / 2)
+            pen = QtGui.QPen(self.palette().buttonText(), 1.8)
+            pen.setCapStyle(QtCore.Qt.RoundCap)
+            pen.setJoinStyle(QtCore.Qt.RoundJoin)
+            p.setPen(pen)
+            p.drawPolyline(_polygon([(-4, -2), (0, 2), (4, -2)]))
+
+
 class ScanDiffShowcase(QtWidgets.QWidget):
     """在放大预览和真实模组工具栏中切换，两个视图共享同一份动效状态。"""
 
-    def __init__(self, theme=None):
+    def __init__(self, theme=None, *, target="scan"):
         super().__init__()
         self._theme = dict(theme or DARK)
         self._scanning = self._paused = False
@@ -795,7 +878,9 @@ class ScanDiffShowcase(QtWidgets.QWidget):
         self._selected = 0
         self._phases = [1.1, .7, 1.7, 1.52, 1.25, .8, 1.4, .9]
         self._remaining = [0.] * len(VARIANTS)
-        self._cards, self._previews, self._rows = [], [], []
+        self._target = target
+        self._kept = {}  # 仅底部工具栏保留其他按钮的方案，八行对比始终只突出当前目标。
+        self._cards, self._previews, self._row_buttons = [], [], []
         self._panels, self._badges = [], []
         self._clock = QtCore.QTimer(self)
         self._clock.setTimerType(QtCore.Qt.PreciseTimer)
@@ -803,9 +888,9 @@ class ScanDiffShowcase(QtWidgets.QWidget):
         self._prec = _PrecGuard()
         self.destroyed.connect(lambda *_, guard=self._prec: guard.release())
         self.setObjectName("showcase")
-        self.setWindowTitle("按钮动效实验台 · 扫描差异")
         self.setFont(_font(13))
         self._build()
+        self.set_target(self._target)
         self._apply_theme()
         self.resize(1176, 710)
         self._shortcuts = []
@@ -874,11 +959,25 @@ class ScanDiffShowcase(QtWidgets.QWidget):
             nav.addWidget(tab)
             self._tabs.append(tab)
         nav.addStretch()
-        self._hint = _label("数字键 1–8 切换方案，点击按钮模拟扫描 2 秒", 12, muted=True)
-        nav.addWidget(self._hint)
-        self._scan_toggle = self._control("全部扫描", self._toggle_scanning, "scan")
+        self._hint = _label("点击工具栏换按钮，按 1–8 切换特效", 12, muted=True)
+        self._hint.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        self._hint.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        nav.addWidget(self._hint, 2)
+        nav.addSpacing(6)
+        nav.addWidget(_label("应用到", 13, True))
+        self._target_picker = _TargetPicker()
+        self._target_picker.setAccessibleName("特效应用到")
+        self._target_picker.setFont(_font(13, True))
+        self._target_picker.setFixedSize(123, 36)
+        self._target_picker.setCursor(QtCore.Qt.PointingHandCursor)
+        for target, spec in TARGETS.items():
+            self._target_picker.addItem(spec.label, target)
+        self._target_picker.currentIndexChanged.connect(
+            lambda _: self.set_target(self._target_picker.currentData()))
+        nav.addWidget(self._target_picker)
+        self._scan_toggle = self._control("全部演示", self._toggle_scanning, "scan")
         self._scan_toggle.setCheckable(True)
-        self._scan_toggle.setToolTip("按 S 持续模拟所有按钮的扫描状态")
+        self._scan_toggle.setToolTip("按 S 同时演示所有特效的运行状态，不执行实际操作")
         nav.addWidget(self._scan_toggle)
         outer.addLayout(nav)
 
@@ -904,7 +1003,9 @@ class ScanDiffShowcase(QtWidgets.QWidget):
             heading.addStretch()
             box.addLayout(heading)
             box.addStretch()
-            b = _ScanButton(key, self._theme, large=True)
+            b = _EffectButton(self._target, self._theme, large=True)
+            b.set_effect(key)
+            b.setToolTip("点击模拟运行 2 秒")
             b.clicked.connect(lambda _, idx=i: self._pulse_one(idx))
             self._previews.append(b)
             box.addWidget(b, 0, QtCore.Qt.AlignHCenter)
@@ -923,7 +1024,7 @@ class ScanDiffShowcase(QtWidgets.QWidget):
             bar.addWidget(self._badge(i))
             bar.addWidget(_label(title, 14, True))
             bar.addStretch()
-            self._rows.append(self._toolbar(bar, i))
+            self._row_buttons.append(self._toolbar(bar, i))
             bar.addStretch()
             comparison.addWidget(row, 1)
 
@@ -938,11 +1039,18 @@ class ScanDiffShowcase(QtWidgets.QWidget):
         info.addSpacing(7)
         info.addWidget(self._selection)
         info.addStretch()
+        self._keep = QtWidgets.QCheckBox("保留其他特效")
+        self._keep.setFont(_font(12))
+        self._keep.setCursor(QtCore.Qt.PointingHandCursor)
+        self._keep.setToolTip("切换按钮时保留底部工具栏的已有特效，取消勾选只保留当前按钮")
+        self._keep.toggled.connect(self._toggle_keep)
+        info.addWidget(self._keep)
+        info.addSpacing(14)
         info.addWidget(_label("仅预览，不操作模组", 12, muted=True))
         box.addLayout(info)
         bar = QtWidgets.QHBoxLayout()
         bar.addStretch()
-        self._current = self._toolbar(bar, None)
+        self._live_buttons = self._toolbar(bar, None)
         bar.addStretch()
         box.addLayout(bar)
         gallery.addWidget(live)
@@ -970,21 +1078,51 @@ class ScanDiffShowcase(QtWidgets.QWidget):
 
     def _toolbar(self, layout, index):
         layout.setSpacing(9)
-        key = VARIANTS[index or 0][0]
-        scan = _ScanButton(key, self._theme)
-        scan.clicked.connect(lambda: self._pulse_one(self._selected if index is None else index))
-        for text, kind in (("📂 放大查看", "neutral"), ("➕ 添加模组", "add"),
-                           (None, None), ("🗑️ 清空清单", "danger"), ("🔎 检查存在", "neutral")):
-            if kind is None:
-                layout.addWidget(scan)
+        buttons = {}
+        for target in TARGETS:
+            button = _EffectButton(target, self._theme)
+            button.setToolTip("点击切换特效目标，再次点击模拟运行 2 秒")
+            button.clicked.connect(lambda _, key=target: self._toolbar_clicked(key, index))
+            layout.addWidget(button)
+            buttons[target] = button
+        return buttons
+
+    def _toolbar_clicked(self, target, index):
+        if target == self._target:
+            self._pulse_one(self._selected if index is None else index)
+        else:
+            self.set_target(target, index)
+
+    def _toggle_keep(self, enabled):
+        if not enabled:
+            for target in self._kept:
+                self._live_buttons[target].set_effect(None)
+            self._kept.clear()
+
+    def set_target(self, target, index=None):
+        """更换特效所在的列。点击对比行时采用该行的方案。"""
+        spec = TARGETS[target]
+        old = self._target
+        if old != target:
+            if self._keep.isChecked():
+                self._kept[old] = self._selected
             else:
-                # 窄窗先收紧左右邻居的留白，特效按钮保持实际尺寸。
-                other = GradientButton(text, kind=kind, theme=self._theme, height=30,
-                                       font_pt=min(9, tk(15)))
-                other.setMinimumWidth(82)
-                other.setToolTip("工具栏示意，不会操作模组")
-                layout.addWidget(other)
-        return scan
+                self._live_buttons[old].set_effect(None)
+            for bar in self._row_buttons:
+                bar[old].set_effect(None)
+            # 单次操作属于旧按钮，全局演示和纹理时钟则不受切换影响。
+            self._remaining = [0.] * len(VARIANTS)
+        previous = self._kept.pop(target, self._selected)
+        self._target = target
+        self._current = self._live_buttons[target]
+        self._rows = [bar[target] for bar in self._row_buttons]
+        for preview, button in zip(self._previews, self._rows):
+            preview.set_target(target)
+            button.set_effect(preview._variant)
+        with QtCore.QSignalBlocker(self._target_picker):
+            self._target_picker.setCurrentIndex(self._target_picker.findData(target))
+        self.setWindowTitle("按钮动效实验台 · " + spec.label)
+        self.select_variant(previous if index is None else index, reveal=False)
 
     def eventFilter(self, obj, event):
         if event.type() == QtCore.QEvent.Resize and obj is self._gallery.viewport():
@@ -996,16 +1134,18 @@ class ScanDiffShowcase(QtWidgets.QWidget):
         return super().eventFilter(obj, event)
 
     def resizeEvent(self, event):
-        self._hint.setVisible(event.size().width() >= 838)
+        self._hint.setVisible(event.size().width() >= 880)
         super().resizeEvent(event)
 
     def set_view(self, index):
+        changed = self._pages.currentIndex() != index
         self._pages.setCurrentIndex(index)
         for i, tab in enumerate(self._tabs):
             tab.setChecked(i == index)
             color = self._theme["accent" if i == index else "muted"]
             tab.setIcon(_icon(("grid", "rows")[i], color))
-        self._reveal_selected()
+        if changed:
+            self._reveal_selected()
 
     def _reveal_selected(self):
         area = self._pages.currentWidget()
@@ -1013,17 +1153,18 @@ class ScanDiffShowcase(QtWidgets.QWidget):
                  else self._rows[self._selected].parentWidget())
         area.ensureWidgetVisible(panel, 5, 10)
 
-    def select_variant(self, index):
+    def select_variant(self, index, *, reveal=True):
         key, title, _ = VARIANTS[index]
         self._selected = index
-        self._current._variant = key
-        self._selection.setText(f"{chr(65+index)}  ·  {title}")
+        self._current.set_effect(key)
+        self._selection.setText(f"{TARGETS[self._target].label}  ·  {chr(65+index)} {title}")
         self._selection.setStyleSheet("color: " + _accent(key, self._theme["is_dark"]))
         for panel in self._panels:
             panel.selected = panel.index == index
             panel.update()
         self._sync_buttons()
-        self._reveal_selected()
+        if reveal:
+            self._reveal_selected()
 
     def _pulse_one(self, index):
         if not self._scanning:
@@ -1038,7 +1179,7 @@ class ScanDiffShowcase(QtWidgets.QWidget):
         self._scan_elapsed = 0.0
         self._remaining = [0.] * len(VARIANTS)
         self._scan_toggle.setChecked(self._scanning)
-        self._scan_toggle.setText("停止扫描" if self._scanning else "全部扫描")
+        self._scan_toggle.setText("停止演示" if self._scanning else "全部演示")
         self._sync_buttons()
 
     def _sync_buttons(self):
@@ -1051,6 +1192,13 @@ class ScanDiffShowcase(QtWidgets.QWidget):
                 b.set_scanning(self._scanning or self._remaining[i] > 0)
                 if b.isVisible():
                     b.update()
+        for target, index in self._kept.items():
+            button = self._live_buttons[target]
+            button._phase = self._phases[index]
+            button._progress = self._scan_elapsed / 2
+            button.set_scanning(self._scanning)
+            if button.isVisible():
+                button.update()
 
     def _advance(self, seconds):
         dt = seconds * self._speed
@@ -1115,7 +1263,20 @@ class ScanDiffShowcase(QtWidgets.QWidget):
         dark = th["is_dark"]
         self.setStyleSheet("""
             QWidget#showcase { background: %(bg)s; }
-            QLabel { color: %(fg)s; background: transparent; }
+            QLabel, QCheckBox { color: %(fg)s; background: transparent; }
+            QCheckBox { spacing: 6px; }
+            QCheckBox:checked { color: %(accent)s; }
+            QCheckBox::indicator { width: 14px; height: 14px; }
+            QCheckBox::indicator:unchecked { border: 1px solid %(muted)s; border-radius: 4px; }
+            QComboBox { color: %(accent)s; background: %(active)s; border-radius: 8px;
+                border: 1px solid %(border)s; padding: 0 10px; }
+            QComboBox:focus, QComboBox:hover { border-color: %(accent)s; }
+            QComboBox::drop-down { width: 28px; border: none; }
+            QComboBox::down-arrow { image: none; }
+            QComboBox QAbstractItemView { color: %(fg)s; background: %(card)s;
+                border: 1px solid %(border)s; outline: none; selection-color: %(accent)s;
+                selection-background-color: %(active)s; }
+            QComboBox QAbstractItemView::item { padding: 7px; }
             QLabel#muted { color: %(muted)s; }
             QScrollArea, QScrollArea > QWidget, QScrollArea > QWidget > QWidget {
                 background: transparent; border: none; }
@@ -1151,7 +1312,7 @@ class ScanDiffShowcase(QtWidgets.QWidget):
         self._scan_toggle.setIcon(_icon("scan", th["button"]))
         self.set_paused(self._paused)
         self.set_view(self._pages.currentIndex())
-        self.select_variant(self._selected)
+        self.select_variant(self._selected, reveal=False)
 
 
 def _load_preview_fonts():
@@ -1164,17 +1325,18 @@ def _load_preview_fonts():
 
 def main(argv=None):
     argv = list(sys.argv if argv is None else argv)
-    parser = argparse.ArgumentParser(description="扫描差异按钮动效实验台")
+    parser = argparse.ArgumentParser(description="工具栏按钮动效实验台")
     parser.add_argument("--light", action="store_true", help="使用浅色主题")
     parser.add_argument("--shot", nargs="?", const="scan_diff_fx.png", help="离屏保存预览图")
     parser.add_argument("--toolbars", action="store_true", help="直接打开工具栏对比")
+    parser.add_argument("--target", choices=TARGETS, default="scan", help="选择特效所在的工具栏按钮")
     parser.add_argument("--variant", type=str.upper, choices=list("ABCDEFGH"), default="A")
     options = parser.parse_args(argv[1:])
     if options.shot and QtWidgets.QApplication.instance() is None:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(argv[:1])
     _load_preview_fonts()
-    win = ScanDiffShowcase(LIGHT if options.light else DARK)
+    win = ScanDiffShowcase(LIGHT if options.light else DARK, target=options.target)
     win.set_view(int(options.toolbars))
     win.select_variant(ord(options.variant) - ord("A"))
     if options.shot:
