@@ -721,9 +721,104 @@ class HistoryDialogZoomTests(_WinBase):
 
 
 class HistoryDialogConfirmTests(_WinBase):
-    def make_rollbackable(self, d):
-        d._record_backup_dir = lambda r: Path(_tmp.name)
-        self.w.target_path = _tmp.name
+    def make_rollbackable(self):
+        from core.migrator import do_backup
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        a, b = Path(tmp.name) / "A", Path(tmp.name) / "B"
+        for target in (a, b):
+            (target / "config").mkdir(parents=True)
+            file = target / "config/x.toml"
+            file.write_bytes(b"before")
+            do_backup(target, record_id="r1")
+            file.write_bytes(b"after")
+        self.w.target_path = str(b)
+        history_store.save_record(rec(mode="real", target=str(a)))
+        return self.dialog(), a, b
+
+    def test_worker_restores_archive_target_even_if_other_instance_has_same_id(self):
+        d, a, b = self.make_rollbackable()
+        self.assertTrue(d.rollback_btn.isEnabled())
+        with mock.patch("ui.qt_main.history.pick_rollback_parts", return_value={"config"}), \
+                mock.patch.object(d, "_confirm_rollback", return_value=True), \
+                mock.patch.object(QtWidgets.QMessageBox, "information") as info, \
+                mock.patch.object(QtWidgets.QMessageBox, "critical") as error:
+            d._do_rollback()
+            deadline = time.monotonic() + 10
+            while d._rb_thread is not None and time.monotonic() < deadline:
+                pump(10)
+            if d._rb_thread is not None:
+                d._rb_thread.quit()
+                d._rb_thread.wait()
+                self.fail("回滚未正常结束")
+            error.assert_not_called()
+            info.assert_called_once()
+        self.assertEqual((a / "config/x.toml").read_bytes(), b"before")
+        self.assertEqual((b / "config/x.toml").read_bytes(), b"after")
+        self.assertTrue(history_store.load_record("r1")["rolled_back"])
+
+    def test_backup_identity_checked_again_after_confirmation(self):
+        d, _, _ = self.make_rollbackable()
+        record = d._current()
+        self.assertIsNone(d._record_backup_dir(dict(record, mode="dry")))
+        self.assertIsNone(d._record_backup_dir(dict(record, _id_mismatch=True)))
+        manifest = d._record_backup_dir(record) / "manifest.json"
+
+        def change_manifest(*args):
+            manifest.write_text('{"record":"other"}', encoding="utf-8")
+            return True
+
+        with mock.patch("ui.qt_main.history.pick_rollback_parts", return_value={"config"}), \
+                mock.patch.object(d, "_confirm_rollback", side_effect=change_manifest), \
+                mock.patch.object(QtWidgets.QMessageBox, "critical") as error, \
+                mock.patch.object(d, "_start_rollback_worker") as start:
+            d._do_rollback()
+            error.assert_called_once()
+            start.assert_not_called()
+        manifest.write_bytes(b"{")
+        self.assertIsNone(d._record_backup_dir(record))
+        manifest.write_bytes(b'{"record":"r1","dirs":{"config":null}}')
+        self.assertIsNone(d._record_backup_dir(record))
+        manifest.unlink()
+        self.assertEqual(d._record_backup_dir(record), manifest.parent)
+
+    def test_replaced_record_stops_rollback(self):
+        d, _, b = self.make_rollbackable()
+
+        def replace_record(*args):
+            history_store.save_record(rec(mode="real", target=str(b)))
+            return True
+
+        with mock.patch("ui.qt_main.history.pick_rollback_parts", return_value={"config"}), \
+                mock.patch.object(d, "_confirm_rollback", side_effect=replace_record), \
+                mock.patch.object(QtWidgets.QMessageBox, "critical") as error, \
+                mock.patch.object(d, "_start_rollback_worker") as start:
+            d._do_rollback()
+            error.assert_called_once()
+            start.assert_not_called()
+            self.assertEqual(d._current()["target"], str(b))
+
+    def test_invalid_lists_do_not_break_apply_or_split_strings(self):
+        history_store.save_record(rec())
+        path = history_store._root() / "r1.json"
+        for lists in ("bad", {"mods": "bad", "configs": [None, {}, " "]}):
+            path.write_text(json.dumps(rec(lists=lists)), encoding="utf-8")
+            self.assertFalse(self.w._apply_last_record())
+            d = self.dialog()
+            d._apply_current()
+            self.assertNotEqual(d.result(), QtWidgets.QDialog.Accepted)
+
+    def test_delete_and_clear_report_failures(self):
+        history_store.save_record(rec())
+        d = self.dialog()
+        with mock.patch.object(QtWidgets.QMessageBox, "question", return_value=QtWidgets.QMessageBox.Yes), \
+                mock.patch.object(QtWidgets.QMessageBox, "warning") as warning, \
+                mock.patch.object(history_store, "delete_record", return_value=False), \
+                mock.patch.object(history_store, "clear_all", return_value=0):
+            d._delete_current()
+            d._clear_all()
+            self.assertEqual(warning.call_count, 2)
+            self.assertEqual(len(d.records), 1)
 
     def test_delete_confirmation_names_the_record_and_says_games_are_untouched(self):
         history_store.save_record(rec())
@@ -761,6 +856,7 @@ class HistoryDialogConfirmTests(_WinBase):
                                lambda box: seen.update(text=box.text()) or 0):
             d._confirm_rollback(rec(), {"mods", "config"})
         t = seen["text"]
+        self.assertIn(rec()["target"], t)
         self.assertIn("2026-11-15 01:00:00", t)                        # 说清是哪一次
         self.assertIn("会用备份覆盖当前内容", t)
         self.assertIn("迁移前不存在的东西会被删掉", t)
@@ -783,9 +879,7 @@ class HistoryDialogConfirmTests(_WinBase):
             self.assertTrue(d._confirm_rollback(rec(), {"mods"}))
 
     def test_declining_the_confirmation_does_not_start_a_rollback(self):
-        history_store.save_record(rec())
-        d = self.dialog()
-        self.make_rollbackable(d)
+        d, _, _ = self.make_rollbackable()
         started = []
         with mock.patch("ui.qt_main.history.pick_rollback_parts", return_value={"mods"}), \
                 mock.patch.object(d, "_confirm_rollback", return_value=False), \
@@ -794,15 +888,14 @@ class HistoryDialogConfirmTests(_WinBase):
         self.assertEqual(started, [])
 
     def test_accepting_the_confirmation_starts_it_with_the_chosen_parts(self):
-        history_store.save_record(rec())
-        d = self.dialog()
-        self.make_rollbackable(d)
+        d, a, _ = self.make_rollbackable()
         started = []
         with mock.patch("ui.qt_main.history.pick_rollback_parts", return_value={"mods"}), \
                 mock.patch.object(d, "_confirm_rollback", return_value=True), \
                 mock.patch.object(d, "_start_rollback_worker", lambda *a: started.append(a)):
             d._do_rollback()
         self.assertEqual(len(started), 1)
+        self.assertEqual(started[0][0], str(a))
         self.assertEqual(started[0][3], {"mods"})
 
 

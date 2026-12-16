@@ -294,15 +294,16 @@ def get_history_path(target_path):
     return target_path / ".migration_history.json"
 
 
-def load_history(target_path):
+def load_history(target_path, *, for_update=False):
     hist_path = get_history_path(target_path)
-    if hist_path.exists():
-        try:
-            with open(hist_path, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except:
-            return []
-    return []
+    try:
+        with hist_path.open(encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, RecursionError):
+        # 更新前必须区分不存在和读不出来，避免覆盖损坏的旧历史。
+        return None if for_update else []
 
 
 def save_history(target_path, history):
@@ -315,9 +316,12 @@ def save_history(target_path, history):
         return False
 
 
-def add_history_entry(target_path, src_path, modlist, configlist, extralist=None):
-    history = load_history(target_path)
+def add_history_entry(target_path, src_path, modlist, configlist, extralist=None, record_id=None):
+    history = load_history(target_path, for_update=True)
+    if not isinstance(history, list):
+        return None
     entry = {
+        "record_id": record_id,
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "source": str(src_path),
         "target": str(target_path),
@@ -332,31 +336,36 @@ def add_history_entry(target_path, src_path, modlist, configlist, extralist=None
         "rollback_time": None
     }
     history.append(entry)
-    save_history(target_path, history)
-    return entry
+    return entry if save_history(target_path, history) else None
 
 
 def mark_rollback(target_path, record_id=None):
     """把"这次回滚对应哪条迁移"记下来。
 
-    给了 record_id 就同时标在迁移档案上（历史窗口里那份），
-    老的目标内 .migration_history.json 也照样标一条（向后兼容）。
+    指定 ID 时只标记完全匹配的条目。旧实例历史缺少 ID 时不能推断是哪一次。
+    只有未指定 ID 的旧版「回滚最近一次」入口才按时间倒序查找。
     """
+    target_path = Path(target_path)
     if record_id:
-        try:
-            from utils import history_store
-            history_store.mark_rolled_back(record_id)
-        except Exception:
-            pass
-    history = load_history(target_path)
-    if history:
-        for entry in reversed(history):
-            if not entry.get("rolled_back", False):
-                entry["rolled_back"] = True
-                entry["rollback_time"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                save_history(target_path, history)
-                return True
-    return False
+        from utils import history_store
+        if not history_store.mark_rolled_back(record_id, target_path):
+            return False
+    history = load_history(target_path, for_update=True)
+    if not isinstance(history, list):
+        return False
+    for entry in reversed(history):
+        if not isinstance(entry, dict):
+            continue
+        if record_id:
+            if entry.get("record_id") != record_id:
+                continue
+        elif entry.get("rolled_back"):
+            continue
+        entry["rolled_back"] = True
+        entry["rollback_time"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        return save_history(target_path, history)
+    # 旧档案或中途取消的迁移可能没有对应的实例条目，档案本身已标记。
+    return bool(record_id)
 
 
 # ---------- 备份与恢复 ----------
@@ -507,6 +516,21 @@ def read_manifest(backup_root):
             return json.load(f)
     except Exception:
         return None
+
+
+def valid_record_manifest(backup_root, record_id):
+    """旧版可无清单。存在时必须可读，不能把损坏的标志当作迁移前不存在。"""
+    if not (Path(backup_root) / _BACKUP_MANIFEST).exists():
+        return True
+    manifest = read_manifest(backup_root)
+    if not isinstance(manifest, dict) or manifest.get("record") not in (None, "", record_id):
+        return False
+    for key in ("dirs", "files", "extras"):
+        flags = manifest.get(key, {})
+        if not isinstance(flags, dict) or not all(isinstance(v, bool) for v in flags.values()):
+            return False
+    parents = manifest.get("created_parents", [])
+    return isinstance(parents, list) and all(isinstance(p, str) for p in parents)
 
 
 def do_backup(target_path, log_func=None, extra_entries=None, record_id=None,
@@ -1008,6 +1032,9 @@ def run_migration(src_path, tgt_path, world_name, modlist, configlist, dry_run,
     src_path, tgt_path = Path(src_path).resolve(), Path(tgt_path).resolve()
     started = time.perf_counter()
     logs, failures = [], []
+    if add_history and not record_id:
+        from utils import history_store
+        record_id = history_store.new_id()
     stats = {key: {"success": 0, "skipped": 0, "failed": 0}
              for key in ("mods", "saves", "config", "extra")}
     outcome = "失败"
@@ -1091,7 +1118,8 @@ def run_migration(src_path, tgt_path, world_name, modlist, configlist, dry_run,
         _check_cancel(check_cancel)
         outcome = "有失败" if failures else ("模拟运行" if dry_run else "成功")
         if not dry_run and add_history:
-            add_history_entry(tgt_path, src_path, modlist, configlist, extralist)
+            if not add_history_entry(tgt_path, src_path, modlist, configlist, extralist, record_id):
+                log(trp("⚠️ 未能保存目标实例内的迁移历史。"), "WARNING")
         log(trp("迁移结束：{0}", outcome), "ERROR" if failures else "INFO")
         return not failures
     except MigrationCancelled:
@@ -1106,11 +1134,11 @@ def run_migration(src_path, tgt_path, world_name, modlist, configlist, dry_run,
         if add_history:
             try:
                 from utils import history_store
-                history_store.save_record({
+                saved = history_store.save_record({
                     "id": record_id, "mode": "dry" if dry_run else "real",
                     "result": outcome, "source": str(src_path), "target": str(tgt_path),
                     "world": world_name, "duration": round(time.perf_counter() - started, 1),
-                    "stats": stats,
+                    "stats": stats, "failed_count": len(failures),
                     "mod_resolutions": plan.get("mod_resolutions", []) if plan else [],
                     "lists": {"mods": list(modlist or [])[:history_store.LIST_MAX],
                               "configs": list(configlist or [])[:history_store.LIST_MAX],
@@ -1118,6 +1146,8 @@ def run_migration(src_path, tgt_path, world_name, modlist, configlist, dry_run,
                               "failed": failures[:100]},
                     "log": "\n".join(line for _, line in logs), "log_lines": logs[-2000:],
                 })
+                if not saved:
+                    log(trp("⚠️ 迁移档案未保存，请检查磁盘空间和档案目录写入权限。"), "WARNING")
             except Exception as error:
                 log(trp("⚠️ 保存迁移档案失败: {0}", error), "WARNING")
         if progress_callback:

@@ -17,11 +17,13 @@
 """
 
 import json
+import math
 import os
 import time
 from pathlib import Path
 
 from utils.config import CONFIG_FILE, load_raw_config, save_raw_config
+from utils.file_io import atomic_json
 
 DIR_NAME = "migration_history"
 DEFAULT_LIMIT = 10
@@ -70,6 +72,34 @@ def new_id():
     return time.strftime("%Y%m%d-%H%M%S") + "-%03d" % (int(time.time() * 1000) % 1000)
 
 
+def _record_path(rec_id):
+    """档案 ID 只表示本目录中的一个文件名。"""
+    name = str(rec_id or "")
+    if (not name or name != name.strip() or name in (".", "..")
+            or any(c in name for c in ("/", "\\", ":", "\0"))):
+        raise ValueError("invalid archive id")
+    return _root() / (name + ".json")
+
+
+def _epoch(value):
+    try:
+        number = float(value)
+        return number if math.isfinite(number) else 0.0
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def _lists(data):
+    # 清单来自 JSON。字符串不能按字符拆开回填，混入对象也不能变成文件名。
+    if not isinstance(data, dict):
+        return {}
+    result = {key: items for key, items in data.items() if isinstance(items, list)}
+    for key in ("mods", "configs", "extras"):
+        if key in result:
+            result[key] = [item for item in result[key] if isinstance(item, str) and item.strip()]
+    return result
+
+
 def save_record(record, limit=None):
     """写一份档案并裁剪到上限。返回档案 id（失败返回 None）。"""
     d = _ensure()
@@ -82,27 +112,20 @@ def save_record(record, limit=None):
     rec["id"] = str(rec.get("id") or new_id())
     rec.setdefault("time", time.strftime("%Y-%m-%d %H:%M:%S"))
     rec.setdefault("epoch", time.time())
-    清单 = rec.get("lists") or {}
-    for k, v in list(清单.items()):
-        if isinstance(v, list) and len(v) > LIST_MAX:
-            rec["lists"][k] = v[:LIST_MAX]
+    if "lists" in rec:
+        rec["lists"] = {k: v[:LIST_MAX] for k, v in _lists(rec["lists"]).items()}
     lg = rec.get("log")
     if isinstance(lg, str) and len(lg) > LOG_MAX_CHARS:
         rec["log"] = lg[-LOG_MAX_CHARS:]
 
-    path = d / ("%s.json" % rec["id"])
     try:
-        tmp = path.with_name(path.name + ".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(rec, f, ensure_ascii=False, indent=1)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
+        path = _record_path(rec["id"])
+        atomic_json(path, rec, indent=1)
     except Exception:
         return None
 
     prune(get_limit() if limit is None else int(limit))
-    return rec["id"]
+    return rec["id"] if path.is_file() else None
 
 
 # ---------------- 读 ----------------
@@ -150,57 +173,72 @@ def repair_ids():
     return 改了
 
 
+def _read(path, *, normalize=True):
+    """以实际文件名为准，内部编号冲突的档案允许查看和删除，禁止关联备份。"""
+    with path.open("r", encoding="utf-8") as f:
+        rec = json.load(f)
+    if not isinstance(rec, dict):
+        return None
+    if rec.get("id") is not None and str(rec["id"]) != path.stem:
+        rec["_id_mismatch"] = True
+    rec["id"] = path.stem
+    if normalize and "lists" in rec:
+        rec["lists"] = _lists(rec["lists"])
+    return rec
+
+
 def list_records(include_log=False):
-    """按时间倒序返回档案列表（默认不带 log，列表页不需要那么大的内容）。"""
-    d = _root()
+    """展示与自动清理共用同一排序，时间相同时按文件名倒序。"""
     out = []
     try:
-        files = sorted(d.glob("*.json"), reverse=True)
+        files = list(_root().glob("*.json"))
     except Exception:
         return out
     for p in files:
         try:
-            with open(p, "r", encoding="utf-8") as f:
-                rec = json.load(f)
-            if not isinstance(rec, dict):
+            rec = _read(p)
+            if rec is None:
                 continue
-            rec.setdefault("id", p.stem)
             if not include_log:
                 rec.pop("log", None)
             out.append(rec)
         except Exception:
             continue
-    out.sort(key=lambda r: r.get("epoch") or 0, reverse=True)
+    out.sort(key=lambda r: (_epoch(r.get("epoch")), r["id"]), reverse=True)
     return out
 
 
 def load_record(rec_id):
     """读一份完整档案（含 log）。"""
     try:
-        p = _root() / ("%s.json" % rec_id)
-        with open(p, "r", encoding="utf-8") as f:
-            rec = json.load(f)
-        if isinstance(rec, dict):
-            rec.setdefault("id", rec_id)
-            return rec
+        return _read(_record_path(rec_id))
     except Exception:
         pass
     return None
 
 
-def mark_rolled_back(rec_id):
+def mark_rolled_back(rec_id, target_path=None):
     """把某份档案标成"已回滚过"。返回是否改到了。"""
-    rec = load_record(rec_id)
-    if not rec:
+    try:
+        path = _record_path(rec_id)
+        rec = _read(path, normalize=False)
+        if not rec or rec.get("_id_mismatch") or rec.get("mode") == "dry":
+            return False
+        if target_path is not None and rec.get("target"):
+            if Path(rec["target"]).resolve() != Path(target_path).resolve():
+                return False
+        rec["rolled_back"] = True
+        rec["rollback_time"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        # 只更新标记。不要重新截断旧清单、日志或触发保留份数清理。
+        atomic_json(path, rec, indent=1)
+        return True
+    except (OSError, ValueError, TypeError, RuntimeError):
         return False
-    rec["rolled_back"] = True
-    rec["rollback_time"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    return bool(save_record(rec, limit=max(count() + 1, get_limit())))
 
 
 def delete_record(rec_id):
     try:
-        (_root() / ("%s.json" % rec_id)).unlink()
+        _record_path(rec_id).unlink()
         return True
     except Exception:
         return False
@@ -231,18 +269,12 @@ def count():
 def prune(limit=None):
     """只保留最近 limit 份，返回删掉的份数。"""
     limit = get_limit() if limit is None else max(MIN_LIMIT, int(limit))
-    d = _root()
-    try:
-        files = sorted(d.glob("*.json"), reverse=True)
-    except Exception:
+    if count() <= limit:
         return 0
     删 = 0
-    for p in files[limit:]:
-        try:
-            p.unlink()
+    for rec in list_records()[limit:]:
+        if delete_record(rec["id"]):
             删 += 1
-        except Exception:
-            pass
     return 删
 
 

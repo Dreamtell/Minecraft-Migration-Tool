@@ -6,8 +6,7 @@
   绝不能在主线程跑),日志用 Signal 送回主线程 —— 与 migration.py 同一套线程模式。
 - PartPickerDialog:回滚前问「还原哪些类别」,只勾这份备份里实际有的。
 
-回滚的 core 语义完全对齐 Tk 版 mw_migration.action_rollback:
-  优先用「这条记录自己的备份」(get_record_backup_path);
+回滚只使用档案原目标下的专属备份(get_record_backup_path)。
   do_restore(parts=...) 执行;成功后 mark_rollback(target, record_id) 标记。
 """
 import sys
@@ -539,7 +538,7 @@ class _SlideHost(QtWidgets.QWidget):
 class HistoryDialog(QtWidgets.QDialog):
     """历史记录窗口:左列表 + 右详情 + 底部回滚/删除/清空。
 
-    window:Qt 主窗口,用它拿 target_path 和 log()(回滚日志回灌到主界面日志区)。
+    window:Qt 主窗口，负责回填和日志。回滚目标始终来自所选档案。
     """
 
     def __init__(self, window):
@@ -1094,7 +1093,7 @@ class HistoryDialog(QtWidgets.QDialog):
         return ("<div style='font-size:13pt;font-weight:bold'>%s</div>"
                 "<div style='font-size:9pt;color:%s'>%s</div>"
                 % (html.escape(trp("{0}　·　{1}", rec.get("time", "?"), mode)),
-                   color, html.escape(tr(result) if result else "—")))
+                   color, html.escape(tr(str(result)) if result else "—")))
 
     def _set_buttons_for(self, rec):
         """回滚钮只有在「这条记录有自己的备份」时才可点(早期记录没有)。"""
@@ -1129,59 +1128,52 @@ class HistoryDialog(QtWidgets.QDialog):
             self.accept()
 
     def _record_backup_dir(self, rec):
-        """返回这条记录可用的备份目录(Path),没有则 None。
-
-        对齐 Tk 版:优先按记录分的 rec_<id>/,其存在才算「可回滚到这一次」。
-        """
-        tgt = (self.window.target_path or "").strip()
+        """只认档案原目标的专属备份，不借用主窗口当前选择的实例。"""
+        tgt = rec.get("target")
         rid = str(rec.get("id") or "")
-        if not tgt or not rid:
+        if (rec.get("mode") == "dry" or rec.get("_id_mismatch") or not rid
+                or not isinstance(tgt, str) or not Path(tgt).is_absolute()):
             return None
         try:
-            from core.migrator import get_record_backup_path
+            from core.migrator import get_record_backup_path, valid_record_manifest
             p = get_record_backup_path(Path(tgt), rid)
-            return p if p and p.exists() else None
+            if not p.is_dir() or p.resolve() != Path(tgt).resolve() / p.parent.name / p.name:
+                return None
+            return p if valid_record_manifest(p, rid) else None
         except Exception:
             return None
     # ---------- 删除 / 清空 ----------
     def _delete_current(self):
         rec = self._current()
-        if not rec:
+        if not rec or self._rb_thread is not None:
             return
         if QtWidgets.QMessageBox.question(
                 self, tr("删除档案"),
                 trp("确定删除 {0} 这份档案吗？\n（只删记录，不影响任何游戏文件）",
                     rec.get("time", ""))) != QtWidgets.QMessageBox.Yes:
             return
-        try:
-            history_store.delete_record(str(rec.get("id") or ""))
-        except Exception:
-            pass
+        if not history_store.delete_record(str(rec.get("id") or "")):
+            QtWidgets.QMessageBox.warning(self, tr("删除档案"), tr("未能删除档案，请检查文件占用和目录权限。"))
         self._refresh(keep_row=self.list_widget.currentRow())
 
     def _clear_all(self):
-        if not self.records or self.search.text().strip():
+        if not self.records or self.search.text().strip() or self._rb_thread is not None:
             return
         if QtWidgets.QMessageBox.question(
                 self, tr("清空"), tr("确定清空全部迁移历史?此操作不可撤销。")) \
                 != QtWidgets.QMessageBox.Yes:
             return
-        try:
-            history_store.clear_all()
-        except Exception:
-            pass
+        history_store.clear_all()
+        if history_store.count():
+            QtWidgets.QMessageBox.warning(self, tr("清空"), tr("部分档案未能删除，请检查文件占用和目录权限。"))
         self._refresh()
 
     # ---------- 回滚 ----------
     def _do_rollback(self):
         rec = self._current()
-        if not rec:
+        if not rec or self._rb_thread is not None:
             return
-        tgt = (self.window.target_path or "").strip()
-        if not tgt or not Path(tgt).exists():
-            QtWidgets.QMessageBox.critical(
-                self, tr("回滚失败"), tr("请先在主界面选择一个存在的目标实例目录。"))
-            return
+        tgt = rec.get("target")
         backup_dir = self._record_backup_dir(rec)
         if backup_dir is None:
             QtWidgets.QMessageBox.critical(
@@ -1196,6 +1188,13 @@ class HistoryDialog(QtWidgets.QDialog):
         if not self._confirm_rollback(rec, parts):
             return
 
+        current = history_store.load_record(rec["id"])
+        if (not current or current.get("target") != tgt
+                or current.get("epoch") != rec.get("epoch")
+                or self._record_backup_dir(current) != backup_dir):
+            QtWidgets.QMessageBox.critical(self, tr("回滚失败"), tr("这条迁移记录没有可用的备份,回滚不了。"))
+            self._refresh()
+            return
         self._start_rollback_worker(tgt, str(backup_dir),
                                     str(rec.get("id") or ""), parts)
 
@@ -1204,7 +1203,7 @@ class HistoryDialog(QtWidgets.QDialog):
         when = str(rec.get("time") or "")
         head = (trp("要把目标实例恢复到「{0}」这次迁移之前吗？", when) if when
                 else tr("要把目标实例恢复到最近一次迁移之前吗？"))
-        body = (head + "\n\n"
+        body = (head + "\n\n" + tr("目标实例：") + str(rec.get("target") or "—") + "\n\n"
                 + tr("会用备份覆盖当前内容：mods / config / saves 以及「其它文件」清单里复制过的部分"
                      "都会还原，迁移前不存在的东西会被删掉。")
                 + "\n\n" + trp("本次还原：{0}", " / ".join(sorted(parts)))
@@ -1212,13 +1211,14 @@ class HistoryDialog(QtWidgets.QDialog):
         box = QtWidgets.QMessageBox(self)
         box.setIcon(QtWidgets.QMessageBox.Warning)
         box.setWindowTitle(tr("↩ 回滚到迁移前"))
+        box.setTextFormat(QtCore.Qt.PlainText)
         box.setText(body)
         go = box.addButton(tr("回滚"), QtWidgets.QMessageBox.AcceptRole)
         cancel = box.addButton(tr("先不滚"), QtWidgets.QMessageBox.RejectRole)
         set_button_kind(go, "danger")
         set_button_kind(cancel, "neutral")
         apply_button_styles(box, theme_for(self))
-        box.setDefaultButton(box.buttons()[-1])          # 默认落在「先不滚」,回车不会误回滚
+        box.setDefaultButton(cancel)
         box.exec()
         return box.clickedButton() is go
 
@@ -1249,6 +1249,7 @@ class HistoryDialog(QtWidgets.QDialog):
     @QtCore.Slot(bool, str)
     def _on_rollback_done(self, success, record_id):
         # 收尾线程
+        target = self._rb_worker.tgt_path
         if self._rb_thread:
             self._rb_thread.quit()
             self._rb_thread.wait()
@@ -1260,15 +1261,17 @@ class HistoryDialog(QtWidgets.QDialog):
         if success:
             try:
                 from core.migrator import mark_rollback
-                mark_rollback(Path(self.window.target_path.strip()),
-                              record_id or None)
+                marked = mark_rollback(Path(target), record_id or None)
             except Exception:
-                pass
+                marked = False
+            if not marked:
+                self.window.log(tr("文件已还原，但未能更新回滚记录。"), "WARNING")
             self.window.log(tr("✅ 回滚完成"), "SUCCESS")
             if hasattr(self.window, "toast"):
                 self.window.toast(tr("⏪ 回滚完成"), "ok")
             QtWidgets.QMessageBox.information(
-                self, tr("回滚完成"), tr("已还原到这次迁移之前。"))
+                self, tr("回滚完成"), tr("已还原到这次迁移之前。") if marked
+                else tr("文件已还原，但未能更新回滚记录。"))
         else:
             self.window.log(tr("❌ 回滚失败,目标实例可能处于不完整状态"), "ERROR")
             if hasattr(self.window, "toast"):
