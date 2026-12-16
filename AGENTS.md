@@ -75,14 +75,10 @@
      pip install "PySide6==6.11.2" --target _qt
      ```
 
-   代码是这么找的：`ui/mw_qt.py` / `ui/qt_big_view.py` 先把 `Minecraft迁移工具/_qt`
-   与仓库根 `_qt/` 加进 `sys.path`，再 `find_spec("PySide6")`；都没有就在设置页提示
-   “装好 PySide6 后可切到 Qt 版窗口”。所以 **site-packages 里有一份就够**。
-
-   ⚠️ `打包_命令行.bat` 里写着 `--paths "%ROOT%_qt"`：本机两套并存（site-packages 与
-   `_qt/` 各一份 6.11.2；`_qt/` 约 213 MB，不进 git）。原因见脚本第 6-8 行注释：`--target`
-   装出来的包 PyInstaller 看不见，必须显式传 `--paths`。这样打包会不会把 PySide6 打进
-   两份**尚未验证**——跑一次打包看 `dist/app` 体积。
+   Qt 主界面默认使用当前 Python 环境中的 PySide6，支持 `Minecraft迁移工具/_qt`
+   和仓库根 `_qt/` 作为便携目录。动态视频背景需要完整的 QtMultimedia 和媒体插件。
+   若提示缺少组件，先核对运行时的 `PySide6.__file__` 和 `from PySide6 import QtMultimedia`。
+   `打包_命令行.bat` 先检查多媒体模块，必要时从便携目录加载，构建后检查 Qt 和 FFmpeg 依赖。
 
 5. **配置和密钥不随仓库走**，在新机器上要么手动拷、要么重新设置：
 

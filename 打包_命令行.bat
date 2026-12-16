@@ -1,13 +1,10 @@
 @echo off
+setlocal
 chcp 65001 >nul
 rem ============================================================
 rem  One-click build for the Minecraft migration tool.
 rem
-rem  Why --onedir and --paths _qt:
-rem    * PySide6 lives in the repo's _qt folder (not site-packages),
-rem      so PyInstaller cannot see it unless we pass --paths.
-rem      Without Qt the splash falls back to the in-process Tk one,
-rem      which freezes for up to ~245ms while the UI is built.
+rem  Why --onedir:
 rem    * --onefile re-extracts the WHOLE archive every time the app
 rem      re-launches itself (the splash child does exactly that).
 rem      With Qt inside that takes seconds, the parent gives up after
@@ -54,6 +51,20 @@ if /i "%1"=="nopause" set "NOPAUSE=1"
 if /i "%2"=="nopause" set "NOPAUSE=1"
 if /i "%1"=="keyonly" set "KEYONLY=1"
 
+rem Prefer the installed Qt. Only use a portable copy if it can load multimedia.
+if not defined KEYONLY (
+  py -3.12 -c "from PySide6 import QtMultimedia" 2>nul
+  if errorlevel 1 (
+    set "PYTHONPATH=%PROJ%\_qt;%ROOT%_qt;%PYTHONPATH%"
+    py -3.12 -c "from PySide6 import QtMultimedia"
+    if errorlevel 1 (
+      echo [Qt] Missing QtMultimedia. Install the full PySide6 package before building.
+      if not defined NOPAUSE pause
+      exit /b 1
+    )
+  )
+)
+
 rem ---- inject (or clear) the built-in CurseForge key ----
 rem The helper writes an obfuscated BLOB from MCTOOL_CF_KEY, or deletes a stale
 rem seed file when the variable is not set (so a previous build can never leak
@@ -83,15 +94,26 @@ py -3.12 -m PyInstaller --noconfirm --onedir --windowed ^
   --hidden-import tkinterdnd2 ^
   --hidden-import matplotlib.backends.backend_tkagg ^
   --exclude-module cv2 ^
-  --paths "%ROOT%_qt" ^
+  --hidden-import PySide6.QtMultimedia ^
   --distpath "%ROOT%dist" ^
   --workpath "%ROOT%build" ^
   --specpath "%ROOT%build" ^
   app.py
+set "BUILD_RESULT=%ERRORLEVEL%"
 
 rem The key is already inside the bundle by now; do not leave it in the
 rem source tree (and .gitignore is the second line of defence).
 if exist "%SEED_FILE%" del /q "%SEED_FILE%"
+
+if not "%BUILD_RESULT%"=="0" exit /b %BUILD_RESULT%
+for %%F in (QtMultimedia.pyd Qt6Multimedia.dll ffmpegmediaplugin.dll avcodec-*.dll avformat-*.dll avutil-*.dll swresample-*.dll swscale-*.dll) do (
+  dir /s /b "%ROOT%dist\app\%%F" >nul 2>nul
+  if errorlevel 1 (
+    echo [Qt] Missing multimedia dependency in dist\app: %%F
+    if not defined NOPAUSE pause
+    exit /b 1
+  )
+)
 
 echo.
 if not defined NOPAUSE pause

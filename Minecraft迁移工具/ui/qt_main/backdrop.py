@@ -104,6 +104,7 @@ _FILTERS = (
 #: 延迟加载 QtMultimedia(纯静态图/未装多媒体插件时不拖慢启动)
 _MM_UNSET = object()
 _MM_MOD = _MM_UNSET
+_MEDIA_DLL_DIR = None
 _FFMPEG_SILENCED = False
 _SWS_UNSET = object()
 _SWS_API = _SWS_UNSET
@@ -307,9 +308,16 @@ def _silence_ffmpeg_logs():
 
 def _qt_multimedia():
     """返回 PySide6.QtMultimedia 模块;环境不支持时返回 None。"""
-    global _MM_MOD
+    global _MM_MOD, _MEDIA_DLL_DIR
     if _MM_MOD is _MM_UNSET:
         try:
+            if os.name == "nt" and _MEDIA_DLL_DIR is None:
+                # Qt 延迟加载 plugins/multimedia 下的插件，FFmpeg DLL 在 PySide6 根目录。
+                # 保留目录句柄，直到后台播放器也加载完依赖。
+                try:
+                    _MEDIA_DLL_DIR = os.add_dll_directory(str(Path(QtCore.__file__).resolve().parent))
+                except OSError:
+                    pass  # 仍可使用系统媒体后端
             _silence_ffmpeg_logs()
             from PySide6 import QtMultimedia
             _MM_MOD = QtMultimedia
