@@ -99,6 +99,50 @@ class Feedback(unittest.TestCase):
         self.assertEqual(view.currentRow(), 1)
         self.assertIsNone(getattr(view.viewport(), "_interaction_accent", None))
 
+    def test_mod_cards_skip_generic_rail_and_keep_solid_viewport(self):
+        from ui.qt_big_view import QtBigView
+        from utils.theme import DARK_THEME, LIGHT_THEME
+        view = QtBigView(["a.jar", "b.jar"], True, "", "mods", DARK_THEME, online_tags=False)
+        self.addCleanup(view.close)
+        view.show()
+        pump(40)
+        cards = view.cards
+        viewport = cards.viewport()
+        self.assertTrue(viewport.autoFillBackground())
+        index = cards.model().index(0, 0)
+        QTest.mouseClick(viewport, C.Qt.LeftButton, pos=cards.visualRect(index).center())
+        self.assertTrue(view.store.at(0).checked)
+        cards.clicked.emit(index)
+        QTest.keyClick(cards, C.Qt.Key_Down)
+        self.assertIsNone(getattr(viewport, "_interaction_accent", None))
+        view.set_theme(LIGHT_THEME)
+        pump(20)
+        self.assertTrue(viewport.autoFillBackground())
+
+    def test_feedback_uses_display_interval_and_stops_on_hide(self):
+        from unittest.mock import patch
+        from ui.qt_main.chunk_motion import MotionButton
+        from ui.qt_tabs import PillTabs
+        from utils.theme import DARK_THEME
+        button = MotionButton("test", self.win)
+        tabs = PillTabs(DARK_THEME)
+        tabs.add("A")
+        tabs.add("B")
+        self.show(button, tabs)
+        with patch("utils.anim.frame_ms", return_value=7):
+            from PySide6.QtGui import QEnterEvent
+            pos = C.QPointF(button.rect().center())
+            APP.sendEvent(button, QEnterEvent(pos, pos, pos))
+            tabs.set_current(1)
+            QTest.mousePress(button, C.Qt.LeftButton)
+            qt_motion._play(self.win, "edge", C.QRect(0, 0, 100, 3))
+            for anim in (tabs._anim, button._hover, button._wave, self.win._interaction_accent.anim):
+                self.assertEqual(anim._timer.interval(), 7)
+        QTest.mouseRelease(button, C.Qt.LeftButton)
+        self.win.hide()
+        self.assertEqual(button._wave.state(), C.QAbstractAnimation.Stopped)
+        self.assertEqual(button._hover.currentValue(), 0.)
+
     def test_keyboard_scroll_and_reopen(self):
         view = W.QTreeWidget()
         for i in range(50):
@@ -224,8 +268,11 @@ class Feedback(unittest.TestCase):
                 view.show()
                 pump(40)
                 self.assertEqual(view._interaction_accent.mode, "edge")
-                self.assertTrue(any(getattr(w, "_interaction_attached", False)
-                                    for w in view.findChildren(W.QAbstractItemView)))
+                self.assertTrue(view.cards.property("customRowHighlight"))
+                self.assertFalse(getattr(view.cards, "_interaction_attached", False))
+                view.stack.setCurrentWidget(view.table)
+                pump(20)
+                self.assertTrue(view.table._interaction_attached)
                 view.grab()
             finally:
                 view.close()

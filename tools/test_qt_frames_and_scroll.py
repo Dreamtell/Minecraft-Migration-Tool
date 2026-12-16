@@ -154,6 +154,56 @@ class FrameAnimTests(unittest.TestCase):
         a.stop()
 
 
+class ScrollPaintTests(unittest.TestCase):
+    def test_fractional_scale_reuses_static_rows_and_refreshes_changed_tags(self):
+        from ui.qt_big_view import CARD_H, QtBigView
+        view = QtBigView(["a.jar"], True, "", "mods", DARK_THEME, online_tags=False)
+        self.addCleanup(view.close)
+        delegate = view.card_delegate
+        item = view.store.at(0)
+        item.tags = ["Forge"]
+        option = QtWidgets.QStyleOptionViewItem()
+        option.rect = QtCore.QRect(0, 0, 740, CARD_H)
+        index = view.card_model.index(0, 0)
+        image = QtGui.QImage(option.rect.size() * 1.5, QtGui.QImage.Format_ARGB32)
+        image.setDevicePixelRatio(1.5)
+        with QtGui.QPainter(image) as painter:
+            delegate.paint(painter, option, index)
+            tile = delegate._row_tiles[0][1]
+            delegate.paint(painter, option, index)
+            self.assertIs(tile, delegate._row_tiles[0][1])
+            item.tags.append("Fabric")
+            delegate.paint(painter, option, index)
+            updated = delegate._row_tiles[0][1]
+            self.assertNotEqual(tile.toImage(), updated.toImage())
+            item.sel_t = .5
+            delegate.paint(painter, option, index)
+            self.assertIs(updated, delegate._row_tiles[0][1])
+
+    def test_scroll_reuses_track_and_content_changes_rebuild_it(self):
+        from ui.qt_big_view import OverviewBar
+        bar = OverviewBar(DARK_THEME)
+        self.addCleanup(bar.deleteLater)
+        bar.resize(14, 160)
+        colors = ["#228866"] * 1000
+        bar.set_colors(colors)
+        bar.set_viewport(0, .1)
+        first = bar.grab().toImage()
+        track = bar._track
+        bar.set_viewport(.5, .6)
+        bar.set_colors(colors)
+        self.assertNotEqual(first, bar.grab().toImage())
+        self.assertIs(track, bar._track)
+        bar.set_colors(["#ee5544"] * 1000)
+        bar.grab()
+        self.assertNotEqual(track.toImage(), bar._track.toImage())
+        bar.set_theme({"entry_bg": "#eeeeee"})
+        self.assertIsNone(bar._track)
+        bar.resize(14, 300)
+        bar.grab()
+        self.assertEqual(bar._track.size(), bar.size() * bar.devicePixelRatioF())
+
+
 class SmoothWheelValueTests(unittest.TestCase):
     """每一类控件「一格滚多远」都要对上 Tk 的数值。"""
 

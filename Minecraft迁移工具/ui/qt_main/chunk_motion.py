@@ -2,11 +2,12 @@
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ui.qt_frame_anim import FrameAnim
 from utils import fx
 
 
 def _animation(widget, curve=QtCore.QEasingCurve.OutCubic):
-    animation = QtCore.QVariantAnimation(widget)
+    animation = FrameAnim(widget)
     animation.setEasingCurve(curve)
     animation.valueChanged.connect(widget._update_frame)
     return animation

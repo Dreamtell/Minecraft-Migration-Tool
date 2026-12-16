@@ -14,6 +14,8 @@
 """
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ui.qt_frame_anim import FrameAnim
+
 # 这几个数和 ui/rounded_tabs.py 保持一致（改一边记得改另一边）
 BAR_H = 44
 PILL_H = 34
@@ -57,7 +59,7 @@ class PillTabs(QtWidgets.QWidget):
         self.setFixedHeight(BAR_H)
         self.setMouseTracking(True)
         self.setCursor(QtCore.Qt.PointingHandCursor)
-        self._anim = QtCore.QVariantAnimation(self)
+        self._anim = FrameAnim(self)
         self._anim.setDuration(SLIDE_MS)
         self._anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
         self._anim.valueChanged.connect(self._on_anim)

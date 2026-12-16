@@ -1493,7 +1493,7 @@ class _SmoothWheel:
             timer.setTimerType(SW_TIMER_TYPE)
             timer.timeout.connect(self._sw_step)
             self._sw_timer = timer
-        win = self.window() if hasattr(self, "window") else self
+        win = QtWidgets.QWidget.window(self)
         ms = anim.frame_ms(win)           # 本机 4ms（240Hz -> 约 228fps）
         if timer.interval() != ms:
             timer.setInterval(ms)
@@ -1567,7 +1567,20 @@ class _SmoothWheel:
         super().closeEvent(ev)
 
 
-class SmoothTable(_SmoothWheel, QtWidgets.QTableView):
+class _SolidListView(_SmoothWheel):
+    """表格与卡片使用纯色底。恢复被样式表关闭的视口填充，让 Qt 只补画新露出的行。"""
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.viewport().setAutoFillBackground(True)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QtCore.QEvent.StyleChange:
+            self.viewport().setAutoFillBackground(True)
+
+
+class SmoothTable(_SolidListView, QtWidgets.QTableView):
     def wheel_px(self) -> float:
         try:
             return max(18, self.verticalHeader().defaultSectionSize()) * 3.0
@@ -1575,7 +1588,12 @@ class SmoothTable(_SmoothWheel, QtWidgets.QTableView):
             return 78.0
 
 
-class SmoothCards(_SmoothWheel, QtWidgets.QListView):
+class SmoothCards(_SolidListView, QtWidgets.QListView):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        # 卡片自身已有选中描边和勾标，跳过通用列表的左侧竖线。
+        self.setProperty("customRowHighlight", True)
+
     def wheel_px(self) -> float:
         return float(CARD_H)      # 一格滚一张卡（Tk 版卡片列表也是这么定的）
 
@@ -1799,6 +1817,7 @@ class OverviewBar(QtWidgets.QWidget):
         super().__init__(parent)
         self.theme = dict(theme)
         self._colors = []
+        self._track = None
         self._v0, self._v1 = 0.0, 1.0
         self._hover = False
         self._dragging = False
@@ -1814,7 +1833,11 @@ class OverviewBar(QtWidgets.QWidget):
         需要"淡下去"的行由调用方给成元组（正常状态）；异常状态给纯色就行 ——
         这样"哪些该安静、哪些该醒目"由语义决定，控件只管画。
         """
-        self._colors = list(colors or [])
+        colors = list(colors or [])
+        if self._colors == colors:
+            return
+        self._colors = colors
+        self._track = None
         self.update()
 
     def set_viewport(self, first, last):
@@ -1824,6 +1847,7 @@ class OverviewBar(QtWidgets.QWidget):
 
     def set_theme(self, theme):
         self.theme = dict(theme)
+        self._track = None
         self.update()
 
     # ---- 画 ----
@@ -1842,14 +1866,11 @@ class OverviewBar(QtWidgets.QWidget):
         画色.setAlpha(max(0, min(255, 透明)))
         return 画色
 
-    def paintEvent(self, _ev):
-        p = QtGui.QPainter(self)
+    def _draw_track(self, p, r):
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
-        r = QtCore.QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        th = self.theme
         高 = r.height()
         p.setPen(QtCore.Qt.NoPen)
-        p.setBrush(QtGui.QColor(th.get("entry_bg", "#e8e8e8")))
+        p.setBrush(QtGui.QColor(self.theme.get("entry_bg", "#e8e8e8")))
         p.drawRoundedRect(r, 3.0, 3.0)
         n = len(self._colors)
         if n and 高 > 2.0:
@@ -1878,22 +1899,37 @@ class OverviewBar(QtWidgets.QWidget):
                 #    该淡下去的绿会叠到 0.76，整条反而比稀疏时更艳。
                 # 一个像素行取一次色：颜色保持原样、也不会露白缝。
                 p.setRenderHint(QtGui.QPainter.Antialiasing, False)
-                画色表 = [self._color_of(x) for x in self._colors]
                 上 = max(0, int(r.top()))
                 下 = min(self.height(), int(r.top() + 高) + 1)
                 for y in range(上, 下):
                     i = int((y + 0.5 - r.top()) / 每行)
                     if not (0 <= i < n):
                         continue
-                    画色 = 画色表[i]
+                    画色 = self._color_of(self._colors[i])
                     if 画色 is None:
                         continue
                     p.setBrush(画色)
                     p.drawRect(QtCore.QRectF(r.left() + 1.0, float(y),
                                              r.width() - 2.0, 1.0))
-        # ---- 视口框：现在看得见的那一段 ----
-        p.setRenderHint(QtGui.QPainter.Antialiasing, True)      # 上面可能为了平口关掉了
-        基色 = QtGui.QColor(th.get("card_sel_bar", "#2f7fd1"))
+
+    def paintEvent(self, _ev):
+        # 滚动只移视口框。颜色、主题、尺寸或屏幕缩放变化时重建底图。
+        r = QtCore.QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        dpr = self.devicePixelRatioF()
+        size = self.size() * dpr
+        if (self._track is None or self._track.size() != size
+                or self._track.devicePixelRatioF() != dpr):
+            track = QtGui.QPixmap(size)
+            track.setDevicePixelRatio(dpr)
+            track.fill(QtCore.Qt.transparent)
+            with QtGui.QPainter(track) as painter:
+                self._draw_track(painter, r)
+            self._track = track
+        p = QtGui.QPainter(self)
+        p.drawPixmap(0, 0, self._track)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        高 = r.height()
+        基色 = QtGui.QColor(self.theme.get("card_sel_bar", "#2f7fd1"))
         y0 = r.top() + 高 * self._v0
         y1 = r.top() + 高 * self._v1
         框 = QtCore.QRectF(r.left(), y0, r.width(), max(6.0, y1 - y0))
@@ -1988,6 +2024,7 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
             parent.verticalScrollBar().valueChanged.connect(self._finish_intro)
         self.hover_action = None
         self._pix = {}
+        self._row_tiles = {}
         # 字号对齐 Tk 卡片（ui/card_list.py：标题 11pt 粗，副标题/描述/chip 都是 9pt）
         self._f_title = QtGui.QFont("Microsoft YaHei", 11)
         self._f_title.setBold(True)
@@ -2169,9 +2206,42 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
             return
         row = index.row()
         lift = self._hover_amount(row)
-        hover = min(1.0, lift)
         sel = min(1.0, max(0.0, float(it.sel_t)))
         pop = float(getattr(it, "pop_t", 1.0))
+        # 分数缩放时，移动一个逻辑像素可能对应半个物理像素，Qt 会退回整屏重绘。
+        # 仅为这些屏幕复用静态行，动画中的行仍逐帧实画。
+        dpr = painter.device().devicePixelRatioF()
+        if (not dpr.is_integer() and not lift and sel in (0., 1.) and pop == 1.
+                and self._intro_t == 1. and option.rect.isValid() and self.parent() is not None):
+            self._paint_tile(painter, option, it, row, sel, dpr)
+            return
+        self._paint_card(painter, option, it, row, lift, sel, pop)
+
+    def _paint_tile(self, painter, option, it, row, sel, dpr):
+        rect = option.rect
+        key = (rect.size(), dpr, self.theme, it, sel, it.failed, it.title, it.subtitle,
+               it.name, it.version, it.desc, it.status, tuple(it.tags or ()), it.icon_path,
+               getattr(it, "type", None))
+        cached = self._row_tiles.get(row)
+        if cached is None or cached[0] != key:
+            # 只留视口附近的行，避免长列表滚动时缓存随条目数增长。
+            rows = self.parent().viewport().height() // rect.height() + 2
+            if len(self._row_tiles) >= rows * 2:
+                self._row_tiles = {i: tile for i, tile in self._row_tiles.items()
+                                   if abs(i - row) < rows}
+            tile = QtGui.QPixmap(rect.size() * dpr)
+            tile.setDevicePixelRatio(dpr)
+            tile.fill(QtCore.Qt.transparent)
+            with QtGui.QPainter(tile) as local:
+                local.translate(-rect.topLeft())
+                self._paint_card(local, option, it, row, 0., sel, 1.)
+            self._row_tiles[row] = (key, tile)
+        else:
+            tile = cached[1]
+        painter.drawPixmap(rect.topLeft(), tile)
+
+    def _paint_card(self, painter, option, it, row, lift, sel, pop):
+        hover = min(1.0, lift)
         painter.save()
         painter.setRenderHint(QtGui.QPainter.Antialiasing)
         arrival = 1.0
@@ -2794,7 +2864,7 @@ class SearchCardItem:
     """
 
     def __init__(self, r: dict, theme: dict):
-        self.sel_t = 0.0            # 选中进度（卡片委托用它画选中蓝底 + 左侧竖条）
+        self.sel_t = 0.0            # 选中进度（卡片委托用它画选中底色和勾标）
         self.pop_t = 1.0            # 进场动画进度；搜索结果不需要，直接到位
         self.checked = False        # 搜索列表没有勾选语义
         self.failed = False

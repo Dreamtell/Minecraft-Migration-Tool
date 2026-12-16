@@ -535,7 +535,7 @@ class GradientButton(QtWidgets.QPushButton):
 
 
 class _ChunkTerrain(QtCore.QTimer):
-    """区块管理的等距地图、浮岛和选区。低频刷新背景，交互沿用按钮的动画。"""
+    """区块管理的等距地图、浮岛和选区。背景和交互跟随屏幕刷新率。"""
 
     def __init__(self, button):
         super().__init__(button)
@@ -543,7 +543,7 @@ class _ChunkTerrain(QtCore.QTimer):
         self.clock = QtCore.QElapsedTimer()
         self.tile = QtGui.QPolygonF([QtCore.QPointF(x, y) for x, y in
                                     ((-6, 0), (0, -3), (6, 0), (0, 3))])
-        self.setInterval(40)
+        self.setTimerType(QtCore.Qt.PreciseTimer)
         self.timeout.connect(self.tick)
 
     def sync(self):
@@ -553,13 +553,16 @@ class _ChunkTerrain(QtCore.QTimer):
         if running == self.isActive():
             return
         if running:
+            from utils import anim
             self.clock.start()
-            self.start()
+            self.start(anim.frame_ms(btn.window()))
         else:
             self.stop()
 
     def tick(self):
-        self.phase = (self.phase + self.clock.restart() / 3200) % 1.0
+        elapsed = self.clock.nsecsElapsed()
+        self.clock.restart()
+        self.phase = (self.phase + elapsed / 3_200_000_000) % 1.0
         self.parent().update()
 
     def paint(self, p, r, radius, hover, press):

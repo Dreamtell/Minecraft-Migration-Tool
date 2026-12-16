@@ -2,6 +2,7 @@
 
 from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 
+from ui.qt_frame_anim import FrameAnim
 from utils import fx
 
 
@@ -14,8 +15,7 @@ class _Accent(W.QWidget):
         self.setAttribute(C.Qt.WA_NoSystemBackground)
         self.setFocusPolicy(C.Qt.NoFocus)
         self.setObjectName("interactionAccent")
-        self.hide()
-        self.anim = C.QVariantAnimation(self)
+        self.anim = FrameAnim(self)
         self.anim.setStartValue(0.)
         self.anim.setEndValue(1.)
         self.anim.setEasingCurve(C.QEasingCurve.OutQuad)
@@ -23,6 +23,7 @@ class _Accent(W.QWidget):
         self.anim.finished.connect(self.hide)
         self.mode = ""
         self.target = C.QRect()
+        self.hide()
 
     def _frame(self, value):
         if fx.anim_scale():

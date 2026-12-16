@@ -28,14 +28,15 @@ interval 成员），所以只能自己排帧：内部仍用 `QVariantAnimation`
 """
 import time
 
-from PySide6 import QtCore
+from PySide6 import QtCore, QtWidgets
 
 
 def _frame_ms(widget):
     """这一帧应该隔多久（毫秒）。取不到就按 60Hz 兜底。"""
     try:
         from utils import anim
-        win = widget.window() if widget is not None else None
+        # 历史窗口等控件将 window 用作宿主属性，直接取 QWidget 的顶层窗口。
+        win = QtWidgets.QWidget.window(widget) if isinstance(widget, QtWidgets.QWidget) else None
         return max(1, int(anim.frame_ms(win)))
     except Exception:
         return 16
@@ -114,11 +115,21 @@ class FrameAnim(QtCore.QObject):
     def setStartValue(self, value):
         self._calc.setStartValue(value)
 
+    def startValue(self):
+        return self._calc.startValue()
+
     def setEndValue(self, value):
         self._calc.setEndValue(value)
 
     def currentValue(self):
         return self._calc.currentValue()
+
+    def setCurrentTime(self, ms):
+        """跳到指定进度，播放中的下一帧从新位置继续。"""
+        ms = max(0, min(int(ms), self.duration()))
+        if self._timer.isActive():
+            self._t0 = time.perf_counter() - ms / 1000.0
+        self._advance(ms)
 
     def state(self):
         """Running / Stopped。调用方用它判断"动画还在跑"。"""
@@ -142,12 +153,12 @@ class FrameAnim(QtCore.QObject):
 
     # ---- 内部 ----
     def _step(self):
-        dur = max(1, self.duration())
-        elapsed = (time.perf_counter() - self._t0) * 1000.0
-        done = elapsed >= dur
-        self._calc.setCurrentTime(int(dur if done else elapsed))
-        if not done:
+        elapsed = int((time.perf_counter() - self._t0) * 1000)
+        self._advance(min(elapsed, self.duration()))
+
+    def _advance(self, ms):
+        self._calc.setCurrentTime(ms)
+        if ms < self.duration() or not self._timer.isActive():
             return
-        self._timer.stop()           # 定时器只在动画期间存在
-        self._prec.release()
+        self.stop()
         self.finished.emit()         # setCurrentTime 不会发 finished，自己发
