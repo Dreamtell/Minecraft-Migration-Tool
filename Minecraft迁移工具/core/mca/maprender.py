@@ -412,6 +412,16 @@ def _shade_arrays(color, terrain_h, water_rgb, water_h, *,
     mask = color != 0
     if not mask.any():
         return
+    # 地图边缘的区域往往大半为空。保留一圈邻居以维持原来的坡度和边界差分。
+    rows = np.flatnonzero(mask.any(axis=1))
+    cols = np.flatnonzero(mask.any(axis=0))
+    bounds = (slice(max(0, rows[0] - 1), rows[-1] + 2),
+              slice(max(0, cols[0] - 1), cols[-1] + 2))
+    mask = mask[bounds]
+    color = color[bounds]
+    terrain_h = terrain_h[bounds]
+    water_h = water_h[bounds]
+    water_rgb = water_rgb[bounds]
     if not shade_water:
         water_h = terrain_h.copy()
     h = water_h.astype(np.int32)
@@ -436,17 +446,14 @@ def _shade_arrays(color, terrain_h, water_rgb, water_h, *,
     land = mask & ~water_mask
     if not land.any():
         return
-    size = h.shape[0]
     x_shade = np.empty_like(h)
     x_shade[:, 0] = h[:, 1] - h[:, 0]
     x_shade[:, -1] = h[:, -1] - h[:, -2]
-    if size > 2:
-        x_shade[:, 1:-1] = (h[:, 2:] - h[:, :-2]) * 2
+    x_shade[:, 1:-1] = (h[:, 2:] - h[:, :-2]) * 2
     z_shade = np.empty_like(h)
     z_shade[0, :] = h[1, :] - h[0, :]
     z_shade[-1, :] = h[-1, :] - h[-2, :]
-    if size > 2:
-        z_shade[1:-1, :] = (h[2:, :] - h[:-2, :]) * 2
+    z_shade[1:-1, :] = (h[2:, :] - h[:-2, :]) * 2
     shade_value = np.clip(x_shade + z_shade, -8, 8).astype(np.float32)
     altitude = 0.0
     if shade_altitude:

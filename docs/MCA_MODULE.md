@@ -46,7 +46,8 @@ Qt 主窗口顶栏「⛏ 区块管理」通过 `window.py` 的 `_open_chunk_mana
   4 KiB header 数区块（不解析 NBT），地图由可见区域懒渲染；有表达式时扫描只产出选区
   （`render=False`），底图同样按可见区域浇出来。缓存按区域文件的 `mtime_ns + size`
   精确定位，重新打开/平移回来时只做 stat + 直接读贴图，不再重复解析区块；
-* 懒渲染一次取最多 24 个可见区域，父进程按 `clamp(cpu-2, 1, 4)` 个 spawn 进程并行；
+* 交互切层走 `height_render.HeightCache`，按区域路径、修改时间和大小复用地形。首次读区域时解析方块、群系和水面颜色，按 16 层一段保存列掩码与压缩索引。缓存预算 256 MiB，按最近使用顺序淘汰。首次加载或淘汰后需要重新读区块。切层仅生成当前缩放的图，默认地表仍写多档磁盘缓存。
+* 默认地表一次取最多 24 个可见区域，8 个及以上走 `clamp(cpu-2, 1, 4)` 个 spawn 进程并行；
   实测本机 4 个进程最快（8 个只有 1.78×，16 个反而更慢，瓶颈在磁盘/内存带宽）；
   0 字节/全空气区域会记进负缓存，不会在每次平移时反复重试；
 * 滚轮以光标为锚点缩放（`1.03±jy/1000`，`scale` 范围 0.05–63.9999）；中键或
@@ -300,6 +301,7 @@ JSON 为 `Selection.dump()` 的版本 1 结构。MCA Selector CSV 使用 UTF-8�
 | `test_mca_codec.py`、`test_mca_region.py` | MUTF-8、LZ4Block、容器损坏、超限、外置文件、原子替换 |
 | `test_mca_selection.py`、`test_mca_filters.py` | 负坐标、反选、集合运算、表达式、跨版本字段和调色板名称 |
 | `test_mca_scan.py`、`test_mca_terrain.py`、`test_mca_maprender.py` | 并行扫描、缓存、缩略图、连续与对齐布局、新版大端字节数组、群系位宽 |
+| `test_mca_height_render.py` | 普通、切片与洞穴逐列对照，缩放、区域缓存失效与取消 |
 | `test_mca_backup.py` | 跨维度同名快照、外置引用、缺失文件、复制失败、备份回读 |
 | `test_mca_ops.py` | 三类数据整块跳过、损坏目标保护、预览隔离、跨区域导入、临时盘不足和写入失败 |
 | `test_mca_relocate.py` | 结构引用、实体和乘客、POI、整节移动、高度图、越界保护 |

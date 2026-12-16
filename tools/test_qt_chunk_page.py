@@ -587,6 +587,44 @@ class WindowTests(TmpBase):
             or w._terrain_timer.isActive())))
         w.preview_map.grab()
 
+    def test_height_drag_updates_while_held_and_reuses_recent_tiles(self):
+        from unittest.mock import patch
+        w = self.win
+        w.set_world_dir(self.world)
+        w.start_scan()
+        self._wait_for_map()
+        view = w.preview_map
+        w.y_slider.setSliderDown(True)
+        try:
+            with patch.object(w._height_cache, "render", wraps=w._height_cache.render) as render:
+                w.y_slider.setValue(200)
+                self._wait_for_map()
+                self.assertEqual(view._render_height, 200)
+                self.assertEqual(render.call_count, 0)  # 高于最高方块
+                w.y_slider.setValue(7)
+                self._wait_for_map()
+                self.assertEqual(view._render_height, 7)
+                first = view._region_image(0, 0).toImage()
+                self.assertEqual(render.call_count, 1)
+                for y in range(8, 15):
+                    w.y_slider.setValue(y)
+                self._wait_for_map()
+                self.assertEqual(view._render_height, 14)
+                self.assertEqual(render.call_count, 2)
+                w.y_slider.setValue(7)
+                self._wait_for_map()
+                self.assertEqual(view._region_image(0, 0).toImage(), first)
+                self.assertEqual(render.call_count, 2)
+                view.set_scale(2)
+                self._wait_for_map()
+                self.assertEqual(view._region_image(0, 0).width(), 256)
+                view.set_scale(1)
+                self._wait_for_map()
+                self.assertEqual(view._region_image(0, 0).toImage(), first)
+                self.assertEqual(render.call_count, 3)
+        finally:
+            w.y_slider.setSliderDown(False)
+
     def test_y_change_keeps_pixels_while_busy_then_renders(self):
         w = self.win
         w.set_world_dir(self.world)
