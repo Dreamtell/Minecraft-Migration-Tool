@@ -2281,24 +2281,108 @@ class ChunkWindow(QtWidgets.QDialog):
         action.setShortcut(QtGui.QKeySequence("Ctrl+0"))
         action.triggered.connect(lambda _=False: self.preview_map.reset_view())
 
+        self._menu_actions = {}
+
+        def add_action(menu, key, text, slot=None, shortcut=None, enabled=True,
+                       tooltip=""):
+            action = menu.addAction(text)
+            self._menu_actions[key] = action
+            if slot is not None:
+                action.triggered.connect(lambda _=False, slot=slot: slot())
+            if shortcut:
+                action.setShortcut(QtGui.QKeySequence(shortcut))
+            action.setEnabled(enabled)
+            if tooltip:
+                action.setToolTip(tooltip)
+            return action
+
         selection = self.menu_bar.addMenu(tr("选区"))
-        for text, slot in ((tr("撤销"), self.undo_selection),
-                           (tr("重做"), self.redo_selection),
-                           (tr("全选"), lambda: self.start_scan(select_all=True)),
-                           (tr("清空"), self._clear_selection),
-                           (tr("坐标框选"), self._open_rectangle),
-                           (tr("打开选区"), self._choose_selection),
-                           (tr("保存选区"), lambda: self._choose_selection(save=True))):
-            action = selection.addAction(text)
-            action.triggered.connect(lambda _=False, slot=slot: slot())
+        add_action(selection, "selection_clear", tr("清除"), self._clear_selection,
+                   "Ctrl+L")
+        add_action(selection, "selection_invert", tr("反转"), self._invert_selection,
+                   "Ctrl+U")
+        add_action(selection, "selection_invert_regions", tr("反转选定的区域"),
+                   self._invert_selected_regions, "Ctrl+Shift+U")
+        add_action(selection, "selection_copy", tr("复制区块"),
+                   enabled=False, tooltip=tr("当前版本尚未接入区块剪贴板"))
+        add_action(selection, "selection_paste", tr("粘贴区块"),
+                   enabled=False, tooltip=tr("当前版本尚未接入区块剪贴板"))
+        add_action(selection, "selection_export", tr("导出选定的区块"),
+                   self.start_export, "Ctrl+Shift+E")
+        add_action(selection, "selection_delete", tr("删除选定的区块"),
+                   self.start_delete, "Ctrl+D")
+        add_action(selection, "selection_load_csv", tr("从 .csv 导入选区"),
+                   self._choose_selection, "Ctrl+I")
+        add_action(selection, "selection_save_csv", tr("将选定的区块导出为 .csv"),
+                   lambda: self._choose_selection(save=True), "Ctrl+E")
+        add_action(selection, "selection_image", tr("导出为图片"),
+                   enabled=False, tooltip=tr("当前版本尚未接入图片导出"))
+        add_action(selection, "selection_clear_cache", tr("清除缓存"),
+                   self._clear_map_cache, "Ctrl+J")
+
+        selection.addSeparator()
+        add_action(selection, "selection_undo", tr("撤销"), self.undo_selection)
+        add_action(selection, "selection_redo", tr("重做"), self.redo_selection)
+        add_action(selection, "selection_all", tr("全选"),
+                   lambda: self.start_scan(select_all=True))
+        add_action(selection, "selection_rect", tr("坐标框选"), self._open_rectangle)
+        add_action(selection, "selection_open", tr("打开选区"), self._choose_selection)
+        add_action(selection, "selection_save", tr("保存选区"),
+                   lambda: self._choose_selection(save=True))
+
         tools = self.menu_bar.addMenu(tr("工具"))
-        for text, slot in ((tr("预览"), self.start_scan),
-                           (tr("删除选中"), self.start_delete),
-                           (tr("导出选中"), self.start_export),
-                           (tr("导入"), self.start_import)):
-            action = tools.addAction(text)
-            action.triggered.connect(lambda _=False, slot=slot: slot())
+        add_action(tools, "tools_import", tr("导入区块"), self.start_import_scan,
+                   "Ctrl+Shift+I")
+        add_action(tools, "tools_filter", tr("筛选区块"), self.start_scan, "Ctrl+F")
+        add_action(tools, "tools_fields", tr("更改字段"), enabled=False,
+                   tooltip=tr("当前版本尚未接入字段编辑"))
+        add_action(tools, "tools_edit", tr("编辑区块"), enabled=False,
+                   tooltip=tr("当前版本尚未接入区块编辑"))
+        add_action(tools, "tools_swap", tr("交换区块"), enabled=False,
+                   tooltip=tr("当前版本尚未接入区块交换"))
+        add_action(tools, "tools_overlay", tr("编辑叠加"), enabled=False,
+                   tooltip=tr("当前版本尚未接入叠加编辑"))
+        add_action(tools, "tools_next_overlay", tr("下一个叠加"), enabled=False,
+                   tooltip=tr("当前版本尚未接入叠加浏览"))
+        add_action(tools, "tools_next_overlay_type", tr("下一个叠加类型"), enabled=False,
+                   tooltip=tr("当前版本尚未接入叠加浏览"))
+        add_action(tools, "tools_unloaded", tr("未加载区"), enabled=False,
+                   tooltip=tr("当前版本尚未接入未加载区筛选"))
+        tools.addSeparator()
+        add_action(tools, "tools_preview", tr("预览"), self.start_scan)
+        add_action(tools, "tools_delete", tr("删除选中"), self.start_delete)
+        add_action(tools, "tools_export", tr("导出选中"), self.start_export)
+        add_action(tools, "tools_import_legacy", tr("导入"), self.start_import)
         root.insertWidget(0, self.menu_bar)
+
+    def _invert_selection(self):
+        if self.is_busy() or not self._has_target_map() or self._selection_obj is None:
+            return
+        self._edit_selection(self._selection_obj.inverted_selection())
+
+    def _invert_selected_regions(self):
+        """在当前选区已有的区域内翻转位集，保持结果为有限选区。"""
+        if self.is_busy() or not self._has_target_map() or self._selection_obj is None:
+            return
+        from core.mca import Selection
+        current = self._selection_obj
+        if current.inverted:
+            self._set_status(tr("反选状态无法只翻转选定区域，请先使用“反转”。"), "error")
+            return
+        result = Selection()
+        for region, chunks in current.regions.items():
+            flipped = chunks.flip()
+            if flipped:
+                result.regions[region] = flipped
+        self._edit_selection(result)
+
+    def _clear_map_cache(self):
+        if self.is_busy():
+            return
+        self.preview_map.invalidate_tiles()
+        self._reset_terrain_requests()
+        self._queue_visible_regions(self.preview_map.dimension() or self._terrain_dim or self._scan_dim)
+        self._set_status(tr("已清除当前地图缓存，正在重新加载可见区域。"), "ok")
 
     # ---------------- 对外 ----------------
     def set_world_dir(self, path):
@@ -2864,6 +2948,34 @@ class ChunkWindow(QtWidgets.QDialog):
         self.overwrite_check.setEnabled(not busy)
         self.path_edit.setReadOnly(busy)
         self.expr_edit.setReadOnly(busy)
+        menu_actions = getattr(self, "_menu_actions", {})
+        if menu_actions:
+            menu_editable = editable
+            menu_has_sel = editable and has_sel
+            for key in ("selection_clear", "selection_invert", "selection_invert_regions",
+                        "selection_load_csv", "selection_clear_cache", "selection_rect",
+                        "selection_open", "selection_undo", "selection_redo"):
+                if key in menu_actions:
+                    menu_actions[key].setEnabled(
+                        menu_editable and not busy if key != "selection_clear_cache"
+                        else not busy)
+            for key in ("selection_export", "selection_delete", "selection_save_csv",
+                        "selection_save", "tools_delete", "tools_export"):
+                if key in menu_actions:
+                    enabled = menu_has_sel
+                    if key in ("selection_export", "tools_export"):
+                        enabled = enabled and bool(self.export_edit.text().strip())
+                    menu_actions[key].setEnabled(enabled)
+            for key in ("selection_all", "tools_filter", "tools_preview"):
+                if key in menu_actions:
+                    menu_actions[key].setEnabled(not busy and has_dim)
+            if "tools_import" in menu_actions:
+                source = self._import_source_dir()
+                menu_actions["tools_import"].setEnabled(
+                    not busy and bool(source) and not _same_path(source, self.current_dim_dir()))
+            if "tools_import_legacy" in menu_actions:
+                menu_actions["tools_import_legacy"].setEnabled(
+                    not busy and bool(self._import_scan) and imported > 0)
         self._restore_button_labels()
 
     def _restore_button_labels(self):
