@@ -285,7 +285,7 @@ class _Bar(QtWidgets.QWidget):
         hover = _lighten(th.get("button_bg", "#e0e0e0"))
         sel = QtGui.QColor(th.get("card_sel_bar") or th.get("accent_bg", "#2f7fd1"))
         lum = 0.299 * sel.red() + 0.587 * sel.green() + 0.114 * sel.blue()
-        sel_fg = QtGui.QColor("#202020" if lum > 170 else "#ffffff")
+        sel_fg = QtGui.QColor(th.get("accent_ink", "#202020" if lum > 170 else "#ffffff"))
         return base, hover, sel, sel_fg
 
     def _tail_color(self, kind, slot):

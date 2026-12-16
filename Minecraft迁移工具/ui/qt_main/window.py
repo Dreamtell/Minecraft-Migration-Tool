@@ -22,7 +22,7 @@ except ImportError as e:
 from utils.config import load_raw_config, save_raw_config, CONFIG_FILE
 from utils.theme import LIGHT_THEME, DARK_THEME
 from ui.qt_main.pack_warning import palette as palette_warn
-from ui.qt_main import look
+from ui.qt_main import accent, look
 from ui.qt_main import fonts
 from ui.qt_main.grad_button import GradientButton, HoloGradientButton, RadarGradientButton, tk
 from ui.qt_main.rounded_edit import RoundedLineEdit
@@ -548,7 +548,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
 
         # 主题
         theme_name = self.config.get("theme", "light")
-        self.theme = DARK_THEME if theme_name == "dark" else LIGHT_THEME
+        self.theme = accent.palette(DARK_THEME if theme_name == "dark" else LIGHT_THEME,
+                                    self.config.get("theme_accent"))
         self._apply_theme()
 
         # 配置变量(QVariantMap的Qt惯用法;Tk版用StringVar/BooleanVar)
@@ -648,7 +649,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         """Win11 标题栏跟随主题(同 Tk 的 style_window_hwnd)。窗口还没建好 winId 时静默跳过。"""
         try:
             from ui.qt_main.winstyle import style_window_hwnd
-            style_window_hwnd(int(self.winId()), self.theme is DARK_THEME)
+            style_window_hwnd(int(self.winId()), look.is_dark(self.theme))
         except Exception:
             pass
 
@@ -664,7 +665,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
 
     def _theme_btn_label(self):
         """主题按钮文案:显示“点击会切到哪个主题”。"""
-        is_dark = self.theme is DARK_THEME
+        is_dark = look.is_dark(self.theme)
         return "☀" if is_dark else "🌙"          # 图标即可,提示文字在 tooltip 里(同 Tk)
 
     def _toggle_theme(self):
@@ -679,8 +680,9 @@ class QtMainWindow(QtWidgets.QMainWindow):
             old_shot = self.grab()
         except Exception:
             old_shot = None
-        is_dark = self.theme is DARK_THEME
-        self.theme = LIGHT_THEME if is_dark else DARK_THEME
+        is_dark = look.is_dark(self.theme)
+        self.theme = accent.palette(LIGHT_THEME if is_dark else DARK_THEME,
+                                    self.config.get("theme_accent"))
         new_name = "light" if is_dark else "dark"
         self.config["theme"] = new_name
         self._apply_theme()
@@ -996,17 +998,18 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 pass
         if hasattr(self, "theme_btn"):
             self.theme_btn.setText(self._theme_btn_label())
+            self.theme_btn.set_icon("sun" if look.is_dark(self.theme) else "moon")
         dock = getattr(self, "_msg_dock", None)
         if dock is not None:
             dock.set_theme(self.theme)
         if hasattr(self, "start_btn") and hasattr(self.start_btn, "set_dark"):
-            self.start_btn.set_dark(self.theme is DARK_THEME)
+            self.start_btn.set_dark(look.is_dark(self.theme))
         host = getattr(self, "_toast_host", None)
         if host is not None:
             host.set_theme(self.theme)
         bar = getattr(self, "pack_warning_bar", None)
         if bar is not None:
-            bar.set_dark(self.theme is DARK_THEME)
+            bar.set_dark(look.is_dark(self.theme))
             self._layout_pack_warning()
         chart = getattr(self, "_net_chart", None)
         if chart is not None:
@@ -1115,13 +1118,16 @@ class QtMainWindow(QtWidgets.QMainWindow):
         「设置已保存」的吐司。
         """
         # 1) 主题(仅在变化时重套,避免无谓刷新)
-        new_theme_name = vals.get("theme", "light")
-        cur_theme_name = "dark" if self.theme is DARK_THEME else "light"
-        if new_theme_name != cur_theme_name:
-            self.theme = DARK_THEME if new_theme_name == "dark" else LIGHT_THEME
+        new_theme_name = vals.get("theme", self.config.get("theme", "light"))
+        color = accent.normalize(vals.get("theme_accent", self.config.get("theme_accent")))
+        base = DARK_THEME if new_theme_name == "dark" else LIGHT_THEME
+        self.config["theme"] = new_theme_name
+        self.config["theme_accent"] = color
+        if (look.is_dark(self.theme) != (new_theme_name == "dark")
+                or color != self.theme.get("theme_accent", "")):
+            self.theme = accent.palette(base, color)
             self._apply_theme()
             self._after_theme_change()
-        self.config["theme"] = new_theme_name
 
         # 2) 默认迁移选项 → 内存属性 + 同步底栏勾选框
         self.dry_run = bool(vals.get("dry_run", True))
@@ -1273,7 +1279,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self.theme_btn = GradientButton(self._theme_btn_label(), kind="theme",
                                         theme=self.theme, height=34,
                                         font_pt=15.0, bold=False, icon_only=True,
-                                        icon=("sun" if self.theme is DARK_THEME else "moon"),
+                                        icon=("sun" if look.is_dark(self.theme) else "moon"),
                                         # 揭示动画 600ms：期间再切会把半揭示的画面截进下一次，
                                         # 守卫略长于动画，连点只认第一下
                                         click_guard_ms=650)
@@ -1409,7 +1415,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         # === 整合包更新提醒(只能收起,不能关;收起后入口是页签行右端的 ⚠ 药丸) ===
         from ui.qt_main.pack_warning import PackWarningBar
         self.pack_warning_bar = PackWarningBar(
-            dark=(self.theme is DARK_THEME),
+            dark=look.is_dark(self.theme),
             get_paths=lambda: (self.source_path, self.target_path),
             collapsed=bool(self.config.get("pack_warning_collapsed", True)))
         self.pack_warning_bar.collapsed_changed.connect(self._on_pack_warning_collapsed)
@@ -1620,7 +1626,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
 
         # 开始迁移按钮:3D 翻转(正面绿/模拟运行黄,迁移中翻到背面红;手感与 Tk 共用 start_btn_feel)
         from ui.qt_main.flip_button import FlipButton
-        self.start_btn = FlipButton(tr("🚀 开始迁移"), dark=(self.theme is DARK_THEME),
+        self.start_btn = FlipButton(tr("🚀 开始迁移"), dark=look.is_dark(self.theme),
                                     feel=str(self.config.get("start_btn_feel", "standard")),
                                     dry_run=self.dry_run)
         self.start_btn.setMinimumWidth(120)

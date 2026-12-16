@@ -206,7 +206,7 @@ class SegmentedControl(QtWidgets.QWidget):
             p.drawRoundedRect(self._pill(self._t), radius, radius)
 
         p.setFont(self._font())
-        on_fg = _fg_on(self._accent())
+        on_fg = QtGui.QColor(th["accent_ink"]) if th.get("accent_ink") else _fg_on(self._accent())
         for i, (label, _v, icon) in enumerate(self._items):
             cell = self._cell(i)
             on = i == cur
@@ -651,7 +651,7 @@ class SettingsSection(QtWidgets.QWidget):
 
     def set_theme(self, theme):
         self._theme = dict(theme or {})
-        col = self._color.name()
+        col = self._theme["card_sel_bar"] if self._theme.get("theme_accent") else self._color.name()
         self.tint.setStyleSheet("background: %s; border: none;" % col)
         self.head.setStyleSheet("color: %s; background: transparent;" % col)
         # 只给这一个 Frame 上边框：裸 QFrame 选择器会把里面所有 QFrame 一起描边。

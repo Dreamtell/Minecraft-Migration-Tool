@@ -26,6 +26,7 @@ from utils.i18n import tr, trp  # noqa: E402
 from utils import history_store  # noqa: E402
 from utils import fx  # noqa: E402
 from utils import secrets  # noqa: E402
+from ui.qt_main import accent
 from ui.qt_main.dialog_style import apply_button_styles, set_button_kind, set_muted_label, theme_for  # noqa: E402
 from ui.qt_main.grad_button import GradientButton, tk as _tk  # noqa: E402
 from ui.qt_main.smooth import SmoothScrollArea, SmoothTree  # noqa: E402
@@ -293,7 +294,7 @@ class _PillTabBar(QtWidgets.QTabBar):
         self._sel = QtGui.QColor(sel)
         c = self._sel
         lum = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue() if c.isValid() else 0
-        self._sel_fg = "#202020" if lum > 170 else "#ffffff"     # 同 Tk 的 _sel_fg()
+        self._sel_fg = th.get("accent_ink", "#202020" if lum > 170 else "#ffffff")
         if not self._anim.state() == QtCore.QAbstractAnimation.Running:
             self._sel_rect = self._current_pill()
         self.update()
@@ -627,7 +628,7 @@ class SettingsDialog(QtWidgets.QDialog):
         # 2) 药丸页签条（自绘，缓存了颜色）
         self._tab_style()
         # 3) 各页的自绘控件（分区卡 / 开关 / 分段条 / 滑杆 / 步进 / 选择卡 / 说明文字）
-        for cls in (SettingsSection, SwitchRow, SegmentedControl, SliderRow,
+        for cls in (SettingsSection, SwitchRow, SegmentedControl, SliderRow, accent.AccentPicker,
                     StepperRow, OptionCards, MutedLabel):
             for w in self.findChildren(cls):
                 fn = getattr(w, "set_theme", None)
@@ -670,7 +671,8 @@ class SettingsDialog(QtWidgets.QDialog):
         holder = QtWidgets.QWidget()
         # 透明：页面的底色交给设置窗 paintEvent 画的动态背景，这里不能再盖一层
         holder.setAutoFillBackground(False)
-        holder.setStyleSheet("background: transparent;")
+        holder.setObjectName("settingsPage")
+        holder.setStyleSheet("QWidget#settingsPage {background: transparent;}")
         scroll.viewport().setAutoFillBackground(False)
         scroll.setStyleSheet("QScrollArea{background:transparent;border:none;}")
         lay = QtWidgets.QVBoxLayout(holder)
@@ -717,9 +719,9 @@ class SettingsDialog(QtWidgets.QDialog):
             fn = getattr(self._parent_win, "_apply_settings", None)
             if callable(fn):
                 fn(self._values_full(), silent=True)
-            if "theme" in values:
-                # 从本窗切主题（主窗口那边也会回调 set_theme，这里兜底一次，幂等）
-                self.set_theme(str(values.get("theme") or "light"))
+            if "theme" in values or "theme_accent" in values:
+                base = self._resolve_theme(self.theme_seg.value())
+                self.set_theme(accent.palette(base, self.accent_picker.value()))
             if "fx_level" in values:
                 from ui.qt_main import backdrop as _backdrop
                 _backdrop.sync_fx_all()
@@ -858,6 +860,11 @@ class SettingsDialog(QtWidgets.QDialog):
             str(self._cfg.get("theme", "light") or "light"), self._theme)
         self.theme_seg.valueChanged.connect(lambda v: self._live({"theme": v}))
         row, _ = make_row(tr("主题："), self.theme_seg, self._theme)
+        sec.add(row)
+
+        self.accent_picker = accent.AccentPicker(self._cfg.get("theme_accent"), self._theme)
+        self.accent_picker.changed.connect(lambda color: self._live({"theme_accent": color}))
+        row, _ = make_row(tr("主题色："), self.accent_picker, self._theme)
         sec.add(row)
 
         # 主窗口背景图:键 main_bg_image,和 Tk 侧共用(那边只负责保存时不丢)。
@@ -1475,6 +1482,7 @@ class SettingsDialog(QtWidgets.QDialog):
         order = dict(self._cfg.get("button_order") or {})
         return {
             "theme": self.theme_seg.value() if hasattr(self, "theme_seg") else self._cfg.get("theme", "light"),
+            "theme_accent": self.accent_picker.value(),
             "fx_level": level,
             "splash": d["splash"],
             "float_edge_fx": d["float_edge_fx"],

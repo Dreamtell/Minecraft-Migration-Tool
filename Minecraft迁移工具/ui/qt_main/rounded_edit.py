@@ -68,10 +68,7 @@ class RoundedLineEdit(QtWidgets.QLineEdit):
         th = self._theme
         bg = th.get("entry_bg", "#ffffff")
         corner = self._corner_bg or th.get("bg", "#f0f0f0")
-        if self.hasFocus():
-            border = "#64b5f6" if look.is_dark(th) else "#4a90d9"
-        else:
-            border = "#4a4a4a" if look.is_dark(th) else th.get("border", "#c8c8c8")
+        border = look.entry_border(th, self.hasFocus())
         return bg, corner, border
 
     # ---------------- 绘制 ----------------

@@ -235,6 +235,9 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "界面语言": "Language",
     "界面语言：": "Language:",
     "主题：": "Theme:",
+    "主题色：": "Accent color:",
+    "选择主题色": "Choose accent color",
+    "自定义…": "Custom…",
     # 「开始迁移」按钮翻转手感（设置 →「🎨 外观与启动」）
     "开始迁移按钮手感：": "Start button feel:",
     "干脆": "Crisp",

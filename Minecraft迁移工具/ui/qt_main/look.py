@@ -151,6 +151,8 @@ def entry_border(theme, focus=False):
     """圆角输入框 / 文本区的描边色(同 RoundedEntry._render)。"""
     dark = is_dark(theme)
     if focus:
+        if (theme or {}).get("theme_accent"):
+            return theme["card_sel_bar"]
         return "#64b5f6" if dark else "#4a90d9"
     return "#4a4a4a" if dark else (theme or {}).get("border", "#c8c8c8")
 
@@ -168,8 +170,15 @@ def button_rules(theme):
     dis_face, dis_fg = tone(bg, 0.14), tone(bg, 0.68)
     out = []
     for kind, (c0, c1) in KIND_COLORS.items():
+        if kind in ("neutral", "theme") and (theme or {}).get("accent_gradient"):
+            c0, c1 = theme["accent_gradient"]
+            hover = _grad(*theme["accent_hover"])
+            ink = theme["accent_ink"]
+        else:
+            hover = _grad(mix_white(c0), mix_white(c1))
+            ink = "#ffffff"
         out.append(
-            'QPushButton[tone="%(k)s"]{background:%(n)s;color:#ffffff;font-weight:bold;'
+            'QPushButton[tone="%(k)s"]{background:%(n)s;color:%(ink)s;font-weight:bold;'
             'font-family:"Microsoft YaHei";font-size:9pt;'
             'border:none;border-radius:%(r)dpx;padding:0 9px;min-height:%(ht)dpx;max-height:%(ht)dpx;}'
             'QPushButton[tone="%(k)s"]:hover{background:%(h)s;}'
@@ -178,7 +187,7 @@ def button_rules(theme):
             # 禁用:单色面 + 暗字(同 Tk _disabled_face/_disabled_fg),必须排在 hover 之后
             'QPushButton[tone="%(k)s"]:disabled{background:%(df)s;color:%(dg)s;}'
             % {"k": kind, "r": BTN_RADIUS, "ht": BTN_HEIGHT, "n": _grad(c0, c1),
-               "h": _grad(mix_white(c0), mix_white(c1)),
+               "h": hover, "ink": ink,
                "df": dis_face, "dg": dis_fg})
     # 只有普通 QPushButton 走这里;自绘按钮见 grad_button.py
     out.append('QPushButton[kind="log"]{min-height:28px;max-height:28px;}')
@@ -445,7 +454,7 @@ def build_qss(theme):
         }}
         QListWidget::item:selected, QTreeWidget::item:selected {{
             background: {g("card_sel_bar", "#2f7fd1")};
-            color: #ffffff;
+            color: {g("accent_ink", "#ffffff")};
         }}
         QListWidget QScrollBar:vertical, QTreeWidget QScrollBar:vertical,
         QScrollArea QScrollBar:vertical {{
@@ -498,7 +507,7 @@ def build_qss(theme):
         }}
         QTabBar::tab:selected {{
             background: {g("card_sel_bar", "#2f7fd1")};
-            color: #ffffff;
+            color: {g("accent_ink", "#ffffff")};
         }}
         QComboBox, QSpinBox, QDoubleSpinBox {{
             background: {g("entry_bg", "#fff")};
@@ -517,7 +526,7 @@ def build_qss(theme):
             border: 1px solid {bd};
             border-radius: 8px;
             selection-background-color: {g("card_sel_bar", "#2f7fd1")};
-            selection-color: #ffffff;
+            selection-color: {g("accent_ink", "#ffffff")};
         }}
     """
 
@@ -548,7 +557,7 @@ def menu_qss(theme):
         }}
         QMenu::item:selected {{
             background: {g("card_sel_bar", "#2f7fd1")};
-            color: #ffffff;
+            color: {g("accent_ink", "#ffffff")};
         }}
         QMenu::item:disabled {{
             color: {g("muted_fg", "#888888")};

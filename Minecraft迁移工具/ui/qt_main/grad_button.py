@@ -251,6 +251,8 @@ class GradientButton(QtWidgets.QPushButton):
     def colors(self):
         if self._colors:
             return self._colors
+        if self._kind in ("neutral", "theme") and self._theme.get("accent_gradient"):
+            return self._theme["accent_gradient"]
         return look.KIND_COLORS.get(self._kind or "", look.BTN_NEUTRAL)
 
     def set_theme(self, theme):
@@ -425,8 +427,13 @@ class GradientButton(QtWidgets.QPushButton):
             # OutBack 过冲到 5 档时到 35.4%;上限 0.36)
             level = int(round(min(1.0, t / 1.18) * 5))
             k = min(0.36, 0.30 * (1.18 * level / 5.0))
-            c1, c2 = _mix(c1, "#ffffff", k), _mix(c2, "#ffffff", k)
-            fg = "#ffffff"
+            if not self._colors and self._kind in ("neutral", "theme") and self._theme.get("accent_hover"):
+                h1, h2 = self._theme["accent_hover"]
+                c1, c2 = _mix(c1, h1, t), _mix(c2, h2, t)
+                fg = self._theme["accent_ink"]
+            else:
+                c1, c2 = _mix(c1, "#ffffff", k), _mix(c2, "#ffffff", k)
+                fg = "#ffffff"
         else:
             face, fg = disabled_colors(self._theme, self._corner_color())
             c1 = c2 = face
@@ -487,7 +494,7 @@ class GradientButton(QtWidgets.QPushButton):
                 self._icon_only, self._h, self._font_pt, self._bold,
                 corner.rgba(), self._corner_color(),
                 self._theme.get("bg"), self._theme.get("fg"),
-                self._theme.get("is_dark"),
+                self._theme.get("is_dark"), self._theme.get("theme_accent"),
             )
             pm = self._face_cache
             if pm is None or key != self._face_cache_key:

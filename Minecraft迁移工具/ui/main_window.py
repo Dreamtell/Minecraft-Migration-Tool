@@ -757,6 +757,7 @@ class MigrationGUI(
             "fx_level": str(getattr(self, "fx_level", fx.DEFAULT)),
             "confirm_migrate": self.confirm_migrate.get(),
             "theme": self.current_theme,
+            "theme_accent": self.config.get("theme_accent", ""),
             # 界面语言（下次启动生效）。i18n 是"文案入口查表"，打包层不持有语言状态，
             # 所以这里读的是当前生效值。
             # 切语言走"重启"那条路时界面还停在旧语言，得让保存先认待写入的值
