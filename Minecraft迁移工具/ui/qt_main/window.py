@@ -20,6 +20,7 @@ except ImportError as e:
     ) from e
 
 from utils.config import load_raw_config, save_raw_config, CONFIG_FILE
+from core import config_schema
 from utils.theme import LIGHT_THEME, DARK_THEME
 from ui.qt_main.pack_warning import palette as palette_warn
 from ui.qt_main import accent, look
@@ -3371,6 +3372,10 @@ class QtMainWindow(QtWidgets.QMainWindow):
             self.extra_text.setPlainText(current + "".join(e + "\n" for e in to_add))
             self.extra_text.reset_undo()        # 并入是载入的一部分,不进撤销栈
         self.config["extra_defaults"] = []
+        # 这个键是一次性迁移标记，不在 QT_WRITE_KEYS 里（见
+        # core.config_schema.DROPPABLE），所以 save_config 不会替我们清盘上的值。
+        # 必须显式写一次，否则下次启动还读得到旧值、再走一遍合并。
+        save_raw_config({"extra_defaults": []})
         self.save_config()
         self.log(trp("📦 原先勾选的「默认携带目录」已并入「其它文件」清单（{0} 项：{1}）。"
                      "以后**清单就是唯一依据** —— 从清单里删掉就不会再带。",
@@ -5153,10 +5158,16 @@ class QtMainWindow(QtWidgets.QMainWindow):
         return int(round(max(0.0, line_h) * n))
 
     def save_config(self):
-        """保存配置(继承Tk版的键名,无缝切换)。"""
+        """保存配置(继承Tk版的键名,无缝切换)。
+
+        ⚠ 只写 Qt 这一侧拥有的键（core.config_schema.QT_WRITE_KEYS）。
+        以前以 `dict(self.config)` 打底整份回写，而 `self.config` 是**启动时的
+        磁盘快照**：启动后用户在外部手改过配置文件（比如手删一个键），下一次
+        保存就把整份旧快照盖回去，删掉的键会「复活」。不属于 Qt 的键交给
+        `save_raw_config` 的读-改-写保留，那才是磁盘上的真值。
+        """
         try:
-            config = dict(self.config)  # 保留原有键
-            config.update({
+            rendered = {
                 "source": self.source_path,
                 "target": self.target_path,
                 "world": self.world_name,
@@ -5172,8 +5183,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 "sfx_on": bool(self.config.get("sfx_on", False)),
                 "sfx_hover": str(self.config.get("sfx_hover") or ""),
                 "sfx_press": str(self.config.get("sfx_press") or ""),
-            })
-            save_raw_config(config)
+            }
+            save_raw_config(config_schema.qt_write_plan(self.config, rendered))
             self._log_saved_soon()
         except Exception as e:
             self.log(trp("保存配置失败: {0}", str(e)), "ERROR")
