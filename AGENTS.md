@@ -2,9 +2,12 @@
 
 > **【最高优先级 · 改文件前必做】**：本仓库常有多个 agent 并行工作。**修改任何文件之前，必须先确认有没有别的 agent 正在动它**：
 > 1. 跑 `python tools/agent_board.py status` 查看活跃 agent、占用范围、最近留言和未认领的脏文件；
-> 2. 跑 `python tools/agent_board.py check --as <你的id> <要改的文件...>`（或直接 `claim` / `add-files`）确认无冲突；
-> 3. 再看 `git status --short` 及目标文件近期是否被外部改过。
-> **只要发现别人正在动（看板已认领，或 `M` 状态未说明归属），立刻停手，不要动该文件，先换任务或问用户。** 收工后跑 `python tools/agent_board.py done <你的id>` 释放认领。
+> 2. 跑 `python tools/agent_board.py check --as <你的id> <要改的文件...>` 检查冲突。这一步不会认领文件。
+> 3. 再看 `git status --short` 及目标文件近期是否被外部改过，记下开工前已有的改动。
+>    **发现其他 agent 已认领目标文件，或已有改动归属不明，立刻停手，先换任务或问用户。**
+> 4. 确认无冲突后，用 `python tools/agent_board.py claim <你的id> -t "任务" -f <文件...>` 认领再修改。扩大范围时先检查新文件，再用 `add-files` 追加。
+
+> **【最高优先级 · 每次收工必做】本次任务改动的每个 Git 已跟踪文件都必须认领，并在看板留言写清改动原因和提交状态。** 按下文「收工核对与交接」逐项复查。自己的未提交改动仍在工作区或暂存区时，保留对应文件的认领，禁止直接 `done`。
 
 > **【最高优先级 · AI 生图 / 视频生成与保密红线】**：本机已配置外部 AI 生图与视频生成接口，智能体在制作图标、插画、背景图、动态壁纸或过场动画等视觉素材时**可以调用生图与视频生成功能**，但必须严格遵守以下保密红线：
 > 1. **生图**（OpenAI Images 协议）：凭据与端点在仓库外 `%USERPROFILE%\.minecraft_migrate_image_secret.json`（`GET <base_url>/models` 查模型、`POST <base_url>/images/generations` 生图，`Authorization: Bearer <api_key>`，响应取 `data[0].b64_json` 或 `data[0].url`）；
@@ -225,8 +228,17 @@ cmd //c 打包_命令行.bat nopause       # 打包（产物在 dist/app）
 3. 非改同一个文件不可：一个人写，另一个人给 diff/patch 由写者应用，或用 `agent_board.py note <id> "留言" --to 对方id` 协调。
 4. 优先小范围 `edit` + **唯一锚点**，改完立刻 `git diff <file>` 复查；避免 `write` 全量覆盖。
 5. 提交时 `git add -p` 只挑自己那几段，别把别人未完成的改动一起提交。
-6. **小步、勤提交**，缩短"未提交窗口"。收工时跑 `python tools/agent_board.py done <你的id> --note "交接说明"` 释放认领。合并后按「测试范围」评估改动之间的相互影响，按需补测。
+6. **小步、勤提交**，缩短"未提交窗口"。收工时按下节核对文件归属。合并后按「测试范围」评估改动之间的相互影响，按需补测。
 7. 发现别人动了自己正在改的文件：**先停、先问**，不要硬写；把冲突点记进交接说明或看板留言。
+
+### 收工核对与交接
+
+1. **逐文件核对**。每次任务结束前重跑 `python tools/agent_board.py status` 和 `git status --short --untracked-files=no`，对照开工记录、`git diff`、`git diff --cached` 和本次自己的提交（`git show --name-status <提交号>`）。涵盖已提交、已暂存及未暂存的改动，包括新增已暂存文件、删除和重命名（列出新旧路径）。
+2. **只认领自己的改动**。漏领的用 `python tools/agent_board.py add-files <你的id> <文件...>` 补齐，再查 `status` 确认。不要照抄整个工作区的变更列表。遇到冲突或归属不清，先停下协调，禁止用 `--force` 抢占。
+3. **在看板留下可按路径查找的交接说明**。写明仓库相对路径、改了什么、为什么改、提交号或未提交原因、验证结果。同一原因的文件可以合写，但要列全路径。看板自动记录 agent ID。
+   - **自己的改动已全部提交**，用 `python tools/agent_board.py done <你的id> --note "交接说明"` 留言并释放认领。`done` 会清空文件列表，不能只写“已完成”或用 `--remove` 删除记录。
+   - **仍有自己的改动未提交**，只保留这些文件的认领，用 `python tools/agent_board.py drop-files <你的id> <可释放的文件...>` 释放其余文件。用 `python tools/agent_board.py ping <你的id> -s paused --note "交接说明，后续由谁处理、下一步做什么"` 留言。提交后再 `done --note`。如需转交，先与接手方约好，逐项释放并确认对方已认领，再留言收工。
+4. **接手时查归属**。最近留言里找不到目标路径时，用 `python tools/agent_board.py status --json` 查各 agent 的 `notes`。默认 45 分钟无心跳后认领会过期，看到 `STALE` 或未认领的改动，先核实归属再动手。
 
 ### 真实案例（本仓库）
 
