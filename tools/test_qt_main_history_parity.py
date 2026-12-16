@@ -606,6 +606,46 @@ class HistoryDialogScrollResetTests(_WinBase):
         self.assertFalse(getattr(d.list_widget, "_sw_active", False), "刷新后缓动还在跑")
         self.assertEqual(d.list_widget.verticalScrollBar().value(), 0, "刷新后列表跳回旧位置")
 
+    def test_slide_finish_yields_and_pending_batches_follow_selection(self):
+        lines = [["INFO", f"row-{i}"] for i in range(2000)]
+        history_store.save_record(rec(id="a", epoch=1, log_lines=lines))
+        history_store.save_record(rec(id="b", epoch=2, log_lines=[["INFO", "other"]]))
+        d = self._shown_dialog()
+        with mock.patch.object(history_store, "load_record") as load:
+            d.list_widget.setCurrentRow(1)
+            load.assert_not_called()
+        first = d._log_offset
+        self.assertLess(first, 2000)
+        d.right_host._anim.stop()
+        d.right_host._finish_slide()
+        self.assertEqual(d._log_offset, first)
+        self.assertTrue(d._log_timer.isActive())
+        d._log_timer.stop()
+        d._append_log_batch()
+        self.assertEqual(d._log_offset, first + d._LOG_BATCH)
+        self.assertTrue(d._log_timer.isActive())
+        d.list_widget.setCurrentRow(0)
+        pump(220)
+        self.assertEqual(d.log_view.toPlainText().splitlines(), ["other"])
+        self.assertFalse(d._log_timer.isActive())
+
+    def test_resume_after_hiding_during_slide_preserves_full_log_and_scroll(self):
+        lines = [["INFO", f"line-{i}"] for i in range(2000)]
+        history_store.save_record(rec(id="a", epoch=1, log_lines=lines))
+        history_store.save_record(rec(id="b", epoch=2))
+        d = self._shown_dialog()
+        d.list_widget.setCurrentRow(1)
+        d.hide()
+        self.assertFalse(d._log_timer.isActive())
+        d.show()
+        bar = d.log_view.verticalScrollBar()
+        bar.setValue(35)
+        self.assertEqual(bar.value(), 35)
+        pump(550)
+        self.assertEqual(d.log_view.toPlainText().splitlines(), [line[1] for line in lines])
+        self.assertFalse(d._log_timer.isActive())
+        self.assertEqual(bar.value(), 35)
+
     def test_slide_uses_frame_anim_and_defers_tail_log_until_slide_done(self):
         """长日志切档案时先铺首屏让滑入动画满帧起跑，滑入落位后再把剩余日志补全，连续切换不串台。"""
         from ui.qt_frame_anim import FrameAnim

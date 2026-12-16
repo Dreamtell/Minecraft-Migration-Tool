@@ -383,7 +383,8 @@ class _SlideSnapshot(QtWidgets.QWidget):
         self._pix = None
         self._bg = QtGui.QColor("#2e2e2e")
         self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
-        self.setAttribute(QtCore.Qt.WA_NoSystemBackground, True)
+        # 每帧都铺满底色，不再重绘快照下方的概览和日志。
+        self.setAttribute(QtCore.Qt.WA_OpaquePaintEvent, True)
         self.hide()
 
     def set_snapshot(self, pix, bg_color, dx=0.0):
@@ -393,8 +394,10 @@ class _SlideSnapshot(QtWidgets.QWidget):
         self.update()
 
     def set_dx(self, dx):
+        previous = self._dx
         self._dx = float(dx)
-        self.update()
+        if round(previous) != round(dx):
+            self.update()
 
     def paintEvent(self, _e):
         p = QtGui.QPainter(self)
@@ -419,8 +422,9 @@ class _SlideHost(QtWidgets.QWidget):
     SLIDE_PX = 30.0
     SLIDE_MS = 160
 
-    def __init__(self, child, parent=None):
+    def __init__(self, child, parent=None, *, background="#2e2e2e"):
         super().__init__(parent)
+        self._background = background
         self._child = child
         child.setParent(self)
         self._dx = 0.0
@@ -503,11 +507,8 @@ class _SlideHost(QtWidgets.QWidget):
         if pix is not None:
             self._sliding = True
             self._dx = start_dx
-            win = self.window()
-            bg_col = (win.palette().color(QtGui.QPalette.Window)
-                      if win is not None else QtGui.QColor("#2e2e2e"))
             self._snap.setGeometry(0, 0, self.width(), self.height())
-            self._snap.set_snapshot(pix, bg_col, start_dx)
+            self._snap.set_snapshot(pix, self._background, start_dx)
             self._snap.show()
             self._snap.raise_()
         else:
@@ -603,7 +604,7 @@ class HistoryDialog(QtWidgets.QDialog):
         right.setContentsMargins(18, 15, 18, 16)
         right.setSpacing(9)
         # 右栏放进裁剪容器:放大/还原与切档案时整块滑入(同 Tk,见 _SlideHost)
-        self.right_host = _SlideHost(self.right_panel)
+        self.right_host = _SlideHost(self.right_panel, background=self.colors["bg"])
         split.addWidget(self.right_host, 1)
         self.detail = QtWidgets.QTextEdit()
         self.detail.setReadOnly(True)
@@ -641,6 +642,12 @@ class HistoryDialog(QtWidgets.QDialog):
         # 双击定位是主界面独占的功能,这里不传 on_double_click 就什么都不做。
         from ui.qt_main.window import LogEdit
         self.log_view = LogEdit()
+        self._log_timer = QtCore.QTimer(self)
+        self._log_timer.setSingleShot(True)
+        # 零延时单次调度，每批后交回事件循环，避免 Windows 低精度计时多等一帧。
+        self._log_timer.setInterval(0)
+        self._log_timer.timeout.connect(self._append_log_batch)
+        self._log_offset = 0
         self.log_view.setReadOnly(True)
         # 只读视图不要撤销栈:几千行的日志每行一次 insertText,记撤销要另存一份文档
         self.log_view.setUndoRedoEnabled(False)
@@ -826,32 +833,31 @@ class HistoryDialog(QtWidgets.QDialog):
             return self.records[row]
         return None
 
-    # 首屏快速渲染上限：先铺够满屏可见行让滑入动画 0 阻塞起跑，剩余长日志在动画落位后再续填
-    _LOG_FIRST_CHUNK = 120
+    _LOG_FIRST_CHUNK = 40
+    _LOG_BATCH = 96
 
     def _on_select(self, row):
-        self._log_gen = getattr(self, "_log_gen", 0) + 1
-        self._pending_log_rest = None
-        self._defer_log_rest = bool(self.isVisible())
+        self._log_timer.stop()
         rec = self.records[row] if 0 <= row < len(self.records) else None
-        self.detail.setHtml(self._detail_html(rec))
+        # 只排版最终状态，避免清空旧文档、插入表格和日志时反复触发滚动条和高度变化。
+        overview = self.detail.document()
+        log = self.log_view.document()
+        overview.setLayoutEnabled(False)
+        log.setLayoutEnabled(False)
+        try:
+            self.detail.setHtml(self._detail_html(rec))
+            self._show_log(rec)
+        finally:
+            overview.setLayoutEnabled(True)
+            log.setLayoutEnabled(True)
         self.detail.verticalScrollBar().setValue(0)
+        self.log_view.verticalScrollBar().setValue(0)
         if self._zoomed:
             self.zoom_head.setText(self._head_html(rec) if rec else self._empty_title())
         self._fit_overview()
-        try:
-            self._show_log(rec)
-        finally:
-            self._defer_log_rest = False
-        rest_task = self._pending_log_rest
-        self._pending_log_rest = None
         self._set_buttons_for(rec)
         if self.isVisible():
-            # 切档案时详情从右边滑进来(同 Tk 的 _滑入,160ms OutCubic);窗口还没显示时
-            # (构造 / 刷新)不跑动画,免得白起一堆定时器
-            self.right_host.slide_in(+1, on_done=rest_task)
-        elif callable(rest_task):
-            rest_task()
+            self.right_host.slide_in(+1, on_done=self._resume_log)
 
     # ---------- 日志(按级别上色) ----------
     def _theme(self):
@@ -868,86 +874,63 @@ class HistoryDialog(QtWidgets.QDialog):
         }
 
     def _show_log(self, rec):
-        """右下角完整日志:新档案按存下来的级别上色,旧档案按行里的图标 / 关键字推断。
-
-        列表页拿到的记录不带 log(太大),所以这里按 id 再读一次完整档案。
-        上色规则与主界面 window.log 同一套:级别给底色,INFO 行再按内容叠子类色
-        (阶段/统计/提示/操作/通过,见 ui/log_kinds.py),ERROR 行铺 danger_bg 淡红底。
-        长日志（> _LOG_FIRST_CHUNK 行）且正在播切档动画时，先填首屏让动画立刻满帧起跑，
-        剩余行通过 self._pending_log_rest 在动画落位后补全（期间如果又切了别的档案则按 gen 自动作废）。
-        """
+        """新档案在列表中已有 log_lines，只有旧版文本日志需要补读。"""
         from core.history_view import log_lines
-        # 同上：切换档案前停掉日志框的滚轮缓动，否则新日志会被旧动画带到
-        # 上一个档案的滚动位置（末尾那句 setValue(0) 顶不过下一次 tick）。
         self.log_view._sw_cancel()
         self.log_view.clear()
-        self._pending_log_rest = None
+        self._log_offset = 0
         self.issues_btn.setChecked(False)
         self.issues_btn.setEnabled(False)
         self._log_lines = self._issues = []
         if not rec:
             self.log_count.setText("")
             return
-        full = None
-        try:
-            full = history_store.load_record(str(rec.get("id") or ""))
-        except Exception:
-            full = None
+        full = rec
+        if not isinstance(rec.get("log_lines"), list) or not rec["log_lines"]:
+            try:
+                full = history_store.load_record(str(rec.get("id") or ""))
+            except Exception:
+                full = None
         lines, count = log_lines(full or rec)
         if not lines:
-            # 同 Tk:占位那行也按 INFO 灰插入,计数是「1 行」
             lines, count = [("INFO", tr("（这份档案没有日志）"))], 1
         self._log_lines = lines
         self._line_count = count
         self._issues = [line for line in lines if line[0] in ("WARNING", "ERROR")]
         self.issues_btn.setEnabled(bool(self._issues))
-        theme = self._theme()
-        colors = self._level_colors()
         self.log_count.setText(trp("{0} 行", count))
 
-        defer_rest = bool(getattr(self, "_defer_log_rest", False))
-        gen = getattr(self, "_log_gen", 0)
-        if defer_rest and len(lines) > self._LOG_FIRST_CHUNK:
-            first = lines[:self._LOG_FIRST_CHUNK]
-            rest = lines[self._LOG_FIRST_CHUNK:]
-            self.log_view.setUpdatesEnabled(False)
-            try:
-                self._fill_log(first, theme, colors, append=False)
-            finally:
-                self.log_view.setUpdatesEnabled(True)
+        # 切档只布局首屏。动画最后一帧也不做排版，留到后续事件循环分批追加。
+        visible_rows = self.log_view.height() // max(1, self.log_view.fontMetrics().height()) + 2
+        limit = max(self._LOG_FIRST_CHUNK, visible_rows) if self.isVisible() else len(lines)
+        self._log_offset = min(len(lines), limit)
+        self._fill_log(lines[:self._log_offset], self._theme(), self._level_colors())
 
-            def _fill_rest():
-                if getattr(self, "_log_gen", None) != gen:
-                    return
-                if not self.isVisible():
-                    return
-                bar = self.log_view.verticalScrollBar()
-                keep_pos = bar.value()
-                self.log_view.setUpdatesEnabled(False)
-                try:
-                    self._fill_log(rest, theme, colors, append=True)
-                    bar.setValue(keep_pos)
-                finally:
-                    self.log_view.setUpdatesEnabled(True)
+    def _resume_log(self):
+        if self.isVisible() and self._log_offset < len(self._log_lines):
+            self._log_timer.start()
 
-            self._pending_log_rest = _fill_rest
+    def _append_log_batch(self):
+        # 单次定时器只读取当前档案，切档、筛选和隐藏都会停表。
+        if not self.isVisible() or self._log_offset >= len(self._log_lines):
             return
-
-        # 几千行的档案一次灌完:插入期间关掉重绘,否则每行都可能触发滚动条/视口刷新
-        self.log_view.setUpdatesEnabled(False)
-        try:
-            self._fill_log(lines, theme, colors, append=False)
-        finally:
-            self.log_view.setUpdatesEnabled(True)
+        start = self._log_offset
+        self._log_offset = min(start + self._LOG_BATCH, len(self._log_lines))
+        bar = self.log_view.verticalScrollBar()
+        keep_pos = bar.value()
+        self._fill_log(self._log_lines[start:self._log_offset], self._theme(),
+                       self._level_colors(), append=True)
+        bar.setValue(keep_pos)
+        self._resume_log()
 
     def _filter_log(self, checked):
-        # 切档滑入时可能还有待追加的末尾日志，不能混到筛选结果里。
-        self._log_gen += 1
+        self._log_timer.stop()
         self.right_host._anim.stop()
         self.right_host._finish_slide(run_cb=False)
         self.log_view._sw_cancel()
         self.log_view.clear()
         lines = self._issues if checked else self._log_lines
+        self._log_offset = len(self._log_lines)
         self.log_count.setText(trp("{0} 行", len(lines) if checked else self._line_count))
         self._fill_log(lines, self._theme(), self._level_colors())
 
@@ -1010,8 +993,9 @@ class HistoryDialog(QtWidgets.QDialog):
         布局瞬间切换,动感交给右栏整块滑一下(同 Tk 的 `_滑内容`:160ms OutCubic、30px)。
         """
         on = not self._zoomed
+        self._log_timer.stop()
         self.right_host._anim.stop()
-        self.right_host._finish_slide()
+        self.right_host._finish_slide(run_cb=False)
         self._zoomed = on
         self.list_widget.setVisible(not on)
         self.detail.setVisible(not on)
@@ -1020,7 +1004,13 @@ class HistoryDialog(QtWidgets.QDialog):
             self.zoom_head.setText(self._head_html(rec) if rec else "")
         self.zoom_head.setVisible(bool(on))
         self.zoom_btn.setText(tr("⤡  还原") if on else tr("⤢  放大"))
-        self.right_host.slide_in(+1 if on else -1)
+        self.right_host.slide_in(+1 if on else -1, on_done=self._resume_log)
+
+    def hideEvent(self, event):
+        self._log_timer.stop()
+        self.right_host._anim.stop()
+        self.right_host._finish_slide(run_cb=False)
+        super().hideEvent(event)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1028,6 +1018,8 @@ class HistoryDialog(QtWidgets.QDialog):
         if not getattr(self, "_did_initial_slide", False):
             self._did_initial_slide = True
             self.right_host.slide_in(+1)
+        else:
+            self._resume_log()
     # ---------- 详情 ----------
     def _empty_title(self):
         return tr("没有匹配的档案") if self._all_records else tr("没有档案")
