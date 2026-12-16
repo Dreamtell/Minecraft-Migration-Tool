@@ -1698,7 +1698,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
 
     def _schedule_render_refresh(self):
         """合并同一帧内的变化，连续拖动不推迟定时器。"""
-        if not self._terrain_timer.isActive():
+        if not self._closing and not self._terrain_timer.isActive():
             self._terrain_timer.start()
 
     def _reset_terrain_requests(self):
@@ -1772,6 +1772,9 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             self._schedule_render_refresh()
 
     def _flush_terrain_queue(self):
+        # 关窗后不能在 wait_all_workers 已经返回时再创建渲染线程。
+        if self._closing:
+            return
         # 拖动时先让正在生成的帧出图，完成后直接跳到最新高度。
         if self._terrain_thread is not None and self.y_slider.isSliderDown():
             return
@@ -3026,7 +3029,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             self.progress_bar.setValue(0)
             self._schedule_overlay()
             if self._terrain_queue and self._terrain_thread is None:
-                self._terrain_timer.start()
+                self._schedule_render_refresh()
         self._refresh_actions()
         if busy:
             self._set_status(tr(_PHASE_TEXT.get(action, "正在处理…")))
@@ -3796,7 +3799,9 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
 
     # ---------------- 生命周期 ----------------
     def showEvent(self, event):
-        self._closing = False
+        if self._closing:
+            self._closing = False
+            self._schedule_render_refresh()
         self._schedule_overlay()
         super().showEvent(event)
 
@@ -3807,6 +3812,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         线程由模块级 _LIVE_THREADS 兜着，退出时统一 wait_all_workers。
         """
         self._closing = True
+        self._terrain_timer.stop()
         self._overlay_timer.stop()
         if self._overlay_reader:
             self._overlay_reader.cancel.set()

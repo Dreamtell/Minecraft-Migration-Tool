@@ -186,6 +186,20 @@ class MenuTests(unittest.TestCase):
         self.assertTrue(pump_until(lambda: not self.win.is_busy() and self.win._thread is None, 5))
         pump(10)
 
+    def test_close_pauses_queued_render_until_reopened(self):
+        w = self.win
+        w._schedule_render_refresh()
+        self.assertTrue(w._terrain_timer.isActive())
+        w.close()
+        self.assertFalse(w._terrain_timer.isActive())
+        w._schedule_render_refresh()
+        self.assertFalse(w._terrain_timer.isActive())
+        with mock.patch.object(w, "_apply_render_settings") as apply:
+            w._flush_terrain_queue()
+            apply.assert_not_called()
+        w.show()
+        self.assertTrue(w._terrain_timer.isActive())
+
     def test_shortcuts_and_selection(self):
         actions = self.win.menu_bar.actions()[2].menu().actions()
         self.assertEqual([a.shortcut().toString() for a in actions if not a.isSeparator()],
