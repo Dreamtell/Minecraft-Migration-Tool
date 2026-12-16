@@ -823,6 +823,7 @@ class Backdrop(QtWidgets.QWidget):
         self._video_blend_alpha = 0.0
         self._video_active = False
         self._video_failed = False
+        self._capturing_foreground = False
         self._want_first_frame = False
         self._playing = False
         self._prec_held = False
@@ -1092,12 +1093,18 @@ class Backdrop(QtWidgets.QWidget):
             return False
 
     def _on_worker_frame(self):
+        if self.take_pending_frame():
+            # 始终刷新整窗视频，避免滚动时列表内外显示不同帧。
+            self.update()
+
+    def take_pending_frame(self):
+        """仅在 GUI 线程取走后台解码的最新帧，允许换肤期间同步合成。"""
         worker = self._video_worker
         if worker is None or not self._video_active or self._video_failed:
-            return
+            return False
         img, b_img, b_alpha = worker.take_latest()
         if img.isNull():
-            return
+            return False
         self._video_img = img
         self._video_blend_img = b_img
         self._video_blend_alpha = float(b_alpha)
@@ -1105,9 +1112,7 @@ class Backdrop(QtWidgets.QWidget):
             self._want_first_frame = False
             if not self._should_play():
                 self._pause_media()
-        # 始终刷新整窗视频：绝不在滚动期间跳过 bd.update()，避免出现“列表框内视频在动、
-        # 外部视频定格分裂”的撕裂观感。
-        self.update()
+        return True
 
     def _on_movie_frame(self, _frame_no=0):
         mv = self._movie
@@ -1355,9 +1360,37 @@ class Backdrop(QtWidgets.QWidget):
             return self._movie_img
         return None
 
+    def grab_foreground(self):
+        """截取带主题纱的透明前景，让揭示动画能在下方持续合成新视频帧。"""
+        win = self.window()
+        dpr = win.devicePixelRatioF()
+        shot = QtGui.QPixmap(win.size() * dpr)
+        shot.setDevicePixelRatio(dpr)
+        shot.fill(QtCore.Qt.transparent)
+        self._capturing_foreground = True
+        try:
+            win.render(shot)
+        finally:
+            self._capturing_foreground = False
+        return shot
+
     def paintEvent(self, ev):
         dirty = ev.rect() if ev is not None else self.rect()
         p = QtGui.QPainter(self)
+        if self._capturing_foreground:
+            # 清掉父窗口已经画好的不透明底色，仅保留当前主题的纱。
+            p.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
+            drawn = True
+        else:
+            drawn = self.draw_media(p, dirty)
+        if drawn:
+            veil = self._bg_color()
+            veil.setAlpha(VEIL_ALPHA)
+            p.fillRect(dirty, veil)
+        p.end()
+
+    def draw_media(self, p, dirty):
+        """在背景控件的逻辑坐标内绘制最新帧（含循环交叉淡化），主题纱由调用方处理。"""
         bg = self._bg_color()
         drawn = False
         img = self._current_anim_image()
@@ -1418,11 +1451,7 @@ class Backdrop(QtWidgets.QWidget):
                 p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
                 p.drawPixmap(self._draw_pos(pm), pm)
                 drawn = True
-        if drawn:
-            veil = QtGui.QColor(bg)
-            veil.setAlpha(VEIL_ALPHA)
-            p.fillRect(dirty, veil)
-        p.end()
+        return drawn
 
     def resizeEvent(self, e):
         self._cache_key = None

@@ -26,7 +26,7 @@ from utils.i18n import tr, trp  # noqa: E402
 from utils import history_store  # noqa: E402
 from utils import fx  # noqa: E402
 from utils import secrets  # noqa: E402
-from ui.qt_main import accent
+from ui.qt_main import accent, look
 from ui.qt_main.dialog_style import apply_button_styles, set_button_kind, set_muted_label, theme_for  # noqa: E402
 from ui.qt_main.grad_button import GradientButton, tk as _tk  # noqa: E402
 from ui.qt_main.smooth import SmoothScrollArea, SmoothTree  # noqa: E402
@@ -437,7 +437,8 @@ class SettingsDialog(QtWidgets.QDialog):
         self._build_buttons_tab()
         self._build_close_tab()
         self._building = False
-        apply_button_styles(self, self._theme)
+        self._sync_button_styles()
+        self._tabs.setStyleSheet("QTabWidget::pane { border: none; }")
         self._tab_style()
         self._page_anim = None
         self._tabs.currentChanged.connect(self._on_tab_changed)
@@ -607,6 +608,15 @@ class SettingsDialog(QtWidgets.QDialog):
             return False
         return 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue() < 140
 
+    def _sync_button_styles(self):
+        # 主窗口的样式已经覆盖子对话框。重复设置会再次刷新五页控件。
+        rules = look.button_rules(self._theme)
+        if self._parent_win is not None and rules in self._parent_win.styleSheet():
+            if self.styleSheet():
+                self.setStyleSheet("")
+        elif self.styleSheet() != rules:
+            apply_button_styles(self, self._theme)
+
     def set_theme(self, theme):
         """主窗口切了主题，设置窗还开着时跟着换。
 
@@ -623,8 +633,8 @@ class SettingsDialog(QtWidgets.QDialog):
             self._bg.set_theme(th)        # 缓存里带颜色，内部会作废重烘
         self._bg_frame_pm = None
         self._bg_frame_dirty = True
-        # 1) 对话框级 QSS（语义按钮 / 调色板）——这一步也会把子控件重新 polish 一遍
-        apply_button_styles(self, th)
+        # 1) 对话框级 QSS（语义按钮 / 调色板）
+        self._sync_button_styles()
         # 2) 药丸页签条（自绘，缓存了颜色）
         self._tab_style()
         # 3) 各页的自绘控件（分区卡 / 开关 / 分段条 / 滑杆 / 步进 / 选择卡 / 说明文字）
@@ -815,7 +825,6 @@ class SettingsDialog(QtWidgets.QDialog):
         bar = self._tabs.tabBar()
         if isinstance(bar, _PillTabBar):
             bar.set_theme(self._theme)
-        self._tabs.setStyleSheet("QTabWidget::pane { border: none; }")
 
     def _on_tab_changed(self, index):
         """切页时页面从下方 10px 滑到位（150ms OutCubic），同 Tk 的 _slide_page。"""

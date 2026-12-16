@@ -420,6 +420,35 @@ class MenuThemeTests(_Win):
 
 
 class ThemeRevealTests(_Win):
+    def test_reveal_composites_live_frames_inside_and_outside_circle(self):
+        from ui.qt_main import backdrop
+        from ui.qt_main.window import _LiveThemeCover
+
+        bg = backdrop.install(self.w, "")
+        self.addCleanup(backdrop.uninstall, self.w)
+        bg._video_active = True
+        bg._video_img = QtGui.QImage(64, 36, QtGui.QImage.Format_RGB32)
+        bg._video_img.fill(QtCore.Qt.red)
+        self.w._toggle_theme()
+        cover = self.w.findChild(_LiveThemeCover)
+        self.assertIsNotNone(cover)
+        self.assertTrue(self.w._app_filter_on)
+        self.assertFalse(bg._capturing_foreground)
+        # 圆心放在左上边距，右上边距仍是旧主题，两边都应显示后续帧。
+        cover._reveal.update(cx=4, cy=4, r=30)
+        red = cover.grab().toImage()
+        bg._video_img.fill(QtCore.Qt.blue)
+        blue = cover.grab().toImage()
+        for x in (3, red.width() - 4):
+            self.assertGreater(red.pixelColor(x, 3).red(), blue.pixelColor(x, 3).red())
+            self.assertGreater(blue.pixelColor(x, 3).blue(), red.pixelColor(x, 3).blue())
+        self.assertNotEqual(blue.pixelColor(3, 3), blue.pixelColor(blue.width() - 4, 3))
+        # 在揭示还未结束时从设置页修改主题色，旧前景不能继续覆盖新配色。
+        self.w._apply_settings({"theme_accent": "#8056de"}, silent=True)
+        self.assertFalse(any(c.isVisible() for c in self.w.findChildren(_LiveThemeCover)))
+        self.assertTrue(bg.is_video())
+        self.assertEqual(bg._video_img.pixelColor(0, 0), QtGui.QColor(QtCore.Qt.blue))
+
     def test_reveal_is_a_noop_without_a_snapshot(self):
         self.w._play_theme_reveal(None)                 # 不抛
 

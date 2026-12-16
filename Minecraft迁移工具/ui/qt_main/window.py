@@ -499,6 +499,47 @@ class _完成卡片(_precheck_mod._Card):
                 break
 
 
+class _LiveThemeCover(QtWidgets.QWidget):
+    """换肤时复用透明控件层，让解码线程送来的帧能直接显示在控件下方。"""
+
+    def __init__(self, window, background, foreground):
+        super().__init__(window)
+        self.background = background
+        self.front = foreground
+        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+        self.setAttribute(QtCore.Qt.WA_OpaquePaintEvent)
+        self.setGeometry(window.rect())
+        background.destroyed.connect(self.deleteLater)
+        self.show()
+        self.raise_()
+
+    def present(self):
+        # 全窗 QSS 会同步重设大量控件。只取已经解码好的帧，不嵌套事件循环。
+        if self.background.take_pending_frame():
+            self.repaint()
+
+    def paintEvent(self, event):
+        st = getattr(self, "_reveal", None)
+        if st and st["r"] > st["drawn_radius"]:
+            # 圆只扩大，Source 将旧控件连同透明度一起替换，避免双层残影。
+            ip = QtGui.QPainter(self.front)
+            ip.setRenderHint(QtGui.QPainter.Antialiasing)
+            ip.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
+            circle = QtGui.QPainterPath()
+            circle.addEllipse(QtCore.QPointF(st["cx"], st["cy"]), st["r"], st["r"])
+            ip.setClipPath(circle)
+            ip.drawPixmap(0, 0, st["new"])
+            ip.end()
+            st["drawn_radius"] = st["r"]
+        p = QtGui.QPainter(self)
+        offset = self.background.mapTo(self.window(), QtCore.QPoint())
+        p.translate(offset)
+        self.background.draw_media(p, event.rect().translated(-offset))
+        p.translate(-offset)
+        p.drawPixmap(0, 0, self.front)
+        p.end()
+
+
 class QtMainWindow(QtWidgets.QMainWindow):
     """Qt版主界面(第一阶段:主流程骨架)。
 
@@ -676,19 +717,11 @@ class QtMainWindow(QtWidgets.QMainWindow):
         这里先截下旧画面盖一层，再把圆形区域逐步「擦掉」露出新界面；
         任一步失败就直接切，功能不受影响。
         """
-        old_shot = None
-        try:
-            old_shot = self.grab()
-        except Exception:
-            old_shot = None
         is_dark = look.is_dark(self.theme)
-        self.theme = accent.palette(LIGHT_THEME if is_dark else DARK_THEME,
-                                    self.config.get("theme_accent"))
         new_name = "light" if is_dark else "dark"
         self.config["theme"] = new_name
-        self._apply_theme()
-        self._after_theme_change()
-        self._play_theme_reveal(old_shot)
+        self._switch_theme(accent.palette(LIGHT_THEME if is_dark else DARK_THEME,
+                                         self.config.get("theme_accent")), reveal=True)
         try:
             save_raw_config({"theme": new_name})
         except Exception:
@@ -697,7 +730,53 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self.toast(tr("🌙 已切换到深色主题") if new_name == "dark" else tr("☀️ 已切换到浅色主题"),
                    "ok", key="theme")
 
-    def _play_theme_reveal(self, shot):
+    def _switch_theme(self, theme, reveal=False):
+        """顶栏和设置页共用换肤流程。动态背景在同步换肤期间也能显示最新帧。"""
+        old_shot = None
+        cover = None
+        try:
+            from ui.qt_main.backdrop import Backdrop
+            bg = self.findChild(Backdrop)
+            if fx.anim_scale() > 0:
+                if bg is not None and bg.isVisible() and bg.is_animated():
+                    # 第二次切换时，不能把上一次合成的视频帧烘进透明前景。
+                    for child in self.children():
+                        if getattr(child, "_reveal", None) is not None:
+                            child.hide()
+                            child.deleteLater()
+                    old_shot = bg.grab_foreground()
+                    if not old_shot.isNull():
+                        cover = _LiveThemeCover(self, bg, old_shot)
+                elif reveal:
+                    old_shot = self.grab()
+        except Exception:
+            old_shot = None
+        self.theme = theme
+        # 应用级过滤器只处理鼠标按下，批量换肤时无需为每次样式变动回调 Python。
+        suspend_filter = cover is not None and self._app_filter_on
+        animating = False
+        if suspend_filter:
+            self._detach_app_event_filter()
+        try:
+            if cover:
+                cover.present()
+            self._apply_theme()
+            if cover:
+                cover.present()
+            self._after_theme_change(cover)
+            if cover:
+                cover.present()
+                cover.hide()
+            if reveal:
+                animating = self._play_theme_reveal(old_shot, cover)
+        finally:
+            if suspend_filter:
+                self._attach_app_event_filter()
+            if cover and not animating:
+                cover.hide()
+                cover.deleteLater()
+
+    def _play_theme_reveal(self, shot, cover=None):
         """主题切换的圆形揭示（同 Tk 的 circular_reveal：600ms，从鼠标位置扩散）。
 
         不用 setMask：窗口遮罩只有 0/1 两档，圆边会是硬锯齿，和这套自绘控件的圆角
@@ -732,12 +811,11 @@ class QtMainWindow(QtWidgets.QMainWindow):
             radius_max = far + feather
             # ⚠ grab() 得到的位图通常**没有 alpha 通道**，直接 DestinationOut
             # 擦出来是黑色；必须先转成 ARGB32_Premultiplied 再挖洞。
-            base = shot.toImage().convertToFormat(QtGui.QImage.Format_ARGB32_Premultiplied)
-            if base.isNull():
-                return
-            # 工作副本：底图 + 已擦出的洞，跨帧复用。先整张拷一份，保证任何
-            # 时刻重绘（比如窗口被遮住后重新露出）都能直接贴出完整画面。
-            work = base.copy()
+            if cover is None:
+                base = shot.toImage().convertToFormat(QtGui.QImage.Format_ARGB32_Premultiplied)
+                if base.isNull():
+                    return
+                work = base.copy()
             # 上一次揭示还没走完又切了主题：先把旧浮层撤掉。否则下面 grab() 会把
             # 旧的「半揭示」画面一起截成新画面，新动画收尾时会从那张旧图跳一下。
             for _old in self.findChildren(QtWidgets.QWidget):
@@ -752,22 +830,29 @@ class QtMainWindow(QtWidgets.QMainWindow):
             # 自绘控件重画一遍 —— 实测那才是掉帧的大头（每帧 20+ 个控件、
             # 800 万像素），按环重绘只能省掉浮层自己那点活。
             try:
-                new_shot = self.grab()
+                new_shot = cover.background.grab_foreground() if cover else self.grab()
             except Exception:
                 new_shot = None
-            overlay = QtWidgets.QWidget(self)
-            overlay.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
-            if new_shot is not None:
-                overlay.setAttribute(QtCore.Qt.WA_OpaquePaintEvent, True)
+            if cover:
+                if new_shot is None or new_shot.isNull():
+                    return
+                overlay = cover
+                overlay._reveal = {"new": new_shot, "cx": origin.x(), "cy": origin.y(),
+                                   "r": 0.0, "drawn_radius": 0.0}
             else:
-                overlay.setAttribute(QtCore.Qt.WA_NoSystemBackground, True)
-            overlay.setGeometry(self.rect())
-            overlay._reveal = {"base": base, "work": work, "new": new_shot,
-                               "cx": float(origin.x()), "cy": float(origin.y()),
-                               # 圆心/半径是逻辑像素；底图与 work 是设备像素位图，
-                               # 只有 drawImage 的源矩形要用到这个比例 —— 见 paint()。
-                               "r": 0.0,
-                               "dpr": float(base.devicePixelRatio() or 1.0)}
+                overlay = QtWidgets.QWidget(self)
+                overlay.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
+                if new_shot is not None:
+                    overlay.setAttribute(QtCore.Qt.WA_OpaquePaintEvent, True)
+                else:
+                    overlay.setAttribute(QtCore.Qt.WA_NoSystemBackground, True)
+                overlay.setGeometry(self.rect())
+                overlay._reveal = {
+                    "base": base, "work": work, "new": new_shot,
+                    "cx": float(origin.x()), "cy": float(origin.y()), "r": 0.0,
+                    # 圆心/半径是逻辑像素，只有位图源矩形需要换算设备像素。
+                    "dpr": float(base.devicePixelRatio() or 1.0),
+                }
 
             def paint(_e, ov=overlay):
                 st = getattr(ov, "_reveal", None)
@@ -828,9 +913,12 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 p.drawImage(QtCore.QRectF(rect), st["work"], dev)
                 p.end()
 
-            overlay.paintEvent = paint
+            if cover is None:
+                overlay.paintEvent = paint
             overlay.show()
             overlay.raise_()
+            if cover:
+                cover.present()
 
             anim = FrameAnim(overlay)
             anim.setStartValue(0.0)
@@ -843,6 +931,9 @@ class QtMainWindow(QtWidgets.QMainWindow):
                     st = overlay._reveal
                     new_r = max(1.0, radius_max * float(value))
                     st["r"] = new_r
+                    if cover:
+                        overlay.update()
+                        return
                     # 圆只变大，所以「本帧圆形包围盒」就覆盖了所有需要更新的像素：
                     # 盒内整块重画（见 paint），盒外沿用上一帧的结果必然正确。
                     half = int(math.ceil(new_r)) + 2
@@ -882,8 +973,9 @@ class QtMainWindow(QtWidgets.QMainWindow):
             anim.finished.connect(lambda: (overlay.deleteLater(), _release()))
             _hold()
             anim.start()
+            return True
         except Exception:
-            pass
+            return False
 
     def _repaint_list_labels(self):
         """清单页顶上的灰色说明 / 红色警告是手动上的色(不走全局 QSS),切主题要重新上色。"""
@@ -899,7 +991,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 lab.setStyleSheet(f"color: {fail};")
         self._repaint_check_legend()
 
-    def _after_theme_change(self):
+    def _after_theme_change(self, cover=None):
         """换主题后:刷新那些按状态手动上色、不走全局 QSS 的控件(都是幂等的)。"""
         # 全局调色板先重铺：对话框/放大查看/原生控件只跟着 app palette 走，
         # 只重设本窗 QSS 的话它们还停在旧主题（"切了主题详情窗还是深色"）
@@ -917,6 +1009,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
                     app.setQuitOnLastWindowClosed(keep_quit)
         except Exception:
             pass
+        if cover:
+            cover.present()
         for _v in list((getattr(self, "_big_views", {}) or {}).values()):
             _fn = getattr(_v, "set_theme", None)
             if callable(_fn):
@@ -936,7 +1030,11 @@ class QtMainWindow(QtWidgets.QMainWindow):
         dlg = getattr(self, "_settings_dlg", None)
         if dlg is not None:
             try:
+                if cover:
+                    cover.present()
                 dlg.set_theme(self.theme)
+                if cover:
+                    cover.present()
             except RuntimeError:            # 底层 C++ 对象已经销毁
                 self._settings_dlg = None
             except Exception:
@@ -1126,9 +1224,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self.config["theme_accent"] = color
         if (look.is_dark(self.theme) != (new_theme_name == "dark")
                 or color != self.theme.get("theme_accent", "")):
-            self.theme = accent.palette(base, color)
-            self._apply_theme()
-            self._after_theme_change()
+            self._switch_theme(accent.palette(base, color))
 
         # 2) 默认迁移选项 → 内存属性 + 同步底栏勾选框
         self.dry_run = bool(vals.get("dry_run", True))
