@@ -24,8 +24,7 @@ from utils.i18n import tr, trp  # noqa: E402
 from utils import history_store  # noqa: E402
 from ui.qt_frame_anim import FrameAnim  # noqa: E402
 from ui.qt_main.dialog_style import apply_button_styles, set_button_kind, theme_for  # noqa: E402
-from ui.qt_main.smooth import StaticTextEdit, _SmoothWheel  # noqa: E402
-from ui.qt_main.grad_button import GradientButton, tk  # noqa: E402
+from ui.qt_main.smooth import _SmoothWheel  # noqa: E402
 
 # 回滚类别的中文标签(键见 core.migrator._RESTORE_PARTS)
 _PART_LABELS = {
@@ -155,14 +154,9 @@ def pick_rollback_parts(parent, window, backup_dir):
 
 
 # ---- 左栏档案卡:尺寸/配色全部对着 Tk 版 ui/mw_migration.py 的 _ArchiveList ----
-# Tk 那边是 CARD_H=92、GAP=8、RADIUS=10,左侧 5px 状态色条;卡片之间的 8px 间距
-# 在这里交给 QListWidget.setSpacing(8)(它加在行与行**之间**,不进 sizeHint)。
 CARD_H = 92
 CARD_GAP = 8
-CARD_RADIUS = 10
-CARD_BAR_W = 5
-# 四行文字的纵向中心(相对卡片顶),与 Tk `_文字DY` 的 16 / 38 / 60 / 78 一致
-CARD_TEXT_DY = (16, 38, 60, 78)
+CARD_RADIUS = 11
 
 
 def _color(value, default):
@@ -179,42 +173,49 @@ def _mix(a, b, t):
         int(a.blue() + (b.blue() - a.blue()) * t))
 
 
-def _card_palette(theme):
-    """(面板, 边框, 主色, 是否深色),同 Tk `_palette`;键缺了就用 Tk 那套兜底色。"""
-    t = theme or {}
-    bg = _color(t.get("bg"), "#f0f0f0")
-    dark = (0.299 * bg.red() + 0.587 * bg.green() + 0.114 * bg.blue()) < 128
-    panel = _color(t.get("panel_bg"), "#333333" if dark else "#fafafa")
-    border = _color(t.get("border"), "#3f3f3f" if dark else "#d6d6d6")
-    accent = _color(t.get("accent"), "#64b5f6" if dark else "#1e88e5")
-    return panel, border, accent, dark
+def _palette(theme):
+    """档案列表、统计区和日志共用同一组表面色。"""
+    dark = _color(theme.get("bg"), "#ffffff").lightness() < 128
+    if dark:
+        return dict(bg="#131b23", panel="#1c2631", edge="#30404e", log="#111922",
+                    ink="#edf5fa", soft="#a3b5c6", accent="#57dfc3", tint="#203e40",
+                    hover="#233341", tile="#253341", danger="#ff918b", rail="#465b6b")
+    return dict(bg="#f0f4f8", panel="#ffffff", edge="#d7e1ea", log="#f6f9fc",
+                ink="#182c3e", soft="#53687b", accent="#007565", tint="#e2f6f1",
+                hover="#edf5f8", tile="#eff4f9", danger="#b7333c", rail="#b4c4d1")
 
 
-def _card_status_color(rec, theme):
-    """左侧色条:模拟 → 警示色,成功 → 绿,其余(失败/未完成) → 红。判据同 Tk `_build`。"""
-    t = theme or {}
-    if rec.get("mode") == "dry":
-        return _color(t.get("log_warning_fg"), "#e65100")
-    if rec.get("result") == "成功":
-        return _color(t.get("ok_fg"), "#2e7d32")
-    return _color(t.get("fail_fg"), "#c62828")
+def _result_color(rec, theme):
+    from core.history_view import result_kind
+    return {"ok": theme.get("ok_fg", "#2e7d32"), "warn": theme.get("log_warning_fg", "#e65100"),
+            "fail": theme.get("fail_fg", "#c62828")}[result_kind(rec)]
 
 
-def _card_count(rec, key):
-    """档案里某一类的成功数;档案坏掉(不是 dict / 不是数字)时按 0 算,同 Tk 的宽松写法。"""
-    stats = rec.get("stats")
-    if not isinstance(stats, dict):
-        return 0
-    sub = stats.get(key)
-    if not isinstance(sub, dict):
-        return 0
-    value = sub.get("success", 0)
-    if isinstance(value, bool):
-        return 0
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return 0
+class _HistoryIcon(QtWidgets.QWidget):
+    """用逻辑坐标画回溯时钟，避免依赖系统彩色表情字体。"""
+
+    def __init__(self, palette):
+        super().__init__()
+        self.setFixedSize(42, 42)
+        self.colors = palette
+
+    def paintEvent(self, event):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(QtGui.QColor(self.colors["tint"]))
+        p.drawRoundedRect(self.rect(), 12, 12)
+        pen = QtGui.QPen(QtGui.QColor(self.colors["accent"]), 2.2)
+        pen.setCapStyle(QtCore.Qt.RoundCap)
+        p.setPen(pen)
+        p.setBrush(QtCore.Qt.NoBrush)
+        p.drawArc(10, 10, 22, 22, 165 * 16, -307 * 16)
+        p.drawLine(10, 18, 9, 12)
+        p.drawLine(10, 18, 16, 17)
+        p.drawLine(21, 15, 21, 21)
+        p.drawLine(21, 21, 25, 24)
+        p.end()
+
 
 
 def _card_name(path):
@@ -224,14 +225,7 @@ def _card_name(path):
 
 
 class HistoryCardDelegate(QtWidgets.QStyledItemDelegate):
-    """迁移档案卡的绘制:圆角面板 + 左侧状态色条 + 四行文字,对齐 Tk `_ArchiveList`。
-
-    三档状态(普通 / 悬停 / 选中)的底色与描边按 Tk `_card_img` 的混色比例来:
-      选中:面板往主色混 10%,描边主色 2px
-      悬停:面板往主色混 5%,描边 = 边框 60% + 主色 40%,1px
-      普通:面板本色,边框 1px
-    主题经 theme_getter 现取(切主题后重绘就跟着变,不用重建 delegate)。
-    """
+    """时间与模式置顶，第二行展示路径，末行展示结果和耗时。"""
 
     RECORD_ROLE = QtCore.Qt.UserRole + 1
 
@@ -243,12 +237,9 @@ class HistoryCardDelegate(QtWidgets.QStyledItemDelegate):
         self._f_time = QtGui.QFont("Microsoft YaHei", 10)
         self._f_time.setBold(True)
         self._f_body = QtGui.QFont("Microsoft YaHei", 9)
-        self._f_mode = QtGui.QFont("Microsoft YaHei", 9)
-        self._f_mode.setBold(True)
         self._f_small = QtGui.QFont("Microsoft YaHei", 8)
         self._fm_time = QtGui.QFontMetrics(self._f_time)
         self._fm_body = QtGui.QFontMetrics(self._f_body)
-        self._fm_mode = QtGui.QFontMetrics(self._f_mode)
         self._fm_small = QtGui.QFontMetrics(self._f_small)
 
     def sizeHint(self, option, index):
@@ -267,81 +258,55 @@ class HistoryCardDelegate(QtWidgets.QStyledItemDelegate):
         if not isinstance(rec, dict):
             rec = {}
         theme = self._theme() or {}
-        panel, border, accent, _dark = _card_palette(theme)
-        muted = _color(theme.get("muted_fg"), "#888888")
-        fg = _color(theme.get("fg"), "#000000")
-        bar = _card_status_color(rec, theme)
-
-        # Tk:卡片画在 x=px(4)、宽 w-px(14)(右留 10);下面 8px 是卡缝
-        card = option.rect.adjusted(4, 0, -10, 0)
+        colors = _palette(theme)
+        card = option.rect.adjusted(0, 0, -7, 0)
         card.setHeight(min(card.height(), CARD_H))
-        if card.width() < 24 or card.height() < 24:
-            return                      # 放大/展开动画把列表压扁时不画(圆角会算出负数)
-
+        if card.width() < 60:
+            return
         selected = bool(option.state & QtWidgets.QStyle.State_Selected)
-        hovered = (not selected) and index.row() == self.hover_row
-        if selected:
-            fill = _mix(panel, accent, 0.10)
-            outline, width = accent, 2
-        elif hovered:
-            fill = _mix(panel, accent, 0.05)
-            outline, width = _mix(border, accent, 0.40), 1
-        else:
-            fill, outline, width = panel, border, 1
-
+        hovered = index.row() == self.hover_row
+        fill = colors["tint" if selected else "hover" if hovered else "panel"]
+        edge = colors["accent" if selected else "rail" if hovered else "edge"]
         painter.save()
-        painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
-        path = QtGui.QPainterPath()
-        # 内缩半像素/半个描边宽,否则 1px 圆角描边会被切掉一半
-        body = QtCore.QRectF(card).adjusted(0.5 * width, 0.5 * width,
-                                            -0.5 * width, -0.5 * width)
-        path.addRoundedRect(body, CARD_RADIUS, CARD_RADIUS)
-        painter.fillPath(path, fill)
-        # 左侧 5px 色条:裁在圆角里,左边两角才会跟着圆
-        painter.save()
-        painter.setClipPath(path)
-        painter.fillRect(QtCore.QRectF(body.left(), body.top(),
-                                       CARD_BAR_W, body.height()), bar)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        painter.setBrush(QtGui.QColor(fill))
+        painter.setPen(QtGui.QPen(QtGui.QColor(edge), 1.5 if selected else 1))
+        painter.drawRoundedRect(QtCore.QRectF(card).adjusted(1, 1, -1, -1), CARD_RADIUS, CARD_RADIUS)
+        inner = card.adjusted(15, 0, -15, 0)
+        fg, muted = (QtGui.QColor(colors[k]) for k in ("ink", "soft"))
+        dry = rec.get("mode") == "dry"
+        mode = tr("模拟") if dry else tr("实际")
+        mode_color = QtGui.QColor(theme.get("data_fg", "#1565c0") if dry else colors["accent"])
+        width = self._fm_small.horizontalAdvance(mode) + 16
+        badge = QtCore.QRect(inner.right() - width, inner.top() + 11, width, 21)
+        painter.setPen(QtCore.Qt.NoPen)
+        painter.setBrush(_mix(QtGui.QColor(fill), mode_color, .14))
+        painter.drawRoundedRect(badge, 6, 6)
+        self._draw_line(painter, badge, 10, mode, self._f_small, mode_color, QtCore.Qt.AlignHCenter)
+        time = self._fm_time.elidedText(str(rec.get("time") or "?"), QtCore.Qt.ElideRight,
+                                        max(0, inner.width() - width - 8))
+        self._draw_line(painter, inner, 21, time, self._f_time, fg)
+
+        names = [_card_name(rec.get(k)) for k in ("source", "target")]
+        available = inner.width() - self._fm_body.horizontalAdvance("  →  ")
+        widths = [self._fm_body.horizontalAdvance(n) for n in names]
+        route = "  →  ".join(self._fm_body.elidedText(
+            n, QtCore.Qt.ElideMiddle, max(available // 2, available - widths[1-i]))
+            for i, n in enumerate(names))
+        self._draw_line(painter, inner, 46, route, self._f_body, muted)
+        result = tr("已回滚") if rec.get("rolled_back") else tr(str(rec.get("result") or "—"))
+        color = QtGui.QColor(colors["accent"] if rec.get("rolled_back") else _result_color(rec, theme))
+        painter.setPen(QtCore.Qt.NoPen)
+        painter.setBrush(color)
+        painter.drawEllipse(inner.left(), inner.top() + 69, 7, 7)
+        duration = trp("{0} 秒", rec.get("duration") if rec.get("duration") is not None else "—")
+        duration = self._fm_body.elidedText(duration, QtCore.Qt.ElideRight, inner.width() // 3)
+        status = self._fm_body.elidedText(result, QtCore.Qt.ElideRight,
+                                          inner.width() - self._fm_body.horizontalAdvance(duration) - 24)
+        self._draw_line(painter, inner.adjusted(13, 0, 0, 0), 72, status, self._f_body, color)
+        self._draw_line(painter, inner, 72, duration, self._f_body, muted, QtCore.Qt.AlignRight)
         painter.restore()
-        painter.setPen(QtGui.QPen(outline, width))
-        painter.setBrush(QtCore.Qt.NoBrush)
-        painter.drawPath(path)
 
-        inner = card.adjusted(16, 0, -14, 0)        # 文字区(卡内左右留白,同 Tk 20/24 的观感)
-        mode_text = tr("模拟") if rec.get("mode") == "dry" else tr("实际")
-        mode_w = self._fm_mode.horizontalAdvance(mode_text) + 2
-        self._draw_line(painter,
-                        QtCore.QRect(inner.right() - mode_w, inner.top(), mode_w, inner.height()),
-                        CARD_TEXT_DY[0], mode_text, self._f_mode, bar,
-                        QtCore.Qt.AlignRight)
-
-        time_text = self._fm_time.elidedText(str(rec.get("time") or "?"), QtCore.Qt.ElideRight,
-                                             max(24, inner.width() - mode_w - 12))
-        self._draw_line(painter, inner, CARD_TEXT_DY[0], time_text, self._f_time, fg)
-
-        route = "%s → %s" % (_card_name(rec.get("source")), _card_name(rec.get("target")))
-        self._draw_line(painter, inner, CARD_TEXT_DY[1],
-                        self._fm_body.elidedText(
-                            route, QtCore.Qt.ElideRight, inner.width()),
-                        self._f_body, muted)
-
-        stats = trp("模组 {0}　·　config {1}　·　其它 {2}",
-                    _card_count(rec, "mods"), _card_count(rec, "config"),
-                    _card_count(rec, "extra"))
-        self._draw_line(painter, inner, CARD_TEXT_DY[2],
-                        self._fm_body.elidedText(
-                            stats, QtCore.Qt.ElideRight, inner.width()),
-                        self._f_body, muted)
-
-        duration = rec.get("duration")
-        tail = trp("耗时 {0} 秒　·　{1}",
-                   "?" if duration in (None, "") else duration,
-                   rec.get("result") or "—")
-        self._draw_line(painter, inner, CARD_TEXT_DY[3],
-                        self._fm_small.elidedText(
-                            tail, QtCore.Qt.ElideRight, inner.width()),
-                        self._f_small, muted)
-        painter.restore()
 
 
 class ArchiveListWidget(_SmoothWheel, QtWidgets.QListWidget):
@@ -379,18 +344,13 @@ class ArchiveListWidget(_SmoothWheel, QtWidgets.QListWidget):
 
 
 class _RoundPanel(QtWidgets.QWidget):
-    """右栏那圈圆角面板(Tk 是 Canvas + PIL 画的圆角矩形:半径 14、1px 描边)。
-
-    Tk 的面板填充色就是主题底色(utils/theme 里没有 panel_bg),真正的视觉是那一圈
-    1px 描边和 14px 的内缩,所以这里只画描边 + 底色,不另起一层颜色。
-    """
+    """承载概览和日志的圆角面板。"""
 
     RADIUS = 14
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._theme = {}
-        # 内边距 14/12 由里面那个布局出(这里再设一次会叠成双倍)
         self.setAttribute(QtCore.Qt.WA_StyledBackground, False)
 
     def set_theme(self, theme):
@@ -398,11 +358,8 @@ class _RoundPanel(QtWidgets.QWidget):
         self.update()
 
     def _colors(self):
-        t = self._theme
-        bg = t.get("panel_bg", t.get("bg", "#f0f0f0"))
-        dark = str(t.get("bg", "")).lower() in ("#2e2e2e", "#1e1e1e", "#252525", "#202020")
-        bd = t.get("border") or ("#3a3a3a" if dark else "#d0d0d0")
-        return bg, bd
+        colors = _palette(self._theme)
+        return colors["panel"], colors["edge"]
 
     def paintEvent(self, _e):
         p = QtGui.QPainter(self)
@@ -596,43 +553,44 @@ class HistoryDialog(QtWidgets.QDialog):
         fit_window(self, 880, 520, 1040, 660)
 
         root = QtWidgets.QVBoxLayout(self)
-        # 头/主体/底栏三处边距不同(Tk: 头 18/14、主体 16/4、底 18/12),不能用一个 root margin
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(0)
-        head_box = QtWidgets.QVBoxLayout()
-        head_box.setContentsMargins(18, 14, 18, 6)
-        # 头部:🗂️ 图标 + 「迁移历史」大标题 + 副标题(共几份 / 最多保存几份 / 档案目录)
-        # 同 Tk mw_migration.py:449-460:20 号图标、15 号粗标题、9 号弱色副标题
-        head_row = QtWidgets.QHBoxLayout()
-        head_row.setSpacing(12)
-        self.head_icon = QtWidgets.QLabel("🗂️")
-        self.head_icon.setStyleSheet("font-size:20pt;background:transparent;border:none;")
-        self.head_icon.setFixedWidth(71)            # Tk: 图标 Label 实测宽 71 逻辑
-        self.head_icon.setAlignment(QtCore.Qt.AlignCenter)
-        head_row.addWidget(self.head_icon, 0, QtCore.Qt.AlignTop)
-        head_text = QtWidgets.QVBoxLayout()
-        head_text.setSpacing(3)
+        root.setContentsMargins(20, 16, 20, 16)
+        root.setSpacing(14)
+        self.colors = _palette(self._theme())
+        head = QtWidgets.QHBoxLayout()
+        head.setSpacing(12)
+        self.head_icon = _HistoryIcon(self.colors)
+        head.addWidget(self.head_icon)
+        caption = QtWidgets.QVBoxLayout()
+        caption.setSpacing(3)
         self.title_label = QtWidgets.QLabel(tr("迁移历史"))
-        self.title_label.setStyleSheet("font-size:15pt;font-weight:bold;"
-                                       "background:transparent;border:none;")
-        head_text.addWidget(self.title_label)
-        self.header = QtWidgets.QLabel("")
-        self.header.setWordWrap(True)
-        head_text.addWidget(self.header)
-        head_row.addLayout(head_text, 1)
-        head_box.addLayout(head_row)
-        root.addLayout(head_box)
+        self.title_label.setObjectName("histTitle")
+        caption.addWidget(self.title_label)
+        self.header = QtWidgets.QLabel()
+        self.header.setTextFormat(QtCore.Qt.PlainText)
+        self.header.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        caption.addWidget(self.header)
+        head.addLayout(caption, 1)
+        self.search = QtWidgets.QLineEdit()
+        self.search.setObjectName("histSearch")
+        self.search.setFixedSize(256, 36)
+        self.search.setClearButtonEnabled(True)
+        self.search.setPlaceholderText(tr("搜索时间、路径或结果"))
+        self.search.setAccessibleName(self.search.placeholderText())
+        self.search.textChanged.connect(self._filter_records)
+        self.search_shortcut = QtGui.QShortcut(QtGui.QKeySequence.Find, self)
+        self.search_shortcut.activated.connect(self.search.setFocus)
+        head.addWidget(self.search)
+        root.addLayout(head)
         split = QtWidgets.QHBoxLayout()
-        split.setContentsMargins(16, 4, 16, 12)     # Tk 主体 padx px(16)、pady (4,12)
-        split.setSpacing(12)
+        split.setSpacing(9)
         root.addLayout(split, 1)
 
-        # 左:记录列表 —— 92px 高的圆角档案卡(Tk: 左栏固定 380 宽,mw_migration.py:466)
         self.card_delegate = HistoryCardDelegate(self._theme, self)
         self.list_widget = ArchiveListWidget()
         self.list_widget.setItemDelegate(self.card_delegate)
-        self.list_widget.setFixedWidth(380)
-        self.list_widget.setSpacing(0)     # 缝隙由 delegate 的 sizeHint 留(Tk 的 GAP)
+        self.list_widget.setFixedWidth(322)
+        self.list_widget.setSpacing(0)
+        self.list_widget.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
         self.list_widget.setStyleSheet(self._list_qss())
         self.list_widget.currentRowChanged.connect(self._on_select)
         split.addWidget(self.list_widget)
@@ -640,13 +598,13 @@ class HistoryDialog(QtWidgets.QDialog):
         # 右:上面是概览(标题 / 源 / 目标 / 统计 / 耗时 / 失败),下面是按级别上色的完整日志
         self.right_panel = _RoundPanel()
         right = QtWidgets.QVBoxLayout(self.right_panel)
-        right.setContentsMargins(14, 12, 14, 12)
+        right.setContentsMargins(18, 15, 18, 16)
+        right.setSpacing(9)
         # 右栏放进裁剪容器:放大/还原与切档案时整块滑入(同 Tk,见 _SlideHost)
         self.right_host = _SlideHost(self.right_panel)
         split.addWidget(self.right_host, 1)
-        self.detail = StaticTextEdit()               # 概览(只读,富文本;滚轮不动内容)
+        self.detail = QtWidgets.QTextEdit()
         self.detail.setReadOnly(True)
-        self.detail.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
         self.detail.setObjectName("histOverview")
         right.addWidget(self.detail)
         # 放大时 Tk 仍留着「时间 · 模式 / 结果」这一条,只把概览藏起来;
@@ -658,20 +616,24 @@ class HistoryDialog(QtWidgets.QDialog):
         log_bar = QtWidgets.QHBoxLayout()
         self.log_title = QtWidgets.QLabel(tr("执行日志"))
         log_bar.addWidget(self.log_title)
+        self.log_count = QtWidgets.QLabel()
+        log_bar.addWidget(self.log_count)
         log_bar.addStretch(1)
-        # Tk 的顺序(从右往左 pack):计数在最右,「⤢ 放大」在它左边
+        self.issues_btn = QtWidgets.QPushButton(tr("只看警告和错误"))
+        self.issues_btn.setObjectName("histIssues")
+        self.issues_btn.setCheckable(True)
+        self.issues_btn.setCursor(QtCore.Qt.PointingHandCursor)
+        self.issues_btn.clicked.connect(self._filter_log)
+        log_bar.addWidget(self.issues_btn)
         self.zoom_btn = QtWidgets.QPushButton(tr("⤢  放大"))
         self.zoom_btn.setObjectName("histZoom")
         # Tk 是无底色的平面标签:没有选中态,只切文字;放大与否自己记(别用 checkable)
         self._zoomed = False
         self.zoom_btn.setCheckable(False)
-        self.zoom_btn.setFocusPolicy(QtCore.Qt.NoFocus)
         self.zoom_btn.setCursor(QtCore.Qt.PointingHandCursor)
         self.zoom_btn.clicked.connect(self._toggle_zoom)
         log_bar.addWidget(self.zoom_btn)
-        log_bar.setSpacing(10)                     # Tk: 放大钮与计数之间 px(10)
-        self.log_count = QtWidgets.QLabel("")
-        log_bar.addWidget(self.log_count)
+        log_bar.setSpacing(8)
         right.addLayout(log_bar)
         # 日志框与主界面同一个 LogEdit(像素平滑滚动,同 Tk 的 _SmoothText);
         # 双击定位是主界面独占的功能,这里不传 on_double_click 就什么都不做。
@@ -688,149 +650,124 @@ class HistoryDialog(QtWidgets.QDialog):
         self.log_view.setFont(mono)
         right.addWidget(self.log_view, 1)
 
-        # 底部按钮
         btn_row = QtWidgets.QHBoxLayout()
-        btn_row.setContentsMargins(18, 0, 18, 12)      # Tk: 底栏 px(18) / 底部 px(12)
-        btn_row.setSpacing(8)                          # Tk: padx=(0,px(8))
-        _t0 = self._theme()
+        btn_row.setSpacing(9)
 
-        def _gb(text, kind, colors):
-            # Tk: create_gradient_button(height=32, 微软雅黑 10 bold),颜色各自写死
-            return GradientButton(tr(text), kind, _t0, height=32, font_pt=10,
-                                  bold=True, colors=colors)
-        self.rollback_btn = _gb("↩ 回滚到迁移前", "danger", ("#e53935", "#ff7043"))
-        self.rollback_btn.clicked.connect(self._do_rollback)
-        btn_row.addWidget(self.rollback_btn)
-        self.apply_btn = _gb("🔁 应用到主界面", "neutral", ("#1e88e5", "#42a5f5"))
-        self.apply_btn.setToolTip(tr("把这份档案里的路径、存档名和三个清单回填到主界面（不会开始迁移）"))
-        self.apply_btn.clicked.connect(self._apply_current)
-        btn_row.addWidget(self.apply_btn)
-        self.delete_btn = _gb("删除这份档案", "danger", ("#e53935", "#b71c1c"))
-        self.delete_btn.clicked.connect(self._delete_current)
-        btn_row.addWidget(self.delete_btn)
-        # Qt 独有(Tk 没有这颗);保留功能,配色跟删除钮一致
-        self.clear_btn = _gb("清空全部", "danger", ("#e53935", "#b71c1c"))
-        self.clear_btn.clicked.connect(self._clear_all)
-        btn_row.addWidget(self.clear_btn)
+        def action(label, slot, name, kind="neutral"):
+            button = QtWidgets.QPushButton(tr(label))
+            button.setObjectName(name)
+            button.setProperty("kind", kind)
+            button.setCursor(QtCore.Qt.PointingHandCursor)
+            button.clicked.connect(slot)
+            btn_row.addWidget(button)
+            return button
+
+        self.delete_btn = action("删除这份档案", self._delete_current, "histDelete", "danger")
+        self.clear_btn = action("清空全部", self._clear_all, "histClear", "danger")
         btn_row.addStretch()
-        close_btn = _gb("✕ 关闭", "neutral", ("#00bcd4", "#3f51b5"))
-        self.close_btn = close_btn
-        close_btn.clicked.connect(self.reject)
-        btn_row.addWidget(close_btn)
+        self.rollback_btn = action("↩ 回滚到迁移前", self._do_rollback, "histRollback", "danger")
+        self.close_btn = action("关闭窗口", self.reject, "histClose")
+        self.apply_btn = action("应用到主界面", self._apply_current, "histApply")
+        self.apply_btn.setToolTip(tr("把这份档案里的路径、存档名和三个清单回填到主界面（不会开始迁移）"))
         root.addLayout(btn_row)
-        apply_button_styles(self, theme_for(self))
+        for button in self.findChildren(QtWidgets.QPushButton):
+            button.setAutoDefault(False)
+        self.setObjectName("historyDialog")
         self._apply_hist_styles()
 
         self._refresh()
 
     def _apply_hist_styles(self):
-        """历史窗里走 Tk 那套配色的控件(日志框 / 概览 / 标题栏)。
-
-        这几个 QTextEdit 会**继承主窗口的样式表**(HistoryDialog 的父窗口是主窗口,
-        实测 QSS 会级联进子对话框),于是日志框拿到的是主界面「输入框」的纯白底、圆角 8、
-        内缩 13px 与 10 磅字。Tk 的历史日志是「和窗口同色、直角、1px 细边、Consolas 9 磅」,
-        所以这里按 objectName 单独覆盖。
-        """
-        t = self._theme()
-        muted = t.get("muted_fg", "#6b6b6b")
-        fg = t.get("fg", "#000000")
-        hover = t.get("hover_bg", "#e9eef5")
-        accent = t.get("accent", "#1e88e5")
-        bg = t.get("panel_bg", t.get("bg", "#f0f0f0"))
-        dark = str(t.get("bg", "")).lower() in ("#2e2e2e", "#1e1e1e", "#252525", "#202020")
-        bd = t.get("border") or ("#3a3a3a" if dark else "#d0d0d0")
-        btn = t.get("button_bg", "#e0e0e0")
-        self.setStyleSheet(
-            # QDialog 的底色不吃主窗口的 QMainWindow 规则;不写这一条时取的是进程调色板,
-            # 深色主题下会变成浅灰底 + 白字(标题几乎看不见)
-            "QDialog{background:%(bg)s;color:%(fg)s;}"
-            "QLabel{background:transparent;}"
-            "QLabel#histTitle{font-size:15pt;font-weight:bold;}"
-            "QTextEdit#histOverview{background:%(bg)s;color:%(fg)s;border:none;"
-            "border-radius:0;padding:0;font-size:9pt;font-family:'Microsoft YaHei';}"
-            "QTextEdit#histLog{background:%(bg)s;color:%(fg)s;border:1px solid %(bd)s;"
-            "border-radius:0;padding:6px 8px;font-size:9pt;font-family:Consolas;}"
-            # 日志框的滚动条:12px、无箭头,同主界面 #logEdit(Tk 那根是 10px 细条)
-            "QTextEdit#histLog QScrollBar:vertical{background:%(bg)s;width:12px;"
-            "margin:0;border:none;}"
-            "QTextEdit#histLog QScrollBar::handle:vertical{background:%(btn)s;"
-            "border-radius:5px;min-height:22px;}"
-            "QTextEdit#histLog QScrollBar::handle:vertical:hover{background:%(hover)s;}"
-            "QTextEdit#histLog QScrollBar::add-line:vertical,"
-            "QTextEdit#histLog QScrollBar::sub-line:vertical{height:0;border:none;"
-            "background:transparent;}"
-            "QTextEdit#histLog QScrollBar::add-page:vertical,"
-            "QTextEdit#histLog QScrollBar::sub-page:vertical{background:transparent;}"
-            # 只作用于「⤢ 放大」那颗(Tk 是细边文字链);底部那排仍是渐变按钮
-            "QPushButton#histZoom{color:%(accent)s;background:transparent;"
-            "border:1px solid %(bd)s;border-radius:0;padding:1px 9px;"
-            "font-size:9pt;font-weight:normal;min-height:0;max-height:15px;}"
-            "QPushButton#histZoom:hover{background:%(hover)s;}"
-            % {"bg": bg, "fg": fg, "bd": bd, "accent": accent, "hover": hover, "btn": btn})
-        self.title_label.setObjectName("histTitle")
-        self.title_label.setStyleSheet("font-size:15pt;font-weight:bold;"
-                                       "background:transparent;border:none;")
-        self.log_title.setStyleSheet("font-size:9pt;font-weight:bold;color:%s;" % fg)
-        self.log_count.setStyleSheet("font-size:8pt;color:%s;" % muted)
-        self.header.setStyleSheet("font-size:9pt;color:%s;" % muted)
-        self.head_icon.setStyleSheet("font-size:20pt;color:%s;" % accent)
-        # 日志框:文档边距 0(内容自己留 padding),外面套一圈 Tk 那种细边
+        c = self.colors
+        self.setStyleSheet("""
+            QDialog#historyDialog {background:%(bg)s;}
+            QLabel {background:transparent; border:none; color:%(soft)s; font-size:9pt;}
+            QLabel#histTitle {color:%(ink)s; font-size:16pt; font-weight:bold;}
+            QLineEdit#histSearch {background:%(panel)s; border:1px solid %(edge)s;
+                border-radius:10px; padding:0 12px; color:%(ink)s; font-size:10pt;}
+            QLineEdit#histSearch:focus {border-color:%(accent)s;}
+            QTextEdit#histOverview {background:%(panel)s; color:%(ink)s; border:none;
+                padding:0; font:9pt 'Microsoft YaHei';}
+            QTextEdit#histLog {background:%(log)s; color:%(ink)s; border:1px solid %(edge)s;
+                border-radius:9px; padding:9px 11px; font:10pt Consolas;}
+            QTextEdit QScrollBar:vertical {background:transparent; width:8px; border:none;}
+            QTextEdit QScrollBar::handle:vertical {background:%(rail)s; border-radius:4px; min-height:22px;}
+            QTextEdit QScrollBar::handle:vertical:hover {background:%(soft)s;}
+            QTextEdit QScrollBar::add-line:vertical, QTextEdit QScrollBar::sub-line:vertical
+                {height:0; border:none; background:transparent;}
+            QTextEdit QScrollBar::add-page:vertical, QTextEdit QScrollBar::sub-page:vertical
+                {background:transparent;}
+            QPushButton#histClose, QPushButton#histDelete, QPushButton#histClear,
+            QPushButton#histApply, QPushButton#histRollback, QPushButton#histIssues, QPushButton#histZoom {
+                background:%(panel)s; color:%(ink)s; border:1px solid %(edge)s;
+                border-radius:8px; padding:0 15px; min-height:32px; font:10pt 'Microsoft YaHei';}
+            QPushButton#histDelete, QPushButton#histClear {
+                color:%(danger)s; background:transparent; border-color:transparent; padding:0 8px;}
+            QPushButton#histIssues, QPushButton#histZoom {
+                font-size:9pt; padding:0 10px; min-height:26px; border-radius:7px;}
+            QPushButton#histClose:hover, QPushButton#histRollback:hover, QPushButton#histZoom:hover,
+            QPushButton#histIssues:hover, QPushButton#histClear:hover, QPushButton#histDelete:hover
+                {background:%(hover)s; border-color:%(rail)s;}
+            QPushButton#histIssues:checked {background:%(tint)s; border-color:%(accent)s; color:%(accent)s;}
+            QPushButton#histApply {background:#087d70; border-color:#087d70; color:white; font-weight:bold;}
+            QPushButton#histApply:hover {background:#096d63;}
+            QPushButton#histRollback:disabled, QPushButton#histApply:disabled,
+            QPushButton#histClear:disabled, QPushButton#histDelete:disabled, QPushButton#histIssues:disabled
+                {color:%(soft)s; background:%(bg)s; border-color:%(edge)s;}
+        """ % c)
+        self.log_title.setStyleSheet("font-size:11pt;font-weight:bold;color:%s;" % c["ink"])
         self.log_view.document().setDocumentMargin(0)
         self.detail.document().setDocumentMargin(0)
-        of = self.detail.font()
-        of.setFamily("Microsoft YaHei")
-        of.setPointSizeF(9.0)
-        if hasattr(self, "zoom_head"):
-            self.zoom_head.setFont(of)
-        self.zoom_btn.setFixedHeight(int(round(tk(21))))
-        if hasattr(self, "right_panel"):
-            self.right_panel.set_theme(t)
-        for _b in (getattr(self, n, None) for n in
-                   ("rollback_btn", "apply_btn", "delete_btn", "clear_btn", "close_btn")):
-            if isinstance(_b, GradientButton):
-                _b.set_theme(t)
+        self.detail.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.detail.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
+        self.right_panel.set_theme(self._theme())
+        self.detail.document().documentLayout().documentSizeChanged.connect(self._fit_overview)
         self._fit_overview()
 
     def _fit_overview(self):
-        """按内容给概览定高:整块一眼看全(同 Tk 的普通 Frame 竖排,不会自己出滚动条)。"""
-        d = self.detail
-        w = d.viewport().width()
-        if w > 0:
-            d.document().setTextWidth(w)
-        try:
-            need = int(d.document().size().height()) + 4
-        except Exception:
-            return
-        d.setFixedHeight(max(110, min(need, 340)))
+        """保留日志阅读空间。窄窗下的超长路径可以滚动、选择和复制。"""
+        need = int(self.detail.document().size().height()) + 4
+        self.detail.setFixedHeight(min(max(92, need), max(174, self.height() - 310)))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "detail"):
+            self._fit_overview()
 
     def _list_qss(self):
-        """列表自己的底色与滚动条。
+        return """
+            QListWidget {background:%(bg)s; border:none; outline:none; padding:0;}
+            QListWidget::item {background:transparent; border:none;}
+            QListWidget QScrollBar:vertical {background:transparent; width:5px; margin:0;}
+            QListWidget QScrollBar::handle:vertical {background:%(rail)s; border-radius:2px; min-height:18px;}
+            QListWidget QScrollBar::add-line, QListWidget QScrollBar::sub-line
+                {height:0; border:none; background:transparent;}
+            QListWidget QScrollBar::add-page, QListWidget QScrollBar::sub-page {background:transparent;}
+        """ % self.colors
 
-        卡片之间的缝里露出来的是窗口底色(和 Tk 的 Canvas bg 一样);滚动条按 Tk 那根
-        细灰条来(6px、圆角、无箭头),别用 Qt 默认那条宽的。
-        """
-        t = self._theme()
-        return (
-            # look.py 给所有 QListWidget 写了 padding:4px,那会把卡片整体推进去 4px;
-            # Tk 的卡片是贴着列表左缘再 +4 画的,所以这里清掉
-            "QListWidget{background:%(bg)s;border:none;outline:none;padding:0;}"
-            "QListWidget::item{background:transparent;border:none;}"
-            "QListWidget QScrollBar:vertical{background:transparent;width:3px;margin:0;}"
-            "QListWidget QScrollBar::handle:vertical{background:%(bar)s;"
-            "border-radius:2px;min-height:18px;}"
-            "QListWidget QScrollBar::add-line,QListWidget QScrollBar::sub-line"
-            "{height:0;border:none;background:transparent;}"
-            "QListWidget QScrollBar::add-page,QListWidget QScrollBar::sub-page"
-            "{background:transparent;}"
-            % {"bg": t.get("bg", "#f0f0f0"), "bar": t.get("muted_fg", "#888888")})
-
-    # ---------- 列表 ----------
     def _refresh(self, keep_row=0):
-        """重新从磁盘读档案并填列表(每行是一张 92px 的档案卡,内容由 delegate 画)。"""
         try:
-            self.records = history_store.list_records()
+            self._all_records = history_store.list_records()
         except Exception:
-            self.records = []
+            self._all_records = []
+        self._filter_records(self.search.text(), keep_row)
+
+    def _filter_records(self, text, keep_row=None):
+        query = text.strip().casefold()
+        previous = self._current() if keep_row is None else None
+
+        def matches(record):
+            values = [str(record.get(key) or "") for key in ("time", "source", "target", "world", "result")]
+            values.append(tr("模拟运行") if record.get("mode") == "dry" else tr("实际迁移"))
+            values.append(tr(str(record.get("result") or "")))
+            if record.get("rolled_back"):
+                values.append(tr("已回滚"))
+            return any(query in value.casefold() for value in values)
+
+        self.records = [r for r in self._all_records if matches(r)] if query else self._all_records
+        if keep_row is None:
+            keep_row = self.records.index(previous) if previous in self.records else 0
+
         self.card_delegate.hover_row = -1        # 重建后旧行号已经没意义
         # 先停掉滚轮缓动：否则 clear() 把 value 归零之后，还在跑的那段动画
         # 会把旧目标值重新 setValue 回去，用户点「删除」后列表自己跳回刚才的位置。
@@ -838,8 +775,9 @@ class HistoryDialog(QtWidgets.QDialog):
         self.list_widget.blockSignals(True)
         self.list_widget.clear()
         for rec in self.records:
-            # 卡片上的字全在 delegate 里画;这里只放一份时间给无障碍/调试读
             item = QtWidgets.QListWidgetItem(str(rec.get("time") or "?"))
+            item.setData(QtCore.Qt.AccessibleDescriptionRole, self._record_hint(rec))
+            item.setToolTip(item.data(QtCore.Qt.AccessibleDescriptionRole))
             item.setData(self.card_delegate.RECORD_ROLE, rec)
             self.list_widget.addItem(item)
         self.list_widget.blockSignals(False)
@@ -852,13 +790,20 @@ class HistoryDialog(QtWidgets.QDialog):
             self.list_widget.blockSignals(True)
             self.list_widget.setCurrentRow(row)
             self.list_widget.blockSignals(False)
-            self._on_select(row)
+            if self.records[row] is previous:
+                self._set_buttons_for(previous)
+            else:
+                self._on_select(row)
         else:
-            self.detail.setHtml(self._detail_html(None))
-            self._fit_overview()
-            self.log_view.clear()
-            self.log_count.setText("")
-            self._set_buttons_for(None)
+            self._on_select(-1)
+
+    @staticmethod
+    def _record_hint(rec):
+        from core.history_view import stat_rows
+        totals = "   ·   ".join(f"{tr(key)} {count}" for key, count, _, _ in stat_rows(rec))
+        mode = tr("模拟运行") if rec.get("mode") == "dry" else tr("实际迁移")
+        return "\n".join((mode + "   ·   " + tr(str(rec.get("result") or "—")),
+                          str(rec.get("source") or "—"), str(rec.get("target") or "—"), totals))
 
     def _update_header(self):
         """头部一行:共 N 份档案 · 最多保存 M 份(可在设置里调整) · 档案目录。同 Tk 版。"""
@@ -868,7 +813,10 @@ class HistoryDialog(QtWidgets.QDialog):
         except Exception:
             limit, where = "?", ""
         self.header.setText(trp("共 {0} 份档案　·　最多保存 {1} 份（可在设置里调整）　·　{2}",
-                                len(self.records), limit, where))
+                                len(self._all_records), limit, where))
+        if self.search.text().strip():
+            self.header.setText(trp("匹配 {0} / {1} 份档案", len(self.records), len(self._all_records)))
+        self.header.setToolTip(str(where))
 
     def _current(self):
         row = self.list_widget.currentRow()
@@ -885,6 +833,9 @@ class HistoryDialog(QtWidgets.QDialog):
         self._defer_log_rest = bool(self.isVisible())
         rec = self.records[row] if 0 <= row < len(self.records) else None
         self.detail.setHtml(self._detail_html(rec))
+        self.detail.verticalScrollBar().setValue(0)
+        if self._zoomed:
+            self.zoom_head.setText(self._head_html(rec) if rec else self._empty_title())
         self._fit_overview()
         try:
             self._show_log(rec)
@@ -929,6 +880,9 @@ class HistoryDialog(QtWidgets.QDialog):
         self.log_view._sw_cancel()
         self.log_view.clear()
         self._pending_log_rest = None
+        self.issues_btn.setChecked(False)
+        self.issues_btn.setEnabled(False)
+        self._log_lines = self._issues = []
         if not rec:
             self.log_count.setText("")
             return
@@ -941,6 +895,10 @@ class HistoryDialog(QtWidgets.QDialog):
         if not lines:
             # 同 Tk:占位那行也按 INFO 灰插入,计数是「1 行」
             lines, count = [("INFO", tr("（这份档案没有日志）"))], 1
+        self._log_lines = lines
+        self._line_count = count
+        self._issues = [line for line in lines if line[0] in ("WARNING", "ERROR")]
+        self.issues_btn.setEnabled(bool(self._issues))
         theme = self._theme()
         colors = self._level_colors()
         self.log_count.setText(trp("{0} 行", count))
@@ -980,6 +938,17 @@ class HistoryDialog(QtWidgets.QDialog):
         finally:
             self.log_view.setUpdatesEnabled(True)
 
+    def _filter_log(self, checked):
+        # 切档滑入时可能还有待追加的末尾日志，不能混到筛选结果里。
+        self._log_gen += 1
+        self.right_host._anim.stop()
+        self.right_host._finish_slide(run_cb=False)
+        self.log_view._sw_cancel()
+        self.log_view.clear()
+        lines = self._issues if checked else self._log_lines
+        self.log_count.setText(trp("{0} 行", len(lines) if checked else self._line_count))
+        self._fill_log(lines, self._theme(), self._level_colors())
+
     def _fill_log(self, lines, theme, colors, append=False):
         """按级别 / INFO 子类上色,把 lines 灌进 log_view,再钉行高、光标归位。"""
         from PySide6 import QtGui
@@ -994,7 +963,7 @@ class HistoryDialog(QtWidgets.QDialog):
             # 只能钉成固定块高,否则中英文行高会随字形忽高忽低。
             # 只给首个空块设一次:insertText("\n") 新开的块继承块格式,省掉「插完再整篇
             # setBlockFormat」——那一步会让几千个块整体重排(实测 5000 行 74ms)。
-            h = QtGui.QFontMetrics(self.log_view.font()).lineSpacing() + int(round(tk(2)))
+            h = QtGui.QFontMetrics(self.log_view.font()).lineSpacing() + int(round(tk(5)))
             bf = QtGui.QTextBlockFormat()
             bf.setLineHeight(float(h), QtGui.QTextBlockFormat.FixedHeight.value)
             cursor.setBlockFormat(bf)
@@ -1026,8 +995,11 @@ class HistoryDialog(QtWidgets.QDialog):
             cursor.insertText(text + "\n", fmt)
         cursor.endEditBlock()
         if not append:
-            # 回到顶部:不用 moveCursor(Start) —— 它会让 QTextEdit 为「光标可见」把整篇
-            # 再排一遍(实测 5000 行 42ms);只读视图不需要光标位置,滚到 0 即可。
+            # 初次显示时 Qt 会自动滚到插入光标，单独重置滚动条会被覆盖。
+            # 切档时视图已经可见，避免为定位光标再次排版整篇长日志。
+            if not self.log_view.isVisible():
+                cursor.setPosition(0)
+                self.log_view.setTextCursor(cursor)
             self.log_view.verticalScrollBar().setValue(0)
 
     def _toggle_zoom(self, _checked=False):
@@ -1036,6 +1008,8 @@ class HistoryDialog(QtWidgets.QDialog):
         布局瞬间切换,动感交给右栏整块滑一下(同 Tk 的 `_滑内容`:160ms OutCubic、30px)。
         """
         on = not self._zoomed
+        self.right_host._anim.stop()
+        self.right_host._finish_slide()
         self._zoomed = on
         self.list_widget.setVisible(not on)
         self.detail.setVisible(not on)
@@ -1053,94 +1027,64 @@ class HistoryDialog(QtWidgets.QDialog):
             self._did_initial_slide = True
             self.right_host.slide_in(+1)
     # ---------- 详情 ----------
+    def _empty_title(self):
+        return tr("没有匹配的档案") if self._all_records else tr("没有档案")
+
     def _detail_html(self, rec):
-        """概览:标题(时间 · 类型)、结果、源 / 目标、四行统计(数字上色)、耗时、失败条数。"""
+        """可选择、可复制的路径与四列统计，按可用宽度排版。"""
         import html
-        from core.history_view import stat_rows, result_kind, failed_count
-        t = self._theme()
-        muted = t.get("muted_fg", "#888")
+        from core.history_view import stat_rows, failed_count
+        t, c = self._theme(), self.colors
+        muted, ink = c["soft"], c["ink"]
         num = t.get("data_num_fg", "#6a1b9a")
         warn = t.get("log_warning_fg", "#e65100")
         ok = t.get("ok_fg", "#2e7d32")
         bad = t.get("fail_fg", "#c62828")
 
-        def esc(v):
-            return html.escape(str(v))
-
-        def span(color, text):
-            return "<span style='color:%s'>%s</span>" % (color, esc(text))
-
-        # 外层统一为 2 列满宽表（标签列定宽 + 内容列占满剩余宽度），确保源目录/目标目录长路径
-        # 绝不会被统计列挤成多行；统计行在内容列内用固定列宽的 3 列小表，既舒展排开又四行垂直对齐。
-        unit_text = tr(" 个").strip()
-        skip_label = tr("跳过")
-        fail_label = tr("失败")
-
-        rows = []
-
-        def add(label, value_html):
-            # Tk 每行 Label 自带 2px 边距 + 行间 pady 3 → 行距约 24 逻辑(文字只有 16)
-            rows.append(
-                "<tr>"
-                "<td width='74' style='color:%s;padding-right:16px;padding-bottom:8px;"
-                "vertical-align:top;white-space:nowrap'>%s</td>"
-                "<td style='padding-bottom:8px'>%s</td>"
-                "</tr>"
-                % (muted, esc(label), value_html)
-            )
-
-        def add_stat(label, success, skipped, failed, *, empty_mode=False):
-            c_skip = muted if empty_mode else (warn if skipped else muted)
-            c_fail = muted if empty_mode else (bad if failed else ok)
-            c1 = "%s&nbsp;%s" % (span(num, success), span(muted, unit_text))
-            c2 = ("%s&nbsp;&nbsp;%s" % (span(muted, skip_label), span(c_skip, skipped))
-                  if skipped is not None else "")
-            c3 = "%s&nbsp;&nbsp;%s" % (span(muted, fail_label), span(c_fail, failed))
-            inner = (
-                "<table style='border-collapse:collapse'><tr>"
-                "<td width='105' style='padding-right:16px;white-space:nowrap'>%s</td>"
-                "<td width='105' style='padding-right:16px;white-space:nowrap'>%s</td>"
-                "<td style='white-space:nowrap'>%s</td>"
-                "</tr></table>"
-                % (c1, c2, c3)
-            )
-            add(label, inner)
+        def span(color, text, extra=""):
+            return f'<span style="color:{color};{extra}">{html.escape(str(text))}</span>'
 
         if not rec:
-            # Tk mw_migration.py:747-756 的「没有档案」骨架:标题 + 源/目标/统计/耗时/失败全是 — 或 0
-            data = t.get("data_fg", "#1565c0")
-            head = ("<div style='font-size:13pt;font-weight:bold;margin-bottom:4px'>%s</div>"
-                    "<div style='font-size:9pt;margin-bottom:6px'>&nbsp;</div>" % esc(tr("没有档案")))
-            add(tr("源目录"), span(data, "—"))
-            add(tr("目标目录"), span(data, "—"))
-            for name, success, skipped, failed in stat_rows({}):
-                add_stat(tr(name), success, skipped, failed, empty_mode=True)
-            add(tr("耗时"), span(num, "—"))
-            add(tr("失败"), span(muted, "—"))
-            table = "<table width='100%%' style='border-collapse:collapse'>%s</table>" % "".join(rows)
-            return "<div style='font-size:9pt'>%s%s</div>" % (head, table)
+            hint = (tr("换个关键词，或清除搜索以查看所有档案。") if self._all_records else
+                    tr("还没有迁移记录，完成一次迁移或模拟后会显示在这里。"))
+            return (span(ink, self._empty_title(), "font-size:14pt;font-weight:bold") + "<br><br>"
+                    + span(muted, hint) + "<br><br>" + span(muted, tr("源目录") + "  —     "
+                                                           + tr("目标目录") + "  —"))
 
         mode = tr("模拟运行") if rec.get("mode") == "dry" else tr("实际迁移")
-        result = rec.get("result") or ""
-        kind_color = {"ok": ok, "warn": warn, "fail": bad}[result_kind(rec)]
-        title = trp("{0}　·　{1}", rec.get("time", "?"), mode)
-        head = ("<div style='font-size:13pt;font-weight:bold;margin-bottom:4px'>%s</div>"
-                "<div style='font-size:9pt;color:%s;margin-bottom:6px'>%s</div>"
-                % (esc(title), kind_color, esc(tr(result) if result else "—")))
+        title = span(ink, rec.get("time") or "?", "font-size:14pt;font-weight:bold")
+        status = span(_result_color(rec, t), tr(str(rec.get("result") or "—")), "font-weight:bold")
+        head = (f'<table width="100%" cellspacing="0" cellpadding="0"><tr>'
+                f'<td>{title} &nbsp; {span(muted, mode)}</td>'
+                f'<td align="right" valign="middle">{status}</td></tr></table>')
+        paths = [(tr("源目录"), rec.get("source")), (tr("目标目录"), rec.get("target"))]
         if rec.get("rolled_back"):
-            add(tr("已回滚"), esc(rec.get("rollback_time") or tr("是")))
-        data = t.get("data_fg", "#1565c0")
-        add(tr("源目录"), span(data, rec.get("source") or "—"))
-        add(tr("目标目录"), span(data, rec.get("target") or "—"))
-        for name, success, skipped, failed in stat_rows(rec):
-            add_stat(tr(name), success, skipped, failed, empty_mode=False)
-        duration = rec.get("duration")
-        add(tr("耗时"), span(num, trp("{0} 秒", duration if duration is not None else "—")))
-        nfail = failed_count(rec)
-        add(tr("失败"), span(bad, trp("{0} 条（详见日志）", nfail)) if nfail else span(ok, tr("无")))
+            paths.append((tr("已回滚"), rec.get("rollback_time") or tr("是")))
+        route = '<table width="100%" cellspacing="0" cellpadding="0" style="margin-top:9px;margin-bottom:6px">'
+        for label, value in paths:
+            route += ('<tr><td style="padding-right:14px; padding-bottom:4px; white-space:nowrap">'
+                      + span(muted, label) + '</td><td width="88%">' + span(ink, value or "—") + '</td></tr>')
+        route += '</table>'
 
-        table = "<table width='100%%' style='border-collapse:collapse'>%s</table>" % "".join(rows)
-        return "<div style='font-size:9pt'>%s%s</div>" % (head, table)
+        tiles = []
+        for name, success, skipped, failed in stat_rows(rec):
+            info = []
+            if skipped is not None:
+                info.append(span(muted, tr("跳过")) + " " + span(warn if skipped else muted, skipped))
+            info.append(span(muted, tr("失败")) + " " + span(bad if failed else muted, failed))
+            bg = _mix(QtGui.QColor(c["tile"]), QtGui.QColor(bad), .10).name() if failed else c["tile"]
+            total = span(num, success, "font-size:15pt;font-weight:bold")
+            tiles.append(f'<td width="25%" bgcolor="{bg}">{span(ink, tr(name))}<br>'
+                         + total + '<br><span style="font-size:8pt">' + " &nbsp; ".join(info) + "</span></td>")
+        stats = ('<table width="100%" cellspacing="4" cellpadding="8">'
+                 '<tr>' + "".join(tiles) + "</tr></table>")
+        duration = rec.get("duration")
+        elapsed = span(num, trp("{0} 秒", duration if duration is not None else "—"))
+        nfail = failed_count(rec)
+        failures = span(bad, trp("{0} 条（详见日志）", nfail)) if nfail else span(ok, tr("无"))
+        tail = (span(muted, tr("耗时")) + " &nbsp;" + elapsed + " &nbsp; · &nbsp; "
+                + span(muted, tr("失败")) + " &nbsp;" + failures)
+        return head + route + stats + '<p style="margin-top:5px">' + tail + "</p>"
 
     def _head_html(self, rec):
         """放大时留在顶上那一条:时间 · 模式 + 结果(同 Tk 的顶条,不随概览一起藏)。"""
@@ -1161,10 +1105,14 @@ class HistoryDialog(QtWidgets.QDialog):
     def _set_buttons_for(self, rec):
         """回滚钮只有在「这条记录有自己的备份」时才可点(早期记录没有)。"""
         busy = self._rb_thread is not None
+        self.close_btn.setEnabled(not busy)
         has = bool(rec) and not busy
         self.delete_btn.setEnabled(has)
         self.apply_btn.setEnabled(has)                    # 没选中 / 回滚在跑时都不能应用
-        self.clear_btn.setEnabled(bool(self.records) and not busy)
+        filtered = bool(self.search.text().strip())
+        self.clear_btn.setEnabled(bool(self.records) and not busy and not filtered)
+        self.clear_btn.setToolTip(tr("清除搜索后可清空全部档案") if filtered else "")
+        self.zoom_btn.setEnabled(bool(rec) or self._zoomed)
         can_rb = False
         if rec and not busy:
             can_rb = self._record_backup_dir(rec) is not None
@@ -1218,7 +1166,7 @@ class HistoryDialog(QtWidgets.QDialog):
         self._refresh(keep_row=self.list_widget.currentRow())
 
     def _clear_all(self):
-        if not self.records:
+        if not self.records or self.search.text().strip():
             return
         if QtWidgets.QMessageBox.question(
                 self, tr("清空"), tr("确定清空全部迁移历史?此操作不可撤销。")) \
@@ -1334,6 +1282,11 @@ class HistoryDialog(QtWidgets.QDialog):
             QtWidgets.QMessageBox.critical(
                 self, tr("回滚失败"), tr("回滚未成功,请查看主界面日志。"))
         self._refresh(keep_row=self.list_widget.currentRow())
+
+    def reject(self):
+        # Esc 和底部关闭按钮直接调用 reject，绕过 closeEvent。
+        if self._rb_thread is None:
+            super().reject()
 
     def closeEvent(self, event):
         # 回滚进行中不许关窗(避免线程还在写文件时窗口被销毁)

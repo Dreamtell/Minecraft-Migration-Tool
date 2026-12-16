@@ -1,5 +1,12 @@
 # Qt 主界面分册（Hand-off · Qt）
 
+### 2026-12-16 迁移历史
+
+`ui/qt_main/history.py` 的 `HistoryDialog` 按窗口主题选择深浅色。Ctrl+F 聚焦档案搜索。
+`_all_records` 保存完整列表，`records` 与当前可见行一一对应。搜索时禁用清空全部。
+切换档案会重置警告和错误筛选，筛选期间取消滑入后的分批日志追加，放大前先完成追加。
+回滚期间同时拦截窗口关闭和 Esc。回归用 `python -B tools/test_qt_main_history_parity.py`。
+
 ### 2026-12-16 区块交互动效
 
 `chunk_motion.py` 使用 `utils.fx` 的四档时长。菜单滑动高亮、按钮波纹、弹窗顶边和标签扫光只刷新各自控件。框选时选区立即更新，松手后计数标签只播放一次。不要给地图或整个窗口套透明度效果，以免拖慢 Y 切层。

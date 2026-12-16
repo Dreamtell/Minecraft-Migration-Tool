@@ -220,6 +220,64 @@ class _WinBase(unittest.TestCase):
 
 
 class HistoryDialogViewTests(_WinBase):
+    def test_filter_search_and_delete_only_the_match(self):
+        history_store.save_record(rec(id="a", epoch=1, source="D:/Builder", result="有失败"))
+        history_store.save_record(rec(id="b", epoch=2, source="D:/Sky", result="成功"))
+        d = self.dialog()
+        d.search.setText("buILd")
+        self.assertEqual(d._current()["id"], "a")
+        self.assertIn("1 / 2", d.header.text())
+        self.assertIn("374", d.list_widget.item(0).toolTip())
+        self.assertFalse(d.clear_btn.isEnabled())
+        with mock.patch.object(QtWidgets.QMessageBox, "question", return_value=QtWidgets.QMessageBox.Yes):
+            d._clear_all()
+            self.assertEqual(len(history_store.list_records()), 2)
+            d._delete_current()
+        self.assertIsNone(d._current())
+        self.assertFalse(d.apply_btn.isEnabled())
+        self.assertIn("没有匹配", d.detail.toPlainText())
+        self.assertEqual(d.log_view.toPlainText(), "")
+        d.search.clear()
+        self.assertEqual(d._current()["id"], "b")
+        self.assertTrue(d.clear_btn.isEnabled())
+
+    def test_search_preserves_selected_record_and_avoids_rereading_the_log(self):
+        history_store.save_record(rec(id="a", epoch=1, result="有失败"))
+        history_store.save_record(rec(id="b", epoch=2, result="成功"))
+        d = self.dialog()
+        d.list_widget.setCurrentRow(1)
+        with mock.patch.object(history_store, "load_record") as load:
+            d.search.setText("失败")
+            d.search.clear()
+            d.search.setText("2026-11")
+            self.assertEqual(d._current()["id"], "a")
+            load.assert_not_called()
+
+    def test_long_paths_are_preserved_and_do_not_push_out_log(self):
+        target = "C:/" + "folder <abc> & test/" * 24 + "End"
+        history_store.save_record(rec(target=target))
+        d = self.dialog()
+        d.resize(880, 520)
+        d.show()
+        pump(60)
+        self.assertIn(target, d.detail.toPlainText())
+        self.assertGreater(d.log_view.height(), 65)
+        self.assertGreater(d.detail.verticalScrollBar().maximum(), 0)
+
+    def test_cannot_reject_while_rollback_is_busy(self):
+        d = self.dialog()
+        d.show()
+        d._rb_thread = object()
+        try:
+            d._set_buttons_for(None)
+            self.assertFalse(d.close_btn.isEnabled())
+            d.reject()
+            self.assertTrue(d.isVisible())
+        finally:
+            d._rb_thread = None
+        d.reject()
+        self.assertFalse(d.isVisible())
+
     def test_history_actions_have_semantic_button_kinds(self):
         d = self.dialog()
         # 「⤢ 放大」在 Tk 里是细边文字链,不是语义色按钮(见 mw_migration.py:605-608)
@@ -485,6 +543,10 @@ class HistoryDialogLogTests(_WinBase):
         elapsed = time.perf_counter() - t0
         self.assertEqual(d.log_count.text(), "2000 行")
         self.assertLess(elapsed, 3.0, "2000 行日志渲染 %.2fs 太慢" % elapsed)
+        d.show()
+        pump(230)
+        self.assertGreater(d.log_view.verticalScrollBar().maximum(), 0)
+        self.assertEqual(d.log_view.verticalScrollBar().value(), 0)
 
     def test_log_follows_the_theme_colors(self):
         history_store.save_record(rec())
@@ -575,6 +637,32 @@ class HistoryDialogScrollResetTests(_WinBase):
 
 
 class HistoryDialogZoomTests(_WinBase):
+    def test_issue_filter_during_slide_and_restore(self):
+        lines = [["INFO", str(i)] for i in range(400)] + [["WARNING", "warn"], ["ERROR", "error"]]
+        history_store.save_record(rec(id="a", epoch=1, log_lines=lines))
+        history_store.save_record(rec(id="b", epoch=2, log_lines=[["INFO", "clean"]]))
+        d = self.dialog()
+        d.show()
+        self.assertFalse(d.issues_btn.isEnabled())
+        d.list_widget.setCurrentRow(1)
+        d.issues_btn.click()
+        pump(260)
+        self.assertEqual(d.log_view.toPlainText().splitlines(), ["warn", "error"])
+        self.assertEqual(d.log_count.text(), "2 行")
+        d.issues_btn.click()
+        self.assertEqual(len(d.log_view.toPlainText().splitlines()), 402)
+        d.list_widget.setCurrentRow(0)
+        d.list_widget.setCurrentRow(1)
+        d.zoom_btn.click()
+        pump(260)
+        self.assertIn("399", d.log_view.toPlainText())
+        d.issues_btn.click()
+        d.search.setText("no-match")
+        self.assertFalse(d.issues_btn.isChecked())
+        self.assertIn("没有匹配", d.zoom_head.text())
+        d.zoom_btn.click()
+        self.assertTrue(d.list_widget.isVisible())
+
     def test_zoom_hides_the_list_and_overview_then_restores(self):
         history_store.save_record(rec())
         d = self.dialog()
