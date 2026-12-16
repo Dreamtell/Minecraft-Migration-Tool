@@ -419,6 +419,39 @@ class WindowLookTests(unittest.TestCase):
         self.assertFalse(btn._holo_timer.isActive())
         self.assertFalse(btn._holo_prec.held)
 
+    def test_chunk_terrain_animation_is_scoped_and_stops_when_inactive(self):
+        from utils import fx
+        self.addCleanup(fx.set_level, fx.current())
+        fx.set_level("standard")
+        w = self.make()
+        btn = w.chunk_btn
+        terrain = btn._terrain
+        self.assertTrue(terrain.isActive())
+        self.assertIsNone(w.settings_btn._terrain)
+        self.assertIsNone(w.crash_btn._terrain)
+        for hover in (0.0, 1.0):
+            btn._t = hover
+            terrain.phase = 0.0
+            start = btn.grab().toImage()
+            terrain.phase = 0.25
+            self.assertNotEqual(start, btn.grab().toImage())
+            terrain.phase = 1.0
+            self.assertEqual(start, btn.grab().toImage())
+        btn.setEnabled(False)
+        self.assertFalse(terrain.isActive())
+        btn.setEnabled(True)
+        self.assertTrue(terrain.isActive())
+        fx.set_level("off")
+        btn.grab()
+        self.assertFalse(terrain.isActive())
+        fx.set_level("standard")
+        btn.grab()
+        self.assertTrue(terrain.isActive())
+        w.hide()
+        self.assertFalse(terrain.isActive())
+        w.show()
+        self.assertTrue(terrain.isActive())
+
     def test_crash_btn_uses_radar_button_and_respects_fx_and_seam(self):
         """顶栏「🩺 崩溃诊断」使用方案 A 雷达激光按钮，联动 fx_level、禁用态、无缝回绕且隐藏停表。"""
         from utils import fx

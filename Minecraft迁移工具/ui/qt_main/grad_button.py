@@ -164,6 +164,21 @@ class _IconPainter:
 class GradientButton(QtWidgets.QPushButton):
     """自绘渐变按钮。接口仍按 QPushButton 用(text/clicked/setEnabled/setFixedSize)。"""
 
+    _terrain = None
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        # 顶栏组装完才有父窗口，按实例绑定，避免依赖翻译后的标题。
+        if getattr(self.window(), "chunk_btn", None) is self:
+            if self._terrain is None:
+                self._terrain = _ChunkTerrain(self)
+            self._terrain.sync()
+
+    def hideEvent(self, e):
+        if self._terrain is not None:
+            self._terrain.stop()
+        super().hideEvent(e)
+
     def __init__(self, text="", kind=None, theme=None, height=30, width=None,
                  font_pt=9.0, bold=True, icon_only=False, icon=None, parent=None,
                  colors=None, click_guard_ms=300):
@@ -384,6 +399,8 @@ class GradientButton(QtWidgets.QPushButton):
             self._press = 0.0
             self._sweep = -1.0
         super().changeEvent(e)
+        if self._terrain is not None and e.type() == QtCore.QEvent.EnabledChange:
+            self._terrain.sync()
         self.update()
 
     # ---- 绘制 ----
@@ -399,7 +416,10 @@ class GradientButton(QtWidgets.QPushButton):
                           self.width() - 2 * padx, self.height() - 2 * pady)
         # Tk:radius = min(8, height // 3)(整除;20 高的 📌 是 6,不是 6.67)
         radius = tk(max(0, min(8, int(self._h) // 3)))
-        if enabled:
+        if enabled and self._terrain is not None:
+            c1 = _mix("#176958", "#259977", t)
+            c2 = _mix("#102945", "#124862", t)
+        elif enabled:
             c1, c2 = self.colors()
             # 悬停:整面向白混(同 Tk _brighten 的 6 档:顶层 4 档 = 0.30×1.18×4/5 = 28.3%,
             # OutBack 过冲到 5 档时到 35.4%;上限 0.36)
@@ -424,6 +444,9 @@ class GradientButton(QtWidgets.QPushButton):
         g.setColorAt(1.0, QtGui.QColor(c2))
         p.setBrush(QtGui.QBrush(g))
         p.drawRoundedRect(r, radius, radius)
+        if enabled and self._terrain is not None:
+            self._terrain.paint(p, r, radius, t, press)
+            return
         # 扫光:一条竖直亮带从左扫到右(alpha 上限 44、宽 55%)
         if enabled and self._sweep >= 0.0:
             path = QtGui.QPainterPath()
@@ -455,7 +478,8 @@ class GradientButton(QtWidgets.QPushButton):
         corner = self._corner_paint_color()
         # 静止态（无悬停/按下/扫光动画）走高分屏位图缓存，避免动态壁纸 60fps 时
         # 几十个按钮每帧都重画渐变、三层投影和文字。
-        if t == 0.0 and press == 0.0 and self._sweep < 0.0 and self.width() > 0 and self.height() > 0:
+        if ((self._terrain is None or not enabled) and t == 0.0 and press == 0.0 and self._sweep < 0.0
+                and self.width() > 0 and self.height() > 0):
             wdpr = float(self.devicePixelRatioF() or 1.0)
             key = (
                 self.width(), self.height(), round(wdpr, 3), round(dpr, 3),
@@ -508,6 +532,119 @@ class GradientButton(QtWidgets.QPushButton):
                        QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, rest)
             return
         p.drawText(r, QtCore.Qt.AlignCenter, text)
+
+
+class _ChunkTerrain(QtCore.QTimer):
+    """区块管理的等距地图、浮岛和选区。低频刷新背景，交互沿用按钮的动画。"""
+
+    def __init__(self, button):
+        super().__init__(button)
+        self.phase = 0.0
+        self.clock = QtCore.QElapsedTimer()
+        self.tile = QtGui.QPolygonF([QtCore.QPointF(x, y) for x, y in
+                                    ((-6, 0), (0, -3), (6, 0), (0, 3))])
+        self.setInterval(40)
+        self.timeout.connect(self.tick)
+
+    def sync(self):
+        from utils import fx
+        btn = self.parent()
+        running = btn.isVisible() and btn.isEnabled() and fx.current() != "off"
+        if running == self.isActive():
+            return
+        if running:
+            self.clock.start()
+            self.start()
+        else:
+            self.stop()
+
+    def tick(self):
+        self.phase = (self.phase + self.clock.restart() / 3200) % 1.0
+        self.parent().update()
+
+    def paint(self, p, r, radius, hover, press):
+        btn = self.parent()
+        self.sync()
+        if not self.isActive():
+            hover = press = 0.0
+        p.save()
+        clip = QtGui.QPainterPath()
+        clip.addRoundedRect(r, radius, radius)
+        p.setClipPath(clip)
+        # 以 30 高的面板为坐标系，格子和小岛一起缩放。
+        unit = r.height() / 30
+        p.translate(r.left(), r.center().y())
+        p.scale(unit, unit)
+        width = r.width() / unit
+        phase = self.phase if self.isActive() else 0.0
+        sweep = btn._sweep if self.isActive() else -1
+        self._paint_map(p, width, phase, sweep, hover)
+        label = split_lead_symbol(_clean(btn.text()))[1]
+        label_w = btn.fontMetrics().horizontalAdvance(label) / unit
+        cx = (width - label_w - 26) / 2 + 10
+        self._paint_block(p, cx, math.sin(math.tau * phase), hover, press)
+        p.restore()
+        p.setFont(btn.font())
+        rect = QtCore.QRectF(r.left() + (cx + 16) * unit, r.top(), label_w * unit + 2, r.height())
+        align = QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter
+        p.setPen(QtGui.QColor("#0b2735"))
+        p.drawText(rect.translated(0, unit), align, label)
+        p.setPen(QtGui.QColor("#ffffff"))
+        p.drawText(rect, align, label)
+
+    def _paint_map(self, p, width, phase, sweep, hover):
+        cursor = (width + 36) * sweep - 18
+        p.setPen(QtGui.QPen(QtGui.QColor(134, 255, 210, 36), 0.6))
+        for x in range(-30, int(width) + 31, 12):
+            p.drawLine(QtCore.QLineF(x - 30, -15, x + 30, 15))
+            p.drawLine(QtCore.QLineF(x - 30, 15, x + 30, -15))
+        p.setPen(QtCore.Qt.NoPen)
+        for col in range(int(width / 6) + 2):
+            x = col * 6
+            glow = max(0, 1 - abs(x - cursor) / 18) if sweep >= 0 else 0
+            pulse = math.cos(math.tau * (phase - col / 10))
+            for side in (-1, 1):
+                y = side * (12 - 3 * (col % 2))
+                alpha = 28 + 22 * pulse * side + 95 * glow + 25 * hover
+                p.setBrush(QtGui.QColor(100, 255, 176, int(alpha)))
+                p.drawPolygon(self.tile.translated(x, y))
+
+    def _paint_block(self, p, cx, wave, hover, press):
+        p.save()
+        p.translate(cx, 0)
+        p.setBrush(QtGui.QColor(0, 12, 28, 110))
+        p.drawEllipse(QtCore.QRectF(-9, 7, 18, 5))
+        p.translate(0, wave * 1.2 - hover * 2 + press * 3)
+        # 两层土壤和草皮，共用菱形顶面。
+        for y, left, right in ((1, "#cb854a", "#844730"), (-4, "#69cd55", "#289666")):
+            for sign, color in ((-1, left), (1, right)):
+                p.setBrush(QtGui.QColor(color))
+                p.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(x, y + dy) for x, dy in
+                              ((0, 4), (sign * 9, 0), (sign * 9, 5), (0, 9))]))
+        for x, y, color in ((-7, 3, "#f9bb63"), (-4, 5, "#a86437"), (3, 5, "#b36b3d"),
+                            (5, 1, "#289666"), (-5, 3, "#69cd55")):
+            p.fillRect(QtCore.QRectF(x, y, 2, 2), QtGui.QColor(color))
+        p.scale(1.5, 4 / 3)
+        p.setBrush(QtGui.QColor("#baff74"))
+        p.drawPolygon(self.tile.translated(0, -3))
+        p.restore()
+        # 用已通过防连点守卫的点击时间驱动碎粒，快速点按也能看到完整反馈。
+        burst = (time.perf_counter() - self.parent()._click_at) / 0.42
+        if self.isActive() and 0 <= burst < 1:
+            p.setBrush(QtGui.QColor(255, 230, 125, int(255 * (1 - burst))))
+            for dx, dy in ((-15, -8), (-22, -3), (-17, 6), (12, -10), (13, 4)):
+                x = cx + dx * (0.4 + burst)
+                y = dy * burst - 20 * burst * (1 - burst)
+                p.drawRect(QtCore.QRectF(x, y, 2, 2))
+        # 悬停时四角收拢，按下时向外弹开。
+        if hover > 0 or press > 0:
+            p.setPen(QtGui.QPen(QtGui.QColor(255, 229, 125, int(235 * min(1, hover + press))), 1.4))
+            for sx in (-1, 1):
+                for sy in (-1, 1):
+                    x = cx + sx * (15 - 3 * hover + 2 * press)
+                    y = sy * (14 - 3 * hover + 2 * press)
+                    p.drawLine(QtCore.QLineF(x, y, x - sx * 3, y))
+                    p.drawLine(QtCore.QLineF(x, y, x, y - sy * 3))
 
 
 class _HoloPrecGuard:
