@@ -37,6 +37,7 @@ if _QT_DIR.is_dir() and str(_QT_DIR) not in sys.path:
 from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
 from ui.qt_main import look  # noqa: E402
+from ui.qt_main.chunk_tools import ChunkTools  # noqa: E402
 from ui.qt_main.dialog_style import theme_for  # noqa: E402
 from ui.qt_main.folder_picker import pick_folders  # noqa: E402
 from ui.qt_main.smooth import SmoothScrollArea  # noqa: E402
@@ -82,6 +83,10 @@ _ACTION_NAMES = {
 
 # 忙碌时状态行的阶段文案
 _PHASE_TEXT = {
+    "inspect": "正在读取区块…",
+    "edit_preview": "正在检查区块修改…",
+    "edit_apply": "正在准备备份并写入区块…",
+    "sum": "正在统计选区…",
     "preview": "正在扫描…",
     "terrain": "正在加载地图…",
     "select_all": "正在扫描…",
@@ -526,6 +531,32 @@ class _ChunkWorkerBase(QtCore.QObject):
         raise NotImplementedError
 
 
+class ToolWorker(_ChunkWorkerBase):
+    def __init__(self, action, dim, selection, request=None, expected=None, backup=None):
+        super().__init__()
+        self.action, self.dim, self.selection = action, dim, selection
+        self.cancel = threading.Event() if action in ("edit_preview", "sum") else None
+        self.request, self.expected, self.backup = request, expected, backup
+
+    def _work(self):
+        from core.mca.editor import edit_chunks, inspect_chunk, sum_selection
+        if self.action == "inspect":
+            point = next(iter(self.selection))
+            result = dict(point=point, **inspect_chunk(self.dim, point))
+        elif self.action == "sum":
+            result = sum_selection(self.dim, self.selection, self.request, cancel=self.cancel,
+                                   progress=self.progress.emit)
+            result["metric"] = self.request
+        else:
+            result = edit_chunks(self.dim, self.selection, self.request,
+                                 expected=self.expected, backup=self.backup, cancel=self.cancel,
+                                 progress=self.progress.emit if self.cancel else None)
+            result["request"] = self.request
+        result["dim"] = self.dim
+        result["selection"] = self.selection
+        return result
+
+
 class _SelectionFileWorker(_ChunkWorkerBase):
     """选区交换文件可能有数百万行，读取、校验和原子写入均放在后台。"""
 
@@ -790,6 +821,7 @@ class ChunkPreview(QtWidgets.QWidget):
         self._hover_block = None
         self._keys = set()
         self._selection = None           # core.mca.Selection
+        self.overlay_tiles = {}
         self._editable = True
         self._disabled = True
         self._render_height = 319
@@ -1267,6 +1299,9 @@ class ChunkPreview(QtWidgets.QWidget):
             else:
                 reference[coord] = image
                 painter.drawPixmap(rect, image, QtCore.QRectF(image.rect()))
+            overlay = self.overlay_tiles.get(coord)
+            if overlay and overlay[0] is not None:
+                painter.drawPixmap(rect, overlay[0], QtCore.QRectF(0, 0, 32, 32))
             self._draw_selection(painter, *coord, rect, image is None)
         self._reference = reference
 
@@ -1505,12 +1540,14 @@ class ChunkPreview(QtWidgets.QWidget):
             self._offset = QtCore.QPointF(-self.width() / 2.0,
                                           self.height() / 2.0 * -1.0)
         super().resizeEvent(event)
+        if self._dim_dir:
+            self.viewChanged.emit()
 
 
 # ======================================================================
 # 窗口
 # ======================================================================
-class ChunkWindow(QtWidgets.QDialog):
+class ChunkWindow(QtWidgets.QDialog, ChunkTools):
     """区块管理窗口（非模态、单例复用；由 open_chunk_window 创建）。"""
 
     def __init__(self, host=None, theme=None, world_dir=None):
@@ -2331,28 +2368,7 @@ class ChunkWindow(QtWidgets.QDialog):
                    lambda: self._choose_selection(save=True))
 
         tools = self.menu_bar.addMenu(tr("工具"))
-        add_action(tools, "tools_import", tr("导入区块"), self.start_import_scan,
-                   "Ctrl+Shift+I")
-        add_action(tools, "tools_filter", tr("筛选区块"), self.start_scan, "Ctrl+F")
-        add_action(tools, "tools_fields", tr("更改字段"), enabled=False,
-                   tooltip=tr("当前版本尚未接入字段编辑"))
-        add_action(tools, "tools_edit", tr("编辑区块"), enabled=False,
-                   tooltip=tr("当前版本尚未接入区块编辑"))
-        add_action(tools, "tools_swap", tr("交换区块"), enabled=False,
-                   tooltip=tr("当前版本尚未接入区块交换"))
-        add_action(tools, "tools_overlay", tr("编辑叠加"), enabled=False,
-                   tooltip=tr("当前版本尚未接入叠加编辑"))
-        add_action(tools, "tools_next_overlay", tr("下一个叠加"), enabled=False,
-                   tooltip=tr("当前版本尚未接入叠加浏览"))
-        add_action(tools, "tools_next_overlay_type", tr("下一个叠加类型"), enabled=False,
-                   tooltip=tr("当前版本尚未接入叠加浏览"))
-        add_action(tools, "tools_unloaded", tr("未加载区"), enabled=False,
-                   tooltip=tr("当前版本尚未接入未加载区筛选"))
-        tools.addSeparator()
-        add_action(tools, "tools_preview", tr("预览"), self.start_scan)
-        add_action(tools, "tools_delete", tr("删除选中"), self.start_delete)
-        add_action(tools, "tools_export", tr("导出选中"), self.start_export)
-        add_action(tools, "tools_import_legacy", tr("导入"), self.start_import)
+        self._build_tools(tools, add_action)
         root.insertWidget(0, self.menu_bar)
 
     def _invert_selection(self):
@@ -2379,6 +2395,7 @@ class ChunkWindow(QtWidgets.QDialog):
     def _clear_map_cache(self):
         if self.is_busy():
             return
+        self._reset_overlay()
         self.preview_map.invalidate_tiles()
         self._reset_terrain_requests()
         self._queue_visible_regions(self.preview_map.dimension() or self._terrain_dim or self._scan_dim)
@@ -2508,6 +2525,14 @@ class ChunkWindow(QtWidgets.QDialog):
         c = _colors(self._theme)
         self.setStyleSheet("""
             QDialog { background: %(bg)s; }
+            QMenuBar, QMenu, QTableWidget, QHeaderView::section {
+                background: %(field)s; color: %(fg)s; gridline-color: %(edge)s;
+            }
+            QMenu { border: 1px solid %(edge)s; padding: 3px; }
+            QMenu::item { padding: 5px 12px; }
+            QMenu::separator { height: 1px; background: %(edge)s; margin: 3px 5px; }
+            QMenu::item:disabled { color: %(disabled)s; }
+            QMenu::item:selected:enabled, QMenuBar::item:selected { background: %(hover)s; }
             QLabel, QCheckBox { color: %(fg)s; background: transparent; }
             QLabel#modeLabel {
                 background: %(tint)s; color: %(accent)s; font-weight: bold;
@@ -2734,6 +2759,7 @@ class ChunkWindow(QtWidgets.QDialog):
             self._reset_terrain_requests()
             self._hover_block = None
             self.preview_map.clear()
+            self._reset_overlay()
             self._show_selection(None)
         if not silent:
             self._log(tr("已清空选区"))
@@ -2874,6 +2900,8 @@ class ChunkWindow(QtWidgets.QDialog):
             self._hover_block = None
         else:
             self._hover_block = (int(block_x), int(block_z))
+        if self._metric:
+            self._show_overlay_label()
         self._update_map_status()
 
     def _update_map_status(self):
@@ -2927,7 +2955,7 @@ class ChunkWindow(QtWidgets.QDialog):
         self.import_src_browse_btn.setEnabled(not busy)
         self.progress_bar.setVisible(busy)
         self.cancel_btn.setVisible(self._busy and self._busy_action in (
-            "preview", "terrain", "select_all", "import_scan"))
+            "preview", "terrain", "select_all", "import_scan", "edit_preview", "sum"))
         self.delete_btn.setEnabled(editable and has_sel)
         self.backup_check.setEnabled(not busy)
         self.backup_edit.setEnabled(not busy and self.backup_check.isChecked())
@@ -2948,34 +2976,17 @@ class ChunkWindow(QtWidgets.QDialog):
         self.overwrite_check.setEnabled(not busy)
         self.path_edit.setReadOnly(busy)
         self.expr_edit.setReadOnly(busy)
-        menu_actions = getattr(self, "_menu_actions", {})
-        if menu_actions:
-            menu_editable = editable
-            menu_has_sel = editable and has_sel
-            for key in ("selection_clear", "selection_invert", "selection_invert_regions",
-                        "selection_load_csv", "selection_clear_cache", "selection_rect",
-                        "selection_open", "selection_undo", "selection_redo"):
-                if key in menu_actions:
-                    menu_actions[key].setEnabled(
-                        menu_editable and not busy if key != "selection_clear_cache"
-                        else not busy)
-            for key in ("selection_export", "selection_delete", "selection_save_csv",
-                        "selection_save", "tools_delete", "tools_export"):
-                if key in menu_actions:
-                    enabled = menu_has_sel
-                    if key in ("selection_export", "tools_export"):
-                        enabled = enabled and bool(self.export_edit.text().strip())
-                    menu_actions[key].setEnabled(enabled)
-            for key in ("selection_all", "tools_filter", "tools_preview"):
-                if key in menu_actions:
-                    menu_actions[key].setEnabled(not busy and has_dim)
-            if "tools_import" in menu_actions:
-                source = self._import_source_dir()
-                menu_actions["tools_import"].setEnabled(
-                    not busy and bool(source) and not _same_path(source, self.current_dim_dir()))
-            if "tools_import_legacy" in menu_actions:
-                menu_actions["tools_import_legacy"].setEnabled(
-                    not busy and bool(self._import_scan) and imported > 0)
+        for name, button in (("clear", self.clear_sel_btn), ("undo", self.undo_sel_btn),
+                             ("redo", self.redo_sel_btn), ("all", self.select_all_btn),
+                             ("export", self.export_btn), ("delete", self.delete_btn),
+                             ("load_csv", self.load_sel_btn), ("save_csv", self.save_sel_btn),
+                             ("open", self.load_sel_btn), ("save", self.save_sel_btn),
+                             ("rect", self.rect_btn)):
+            self._menu_actions["selection_" + name].setEnabled(button.isEnabled())
+        self._menu_actions["selection_invert"].setEnabled(editable)
+        self._menu_actions["selection_invert_regions"].setEnabled(editable and has_sel)
+        self._menu_actions["selection_clear_cache"].setEnabled(not busy and self.preview_map.has_dimension())
+        self._refresh_tools(not busy and has_dim, editable, has_sel)
         self._restore_button_labels()
 
     def _restore_button_labels(self):
@@ -2998,6 +3009,7 @@ class ChunkWindow(QtWidgets.QDialog):
         else:
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(0)
+            self._schedule_overlay()
             if self._terrain_queue and self._terrain_thread is None:
                 self._terrain_timer.start()
         self._refresh_actions()
@@ -3164,7 +3176,7 @@ class ChunkWindow(QtWidgets.QDialog):
         self._worker = None
         pending, self._pending = self._pending, None
         if pending is not None:
-            if self._closing:
+            if self._closing and self._busy_action != "edit_apply":
                 # 关窗后不再续跑自动任务，但必须把 busy 摘掉，
                 # 否则下次打开窗口所有按钮都是灰的。
                 self._set_busy(False)
@@ -3199,6 +3211,10 @@ class ChunkWindow(QtWidgets.QDialog):
         action = self._busy_action
         data = payload if isinstance(payload, dict) else {}
         self._last_payload = data
+        if action in ("inspect", "edit_preview", "edit_apply", "sum"):
+            # Dialog event loops must only run after the originating thread has finished.
+            self._queue_worker(lambda: self._finish_tool(data, action))
+            return
         if action in ("preview", "terrain", "select_all", "import_scan"):
             self._set_busy(False)
             self._on_scan_done(data, action)
@@ -3213,10 +3229,20 @@ class ChunkWindow(QtWidgets.QDialog):
         self._set_busy(False)
         self._on_op_done(data, action)
 
+    def _finish_tool(self, data, action):
+        self._set_busy(False)
+        if data.get("cancelled"):
+            self._set_status(tr("扫描已取消"))
+            return
+        self._set_status("")
+        self._tool_result(data, action)
+
     @QtCore.Slot(str)
     def _on_task_failed(self, message):
         action = self._busy_action
         self._set_busy(False)
+        if action == "edit_apply":
+            self._clear_map_cache()
         self._set_status(trp("操作失败：{0}", message), "error")
         self._log(trp("❌ {0}失败：{1}", self._action_name(action), message), "ERROR")
 
@@ -3275,6 +3301,7 @@ class ChunkWindow(QtWidgets.QDialog):
         self._reset_terrain_requests()
         self._terrain_dim = self._scan_dim
         self._show_selection(selection)
+        self._reset_overlay()
         if action == "terrain":
             self._set_status(trp("地形已加载 · 共 {0} 个区块（未选中）", count))
             self._log(trp("加载地图：{0} 个区块 · 不可读 {1} 个 · 坏区域 {2} 个",
@@ -3755,6 +3782,7 @@ class ChunkWindow(QtWidgets.QDialog):
     # ---------------- 生命周期 ----------------
     def showEvent(self, event):
         self._closing = False
+        self._schedule_overlay()
         super().showEvent(event)
 
     def closeEvent(self, event):
@@ -3764,6 +3792,9 @@ class ChunkWindow(QtWidgets.QDialog):
         线程由模块级 _LIVE_THREADS 兜着，退出时统一 wait_all_workers。
         """
         self._closing = True
+        self._overlay_timer.stop()
+        if self._overlay_reader:
+            self._overlay_reader.cancel.set()
         super().closeEvent(event)
 
 

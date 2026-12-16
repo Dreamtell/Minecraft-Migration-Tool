@@ -1,5 +1,11 @@
 # Qt 主界面分册（Hand-off · Qt）
 
+### 2026-12-16 区块管理工具菜单
+
+区块窗口的九个工具入口在 `ui/qt_main/chunk_tools.py`，沿用 `chunk_page.ToolWorker` 的后台任务与主线程确认流程。单选 Ctrl+B 编辑地形 NBT 已有标量，双选 Ctrl+M 交换地形、实体和 POI。Ctrl+N 默认只改选区，整个维度需手动指定。写入由 `core/mca/editor.py` 暂存并校验源文件，确认后强制备份，写入异常时尝试用快照恢复。操作前先退出游戏，跨文件写入不能保证断电原子性。
+
+Ctrl+H 配置当前窗口的热图，N 切换指标或关闭，O 切换配色。求和按选区内已生成的区块统计原值，反选仅遍历已有区域。测试用 `python -B tools/run_all.py qt_chunk -j 2`，覆盖临时存档、取消、备份、交换和外置文件。
+
 > 总入口是 `docs/HANDOFF.md`；本册只写 Qt 主界面（`Minecraft迁移工具/ui/qt_main/`）。
 > 最近更新：2026-12-07（分支 `feature/qt-update-fixes`，基于 `82629eb` + 12-07 工作区修补；
 > §1–§11 的函数/控件行号基线仍沿自 `8cd509a` 核对版，会随提交漂移，定位请以符号名为准）。
