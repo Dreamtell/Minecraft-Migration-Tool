@@ -746,7 +746,7 @@ class _VariantPanel(QtWidgets.QWidget):
         self.setAttribute(QtCore.Qt.WA_Hover)
 
     def mouseReleaseEvent(self, event):
-        if event.button() == QtCore.Qt.LeftButton and self.rect().contains(event.pos()):
+        if event.button() == QtCore.Qt.LeftButton and self.rect().contains(event.position().toPoint()):
             self.chosen.emit(self.index)
         super().mouseReleaseEvent(event)
 
