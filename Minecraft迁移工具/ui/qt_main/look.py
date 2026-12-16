@@ -170,15 +170,8 @@ def button_rules(theme):
     dis_face, dis_fg = tone(bg, 0.14), tone(bg, 0.68)
     out = []
     for kind, (c0, c1) in KIND_COLORS.items():
-        if kind in ("neutral", "theme") and (theme or {}).get("accent_gradient"):
-            c0, c1 = theme["accent_gradient"]
-            hover = _grad(*theme["accent_hover"])
-            ink = theme["accent_ink"]
-        else:
-            hover = _grad(mix_white(c0), mix_white(c1))
-            ink = "#ffffff"
         out.append(
-            'QPushButton[tone="%(k)s"]{background:%(n)s;color:%(ink)s;font-weight:bold;'
+            'QPushButton[tone="%(k)s"]{background:%(n)s;color:#ffffff;font-weight:bold;'
             'font-family:"Microsoft YaHei";font-size:9pt;'
             'border:none;border-radius:%(r)dpx;padding:0 9px;min-height:%(ht)dpx;max-height:%(ht)dpx;}'
             'QPushButton[tone="%(k)s"]:hover{background:%(h)s;}'
@@ -187,7 +180,7 @@ def button_rules(theme):
             # 禁用:单色面 + 暗字(同 Tk _disabled_face/_disabled_fg),必须排在 hover 之后
             'QPushButton[tone="%(k)s"]:disabled{background:%(df)s;color:%(dg)s;}'
             % {"k": kind, "r": BTN_RADIUS, "ht": BTN_HEIGHT, "n": _grad(c0, c1),
-               "h": hover, "ink": ink,
+               "h": _grad(mix_white(c0), mix_white(c1)),
                "df": dis_face, "dg": dis_fg})
     # 只有普通 QPushButton 走这里;自绘按钮见 grad_button.py
     out.append('QPushButton[kind="log"]{min-height:28px;max-height:28px;}')

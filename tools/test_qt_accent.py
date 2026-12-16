@@ -14,6 +14,7 @@ use_temp_config("mctool-accent-")
 install_qt_autorelease()
 from PySide6 import QtGui, QtWidgets
 from ui.qt_main import accent, look
+from ui.qt_main.grad_button import GradientButton
 from ui.qt_main.window import QtMainWindow
 from utils import config
 from utils.theme import DARK_THEME, LIGHT_THEME
@@ -40,9 +41,25 @@ class AccentTests(unittest.TestCase):
                 theme = accent.palette(base, color)
                 self.assertEqual(theme["theme_accent"], color.lower())
                 self.assertGreaterEqual(accent._contrast(theme["card_sel_bar"], base["entry_bg"]), 3)
-                for face in (*theme["accent_gradient"], *theme["accent_hover"]):
-                    self.assertGreaterEqual(accent._contrast(face, theme["accent_ink"]), 4.5)
+                self.assertGreaterEqual(accent._contrast(theme["card_sel_bar"], theme["accent_ink"]), 4.5)
             self.assertEqual(original, base)
+
+    def test_accent_preserves_button_states(self):
+        for base in (DARK_THEME, LIGHT_THEME):
+            custom = accent.palette(base, "#da941b")
+            self.assertEqual(look.button_rules(base), look.button_rules(custom))
+            for kind in ("neutral", "theme"):
+                button = GradientButton("测试", kind=kind, theme=base)
+                self.addCleanup(button.deleteLater)
+                for enabled, hover, press in ((True, 0, 0), (True, 1, 0), (True, 1, 1), (False, 0, 0)):
+                    with self.subTest(kind=kind, dark=look.is_dark(base), enabled=enabled, hover=hover, press=press):
+                        button.setEnabled(enabled)
+                        button._on_hover(hover)
+                        button._on_press(press)
+                        button.set_theme(base)
+                        original = button.grab().toImage()
+                        button.set_theme(custom)
+                        self.assertEqual(button.grab().toImage(), original)
 
     def test_settings_preview_toggle_restart_and_reset(self):
         config.save_raw_config({"theme": "dark", "theme_accent": "", "net_float_on": False})
@@ -50,14 +67,15 @@ class AccentTests(unittest.TestCase):
         w._open_settings()
         dialog = w._settings_dlg
         picker = dialog.accent_picker
-        w.history_btn.grab()
+        original_tab = w.tabs.theme["card_sel_bar"]
         original = w.history_btn.colors()
         picker.swatches["#8056de"].click()
         self.assertEqual(dialog._theme, w.theme)
         self.assertEqual(w.tabs.theme["card_sel_bar"], w.theme["card_sel_bar"])
-        self.assertEqual(w.history_btn.colors(), w.theme["accent_gradient"])
+        self.assertNotEqual(w.tabs.theme["card_sel_bar"], original_tab)
+        self.assertEqual(w.history_btn.colors(), original)
+        self.assertEqual(w.theme_btn.colors(), look.BTN_THEME)
         self.assertEqual(w.fail_btn.colors(), look.BTN_DANGER)
-        self.assertNotEqual(w.history_btn.colors(), original)
         self.assertEqual(config.load_raw_config()["theme_accent"], "#8056de")
         with patch.object(w, "_play_theme_reveal"):
             w._toggle_theme()

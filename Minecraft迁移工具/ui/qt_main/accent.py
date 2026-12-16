@@ -47,11 +47,8 @@ def palette(base, value):
         if _contrast(bar, bg) >= 3:
             break
     ink = _ink(bar)
-    away = "#ffffff" if ink == "#000000" else "#000000"
     tint = _mix(bg, bar, .20)
     return dict(base, theme_accent=raw, accent_ink=ink, card_sel_bar=bar,
-                accent_gradient=(bar, _mix(bar, away, .12)),
-                accent_hover=(_mix(bar, away, .16), _mix(bar, away, .28)),
                 switch_on=bar, card_sel_bg=tint, card_sel_fg=fg,
                 accent_bg=tint, highlight_bg=tint, ttk_select_bg=tint,
                 ttk_select_fg=fg, text_sel_bg=_mix(bg, bar, .32),
