@@ -6,6 +6,7 @@ from pathlib import Path
 from PySide6 import QtCore, QtGui, QtWidgets as W
 
 from utils.i18n import tr, trp
+from .chunk_motion import PulseLabel, ToolDialog
 
 # Default upper bounds in the native units stored by Minecraft.
 _METRICS = {
@@ -20,7 +21,7 @@ _PALETTES = (("蓝 → 红", "#238afa", "#ff3838"), ("绿 → 黄", "#009879", "
 
 
 def _form(parent, title, accept):
-    dialog = W.QDialog(parent)
+    dialog = ToolDialog(parent)
     dialog.setWindowTitle(tr(title))
     dialog.setMinimumWidth(420)
     layout = W.QFormLayout(dialog)
@@ -133,7 +134,7 @@ class ChunkTools:
         self._overlay_timer.setInterval(100)
         self._overlay_timer.timeout.connect(self._load_overlay)
         self.preview_map.viewChanged.connect(self._schedule_overlay)
-        self.overlay_label = W.QLabel(self.map_card)
+        self.overlay_label = PulseLabel("", self.map_card)
         self.overlay_label.hide()
         self.map_card.layout().addWidget(self.overlay_label)
         add(menu, "tools_import", tr("导入区块"), self._browse_import_source, "Ctrl+Shift+I")
@@ -366,6 +367,7 @@ class ChunkTools:
     def _set_metric(self, key):
         self._metric = key
         self._reset_overlay()
+        self.overlay_label.pulse()
         self._refresh_actions()
         self.preview_map.setFocus()
 

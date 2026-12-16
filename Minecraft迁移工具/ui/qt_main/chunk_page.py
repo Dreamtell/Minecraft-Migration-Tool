@@ -38,6 +38,7 @@ from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
 from ui.qt_main import look  # noqa: E402
 from ui.qt_main.chunk_tools import ChunkTools  # noqa: E402
+from ui.qt_main.chunk_motion import MotionButton, MotionMenu, PulseLabel, ToolDialog  # noqa: E402
 from ui.qt_main.dialog_style import theme_for  # noqa: E402
 from ui.qt_main.folder_picker import pick_folders  # noqa: E402
 from ui.qt_main.smooth import SmoothScrollArea  # noqa: E402
@@ -780,7 +781,7 @@ class _ChunkSpin(QtWidgets.QSpinBox):
 
 
 def _button(text, parent, kind="normal"):
-    button = QtWidgets.QPushButton(tr(text), parent)
+    button = MotionButton(tr(text), parent)
     button.setAutoDefault(False)
     button.setProperty("kind", kind)
     button.setCursor(QtCore.Qt.PointingHandCursor)
@@ -1919,7 +1920,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         if self.is_busy() or not self._has_target_map():
             return
         dim = self._scan_dim
-        dialog = QtWidgets.QDialog(self)
+        dialog = ToolDialog(self)
         dialog.setWindowTitle(tr("坐标框选"))
         layout = QtWidgets.QVBoxLayout(dialog)
         layout.setContentsMargins(20, 20, 20, 18)
@@ -2102,7 +2103,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         # ---- 选择 ----
         self.select_card = _ChunkCard(tr("当前选区"), self._theme, self.inner)
         select_layout = self._card_body(self.select_card)
-        self.selection_label = QtWidgets.QLabel(tr("还没有选区"), self.select_card)
+        self.selection_label = PulseLabel(tr("还没有选区"), self.select_card)
         self.selection_label.setWordWrap(True)
         selection_info = QtWidgets.QHBoxLayout()
         selection_info.addWidget(self.selection_label, 1)
@@ -2300,7 +2301,12 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         self.menu_bar = QtWidgets.QMenuBar(self)
         self.menu_bar.setNativeMenuBar(False)
         self.menu_bar.setObjectName("chunkMenuBar")
-        view = self.menu_bar.addMenu(tr("查看"))
+        def menu(title):
+            popup = MotionMenu(tr(title), self.menu_bar)
+            self.menu_bar.addMenu(popup)
+            return popup
+
+        view = menu("查看")
         action = view.addAction(tr("重新加载预览"))
         action.setShortcut(QtGui.QKeySequence("F5"))
         action.triggered.connect(lambda _=False: self.start_scan())
@@ -2333,7 +2339,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
                 action.setToolTip(tooltip)
             return action
 
-        selection = self.menu_bar.addMenu(tr("选区"))
+        selection = menu("选区")
         add_action(selection, "selection_clear", tr("清除"), self._clear_selection,
                    "Ctrl+L")
         add_action(selection, "selection_invert", tr("反转"), self._invert_selection,
@@ -2367,7 +2373,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         add_action(selection, "selection_save", tr("保存选区"),
                    lambda: self._choose_selection(save=True))
 
-        tools = self.menu_bar.addMenu(tr("工具"))
+        tools = menu("工具")
         self._build_tools(tools, add_action)
         root.insertWidget(0, self.menu_bar)
 
@@ -2523,6 +2529,9 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
     # ---------------- 样式 ----------------
     def _apply_style(self):
         c = _colors(self._theme)
+        self.setProperty("chunkAccent", c["accent"])
+        for popup in self.menu_bar.findChildren(MotionMenu):
+            popup.setProperty("chunkAccent", c["accent"])
         self.setStyleSheet("""
             QDialog { background: %(bg)s; }
             QMenuBar, QMenu, QTableWidget, QHeaderView::section {
@@ -2532,7 +2541,8 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             QMenu::item { padding: 5px 12px; }
             QMenu::separator { height: 1px; background: %(edge)s; margin: 3px 5px; }
             QMenu::item:disabled { color: %(disabled)s; }
-            QMenu::item:selected:enabled, QMenuBar::item:selected { background: %(hover)s; }
+            QMenu::item:selected:enabled { background: transparent; }
+            QMenuBar::item:selected { background: %(hover)s; }
             QLabel, QCheckBox { color: %(fg)s; background: transparent; }
             QLabel#modeLabel {
                 background: %(tint)s; color: %(accent)s; font-weight: bold;
@@ -2792,9 +2802,13 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             self._redo.clear()
             self._stroke_saved = self.preview_map.is_drawing()
         self._show_selection(selection)
+        if not self._stroke_saved:
+            self.selection_label.pulse()
         return True
 
     def _end_stroke(self):
+        if self._stroke_saved:
+            self.selection_label.pulse()
         self._stroke_saved = False
 
     def _step_history(self, source, target):
@@ -2803,6 +2817,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         self.preview_map.finish_stroke()
         target.append(self._selection_obj)
         self._show_selection(source.pop())
+        self.selection_label.pulse()
 
     def undo_selection(self):
         self._step_history(self._undo, self._redo)

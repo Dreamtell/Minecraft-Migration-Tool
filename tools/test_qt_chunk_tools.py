@@ -206,6 +206,60 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(self.win.expr_edit.text(), "no")
         self.assertIsNone(self.win._metric)
 
+    def test_menu_retargets_and_hides(self):
+        from utils import fx
+        self.addCleanup(fx.set_level, fx.current())
+        fx.set_level("standard")
+        menu = self.win.menu_bar.actions()[2].menu()
+        menu.popup(self.win.mapToGlobal(QtCore.QPoint(10, 10)))
+        menu.setActiveAction(self.actions["tools_import"])
+        menu.grab()
+        menu._slide.setCurrentTime(menu._slide.duration())
+        menu.setActiveAction(self.actions["tools_overlay"])
+        menu._slide.setCurrentTime(45)
+        mid = menu._slide.currentValue()
+        self.assertLess(mid.top(), menu._row.top())
+        menu.setActiveAction(self.actions["tools_filter"])
+        self.assertEqual(menu._slide.startValue(), mid)
+        self.assertTrue(pump_until(lambda: menu._slide.currentValue() == menu._row, 1))
+        menu.hide()
+        self.assertIsNone(menu._row)
+        self.assertEqual(menu._slide.state(), QtCore.QAbstractAnimation.Stopped)
+
+    def test_button_click_selection_and_fx_off(self):
+        from utils import fx
+        self.addCleanup(fx.set_level, fx.current())
+        fx.set_level("standard")
+        btn = self.win.reset_btn
+        before = btn.geometry()
+        QTest.mouseClick(btn, QtCore.Qt.LeftButton)
+        self.assertEqual(btn._wave.state(), QtCore.QAbstractAnimation.Running)
+        btn._wave.setCurrentTime(60)
+        btn.grab()
+        self.assertEqual(btn.geometry(), before)
+        self.win.select_rect(0, 0, 0, 0)
+        pulse = self.win.selection_label._pulse
+        self.assertEqual(pulse.state(), QtCore.QAbstractAnimation.Running)
+        self.assertEqual(self.win._selection_count, 1)
+        self.assertTrue(pump_until(lambda: pulse.state() == QtCore.QAbstractAnimation.Stopped, 2))
+        fx.set_level("off")
+        QTest.mouseClick(btn, QtCore.Qt.LeftButton)
+        self.win.undo_selection()
+        self.assertEqual(self.win._selection_count, 0)
+        for animation in (pulse, btn._wave):
+            self.assertEqual(animation.state(), QtCore.QAbstractAnimation.Stopped)
+
+    def test_dialog_reveal_stops_when_hidden(self):
+        from utils import fx
+        self.addCleanup(fx.set_level, fx.current())
+        fx.set_level("light")
+        dialog = page.ToolDialog(self.win)
+        dialog.show()
+        self.assertEqual(dialog._reveal.duration(), fx.ms(330))
+        dialog.grab()
+        dialog.hide()
+        self.assertEqual(dialog._reveal.state(), QtCore.QAbstractAnimation.Stopped)
+
     def test_overlay_and_sum(self):
         self.win.select_rect(0, 0, 2, 0)
         QTest.keyClick(self.win.preview_map, QtCore.Qt.Key_N)
