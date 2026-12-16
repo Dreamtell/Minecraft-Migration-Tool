@@ -1554,10 +1554,13 @@ class SettingsDialog(QtWidgets.QDialog):
                 self.lang_seg.setValue(i18n.language())
             return
         try:
-            raw = dict(self._cfg)
-            raw["language"] = lang
+            # 只写 language 这一个键。原先写的是 `dict(self._cfg)` 整份回写，
+            # 而 _cfg 是设置窗打开时从主窗口 config（启动时的磁盘快照）拷来的
+            # 副本 —— 用户在程序运行期间手改过的配置会被整份盖回去，
+            # 正是主窗口 save_config 已经修掉的那个坑。
+            self._cfg["language"] = lang
             from utils.config import save_raw_config
-            save_raw_config(raw)
+            save_raw_config({"language": lang})
         except Exception:
             pass
         # 同 Tk：记下目标语言、写进配置，**界面保持原样**（当场翻会看到"哗"地变色），
