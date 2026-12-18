@@ -2256,13 +2256,16 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
         lift = self._hover_amount(row)
         sel = min(1.0, max(0.0, float(it.sel_t)))
         pop = float(getattr(it, "pop_t", 1.0))
-        # 分数缩放时，移动一个逻辑像素可能对应半个物理像素，Qt 会退回整屏重绘。
-        # 仅为这些屏幕复用静态行，动画中的行仍逐帧实画。
-        dpr = painter.device().devicePixelRatioF()
-        if (not dpr.is_integer() and not lift and sel in (0., 1.) and pop == 1.
-                and self._intro_t == 1. and option.rect.isValid() and self.parent() is not None):
-            self._paint_tile(painter, option, it, row, sel, dpr)
-            return
+        # 整数缩放下逐像素滚动也会多次补画同一行。视口复用静态行位图，
+        # 离屏绘制沿用原来的分数缩放缓存策略，动画中的行仍逐帧实画。
+        view = self.parent()
+        if (view is not None and not lift and sel in (0., 1.) and pop == 1.
+                and self._intro_t == 1. and option.rect.isValid()):
+            device = painter.device()
+            dpr = device.devicePixelRatioF()
+            if not dpr.is_integer() or device is view.viewport():
+                self._paint_tile(painter, option, it, row, sel, dpr)
+                return
         self._paint_card(painter, option, it, row, lift, sel, pop)
 
     def _paint_tile(self, painter, option, it, row, sel, dpr):

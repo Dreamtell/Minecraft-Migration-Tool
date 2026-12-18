@@ -210,6 +210,26 @@ class FrameAnimTests(unittest.TestCase):
 
 
 class ScrollPaintTests(unittest.TestCase):
+    def test_static_rows_reuse_tiles_at_integer_scale(self):
+        from ui.qt_big_view import QtBigView
+        view = QtBigView([f"{i}.jar" for i in range(40)], True, "", "mods",
+                         DARK_THEME, online_tags=False)
+        self.addCleanup(view.close)
+        view.show()
+        APP.processEvents()
+        delegate = view.card_delegate
+        delegate._finish_intro()
+        viewport = view.cards.viewport()
+        viewport.repaint()
+        row = next(r for r in delegate._row_tiles if r > 0 and r != delegate.hover_row)
+        tile = delegate._row_tiles[row][1]
+        view.cards.verticalScrollBar().setValue(5)
+        viewport.repaint()
+        self.assertIs(tile, delegate._row_tiles[row][1])
+        view.store.at(row).tags = ["Fabric"]
+        viewport.repaint()
+        self.assertIsNot(tile, delegate._row_tiles[row][1])
+
     def test_fractional_scale_reuses_static_rows_and_refreshes_changed_tags(self):
         from ui.qt_big_view import CARD_H, QtBigView
         view = QtBigView(["a.jar"], True, "", "mods", DARK_THEME, online_tags=False)
