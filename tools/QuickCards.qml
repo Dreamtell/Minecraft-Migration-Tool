@@ -167,8 +167,16 @@ Rectangle {
                         if (list.pulses.length && list.pulses[0].distance * delta < 0)
                             list.stopWheel()
                         list.cancelFlick()
-                        list.pulses.push({ distance: delta, age: 0, progress: 0 })
+                        // 起步时先兑现一小段位移，后续动画从同一进度接上。
+                        // 同帧多格和连续输入不重复预移，避免位移叠加造成跳动。
+                        const lead = list.pulses.length ? 0 : Math.min(0.0118, 1.75 / (root.refreshHz || 60))
+                        const progress = root.wheelProgress(lead)
+                        const first = Math.sign(delta) * Math.min(Math.abs(delta), root.wheelStep)
+                        list.pulses.push({ distance: first, age: lead, progress: progress })
+                        if (delta !== first)
+                            list.pulses.push({ distance: delta - first, age: 0, progress: 0 })
                         clock.running = true
+                        if (progress) list.advance(first * progress)
                     }
                 }
             }

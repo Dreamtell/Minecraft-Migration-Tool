@@ -64,17 +64,34 @@ class QuickTests(unittest.TestCase):
         proto.wait(100)
         self.assertAlmostEqual(self.offset(), 600 * 78 - 588)
 
+    def test_immediate_start_once(self):
+        proto.wheel(self.view)
+        first = self.offset()
+        self.assertGreater(first, 0)
+        self.assertLessEqual(first, 5)
+        proto.wheel(self.view)
+        self.assertAlmostEqual(self.offset(), first)
+        proto.wait(320)
+        self.assertAlmostEqual(self.offset(), 140)
+        proto.wheel(self.view, -240)
+        self.assertAlmostEqual(self.offset(), 140 + first)
+        proto.wait(320)
+        self.assertAlmostEqual(self.offset(), 280)
+
     def test_interrupt_and_reverse(self):
         self.assertAlmostEqual(self.root.property("refreshHz"), self.view.screen().refreshRate())
         proto.wheel(self.view, 0, -260)
         proto.wheel(self.view)
+        lead = self.offset() - 260
         proto.wheel(self.view, 120)
+        self.assertAlmostEqual(self.offset(), 260)
         proto.wait(320)
-        self.assertAlmostEqual(self.offset(), 190)
+        self.assertAlmostEqual(self.offset(), 190 + lead)
         proto.wheel(self.view)
+        interrupted = self.offset()
         proto.wheel(self.view, 0, -7)
         proto.wait(320)
-        self.assertAlmostEqual(self.offset(), 197)
+        self.assertAlmostEqual(self.offset(), interrupted + 7)
 
     def test_detail(self):
         proto.wheel(self.view, 0, -780)
