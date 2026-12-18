@@ -99,6 +99,14 @@ def _play(owner, mode, rect, duration=240):
     layer.play(mode, rect, duration)
 
 
+def hover_edge(widget, active):
+    """仅由明确需要悬停光带的控件调用，保留完整底边的渐变。"""
+    if active:
+        _play(widget, "edge", widget.rect().adjusted(5, widget.height()-5, -5, -2), 395)
+    elif (layer := getattr(widget, "_interaction_accent", None)) is not None:
+        layer.hide()
+
+
 def _underline(widget, mode):
     # 只占下沿中间一小段，避开文字、图标和两端圆角。
     width = min(widget.width() - 16, 56 if mode == "press" else 104)

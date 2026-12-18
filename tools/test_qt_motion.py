@@ -224,6 +224,35 @@ class Feedback(unittest.TestCase):
         button.setFocus()
         self.assertFalse(edit._interaction_accent.isVisible())
 
+    def test_message_filters_have_blue_hover_edges_only(self):
+        from PySide6.QtGui import QEnterEvent
+        from ui.qt_main.messages import MessageDock
+        from utils.theme import LIGHT_THEME, DARK_THEME
+        dock = MessageDock(self.win, None, LIGHT_THEME)
+        self.show()
+        dock.show()
+        dock._slide_anim.setCurrentTime(dock._slide_anim.duration())
+        for theme, blue in ((LIGHT_THEME, "#2563eb"), (DARK_THEME, "#60a5fa")):
+            dock.set_theme(theme)
+            for tab in (dock.all_tab, dock.issues_tab):
+                pos = C.QPointF(tab.rect().center())
+                APP.sendEvent(tab, QEnterEvent(pos, pos, pos))
+                layer = tab._interaction_accent
+                self.assertTrue(layer.isVisible())
+                self.assertEqual(layer.color.name(), blue)
+                self.assertEqual(layer.geometry(), C.QRect(5, tab.height()-5, tab.width()-10, 3))
+                layer.anim.setCurrentTime(round(layer.anim.duration() * .29))
+                img = layer.grab().toImage()
+                pixel = img.pixelColor(img.width() // 2, img.height() // 2)
+                self.assertGreater(pixel.blue(), pixel.green())
+                APP.sendEvent(tab, C.QEvent(C.QEvent.Leave))
+                self.assertFalse(layer.isVisible())
+        self.assertIsNone(getattr(dock.clear_btn, "_interaction_accent", None))
+        fx.set_level("off")
+        APP.sendEvent(tab, QEnterEvent(pos, pos, pos))
+        self.assertFalse(layer.isVisible())
+        dock.hide()
+
     def test_main_and_settings(self):
         from ui.qt_main.window import QtMainWindow
         from ui.qt_main.settings import SettingsDialog

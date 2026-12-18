@@ -23,6 +23,7 @@ from ui.qt_main import fonts, look  # noqa: E402
 from ui.qt_main.grad_button import tk  # noqa: E402
 from utils import fx
 from utils.dpi import px as _dpi_px  # noqa: E402
+from ui.qt_motion import hover_edge
 from ui.qt_frame_anim import FrameAnim  # noqa: E402
 from ui.qt_button_icons import IconToolButton, draw as draw_icon  # noqa: E402
 from utils.message_store import 外观, 级别名  # noqa: E402
@@ -267,6 +268,17 @@ class _MessageDelegate(QtWidgets.QStyledItemDelegate):
         painter.restore()
 
 
+class _FilterTab(QtWidgets.QToolButton):
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        if not self.window()._slide_cache.isEnabled():
+            hover_edge(self, True)
+
+    def leaveEvent(self, event):
+        hover_edge(self, False)
+        super().leaveEvent(event)
+
+
 class _SlideAnim(FrameAnim):
     """只对抽屉缓冲偶发长帧，避免主线程恢复后瞬移。"""
 
@@ -411,7 +423,7 @@ class MessageDock(QtWidgets.QDockWidget):
         tools.addWidget(self.search)
         tabs = QtWidgets.QHBoxLayout()
         tabs.setSpacing(_u(6))
-        self.all_tab, self.issues_tab = QtWidgets.QToolButton(), QtWidgets.QToolButton()
+        self.all_tab, self.issues_tab = _FilterTab(), _FilterTab()
         self.filters = QtWidgets.QButtonGroup(self)
         for tab in (self.all_tab, self.issues_tab):
             self.filters.addButton(tab)
@@ -643,6 +655,9 @@ class MessageDock(QtWidgets.QDockWidget):
         if fx.anim_scale() <= 0 or distance * self.width() < 1:
             self._finish_slide()
             return
+        # 避免收回快照把半帧光带定格在按钮上。
+        for tab in self.filters.buttons():
+            hover_edge(tab, False)
         self._slide_cache.setEnabled(True)
         # 反转时短距离也要留出起停时间，避免在几毫秒内突然消失。
         duration = round(fx.ms(_滑出ms if closing else _滑入ms) * distance ** 0.5)
@@ -661,6 +676,9 @@ class MessageDock(QtWidgets.QDockWidget):
             self.hide()
         else:
             self._apply_slide(0.0)
+            for tab in self.filters.buttons():
+                if tab.underMouse():
+                    hover_edge(tab, True)
 
     def dismiss(self):
         if self.isVisible() and not self.closing:
