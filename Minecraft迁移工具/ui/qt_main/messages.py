@@ -267,6 +267,52 @@ class _MessageDelegate(QtWidgets.QStyledItemDelegate):
         painter.restore()
 
 
+class _SlideAnim(FrameAnim):
+    """只对抽屉缓冲偶发长帧，避免主线程恢复后瞬移。"""
+
+    def start(self, _delete_policy=None):
+        self._deferred_ms = 0
+        super().start(_delete_policy)
+
+    def _step(self):
+        # 正常帧沿用真实时间。长帧最多多走约两个刷新周期；低帧率机器
+        # 整段最多延长 90ms，防止持续过载时抽屉一直收不回去。
+        elapsed = int((time.perf_counter() - self._t0) * 1000)
+        limit = max(16, 2 * self._timer.interval())
+        excess = elapsed - self._calc.currentTime() - limit
+        if excess > 0 and self._deferred_ms < 90:
+            delay = min(excess, 90 - self._deferred_ms)
+            self._deferred_ms += delay
+            self._t0 += delay / 1000.0
+            elapsed -= delay
+        self._advance(min(elapsed, self.duration()))
+
+
+class _SlideCache(QtWidgets.QGraphicsEffect):
+    """只在滑动时复用整板透明快照，真实子控件仍照常接受输入。"""
+
+    def __init__(self, panel):
+        super().__init__(panel)
+        self.pix = None
+        self.setEnabled(False)
+
+    def invalidate(self):
+        self.pix = None
+
+    def stop(self):
+        self.setEnabled(False)
+        self.invalidate()
+
+    def draw(self, painter):
+        if self.pix is None or self.pix.devicePixelRatioF() != self.parent().devicePixelRatioF():
+            pix = self.sourcePixmap(QtCore.Qt.LogicalCoordinates, None, QtWidgets.QGraphicsEffect.NoPad)
+            if pix.isNull():
+                self.drawSource(painter)
+                return
+            self.pix = pix
+        painter.drawPixmap(0, 0, self.pix)
+
+
 class _Panel(QtWidgets.QWidget):
     """抽屉的圆角卡片底（底色 + 1px 描边）；内容是它的子控件，随窗口缩放重排。"""
 
@@ -323,6 +369,8 @@ class MessageDock(QtWidgets.QDockWidget):
         viewport.setAttribute(QtCore.Qt.WA_TranslucentBackground)
         self.setWidget(viewport)
         self.panel = _Panel(self)
+        self._slide_cache = _SlideCache(self.panel)
+        self.panel.setGraphicsEffect(self._slide_cache)
         viewport.installEventFilter(self)
         self._content = QtWidgets.QWidget(self.panel)
 
@@ -404,6 +452,7 @@ class MessageDock(QtWidgets.QDockWidget):
         lv.setContentsMargins(_u(12), _u(2), _u(6), _u(8))
         self.list = SmoothList(list_holder)
         self.list.setObjectName("msgList")
+        self.list.verticalScrollBar().valueChanged.connect(self._slide_cache.invalidate)
         self.list.setWordWrap(True)
         self.list.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.list.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
@@ -465,7 +514,7 @@ class MessageDock(QtWidgets.QDockWidget):
         f.addWidget(self.clear_btn)
         root.addWidget(footer)
 
-        self._slide_anim = FrameAnim(self)
+        self._slide_anim = _SlideAnim(self)
         self._slide_anim.valueChanged.connect(self._apply_slide)
         self._slide_anim.finished.connect(self._finish_slide)
 
@@ -594,16 +643,20 @@ class MessageDock(QtWidgets.QDockWidget):
         if fx.anim_scale() <= 0 or distance * self.width() < 1:
             self._finish_slide()
             return
+        self._slide_cache.setEnabled(True)
+        # 反转时短距离也要留出起停时间，避免在几毫秒内突然消失。
+        duration = round(fx.ms(_滑出ms if closing else _滑入ms) * distance ** 0.5)
         # QVariantAnimation 更换端点时会按旧进度重算当前值，不能把这些中间值画出来。
         with QtCore.QSignalBlocker(anim):
             anim.setCurrentTime(0)
-            anim.setDuration(round(fx.ms(_滑出ms if closing else _滑入ms) * distance))
-            anim.setEasingCurve(QtCore.QEasingCurve.InQuad if closing else QtCore.QEasingCurve.OutCubic)
+            anim.setDuration(duration)
+            anim.setEasingCurve(QtCore.QEasingCurve.InOutSine)
             anim.setStartValue(self._slide)
             anim.setEndValue(end)
         anim.start()
 
     def _finish_slide(self):
+        self._slide_cache.stop()
         if self.closing:
             self.hide()
         else:
@@ -636,6 +689,7 @@ class MessageDock(QtWidgets.QDockWidget):
         self._reset_hint()
         self._recent.clear()
         self._slide_anim.stop()
+        self._slide_cache.stop()
         self.closing = False
         self._apply_slide(1.0)
         super().hideEvent(event)
@@ -669,6 +723,7 @@ class MessageDock(QtWidgets.QDockWidget):
 
     def eventFilter(self, obj, ev):
         if obj is self.widget() and ev.type() == QtCore.QEvent.Resize:
+            self._slide_cache.invalidate()
             self._apply_slide(self._slide)
             return False
         # 跟着主窗口走：移动/缩放时重新贴右下；最小化/藏进托盘时一起收起
@@ -698,9 +753,11 @@ class MessageDock(QtWidgets.QDockWidget):
             elif kind == QtCore.QEvent.MouseButtonPress:
                 if ev.button() == QtCore.Qt.LeftButton:
                     pos = ev.position().toPoint() if hasattr(ev, "position") else ev.pos()
+                    self._slide_cache.invalidate()
                     self._press = self.list.indexAt(pos).row()
                     self.list.viewport().update()
             elif kind == QtCore.QEvent.MouseButtonRelease:
+                self._slide_cache.invalidate()
                 self._press = -1
                 self.list.viewport().update()
             return False
@@ -729,6 +786,7 @@ class MessageDock(QtWidgets.QDockWidget):
         if row == self._hover:
             return
         self._hover = row
+        self._slide_cache.invalidate()
         self.list.viewport().update()
 
     # ------------------------------------------------------------ 数据/重画
@@ -761,6 +819,7 @@ class MessageDock(QtWidgets.QDockWidget):
             return
         self.list.doItemsLayout()
         self.list.scrollToItem(item, QtWidgets.QAbstractItemView.PositionAtTop)
+        self._slide_cache.invalidate()
         self.list.viewport().update()
 
     def _copy_at(self, pos):
@@ -775,11 +834,14 @@ class MessageDock(QtWidgets.QDockWidget):
             QtWidgets.QApplication.clipboard().setText(self._rows[row]["text"])
             self.footnote_label.setText(tr("已复制消息"))
             self._copy_timer.start(1500)
+            self._slide_cache.invalidate()
 
     def _reset_hint(self):
+        self._slide_cache.invalidate()
         self.footnote_label.setText(tr("点击展开长消息，右键复制全文"))
 
     def _confirm_clear(self):
+        self._slide_cache.invalidate()
         if self._confirm_timer.isActive():
             self._reset_clear()
             self._clear()
@@ -788,10 +850,12 @@ class MessageDock(QtWidgets.QDockWidget):
             self._confirm_timer.start(3000)
 
     def _reset_clear(self):
+        self._slide_cache.invalidate()
         self._confirm_timer.stop()
         self.clear_btn.setText(tr("清空"))
 
     def refresh(self, keep_position=False):
+        self._slide_cache.invalidate()
         bar = self.list.verticalScrollBar()
         pos = bar.value()
         follow = not keep_position or pos >= bar.maximum() - 2

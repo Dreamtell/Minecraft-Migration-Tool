@@ -263,6 +263,57 @@ class MessageDockTests(unittest.TestCase):
         anim.setCurrentTime(anim.duration())
         self.assertFalse(dock.isVisible())
 
+    def test_drawer_reuses_snapshot_until_content_changes(self):
+        self.w._msg_store.add("测试消息", "info")
+        self.w.toggle_message_center()
+        dock = self.w._msg_dock
+        anim = dock._slide_anim
+        cache = dock._slide_cache
+        anim.setCurrentTime(anim.duration() // 3)
+        dock.widget().grab()
+        self.assertTrue(cache.isEnabled())
+        self.assertFalse(cache.pix.isNull())
+        key = cache.pix.cacheKey()
+        anim.setCurrentTime(anim.duration() // 2)
+        dock.widget().grab()
+        self.assertEqual(cache.pix.cacheKey(), key)
+        dock.search.setText("不存在")
+        self.assertIsNone(cache.pix)
+        dock.widget().grab()
+        self.assertNotEqual(cache.pix.cacheKey(), key)
+        anim.setCurrentTime(anim.duration())
+        self.assertFalse(cache.isEnabled())
+        self.assertIsNone(cache.pix)
+        dock.dismiss()
+        self.assertTrue(cache.isEnabled())
+        dock.hide()
+        self.assertFalse(cache.isEnabled())
+        self.assertIsNone(cache.pix)
+
+    def test_drawer_eases_both_edges_and_limits_long_frame_jump(self):
+        from unittest.mock import patch
+        with patch("utils.anim.refresh_hz", return_value=144):
+            self.w.toggle_message_center()
+            dock = self.w._msg_dock
+            anim = dock._slide_anim
+            for closing in (False, True):
+                if closing:
+                    dock.dismiss()
+                width = dock.widget().width()
+                anim.setCurrentTime(anim.duration() // 10)
+                origin = 0 if closing else width
+                self.assertLess(abs(dock.panel.x() - origin), width * 0.05)
+                anim.setCurrentTime(anim.duration() // 3)
+                before = dock.panel.x()
+                anim._t0 -= 0.095
+                anim._step()
+                self.assertLess(abs(dock.panel.x() - before), width * 0.16)
+                self.assertGreater(abs(dock.panel.x() - before), 0)
+                anim.setCurrentTime(anim.duration() * 9 // 10)
+                self.assertLess(abs(dock.panel.x() - (width - origin)), width * 0.05)
+                anim.setCurrentTime(anim.duration())
+            self.assertFalse(dock.isVisible())
+
     def test_closing_does_not_mark_incoming_messages_read(self):
         dock = self.open_dock()
         anim = dock._slide_anim
