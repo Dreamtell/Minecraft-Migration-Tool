@@ -46,8 +46,9 @@ class _Accent(W.QWidget):
         # HistoryDialog stores its host in an attribute called window.
         window = W.QWidget.window(owner)
         theme = getattr(window, "_theme", None) or getattr(window, "theme", None)
-        ink = theme.get("accent_ink") if isinstance(theme, dict) else None
-        self.color = G.QColor(ink) if ink else owner.palette().highlight().color()
+        bg = theme.get("bg") if isinstance(theme, dict) else None
+        base = G.QColor(bg) if bg else owner.palette().window().color()
+        self.color = G.QColor("#60a5fa" if base.lightness() < 135 else "#2563eb")
         self.setGeometry(rect)
         self.raise_()
         self.show()

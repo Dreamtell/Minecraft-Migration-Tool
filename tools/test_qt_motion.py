@@ -52,6 +52,19 @@ class Feedback(unittest.TestCase):
         pump(600)
         self.assertFalse(any(a.isVisible() for a in self.win.findChildren(qt_motion._Accent)))
 
+    def test_feedback_stays_blue_across_themes_and_custom_accents(self):
+        button = W.QPushButton("OK")
+        self.show(button)
+        for bg, blue in (("#ffffff", "#2563eb"), ("#202020", "#60a5fa")):
+            self.win._theme = {"bg": bg, "accent_ink": "#ffffff", "theme_accent": "#ff0000"}
+            QTest.mouseClick(button, C.Qt.LeftButton)
+            layer = button._interaction_accent
+            self.assertEqual(layer.color.name(), blue)
+            layer.anim.setCurrentTime(layer.anim.duration() // 3)
+            image = layer.grab().toImage()
+            pixel = image.pixelColor(image.width() // 2, image.height() // 2)
+            self.assertGreater(pixel.blue(), pixel.red())
+
     def test_completion_lists_and_tabs(self):
         tabs = W.QTabBar()
         tabs.addTab("one")
