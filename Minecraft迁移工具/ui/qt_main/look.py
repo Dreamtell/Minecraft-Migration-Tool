@@ -203,6 +203,39 @@ _TIP_BLUR = 10
 _TIP_OFFSET = 2
 
 
+def _fade_tooltip(tip):
+    """原地淡入透明提示框，避免 Qt 用不透明的临时窗口展开截图。"""
+    from ui.qt_frame_anim import FrameAnim
+    from utils import fx
+
+    app = QtWidgets.QApplication
+    animate, fade = QtCore.Qt.UI_AnimateTooltip, QtCore.Qt.UI_FadeTooltip
+    roll_on, fade_on = app.isEffectEnabled(animate), app.isEffectEnabled(fade)
+    if not (roll_on or fade_on):
+        return
+
+    # Qt 在绑定来源样式之后才选过渡方式。只在本次 showText 内绕过它，
+    # 下一轮事件立即恢复，避免影响其他窗口的原生提示。
+    app.setEffectEnabled(fade, False)
+    app.setEffectEnabled(animate, False)
+
+    def restore():
+        app.setEffectEnabled(animate, roll_on)
+        app.setEffectEnabled(fade, fade_on)
+
+    QtCore.QTimer.singleShot(0, restore)
+    if fx.anim_scale() <= 0:
+        return
+    anim = FrameAnim(tip)
+    anim.setDuration(fx.ms(120))
+    anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
+    anim.setStartValue(0.0)
+    anim.setEndValue(1.0)
+    anim.valueChanged.connect(tip.setWindowOpacity)
+    tip.setWindowOpacity(0.0)
+    anim.start()
+
+
 def decorate_tooltip(tip, window):
     """Qt 将来源控件的样式表绑定到提示框时，先启用透明外沿。"""
     if tip.testAttribute(QtCore.Qt.WA_WState_Created) or tip.graphicsEffect() is not None:
@@ -228,6 +261,8 @@ def decorate_tooltip(tip, window):
     shadow.setOffset(0, _TIP_OFFSET)
     shadow.setColor(QtGui.QColor(0, 0, 0, 95))
     tip.setGraphicsEffect(shadow)
+    if QtWidgets.QApplication.platformName() == "windows":
+        _fade_tooltip(tip)
 
 
 def build_qss(theme):

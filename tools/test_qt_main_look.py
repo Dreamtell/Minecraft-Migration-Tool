@@ -382,6 +382,35 @@ class WindowLookTests(unittest.TestCase):
                 tip.close()
                 pump(20)
 
+    def test_tooltip_fades_in_place_and_restores_native_effects(self):
+        from unittest.mock import patch
+        from ui.qt_main import look
+        from ui.qt_frame_anim import FrameAnim
+        from utils import fx
+
+        app = QtWidgets.QApplication
+        roll, fade = QtCore.Qt.UI_AnimateTooltip, QtCore.Qt.UI_FadeTooltip
+        for scale in (1.0, 0.0):
+            tip = QtWidgets.QLabel("tip", None, QtCore.Qt.ToolTip)
+            self.addCleanup(tip.deleteLater)
+            effects = {roll: True, fade: False}
+            with patch.object(app, "isEffectEnabled", effects.get), \
+                    patch.object(app, "setEffectEnabled", effects.__setitem__), \
+                    patch.object(fx, "anim_scale", return_value=scale):
+                look._fade_tooltip(tip)
+                self.assertFalse(any(effects.values()))
+                anim = tip.findChild(FrameAnim)
+                if scale:
+                    self.assertLess(tip.windowOpacity(), .1)
+                    anim.setCurrentTime(anim.duration() // 2)
+                    self.assertTrue(0 < tip.windowOpacity() < 1)
+                    anim.setCurrentTime(anim.duration())
+                else:
+                    self.assertIsNone(anim)
+                self.assertEqual(tip.windowOpacity(), 1.0)
+                APP.processEvents()
+                self.assertEqual(effects, {roll: True, fade: False})
+
     def test_crash_mode_tooltip_has_transparent_outer_margin(self):
         from ui.qt_main.crash_page import CrashWindow
         w = self.make("dark")
