@@ -350,6 +350,38 @@ class WindowLookTests(unittest.TestCase):
         # 约定同 Tk:按钮画的是「点了会变成什么」。深色 → 显示太阳(去浅色),浅色 → 显示月亮
         self.assertEqual(w.theme_btn.text(), "🌙")
 
+    def test_chunk_tooltip_keeps_rounded_frame_and_shadow_across_themes(self):
+        from utils.theme import DARK_THEME, LIGHT_THEME
+        w = self.make("dark")
+        button = w.chunk_btn
+        for theme in (DARK_THEME, LIGHT_THEME, DARK_THEME):
+            if w.theme["bg"] != theme["bg"]:
+                w._switch_theme(theme)
+            QtWidgets.QToolTip.showText(button.mapToGlobal(button.rect().center()),
+                                        button.toolTip(), button)
+            pump(30)
+            tip = next(t for t in APP.topLevelWidgets() if t.isVisible()
+                       and t.windowType() == QtCore.Qt.ToolTip and isinstance(t, QtWidgets.QLabel))
+            try:
+                self.assertEqual(tip.text(), button.toolTip())
+                self.assertTrue(tip.windowFlags() & QtCore.Qt.FramelessWindowHint)
+                self.assertTrue(tip.testAttribute(QtCore.Qt.WA_TranslucentBackground))
+                self.assertIsInstance(tip.graphicsEffect(), QtWidgets.QGraphicsDropShadowEffect)
+                img = tip.grab().toImage()
+                scale = img.devicePixelRatio()
+
+                def pixel(x, y):
+                    return img.pixelColor(int(x * scale), int(y * scale))
+
+                self.assertEqual(pixel(0, 0).alpha(), 0)
+                self.assertLess(pixel(10, 8).alpha(), 128)  # 圆角
+                self.assertTrue(0 < pixel(8, 23).alpha() < 128)  # 柔和阴影
+                self.assertNotEqual(pixel(10, 23), pixel(14, 23))  # 描边
+                self.assertEqual(pixel(14, 23), QtGui.QColor(theme["entry_bg"]))
+            finally:
+                tip.close()
+                pump(20)
+
     def test_theme_button_is_icon_only_with_tooltip(self):
         w = self.make("dark")
         self.assertEqual(w.theme_btn.text(), "☀")

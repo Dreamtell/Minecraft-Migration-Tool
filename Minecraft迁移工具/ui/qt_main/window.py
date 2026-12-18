@@ -2572,13 +2572,17 @@ class QtMainWindow(QtWidgets.QMainWindow):
         # 点到清单里的字,祖先们(页签容器、中央控件、主窗口)单独看都是「空白」,逐个判定
         # 就会把清单失焦。冒泡是在同一次分发里同步完成的,而且只会送给被点控件的祖先,
         # 所以:记住第一个收到的控件,事件循环转一圈之前,送给它祖先的都是重复投递,跳过。
-        if ev.type() == QtCore.QEvent.MouseButtonPress and isinstance(obj, QtWidgets.QWidget):
+        kind = ev.type()
+        if kind == QtCore.QEvent.MouseButtonPress and isinstance(obj, QtWidgets.QWidget):
             origin = self._press_origin
             if origin is not None and self._is_ancestor(obj, origin):
                 return super().eventFilter(obj, ev)
             self._press_origin = obj
             QtCore.QTimer.singleShot(0, self._clear_press_origin)
             self._on_real_press(obj)
+        elif (kind in (QtCore.QEvent.StyleChange, QtCore.QEvent.Resize)
+              and isinstance(obj, QtWidgets.QLabel) and obj.windowType() == QtCore.Qt.ToolTip):
+            look.decorate_tooltip(obj, self)
         return super().eventFilter(obj, ev)
 
     @staticmethod

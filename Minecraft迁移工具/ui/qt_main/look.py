@@ -199,6 +199,33 @@ def button_rules(theme):
     return "".join(out)
 
 
+_TIP_BLUR = 10
+_TIP_OFFSET = 2
+
+
+def decorate_tooltip(tip, window):
+    """Qt 将来源控件的样式表绑定到提示框时，先启用透明外沿。"""
+    if tip.testAttribute(QtCore.Qt.WA_WState_Created) or tip.graphicsEffect() is not None:
+        return
+    # Windows 的提示框没有 parentWidget，Qt 通过此属性关联 QSS 来源。
+    # 若平台未提供它，首次 Resize 时按实际留出的阴影空间判断。
+    source = tip.property("_q_stylesheet_parent") or tip.parentWidget()
+    if isinstance(source, QtWidgets.QWidget):
+        if source.window() is not window:
+            return
+    elif tip.contentsMargins().left() < _TIP_BLUR:
+        return
+    # Windows 需要无边框和透明背景同时生效，否则圆角外仍会露出矩形底。
+    tip.setWindowFlags(tip.windowFlags() | QtCore.Qt.FramelessWindowHint
+                       | QtCore.Qt.NoDropShadowWindowHint)
+    tip.setAttribute(QtCore.Qt.WA_TranslucentBackground)
+    shadow = QtWidgets.QGraphicsDropShadowEffect(tip)
+    shadow.setBlurRadius(_TIP_BLUR)
+    shadow.setOffset(0, _TIP_OFFSET)
+    shadow.setColor(QtGui.QColor(0, 0, 0, 95))
+    tip.setGraphicsEffect(shadow)
+
+
 def build_qss(theme):
     """主窗口的全局样式表。键名全部来自 utils/theme.py,缺键用浅色主题的值兜底。"""
     t = theme or {}
@@ -422,13 +449,13 @@ def build_qss(theme):
         QTextEdit#extraListEdit:focus {{
             border: 2px solid {bd_focus};
         }}
-        /* QToolTip 是原生顶层窗口,窗口本身不透明:圆角处会露出窗口的白底矩形,
-           看起来就是「外方内圆」的怪框(截图里主题按钮的提示框)。这里改直角 + 细边框。 */
+        /* 顶层窗口外的阴影会被裁掉，在透明外沿给 decorate_tooltip 留出空间。 */
         QToolTip {{
             background: {g("entry_bg", "#fff")};
             color: {g("entry_fg", "#000")};
             border: 1px solid {lighten(bd, 10)};
-            border-radius: 0;
+            border-radius: 9px;
+            margin: {_TIP_BLUR - _TIP_OFFSET}px {_TIP_BLUR}px {_TIP_BLUR + _TIP_OFFSET}px;
             padding: 5px 9px;
         }}
         QListWidget, QTreeWidget {{
