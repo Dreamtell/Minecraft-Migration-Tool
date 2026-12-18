@@ -1056,8 +1056,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
                                         theme=self.theme, height=34,
                                         font_pt=15.0, bold=False, icon_only=True,
                                         icon=("sun" if look.is_dark(self.theme) else "moon"),
-                                        # 防连点独立计时，放慢扩散时仍保持原有响应速度。
-                                        click_guard_ms=480)
+                                        click_guard_ms=theme_transition.THEME_CLICK_GUARD_MS)
         self.theme_btn.setToolTip(tr("切换浅色 / 深色主题"))
         self.theme_btn.clicked.connect(self._toggle_theme)
         topbar.addWidget(self.theme_btn)

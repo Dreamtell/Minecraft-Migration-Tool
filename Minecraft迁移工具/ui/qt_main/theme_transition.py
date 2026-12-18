@@ -7,7 +7,8 @@ from ui.qt_frame_anim import FrameAnim
 from utils import fx
 
 _REVEAL_FEATHER = 8.0
-_REVEAL_MAX_MS = 420
+_REVEAL_MAX_MS = 560
+THEME_CLICK_GUARD_MS = _REVEAL_MAX_MS + 60
 
 
 class _LiveThemeCover(QtWidgets.QWidget):
@@ -230,7 +231,7 @@ def play(window, shot, cover=None):
         anim = FrameAnim(overlay)
         anim.setStartValue(0.0)
         anim.setEndValue(1.0)
-        anim.setDuration(max(1, min(_REVEAL_MAX_MS, round(300 * scale))))
+        anim.setDuration(max(1, min(_REVEAL_MAX_MS, round(400 * scale))))
         anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
 
         def step(value):
