@@ -1,0 +1,246 @@
+"""正式卡片视口。沿用 QListView 的命中、滚动条和委托，Qt Quick 只合成可见行。"""
+import math
+import os
+from pathlib import Path
+import time
+import weakref
+
+from PySide6 import QtCore, QtGui, QtWidgets
+from shiboken6 import isValid
+
+from utils import anim
+from utils.helpers import trace_exc
+
+
+class CardMotion:
+    """与 QuickCards.qml 相同的速度曲线。每次输入独立推进，同向可叠加。"""
+    step = 70
+    duration = .084
+
+    def __init__(self, view):
+        self.view = weakref.proxy(view)
+        self.clear()
+
+    def clear(self):
+        self.pulses = []
+        self.residual = 0.
+        self.position = float(self.view.verticalScrollBar().value())
+
+    @staticmethod
+    def progress(age):
+        if age < .014:
+            return age * age / (.028 * .070)
+        if age < .070:
+            return (age - .007) / .070
+        return 1 - max(0., .084 - age) ** 2 / (.028 * .070)
+
+    def period(self):
+        hz = anim.refresh_hz(self.view.window()) or 60
+        return 1 / (min(hz, anim.FPS_CAP) if anim.FPS_CAP > 0 else hz)
+
+    def advance(self, delta):
+        bar = self.view.verticalScrollBar()
+        self.position = max(0., min(bar.maximum(), self.position + delta))
+        bar.setValue(round(self.position))
+        if self.position in (0, bar.maximum()):
+            self.view._sw_cancel()
+        elif not self.pulses:
+            self.view._sw_stop()
+
+    def wheel(self, event):
+        view = self.view
+        bar = view.verticalScrollBar()
+        delta = -event.angleDelta().y() * self.step / 120
+        if self.pulses and self.pulses[0][0] * delta < 0:
+            view._sw_cancel()
+        if not self.pulses and bar.value() == (0 if delta < 0 else bar.maximum()):
+            event.ignore()
+            return
+        event.accept()
+        lead = 0. if self.pulses else min(.0118, 1.75 * self.period())
+        first = math.copysign(min(self.step, abs(delta)), delta)
+        self.pulses.append((first, lead))
+        if first != delta:
+            self.pulses.append((delta - first, 0.))
+        if not view._sw_active:
+            view._sw_active = True
+            view._sw_last = time.perf_counter()
+            view._sw_ensure_timer()
+        if lead:
+            self.advance(first * self.progress(lead))
+
+    def tick(self, now):
+        view = self.view
+        if not self.pulses:
+            return False
+        now = time.perf_counter() if now is None else now
+        elapsed = now - view._sw_last
+        if elapsed <= 0:
+            return True
+        view._sw_last = now
+        period = self.period()
+        self.residual = min(3 * period, self.residual + elapsed - period)
+        correction = max(-.25 * period, min(.35 * period, self.residual / 6))
+        self.residual -= correction
+        dt = (period + correction) / view.GLIDE_SCALE
+        pending = []
+        delta = 0.
+        for distance, age in self.pulses:
+            delta += distance * (self.progress(age + dt) - self.progress(age))
+            if age + dt < self.duration:
+                pending.append((distance, age + dt))
+        self.pulses = pending
+        self.advance(delta)
+        return bool(self.pulses)
+
+
+def attach(view, pitch):
+    """在顶层窗显示前建好合成层。缺 Quick、离屏测试或显式禁用时沿用栅格绘制。"""
+    if (os.getenv("MCTOOL_CARD_GPU") == "0"
+            or QtGui.QGuiApplication.platformName() in ("offscreen", "minimal")
+            or os.getenv("QT_QUICK_BACKEND") == "software"):
+        return None
+    widget = None
+    try:
+        from PySide6 import QtQuick
+
+        class Images(QtQuick.QQuickImageProvider):
+            def __init__(self):
+                super().__init__(QtQuick.QQuickImageProvider.Pixmap)
+                self.tiles = {}
+
+            def requestPixmap(self, key, size, requested):
+                pixmap = self.tiles.get(key, QtGui.QPixmap())
+                size.setWidth(pixmap.width())
+                size.setHeight(pixmap.height())
+                return pixmap
+
+        scene = QtQuick.QQuickView()
+        scene.setFlag(QtCore.Qt.WindowDoesNotAcceptFocus)
+        scene.setResizeMode(QtQuick.QQuickView.SizeRootObjectToView)
+        images = Images()
+        scene.engine().addImageProvider("rows", images)
+        scene.setSource(QtCore.QUrl.fromLocalFile(str(Path(__file__).with_name("CardSurface.qml"))))
+        if not scene.rootObject():
+            raise RuntimeError(str(scene.errors()))
+        widget = QtWidgets.QWidget.createWindowContainer(scene, view.viewport())
+        widget.setFocusPolicy(QtCore.Qt.NoFocus)
+        return Surface(view, widget, scene, images, pitch)
+    except Exception:
+        trace_exc("qt_card_surface", "attach")
+        if widget is not None:
+            widget.hide()
+            widget.deleteLater()
+        return None
+
+
+class Surface(QtCore.QObject):
+    def __init__(self, view, widget, scene, images, pitch):
+        super().__init__(view)
+        self.view = weakref.proxy(view)
+        self.widget = widget
+        self.scene = scene
+        self.root = scene.rootObject()
+        self.images = images
+        self.pitch = pitch
+        self.serial = 0
+        self.keys = {}
+        self.pointer = None
+        self.root.setProperty("pitch", pitch)
+        self.root.pulse.connect(view.tick_scroll)
+        scene.installEventFilter(self)
+        scene.sceneGraphError.connect(self.failed, QtCore.Qt.QueuedConnection)
+        view.viewport().installEventFilter(self)
+        widget.setGeometry(view.viewport().rect())
+        widget.show()
+        scene.setColor(QtGui.QColor(view.itemDelegate().theme["bg"]))
+
+    def failed(self, *_):
+        if isValid(self.widget) and self.view.surface is self:
+            self.view._sw_cancel()
+            self.scene.removeEventFilter(self)
+            self.widget.hide()
+            self.view.viewport().removeEventFilter(self)
+            self.view.surface = None
+            self.view.viewport().update()
+            self.widget.deleteLater()
+            self.deleteLater()
+
+    def eventFilter(self, obj, event):
+        t = event.type()
+        if obj is self.scene:
+            if t in (QtCore.QEvent.MouseMove, QtCore.QEvent.Wheel, QtCore.QEvent.MouseButtonPress):
+                self.pointer = event.position().toPoint()
+            elif t in (QtCore.QEvent.Leave, QtCore.QEvent.Hide):
+                self.pointer = None
+            # 原生窗口和视口坐标一致，交给原来的点击、双击和菜单过滤器。
+            if t in (QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonPress,
+                     QtCore.QEvent.MouseButtonRelease, QtCore.QEvent.MouseButtonDblClick,
+                     QtCore.QEvent.Wheel, QtCore.QEvent.ContextMenu, QtCore.QEvent.Leave):
+                vp = self.view.viewport()
+                QtCore.QCoreApplication.sendEvent(vp, event)
+                if t == QtCore.QEvent.MouseMove:
+                    self.scene.setCursor(self.view.cursor())
+                return True
+        elif t == QtCore.QEvent.Resize:
+            self.widget.setGeometry(obj.rect())
+        return False
+
+    def suspend(self):
+        # QWidget.grab 不含原生子窗口；快照和收回动画期间改由原委托绘制。
+        self.view._sw_cancel()
+        self.widget.hide()
+
+    def resume(self):
+        self.sync()
+        if self.view.surface is self:
+            self.widget.show()
+
+    def sync(self):
+        try:
+            self._sync()
+        except Exception:
+            trace_exc("qt_card_surface", "sync")
+            self.failed()
+
+    def _sync(self):
+        view = self.view
+        vp = view.viewport()
+        if not vp.isVisible() or vp.width() < 1:
+            return
+        model = view.model()
+        delegate = view.itemDelegate()
+        offset = view.verticalScrollBar().value()
+        dpr = vp.devicePixelRatioF()
+        count = vp.height() // self.pitch + 2
+        first = offset // self.pitch
+        self.root.setProperty("background", QtGui.QColor(delegate.theme["bg"]))
+        self.root.setProperty("slotsCount", count)
+        self.root.setProperty("offset", offset)
+        alive = {}
+        for row in range(first, min(first + count, model.rowCount())):
+            item = delegate.store.at(row)
+            lift = delegate._hover_amount(row)
+            action = delegate.hover_action if row == delegate.hover_row else None
+            key = (vp.width(), dpr, delegate.theme, item, item.sel_t, item.pop_t,
+                   item.failed, item.title, item.subtitle, item.name, item.version, item.desc,
+                   item.status, tuple(item.tags or ()), item.icon_path, getattr(item, 'type', None),
+                   lift, delegate._intro_t, action)
+            cached = self.keys.get(row)
+            if cached is None or cached[0] != key or action:
+                option = QtWidgets.QStyleOptionViewItem()
+                option.rect = QtCore.QRect(0, row * self.pitch - offset, vp.width(), self.pitch)
+                tile = QtGui.QPixmap(option.rect.size() * dpr)
+                tile.setDevicePixelRatio(dpr)
+                tile.fill(QtCore.Qt.transparent)
+                with QtGui.QPainter(tile) as painter:
+                    painter.translate(-option.rect.topLeft())
+                    delegate.paint(painter, option, model.index(row, 0))
+                self.serial += 1
+                cached = key, str(self.serial), tile
+            alive[row] = cached
+        self.images.tiles = {serial: tile for _, serial, tile in alive.values()}
+        if alive != self.keys or self.root.property("rowsCount") != model.rowCount():
+            self.root.setProperty("rowsCount", model.rowCount())
+            self.root.setProperty("sources", {str(i): data[1] for i, data in alive.items()})
+        self.keys = alive

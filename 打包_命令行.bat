@@ -53,12 +53,12 @@ if /i "%1"=="keyonly" set "KEYONLY=1"
 
 rem Prefer the installed Qt. Only use a portable copy if it can load multimedia.
 if not defined KEYONLY (
-  py -3.12 -c "from PySide6 import QtMultimedia" 2>nul
+  py -3.12 -c "from PySide6 import QtMultimedia, QtQuick, QtQml" 2>nul
   if errorlevel 1 (
     set "PYTHONPATH=%PROJ%\_qt;%ROOT%_qt;%PYTHONPATH%"
-    py -3.12 -c "from PySide6 import QtMultimedia"
+    py -3.12 -c "from PySide6 import QtMultimedia, QtQuick, QtQml"
     if errorlevel 1 (
-      echo [Qt] Missing QtMultimedia. Install the full PySide6 package before building.
+      echo [Qt] Missing QtMultimedia, QtQuick or QtQml. Install the full PySide6 package before building.
       if not defined NOPAUSE pause
       exit /b 1
     )
@@ -89,12 +89,15 @@ py -3.12 -m PyInstaller --noconfirm --onedir --windowed ^
   --version-file "%PROJ%\version_info.txt" ^
   --add-data "%PROJ%\1.ico;." ^
   --add-data "%PROJ%\assets\sfx;assets\sfx" ^
+  --add-data "%PROJ%\ui\CardSurface.qml;ui" ^
   --add-data "%PROJ%\core\mca\data;core\mca\data" ^
   --additional-hooks-dir "%PROJ%" ^
   --hidden-import tkinterdnd2 ^
   --hidden-import matplotlib.backends.backend_tkagg ^
   --exclude-module cv2 ^
   --hidden-import PySide6.QtMultimedia ^
+  --hidden-import PySide6.QtQuick ^
+  --hidden-import PySide6.QtQml ^
   --distpath "%ROOT%dist" ^
   --workpath "%ROOT%build" ^
   --specpath "%ROOT%build" ^
@@ -106,10 +109,10 @@ rem source tree (and .gitignore is the second line of defence).
 if exist "%SEED_FILE%" del /q "%SEED_FILE%"
 
 if not "%BUILD_RESULT%"=="0" exit /b %BUILD_RESULT%
-for %%F in (QtMultimedia.pyd Qt6Multimedia.dll ffmpegmediaplugin.dll avcodec-*.dll avformat-*.dll avutil-*.dll swresample-*.dll swscale-*.dll) do (
+for %%F in (CardSurface.qml QtQuick.pyd Qt6Quick.dll QtQml.pyd qtquick2plugin.dll QtMultimedia.pyd Qt6Multimedia.dll ffmpegmediaplugin.dll avcodec-*.dll avformat-*.dll avutil-*.dll swresample-*.dll swscale-*.dll) do (
   dir /s /b "%ROOT%dist\app\%%F" >nul 2>nul
   if errorlevel 1 (
-    echo [Qt] Missing multimedia dependency in dist\app: %%F
+    echo [Qt] Missing Qt dependency in dist\app: %%F
     if not defined NOPAUSE pause
     exit /b 1
   )

@@ -1589,9 +1589,61 @@ class SmoothCards(_SolidListView, QtWidgets.QListView):
         super().__init__(parent)
         # 卡片自身已有选中描边和勾标，跳过通用列表的左侧竖线。
         self.setProperty("customRowHighlight", True)
+        self.surface = self.motion = None
+
+    def enable_card_surface(self):
+        from ui.qt_card_surface import CardMotion, attach
+        self.motion = CardMotion(self)
+        self.WHEEL_DURATION_S = self.motion.duration
+        self.surface = attach(self, CARD_H)
+        self.model().modelAboutToBeReset.connect(self._sw_cancel)
+        self.verticalScrollBar().rangeChanged.connect(self._sw_cancel)
 
     def wheel_px(self) -> float:
-        return CARD_H * 2 / 3
+        return self.motion.step if self.motion else CARD_H * 2 / 3
+
+    def wheelEvent(self, event):
+        if self.motion is None or event.pixelDelta().y() or not event.angleDelta().y():
+            return super().wheelEvent(event)
+        if not hasattr(self, "_sw_prec"):
+            self._sw_setup()
+        self.motion.wheel(event)
+
+    def _sw_ensure_timer(self):
+        if self.surface is not None and self.surface.scene.isExposed():
+            self.surface.root.setProperty("moving", True)
+        else:
+            super()._sw_ensure_timer()
+
+    def _sw_stop_timer(self):
+        if self.surface is not None:
+            self.surface.root.setProperty("moving", False)
+        super()._sw_stop_timer()
+
+    def _sw_cancel(self, *_):
+        super()._sw_cancel()
+        if self.motion is not None:
+            self.motion.clear()
+
+    def tick_scroll(self, now=None):
+        if self.motion is not None:
+            return self.motion.tick(now)
+        return super().tick_scroll(now)
+
+    def scrollContentsBy(self, dx, dy):
+        motion = getattr(self, "motion", None)
+        if motion is not None and self.verticalScrollBar().value() != round(motion.position):
+            self._sw_cancel()  # 进度条、键盘或总览条跳转
+        if getattr(self, "surface", None) is None or self.surface.widget.isHidden():
+            return super().scrollContentsBy(dx, dy)
+        # 由场景图直接合成新位置，不再让 QWidget 移动原生子窗口。
+        self.surface.sync()
+
+    def paintEvent(self, event):
+        if self.surface is not None and not self.surface.widget.isHidden():
+            self.surface.sync()
+            return
+        super().paintEvent(event)
 
 
 class SmoothTextEdit(_SmoothWheel, QtWidgets.QTextEdit):
@@ -2116,18 +2168,27 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
 
     def _on_scroll(self):
         self._finish_intro()
-        if not self.actions:
+        surface = getattr(self.parent(), "surface", None)
+        if not self.actions and surface is None:
             return
         # 滚动时旧按钮已离开指针；等滚动停止后只重新命中一次。
         if self.hover_action is not None:
             self.hover_action = None
             self.parent().setCursor(QtCore.Qt.ArrowCursor)
-        if self.parent().viewport().underMouse():
+        if surface is not None and surface.pointer is not None:
+            surface.scene.setCursor(QtCore.Qt.ArrowCursor)
+            self._rehit.start(70)
+        elif self.parent().viewport().underMouse():
             self._rehit.start(70)
 
     def _refresh_hover(self):
         viewport = self.parent().viewport()
-        if viewport.isVisible() and viewport.underMouse():
+        surface = getattr(self.parent(), "surface", None)
+        if surface is not None:
+            if surface.pointer is not None and surface.scene.isExposed():
+                self.hover_at(surface.pointer)
+                surface.scene.setCursor(self.parent().cursor())
+        elif viewport.isVisible() and viewport.underMouse():
             self.hover_at(viewport.mapFromGlobal(QtGui.QCursor.pos()))
 
     def target_at(self, pos):
@@ -2551,6 +2612,8 @@ class DetailStack(QtWidgets.QStackedWidget):
         rect.moveTopLeft(cards.viewport().mapTo(self, rect.topLeft()))
         self.reveal.origin = rect
         self.reveal.bg = QtGui.QColor(self.host.theme["bg"])
+        if cards.surface is not None:
+            cards.surface.suspend()
         self.reveal.cards = self.widget(0).grab()
 
     def back(self):
@@ -2559,6 +2622,9 @@ class DetailStack(QtWidgets.QStackedWidget):
         animate = self.isVisible() and fx.anim_scale() > 0
         layer = self.reveal
         if animate and layer.isHidden():
+            search = getattr(self.detail, "_search_panel", None)
+            if search is not None and search.cards.isVisible() and search.cards.surface is not None:
+                search.cards.surface.suspend()
             layer.detail = self.detail.grab()
             layer.progress = 1.
         self.setCurrentIndex(0)
@@ -2575,6 +2641,9 @@ class DetailStack(QtWidgets.QStackedWidget):
         self.reveal.hide()
         self.reveal.cards = self.reveal.detail = None
         if self.currentIndex() == 0 and self.detail is not None:
+            surface = self.host.cards.surface
+            if surface is not None and surface.widget.isHidden():
+                surface.resume()
             self.back_key.setEnabled(False)
             self.removeWidget(self.detail)
             self.detail.deleteLater()
@@ -3356,6 +3425,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         self.cards.setMouseTracking(True)
         self.card_delegate = CardDelegate(self.card_store, th, self.cards)
         self.cards.setItemDelegate(self.card_delegate)
+        self.cards.enable_card_surface()
         self.cards.clicked.connect(self._on_card_click)
         self.cards.doubleClicked.connect(lambda *_a: self._open_project_page())
         self.cards.viewport().setMouseTracking(True)
@@ -4113,6 +4183,7 @@ class QtBigView(QtWidgets.QWidget):
         self.cards.setMouseTracking(True)
         self.card_delegate = CardDelegate(self.store, th, self.cards)
         self.cards.setItemDelegate(self.card_delegate)
+        self.cards.enable_card_surface()
         # 卡片单击和双击统一由 viewport 过滤器处理，避免原生双击吞掉第二次 clicked。
         self.cards.viewport().setMouseTracking(True)
         self.cards.viewport().installEventFilter(self)

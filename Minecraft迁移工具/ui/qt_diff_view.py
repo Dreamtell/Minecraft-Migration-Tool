@@ -502,6 +502,7 @@ class QtDiffView(QtWidgets.QWidget):
         self.cards.setMouseTracking(True)
         self.card_delegate = CardDelegate(self.store, th, self.cards)
         self.cards.setItemDelegate(self.card_delegate)
+        self.cards.enable_card_surface()
         self.cards.clicked.connect(self._on_card_click)
         self.cards.doubleClicked.connect(self._on_card_double)
         self.cards.viewport().setMouseTracking(True)
