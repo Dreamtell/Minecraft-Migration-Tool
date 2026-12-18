@@ -146,6 +146,26 @@ class CardClickTests(unittest.TestCase):
         self.assertEqual(bar.value(), 530)
         self.assertEqual(item.checked, before)
 
+    def test_detail_reveal_uses_one_snapshot_and_live_destination(self):
+        del self.win._open_detail
+        pages = self.win.pages
+        layer = pages.reveal
+        self.win._open_detail(3)
+        self.assertIsNotNone(layer.cards)
+        self.assertIsNone(layer.detail)
+        self.assertEqual(layer.anim.duration(), view.fx.ms(210))
+        self.assertEqual(layer._bounds(1.), QtCore.QRectF(pages.rect()))
+        self.assertAlmostEqual(layer._bounds(0.).height(), 0.)
+        layer.anim.setCurrentTime(layer.anim.duration())
+        self.assertIsNone(layer.cards)
+        pages.back()
+        self.assertEqual(layer.anim.duration(), view.fx.ms(165))
+        self.assertIsNotNone(layer.detail)
+        self.assertIsNone(layer.cards)
+        layer.anim.setCurrentTime(layer.anim.duration())
+        self.assertIsNone(layer.detail)
+        self.assertTrue(self.cards.isVisible())
+
     def test_reverse_mid_open_then_switch_theme(self):
         from utils.theme import DARK_THEME
         del self.win._open_detail

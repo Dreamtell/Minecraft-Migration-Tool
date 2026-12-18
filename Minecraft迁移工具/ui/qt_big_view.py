@@ -2498,15 +2498,14 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
 # 详情窗口（Qt 版）
 # --------------------------------------------------------------------------- #
 class _CardReveal(QtWidgets.QWidget):
-    """用两张原分辨率快照过渡，只有裁剪轮廓和位置变化，不拉伸文字。"""
+    """只覆盖离开的页面，裁剪边缘内外始终各显示一页，文字不移动、不叠印。"""
 
     def __init__(self, stack):
         super().__init__(stack)
-        self.setAttribute(QtCore.Qt.WA_OpaquePaintEvent)
         self.hide()
+        self.cards = self.detail = None
         self.progress = 0.
         self.anim = FrameAnim(self)
-        self.anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
         self.anim.valueChanged.connect(self._step)
         self.anim.finished.connect(stack.finish)
 
@@ -2516,34 +2515,56 @@ class _CardReveal(QtWidgets.QWidget):
         self.setGeometry(self.parentWidget().rect())
         self.show()
         self.raise_()
-        self.anim.setDuration(max(1, round(fx.ms(350 if opening else 280)
-                                            * (1 - self.progress if opening else self.progress))))
+        self.anim.setEasingCurve(QtCore.QEasingCurve.OutQuad if opening
+                                 else QtCore.QEasingCurve.InOutQuad)
+        self.anim.setDuration(max(1, round(fx.ms(210 if opening else 165)
+                                            * (1 - start if opening else start))))
         self.anim.setStartValue(start)
         self.anim.setEndValue(1. if opening else 0.)
         self.anim.start()
 
     def _step(self, progress):
+        old = self._bounds(self.progress)
         self.progress = progress
-        self.update()
+        new = self._bounds(progress)
+        # 两页内容都固定在原位，只重绘轮廓扫过的部分，给圆角和阴影留余量。
+        outer = old.united(new).toAlignedRect().adjusted(-8, -8, 8, 8)
+        inner = old.intersected(new).toRect().adjusted(16, 16, -16, -16)
+        dirty = QtGui.QRegion(outer)
+        if not inner.isEmpty():
+            dirty -= QtGui.QRegion(inner)
+        self.update(dirty)
+
+    def _bounds(self, t):
+        origin = self.origin
+        # 从点击行中心展开。前段优先露出顶部标题，底部卡片也能很快看到模组信息。
+        y = origin.y() + origin.height() / 2
+        rect = QtCore.QRectF()
+        rect.setCoords(origin.x() * (1 - t), y * (1 - t) ** 2,
+                       self.width() - (self.width() - origin.x() - origin.width()) * (1 - t),
+                       y + (self.height() - y) * t)
+        return rect
 
     def paintEvent(self, event):
         t = self.progress
+        rect = self._bounds(t)
+        path = QtGui.QPainterPath()
+        radius = 14 * (1 - t)
+        path.addRoundedRect(rect, radius, radius)
         with QtGui.QPainter(self) as p:
             p.setRenderHint(QtGui.QPainter.Antialiasing)
-            p.drawPixmap(0, 0, self.cards)
-            p.fillRect(self.rect(), QtGui.QColor(7, 17, 36, round(85 * t)))
-            origin = self.origin
-            rect = QtCore.QRectF(origin.x() * (1 - t), origin.y() * (1 - t),
-                                 origin.width() + (self.width() - origin.width()) * t,
-                                 origin.height() + (self.height() - origin.height()) * t)
-            path = QtGui.QPainterPath()
-            radius = 14 * (1 - t)
-            path.addRoundedRect(rect, radius, radius)
-            p.setClipPath(path)
-            p.setOpacity(min(1., t * 2.5))
-            p.fillPath(path, self.bg)
-            p.setOpacity(t)
-            p.drawPixmap(0, round(rect.y() - origin.height() * (1 - t)), self.detail)
+            outside = QtGui.QPainterPath(path)
+            outside.addRect(QtCore.QRectF(self.rect()))
+            p.setClipPath(outside)
+            if self.cards is not None:
+                p.drawPixmap(0, 0, self.cards)
+            strength = min(1., t * 6, (1 - t) * 6)
+            for width, alpha in ((12, 10), (6, 16), (2, 26)):
+                p.setPen(QtGui.QPen(QtGui.QColor(7, 17, 36, round(alpha * strength)), width))
+                p.drawPath(path)
+            if self.detail is not None:
+                p.setClipPath(path)
+                p.drawPixmap(0, 0, self.detail)
 
 
 class DetailStack(QtWidgets.QStackedWidget):
@@ -2594,9 +2615,9 @@ class DetailStack(QtWidgets.QStackedWidget):
         self.addWidget(page)
         self.back_key.setEnabled(True)
         if fx.anim_scale() > 0 and self.isVisible():
-            self._capture(cards)
+            self._prepare_cards(cards)
+            self.reveal.cards = self.widget(0).grab()
             self.setCurrentWidget(page)
-            self.reveal.detail = page.grab()
             self.reveal.progress = 0.
             self.reveal.play(True)
         else:
@@ -2604,34 +2625,33 @@ class DetailStack(QtWidgets.QStackedWidget):
         page.close_btn.setFocus()
         return page
 
-    def _capture(self, cards):
+    def _prepare_cards(self, cards):
         row = self.host.store.row_of(self.item)
         rect = cards.visualRect(cards.model().index(row, 0)).intersected(cards.viewport().rect())
         if rect.isEmpty():
             rect = QtCore.QRect(0, cards.viewport().height() // 2, cards.width(), 1)
         rect.moveTopLeft(cards.viewport().mapTo(self, rect.topLeft()))
         self.reveal.origin = rect
-        self.reveal.bg = QtGui.QColor(self.host.theme["bg"])
         if cards.surface is not None:
             cards.surface.suspend()
-        self.reveal.cards = self.widget(0).grab()
 
     def back(self):
         if self.detail is None or self.currentIndex() == 0:
             return
         animate = self.isVisible() and fx.anim_scale() > 0
         layer = self.reveal
-        if animate and layer.isHidden():
+        if animate:
             search = getattr(self.detail, "_search_panel", None)
             if search is not None and search.cards.isVisible() and search.cards.surface is not None:
                 search.cards.surface.suspend()
             layer.detail = self.detail.grab()
-            layer.progress = 1.
+            layer.cards = None
+            if layer.isHidden():
+                layer.progress = 1.
         self.setCurrentIndex(0)
         self.host.cards.setFocus(QtCore.Qt.OtherFocusReason)
         if animate:
-            if layer.isHidden():
-                self._capture(self.host.cards)
+            self._prepare_cards(self.host.cards)
             layer.play(False)
         else:
             self.finish()
