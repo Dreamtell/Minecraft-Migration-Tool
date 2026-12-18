@@ -501,10 +501,12 @@ def show_diff_window(parent, data: list, theme, current_theme, apply_callback, c
     def apply_selection():
         """应用所选：直接按 all_data 取值，不依赖表格行——
         这样即使某行正被搜索过滤掉，它仍然会被正确应用。"""
-        selected_files = [all_data[idx][0]
-                          for idx, checked in selection_state.items() if checked]
+        selected_files = [all_data[idx][0] for idx, checked in selection_state.items()
+                          if checked and all_data[idx][1] != "目标独有"]
         if not selected_files:
-            messagebox.showwarning("提示", "没有勾选任何模组")
+            msg = (tr("目标独有的模组不在源目录中，无法加入迁移清单。")
+                   if any(selection_state.values()) else tr("没有勾选任何模组"))
+            messagebox.showwarning(tr("提示"), msg)
             return
         apply_callback(selected_files)
         diff_win.destroy()

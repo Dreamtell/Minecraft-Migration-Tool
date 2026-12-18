@@ -88,6 +88,45 @@ class ForgeMetadataTests(unittest.TestCase):
         for expected in ('one.jar', 'two.jar', 'better_tab'):
             self.assertIn(expected, plan['mod_resolutions'][0]['message'])
 
+    def test_diff_matches_each_loader_separately_even_with_prefixes(self):
+        self.jar('[Forge]demo.jar')
+        self.jar('[Fabric]demo.jar', '{"id":"better_tab","version":"2.1.4"}',
+                 self.tgt, 'fabric.mod.json')
+        rows = scanner.scan_mod_differences(self.src, self.tgt)
+        self.assertEqual([(r[0], r[1]) for r in rows],
+                         [('[Forge]demo.jar', '新增'), ('[Fabric]demo.jar', '目标独有')])
+        self.assertIn('移走', rows[1][4])
+        self.jar('old.jar', DEPENDENCY_FIRST.replace('2.1.4', '1.0.0'), self.tgt)
+        rows = scanner.scan_mod_differences(self.src, self.tgt)
+        self.assertEqual([(r[0], r[1]) for r in rows],
+                         [('[Forge]demo.jar', '更新'), ('[Fabric]demo.jar', '目标独有')])
+        self.assertEqual(scanner.scan_mod_differences(self.src, self.tgt), rows)
+
+    def test_diff_reserves_exact_name_and_reports_loader_change(self):
+        self.jar('renamed.jar')
+        self.jar('same.jar')
+        self.jar('same.jar', '{"id":"better_tab","version":"9.0"}',
+                 self.tgt, 'fabric.mod.json')
+        rows = {r[0]: r for r in scanner.scan_mod_differences(self.src, self.tgt)}
+        self.assertEqual(rows['renamed.jar'][1], '新增')
+        self.assertEqual(rows['same.jar'][1], '更新')
+        self.assertIn('Fabric → Forge', rows['same.jar'][4])
+
+    def test_diff_unknown_ids_never_pair_unrelated_files(self):
+        self.jar('alpha-1.0.jar', '', entry='readme')
+        self.jar('beta-1.0.jar', '', self.tgt, 'readme')
+        rows = scanner.scan_mod_differences(self.src, self.tgt)
+        self.assertEqual([(r[0], r[1]) for r in rows],
+                         [('alpha-1.0.jar', '新增'), ('beta-1.0.jar', '目标独有')])
+
+    def test_diff_loader_annotations_and_unmatched_duplicate(self):
+        self.jar('demo-3.0.jar', DEPENDENCY_FIRST.replace('2.1.4', '${file.jarVersion}'))
+        for name in ('first.jar', 'second.jar'):
+            self.jar(name, root=self.tgt)
+        rows = scanner.scan_mod_differences(self.src, self.tgt)
+        self.assertEqual([r[1] for r in rows], ['更新', '目标独有'])
+        self.assertIn('版本', rows[0][4])
+
     def test_legacy_wrong_id_cache_reparsed_once_then_warm(self):
         jar = self.jar('better_tab.jar')
         stat = jar.stat()

@@ -19,6 +19,36 @@ def setUpModule():
     install_qt_autorelease()
 
 
+class DiffApplyTests(unittest.TestCase):
+    def setUp(self):
+        from ui.qt_diff_view import QtDiffView
+        from utils.theme import LIGHT_THEME
+        self.apply = Mock()
+        rows = [(name, status, name, "1", "", "", "", "", "") for name, status in
+                [("new.jar", "新增"), ("up.jar", "更新"), ("down.jar", "降级"),
+                 ("target.jar", "目标独有")]]
+        self.diff = QtDiffView(rows, LIGHT_THEME, apply_callback=self.apply)
+        self.addCleanup(self.diff.close)
+
+    def test_apply_all_includes_hidden_source_rows_only(self):
+        self.diff._set_checked(lambda it: True)
+        self.assertIn("可应用&nbsp;3", self.diff.summary.text())
+        self.diff.store.query = "target"
+        self.diff.store.rebuild()
+        self.diff.btn_apply.click()
+        self.apply.assert_called_once_with(["new.jar", "up.jar", "down.jar"])
+
+    def test_target_only_preserves_list_and_window(self):
+        self.diff.show()
+        self.diff.btn_only.click()
+        self.assertIn("可应用&nbsp;0", self.diff.summary.text())
+        with patch.object(view.QtWidgets.QMessageBox, "warning") as warning:
+            self.diff.btn_apply.click()
+        self.apply.assert_not_called()
+        self.assertIn("目标独有", warning.call_args.args[2])
+        self.assertTrue(self.diff.isVisible())
+
+
 class CardClickTests(unittest.TestCase):
     def setUp(self):
         from utils.theme import LIGHT_THEME

@@ -444,7 +444,7 @@ def scan_mod_differences(src_path, tgt_path, progress_queue=None, total=0):
     """
     扫描两个 mods 目录的差异，返回差异列表
     每个元素: (display_name, status, real_name, size_kb, note, modid, version, mod_type, file_path)
-    status: "新增" / "更新" / "目标独有"
+    status: "新增" / "更新" / "降级" / "目标独有"
     """
     src_path = Path(src_path)
     tgt_path = Path(tgt_path)
@@ -546,38 +546,67 @@ def scan_mod_differences(src_path, tgt_path, progress_queue=None, total=0):
     save_cache(src_cache_file, src_cache)
     save_cache(tgt_cache_file, tgt_cache)
 
-    src_by_modid = {info["modid"]: name for name,
-                    info in src_files.items() if info["modid"]}
-    tgt_by_modid = {info["modid"]: name for name,
-                    info in tgt_files.items() if info["modid"]}
-    src_by_norm = {info["norm"]: name for name, info in src_files.items()}
-    tgt_by_norm = {info["norm"]: name for name, info in tgt_files.items()}
+    def identity(info):
+        raw = info["modid"]
+        mid = raw.strip().lower() if isinstance(raw, str) else ""
+        if mid in ("未知", "unknown", "?", "无") or mid.startswith("$"):
+            mid = ""
+        # “Forge(文件名推断)”等括号内描述版本来源，不是另一个加载器。
+        loader = (info["mod_type"] or "").partition("(")[0]
+        return mid, loader if loader in ("Fabric", "Forge", "NeoForge") else ""
+
+    # 先预留所有同名覆盖，再按身份、去前缀文件名依次配对。每个目标只用一次。
+    matches = {name: name for name in src_files if name in tgt_files}
+    processed_tgt_names = set(matches)
+    source_ids = set()
+    by_id = {}
+    by_norm = {}
+    for name, info in tgt_files.items():
+        if name in processed_tgt_names:
+            continue
+        key = identity(info)
+        if key[0]:
+            by_id.setdefault(key, []).append(name)
+        by_norm.setdefault(info["norm"], []).append(name)
+
+    for name, info in src_files.items():
+        key = identity(info)
+        if key[0]:
+            source_ids.add(key[0])
+        candidates = by_id.get(key)
+        if name not in matches and candidates:
+            matches[name] = candidates.pop()
+            processed_tgt_names.add(matches[name])
+
+    for name, info in src_files.items():
+        if name in matches:
+            continue
+        mid, loader = identity(info)
+        for candidate in by_norm.get(info["norm"], ()):
+            if candidate in processed_tgt_names:
+                continue
+            other_id, other_loader = identity(tgt_files[candidate])
+            if mid and other_id and mid != other_id:
+                continue
+            if loader and other_loader and loader != other_loader:
+                continue
+            matches[name] = candidate
+            processed_tgt_names.add(candidate)
+            break
 
     results = []
-    processed_tgt_names = set()
-
     for src_name, src_info in src_files.items():
-        matched = False
-        tgt_name = None
-        if src_name in tgt_files:
-            tgt_name = src_name
-            matched = True
-        elif src_info["modid"] and src_info["modid"] in tgt_by_modid:
-            potential_tgt_name = tgt_by_modid[src_info["modid"]]
-            potential_tgt_info = tgt_files[potential_tgt_name]
-            if potential_tgt_info.get("mod_type") == src_info.get("mod_type"):
-                tgt_name = potential_tgt_name
-                matched = True
-        if not matched and src_info["norm"] in tgt_by_norm:
-            tgt_name = tgt_by_norm[src_info["norm"]]
-            matched = True
-
-        if matched:
+        tgt_name = matches.get(src_name)
+        if tgt_name is not None:
             tgt_info = tgt_files[tgt_name]
-            processed_tgt_names.add(tgt_name)
             update_reason = []
-            if src_info["modid"] and tgt_info["modid"] and src_info["modid"] != tgt_info["modid"]:
+            mid, loader = identity(src_info)
+            other_id, other_loader = identity(tgt_info)
+            if mid and other_id and mid != other_id:
                 update_reason.append("modId不同")
+            if loader and other_loader and loader != other_loader:
+                update_reason.append(trp("加载器不同：{0} → {1}", other_loader, loader))
+            identity_changed = bool(update_reason)
             if (src_info["version"] and src_info["version"] != "?" and
                     tgt_info["version"] and tgt_info["version"] != "?" and
                     src_info["version"] != tgt_info["version"]):
@@ -593,7 +622,10 @@ def scan_mod_differences(src_path, tgt_path, progress_queue=None, total=0):
                 # 不能叫"更新"（用户反馈）。比不出来（版本号缺失/格式古怪）就按原样算更新。
                 状态 = "更新"
                 备注 = ", ".join(update_reason)
-                比 = compare_versions(src_info.get("version"), tgt_info.get("version"))
+                # 同名覆盖可能换了模组或加载器，此时不能用版本高低盖掉冲突提示。
+                比 = None
+                if not identity_changed:
+                    比 = compare_versions(src_info.get("version"), tgt_info.get("version"))
                 if 比 is not None and 比 < 0:
                     状态 = "降级"
                     备注 = trp("目标版本更高：{0} → {1}（复制过去会降级，建议保留目标的）",
@@ -624,16 +656,13 @@ def scan_mod_differences(src_path, tgt_path, progress_queue=None, total=0):
 
     for tgt_name, tgt_info in tgt_files.items():
         if tgt_name not in processed_tgt_names:
-            if tgt_info["modid"] and tgt_info["modid"] in src_by_modid:
-                continue
-            if tgt_info["norm"] in src_by_norm:
-                continue
             results.append((
                 tgt_name,
                 "目标独有",
                 tgt_name,
                 round(tgt_info["size"] / 1024, 1),
-                "仅存在于目标（建议保留）",
+                (trp("源目录有相同 Mod ID，迁移该模组时此文件可能被移走。")
+                 if identity(tgt_info)[0] in source_ids else "仅存在于目标（建议保留）"),
                 tgt_info["modid"] or "?",
                 tgt_info["version"] or "?",
                 tgt_info["mod_type"] or "未知",

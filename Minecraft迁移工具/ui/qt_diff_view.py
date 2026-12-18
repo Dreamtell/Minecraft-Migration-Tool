@@ -25,7 +25,7 @@ from ui.qt_big_view import (AnimButton, CardDelegate, CardModel,
                             _style_view_palette, ensure_app)
 from core.scanner import detect_instance_env
 # 界面语言：见 utils/i18n.py。中文（默认）时 tr() 原样返回，行为不变。
-from utils.i18n import tr, trf
+from utils.i18n import tr, trf, trp
 from utils.helpers import trace_exc
 
 ROLE_ITEM = Q.ROLE_ITEM
@@ -124,14 +124,8 @@ class DiffStore(QtCore.QObject):
         return 出
 
     def checked_data(self):
-        """所有勾选条目的"显示名"（应用时给主界面写清单用）。"""
-        out = []
-        for it in self.items:
-            if it.checked:
-                idx = self.row_of(it)
-                src = self.data[self.order[idx]] if idx >= 0 else None
-                out.append(str(src[0]) if src else it.name)
-        return out
+        """按扫描顺序取源文件名，包括被搜索隐藏的勾选项。"""
+        return [it.name for it in self.items if it.checked and it.status != "目标独有"]
 
     # ---- 顺序 / 排序 / 搜索 ----
     def rebuild(self):
@@ -840,7 +834,9 @@ class QtDiffView(QtWidgets.QWidget):
         files = self.store.checked_data()
         self._t(tr("应用所选 %d 个") % len(files))
         if not files:
-            QtWidgets.QMessageBox.warning(self, tr("提示"), tr("没有勾选任何模组"))
+            msg = (tr("目标独有的模组不在源目录中，无法加入迁移清单。")
+                   if any(it.checked for it in self.store.items) else tr("没有勾选任何模组"))
+            QtWidgets.QMessageBox.warning(self, tr("提示"), msg)
             return
         cb = self.apply_callback
         defer = self.hooks.get("defer")
@@ -889,6 +885,9 @@ class QtDiffView(QtWidgets.QWidget):
                 # 比较用原文（数据），显示时才翻
                 段.append(num("%s %d" % (tr(名), n), 色 if n else muted, bool(n)))
         段.append(num(tr("已选 %d") % picked, accent if picked else muted, bool(picked)))
+        skipped = sum(1 for it in self.store.items if it.checked and it.status == "目标独有")
+        if skipped:
+            段.append(num(trp("可应用 {0}", picked - skipped), accent, True))
         html = label("｜").join(段)
         if html != getattr(self, "_summary_html", None):
             self._summary_html = html
