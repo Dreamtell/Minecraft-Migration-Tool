@@ -322,6 +322,7 @@ class SmallSettingsTests(unittest.TestCase):
         self.assertTrue(dock.isVisible())                 # 默认关:点外面不动
         dock.set_close_on_outside_click(True)
         self._click(w.mod_text)
+        dock._slide_anim.setCurrentTime(dock._slide_anim.duration())
         self.assertFalse(dock.isVisible())                # 开了:点主窗口内容就收
 
     def test_click_inside_dock_or_on_bell_does_not_close_it(self):

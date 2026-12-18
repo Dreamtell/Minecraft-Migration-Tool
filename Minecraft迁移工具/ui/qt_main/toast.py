@@ -110,6 +110,7 @@ class _Card(QtWidgets.QWidget):
         self.y_f = None              # 当前浮点 y（动画用）
         self.x_f = None
         self.leaving = False
+        self.exit_opacity = 0.0
         self.hover = False
         self.hover_x = False
         self.set_content(text, level, ms, sticky)
@@ -295,7 +296,14 @@ class ToastHost(QtCore.QObject):
         self._items.append(card)
         live = [c for c in self._items if not c.leaving]
         while len(live) > self.max_items:
-            self.dismiss(live.pop(0))
+            oldest = live.pop(0)
+            if oldest.opacity == 0.0:
+                # 同帧批量到达，超限卡还没绘制过，不必让它们占据离场位置。
+                self._items.remove(oldest)
+                oldest.hide()
+                oldest.deleteLater()
+            else:
+                self.dismiss(oldest)
         self._layout(snap=snap, new=card)
         card.show()
         card.raise_()
@@ -309,6 +317,7 @@ class ToastHost(QtCore.QObject):
     def dismiss(self, card):
         if card in self._items and not card.leaving:
             card.leaving = True
+            card.exit_opacity = card.opacity
             card.target_opacity = 0.0
             if fx.anim_scale() <= 0.0:      # 特效强度=关闭：直接消失，不做淡出
                 self._items.remove(card)
@@ -319,7 +328,7 @@ class ToastHost(QtCore.QObject):
                     self._expiry.stop()
                     self._timer.stop()
                 return
-            self._layout(snap=False)
+            # 淡出期间保留这一格，完全消失后才让上方卡片补位。
             self._ensure_tick()
 
     def clear(self):
@@ -354,19 +363,23 @@ class ToastHost(QtCore.QObject):
         right, y = self._anchor()
         for c in reversed(self._items):
             c.target_x = right - c.width()
-            if c.leaving:
-                # 要走的卡原地淡出，不占位置：上面的卡会滑下来补位
-                c.target_y = c.y_f if c.y_f is not None else y - c.height()
-                continue
             c.target_y = y - c.height()
-            if c is new or c.y_f is None:
-                # 新卡：从目标下方一点淡入滑上来
-                c.y_f = c.target_y + (0 if snap else _SLIDE_PX)
-                c.x_f = c.target_x
+            y = c.target_y - _GAP
+
+        previous = None
+        for c in self._items:
             if snap:
                 c.x_f, c.y_f = c.target_x, c.target_y
-            c.move(int(round(c.x_f)), int(round(c.y_f)))
-            y = c.target_y - _GAP
+            elif new is not None and c.opacity == 0.0 and not c.leaving:
+                # 同帧尚未显示的卡片作为一组入场，只移一小段。已有卡片
+                # 使用同一缓动系数，起点和终点都留足间距，途中也不会重叠。
+                c.x_f = c.target_x
+                c.y_f = c.target_y + _SLIDE_PX
+                if previous is not None:
+                    c.y_f = max(c.y_f, previous.y_f + previous.height() + _GAP)
+            previous = c
+            if snap or c.opacity == 0.0:
+                c.move(round(c.x_f), round(c.y_f))
 
     def eventFilter(self, obj, ev):
         if obj is self._parent and ev.type() in (QtCore.QEvent.Resize, QtCore.QEvent.Show):
@@ -396,7 +409,8 @@ class ToastHost(QtCore.QObject):
         now = time.perf_counter()
         dt = (now - (self._t_last or now)) * 1000.0
         self._t_last = now
-        k = _ease(0, dt)
+        scale = fx.anim_scale()
+        k = _ease(0, dt / scale) if scale > 0 else 1.0
         fade_step = dt / float(max(1, fx.ms(_FADE_MS)))
         busy = False
         relayout = False
@@ -419,7 +433,9 @@ class ToastHost(QtCore.QObject):
                 c.y_f = ty
             if abs(tx - c.x_f) < 0.5:
                 c.x_f = tx
-            c.move(int(round(c.x_f)), int(round(c.y_f)))
+            # 沿水平方向轻退，避免向下滑到下一张卡上。
+            retreat = _SLIDE_PX * (c.exit_opacity - c.opacity) if c.leaving else 0.0
+            c.move(round(c.x_f + retreat), round(c.y_f))
             if c.leaving and c.opacity <= 0.0:
                 self._items.remove(c)
                 c.hide()

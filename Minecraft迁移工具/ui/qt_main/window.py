@@ -2375,7 +2375,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
             except Exception:
                 pass
             dock = getattr(self, "_msg_dock", None)
-            if dock is not None and dock.isVisible():
+            if dock is not None and dock.isVisible() and not dock.closing:
                 dock.refresh(keep_position=True)
                 store.标记已读()
             self._refresh_msg_badge()
@@ -2416,11 +2416,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
                                close_on_outside_click=bool(
                                    self.config.get("msg_click_outside_close", False)))
             dock.set_bell(getattr(self, "msg_bell", None))
-            self.addDockWidget(QtCore.Qt.RightDockWidgetArea, dock)
             self._msg_dock = dock
-            dock.show()
-            return
-        dock.setVisible(not dock.isVisible())
+        dock.toggle()
 
     # ---------------- 网络状态 ----------------
     def _probe_network(self):

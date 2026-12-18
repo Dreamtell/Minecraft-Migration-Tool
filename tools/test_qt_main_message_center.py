@@ -226,14 +226,99 @@ class MessageDockTests(unittest.TestCase):
     # ---------------------------------------------------------------- 关闭
     def test_close_button_hides_the_drawer(self):
         dock = self.open_dock()
+        dock._slide_anim.setCurrentTime(dock._slide_anim.duration())
         dock.header_close.click()
-        pump(30)
+        self.assertTrue(dock.closing)
+        dock._slide_anim.setCurrentTime(dock._slide_anim.duration())
         self.assertFalse(dock.isVisible())
         self.w.toggle_message_center()
         pump(30)
         self.assertTrue(dock.isVisible())
         self.assertTrue(dock.isFloating())
 
+
+    def test_drawer_moves_as_one_and_reverses_without_jumping(self):
+        self.w.toggle_message_center()
+        dock = self.w._msg_dock
+        anim = dock._slide_anim
+        anim.setCurrentTime(anim.duration() // 4)
+        x = dock.panel.x()
+        self.assertGreater(x, 0)
+        self.assertLess(x, dock.widget().width())
+        inset = dock._content.x()
+        self.w.toggle_message_center()
+        self.assertTrue(dock.closing)
+        self.assertEqual(dock.panel.x(), x)
+        anim.setCurrentTime(anim.duration() // 2)
+        self.assertGreater(dock.panel.x(), x)
+        self.assertEqual(dock._content.x(), inset)
+        mid = dock.panel.x()
+        self.w.toggle_message_center()
+        self.assertEqual(dock.panel.x(), mid)
+        anim.setCurrentTime(anim.duration())
+        self.assertEqual(dock.panel.x(), 0)
+        self.assertTrue(dock.isVisible())
+        self.assertEqual(dock._content.x(), inset)
+        dock._escape()
+        anim.setCurrentTime(anim.duration())
+        self.assertFalse(dock.isVisible())
+
+    def test_closing_does_not_mark_incoming_messages_read(self):
+        dock = self.open_dock()
+        anim = dock._slide_anim
+        anim.setCurrentTime(anim.duration())
+        dock.dismiss()
+        self.w.toast("收回期间收到的消息")
+        self.assertEqual(self.w._msg_store.未读, 1)
+        self.w.toggle_message_center()
+        self.assertEqual(self.w._msg_store.未读, 0)
+        self.assertEqual(dock._rows[-1]["text"], "收回期间收到的消息")
+        self.w.hide()
+        self.assertFalse(dock.isVisible())
+        self.assertEqual(anim.state(), QtCore.QAbstractAnimation.Stopped)
+
+    def test_no_effects_drawer_snaps_in_both_directions(self):
+        from unittest.mock import patch
+        with patch("ui.qt_main.messages.fx.anim_scale", return_value=0):
+            dock = self.open_dock()
+            self.assertEqual(dock.panel.x(), 0)
+            dock.header_close.click()
+            self.assertFalse(dock.isVisible())
+            self.assertEqual(dock._slide_anim.state(), QtCore.QAbstractAnimation.Stopped)
+
+    def test_toasts_stay_separate_through_entry_and_removal(self):
+        from ui.qt_main.toast import ToastHost
+        host = ToastHost(self.w)
+        first = host.show("第一条", sticky=True)
+        second = host.show("第二条", sticky=True)
+        for _ in range(35):
+            host._t_last = time.perf_counter() - .016
+            host._tick()
+            self.assertLess(first.geometry().bottom(), second.y())
+        bottom = second.y()
+        host.dismiss(second)
+        host._t_last = time.perf_counter() - .05
+        host._tick()
+        self.assertGreater(second.opacity, 0)
+        self.assertLess(first.geometry().bottom(), second.y())
+        self.assertGreater(second.x(), first.x())
+        for _ in range(50):
+            host._t_last = time.perf_counter() - .016
+            host._tick()
+        self.assertEqual(host._items, [first])
+        self.assertEqual(first.y(), bottom)
+        self.assertFalse(host._timer.isActive())
+
+    def test_same_frame_toast_burst_has_bounded_entry_distance(self):
+        from ui.qt_main.toast import ToastHost, _SLIDE_PX
+        host = ToastHost(self.w)
+        for i in range(30):
+            host.show(str(i), sticky=True)
+        self.assertEqual(len(host._items), host.max_items)
+        self.assertEqual(host._items[-1].text, "29")
+        for card in host._items:
+            self.assertEqual(card.y_f - card.target_y, _SLIDE_PX)
+        host.clear()
 
     def test_whole_toast_click_keeps_archive_and_other_cards(self):
         from PySide6.QtTest import QTest

@@ -3,9 +3,7 @@
 
 和 Tk 版共用同一份存档(utils.message_store),warn/error 跨次运行保留。
 Tk 版是自绘的无边框滑出抽屉(贴右下、宽 372、最高 560、圆角 + 描边);
-Qt 这边用 QDockWidget 承载(QMainWindow.addDockWidget 的调用方不变),
-但 **show 的时候就地改成浮动、无边框的 Tool 窗**,再摆到主窗口右下角 ——
-所以观感是"卡片从右下角滑出来",而不是占满右侧一整条停靠面板。
+Qt 直接创建无边框浮窗，透明容器固定在主窗口右下，圆角底板和内容一起滑动。
 """
 
 import sys
@@ -39,7 +37,8 @@ _卡半径 = 10
 _内边 = 11
 _卡间距 = 6
 _正文行上限 = 3          # 点击长消息可展开全文
-_滑入ms = 170            # 同 Tk 抽屉
+_滑入ms = 230
+_滑出ms = 190
 
 _MSG_TITLE_PT = 10
 _MSG_BODY_PT = 10        # 正文
@@ -272,7 +271,7 @@ class _Panel(QtWidgets.QWidget):
     """抽屉的圆角卡片底（底色 + 1px 描边）；内容是它的子控件，随窗口缩放重排。"""
 
     def __init__(self, dock):
-        super().__init__(dock)
+        super().__init__(dock.widget())
         self.dock = dock
         self.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
 
@@ -294,11 +293,7 @@ class _Panel(QtWidgets.QWidget):
 
 
 class MessageDock(QtWidgets.QDockWidget):
-    """消息中心面板。refresh() 从 store 重画列表;显示出来时把未读清零。
-
-    外部用法不变（window.py / 测试仍然 addDockWidget + show/hide + set_theme）；
-    内部自己把停靠面板变成右下角的悬浮卡片。
-    """
+    """右下角浮动抽屉。用户操作可反转动画，主窗隐藏时直接停止。"""
 
     def __init__(self, parent, store, theme, close_on_outside_click=False):
         super().__init__(tr("消息中心"), parent)
@@ -312,8 +307,9 @@ class MessageDock(QtWidgets.QDockWidget):
         self._recent = set()
         self._hover = -1
         self._press = -1
-        self._slide = 0.0
-        self._becoming_overlay = False
+        self._slide = 1.0
+        self.closing = False
+        self.setWindowFlags(QtCore.Qt.Tool | QtCore.Qt.FramelessWindowHint)
         self.setObjectName("message_dock")       # saveState 需要 objectName
         self.setAllowedAreas(QtCore.Qt.RightDockWidgetArea | QtCore.Qt.LeftDockWidgetArea)
         # 浮动时不要系统标题栏/边框：自己画圆角卡片（空标题栏 = 不占高度）
@@ -322,8 +318,12 @@ class MessageDock(QtWidgets.QDockWidget):
         self.setMinimumSize(0, 0)
         self.setContentsMargins(0, 0, 0, 0)
 
+        # QDockWidget 管理固定的裁剪容器，避免在动画中反复重排内容或移动原生窗口。
+        viewport = QtWidgets.QWidget(self)
+        viewport.setAttribute(QtCore.Qt.WA_TranslucentBackground)
+        self.setWidget(viewport)
         self.panel = _Panel(self)
-        self.setWidget(self.panel)
+        viewport.installEventFilter(self)
         self._content = QtWidgets.QWidget(self.panel)
 
         root = QtWidgets.QVBoxLayout(self._content)
@@ -349,7 +349,7 @@ class MessageDock(QtWidgets.QDockWidget):
         self.header_close.setFixedSize(_u(26), _u(26))
         self.header_close.setAutoRaise(True)
         self.header_close.setCursor(QtCore.Qt.PointingHandCursor)
-        self.header_close.clicked.connect(self.close)
+        self.header_close.clicked.connect(self.dismiss)
         h.addWidget(self.header_close)
         root.addWidget(header)
 
@@ -466,11 +466,8 @@ class MessageDock(QtWidgets.QDockWidget):
         root.addWidget(footer)
 
         self._slide_anim = FrameAnim(self)
-        self._slide_anim.setDuration(_滑入ms)
-        self._slide_anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
-        self._slide_anim.setStartValue(1.0)
-        self._slide_anim.setEndValue(0.0)
         self._slide_anim.valueChanged.connect(self._apply_slide)
+        self._slide_anim.finished.connect(self._finish_slide)
 
         self._apply_theme()
         try:
@@ -578,49 +575,60 @@ class MessageDock(QtWidgets.QDockWidget):
         self.setGeometry(x, y, width, height)
 
     def layout_content(self):
-        """内容整体缩进圆角里（同 Tk 的内缩），滑入时横向平移它。"""
+        """内容相对底板固定，只有底板在透明容器里移动。"""
         inset = _u(_圆角) + _u(2)
-        width = max(1, self.panel.width() - 2 * inset)
-        height = max(1, self.panel.height() - 2 * inset)
-        x = inset + int(round(self._slide * self.panel.width()))
-        self._content.setGeometry(x, inset, width, height)
+        self._content.setGeometry(inset, inset, max(1, self.panel.width() - 2 * inset),
+                                  max(1, self.panel.height() - 2 * inset))
 
     def _apply_slide(self, value):
-        try:
-            self._slide = float(value)
-        except Exception:
-            self._slide = 0.0
-        self.layout_content()
+        self._slide = float(value)
+        bounds = self.widget().rect()
+        self.panel.setGeometry(bounds.translated(round(self._slide * bounds.width()), 0))
 
-    def _slide_in(self):
-        self._slide_anim.stop()
-        if fx.anim_scale() <= 0:
-            self._apply_slide(0)
+    def _animate(self, closing):
+        anim = self._slide_anim
+        anim.stop()
+        self.closing = closing
+        end = 1.0 if closing else 0.0
+        distance = abs(end - self._slide)
+        if fx.anim_scale() <= 0 or distance * self.width() < 1:
+            self._finish_slide()
             return
-        self._slide = 1.0
-        self.layout_content()
-        self._slide_anim.start()
+        # QVariantAnimation 更换端点时会按旧进度重算当前值，不能把这些中间值画出来。
+        with QtCore.QSignalBlocker(anim):
+            anim.setCurrentTime(0)
+            anim.setDuration(round(fx.ms(_滑出ms if closing else _滑入ms) * distance))
+            anim.setEasingCurve(QtCore.QEasingCurve.InQuad if closing else QtCore.QEasingCurve.OutCubic)
+            anim.setStartValue(self._slide)
+            anim.setEndValue(end)
+        anim.start()
 
-    # ------------------------------------------------------------ 显示/收起
+    def _finish_slide(self):
+        if self.closing:
+            self.hide()
+        else:
+            self._apply_slide(0.0)
+
+    def dismiss(self):
+        if self.isVisible() and not self.closing:
+            self._animate(True)
+
+    def toggle(self):
+        if not self.isVisible():
+            self.show()
+        elif self.closing:
+            if self.store is not None and self.store.未读:
+                self._read_messages()
+            self._animate(False)
+        else:
+            self.dismiss()
+
     def showEvent(self, event):
         super().showEvent(event)
-        if self._becoming_overlay:
-            return
-        if not self.isFloating():
-            # 第一次 show：从"停靠面板"改成右下角的无边框浮窗。
-            # 调用方（window.py）的 addDockWidget 不用改。
-            self._becoming_overlay = True
-            try:
-                self.setFloating(True)
-                self.setWindowFlags(QtCore.Qt.Tool | QtCore.Qt.FramelessWindowHint)
-                self.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
-                self.place_overlay()
-                self.show()
-            finally:
-                self._becoming_overlay = False
         self.place_overlay()
+        self._apply_slide(1.0)
         self._read_messages()
-        self._slide_in()
+        self._animate(False)
 
     def hideEvent(self, event):
         self._reset_clear()
@@ -628,8 +636,8 @@ class MessageDock(QtWidgets.QDockWidget):
         self._reset_hint()
         self._recent.clear()
         self._slide_anim.stop()
-        self._slide = 0.0
-        self.layout_content()
+        self.closing = False
+        self._apply_slide(1.0)
         super().hideEvent(event)
 
     # ---- 点消息中心以外就收起(配置键 msg_click_outside_close,默认关;同 Tk 版) ----
@@ -660,6 +668,9 @@ class MessageDock(QtWidgets.QDockWidget):
         return False
 
     def eventFilter(self, obj, ev):
+        if obj is self.widget() and ev.type() == QtCore.QEvent.Resize:
+            self._apply_slide(self._slide)
+            return False
         # 跟着主窗口走：移动/缩放时重新贴右下；最小化/藏进托盘时一起收起
         if obj is self._parent:
             kind = ev.type()
@@ -703,7 +714,7 @@ class MessageDock(QtWidgets.QDockWidget):
             # 只在点中主窗口里的控件时收起；弹出的对话框 / 菜单是别的顶层窗口,不算。
             # ⚠ 鼠标按下会沿父控件链往上冒:点面板里的控件时,事件随后还会被送给主窗口本身
             # (它不在面板里),必须把「主窗口自己」排除掉,否则点面板也被当成点外面
-            self.hide()
+            self.dismiss()
         return False
 
     # ------------------------------------------------------------ 悬停/点击反馈
@@ -732,7 +743,7 @@ class MessageDock(QtWidgets.QDockWidget):
         elif self.search.text():
             self.search.clear()
         else:
-            self.hide()
+            self.dismiss()
 
     def _toggle_body(self, item):
         if item is None:
