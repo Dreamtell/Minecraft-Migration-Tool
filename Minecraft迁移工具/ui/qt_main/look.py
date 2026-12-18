@@ -211,7 +211,11 @@ def decorate_tooltip(tip, window):
     # 若平台未提供它，首次 Resize 时按实际留出的阴影空间判断。
     source = tip.property("_q_stylesheet_parent") or tip.parentWidget()
     if isinstance(source, QtWidgets.QWidget):
-        if source.window() is not window:
+        # 子对话框继承主窗的 QSS，但 window() 只会返回最近的顶层窗口。
+        owner = source.window()
+        while owner is not None and owner is not window:
+            owner = owner.parentWidget()
+        if owner is None:
             return
     elif tip.contentsMargins().left() < _TIP_BLUR:
         return

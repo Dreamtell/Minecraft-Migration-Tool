@@ -382,6 +382,27 @@ class WindowLookTests(unittest.TestCase):
                 tip.close()
                 pump(20)
 
+    def test_crash_mode_tooltip_has_transparent_outer_margin(self):
+        from ui.qt_main.crash_page import CrashWindow
+        w = self.make("dark")
+        dialog = CrashWindow(w, w.theme)
+        dialog.show()
+        pump(30)
+        button = dialog.mode_btn
+        QtWidgets.QToolTip.showText(button.mapToGlobal(button.rect().center()),
+                                    button.toolTip(), button)
+        pump(30)
+        tip = next(t for t in APP.topLevelWidgets() if t.isVisible()
+                   and t.windowType() == QtCore.Qt.ToolTip and isinstance(t, QtWidgets.QLabel))
+        try:
+            self.assertEqual(tip.text(), button.toolTip())
+            self.assertIsInstance(tip.graphicsEffect(), QtWidgets.QGraphicsDropShadowEffect)
+            self.assertEqual(tip.grab().toImage().pixelColor(0, 0).alpha(), 0)
+        finally:
+            tip.close()
+            dialog.close()
+            pump(20)
+
     def test_theme_button_is_icon_only_with_tooltip(self):
         w = self.make("dark")
         self.assertEqual(w.theme_btn.text(), "☀")
