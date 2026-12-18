@@ -130,6 +130,30 @@ class CrashWindowTests(unittest.TestCase):
         self.assertTrue(pump_until(lambda: not self.win._busy, 30), "分析线程没有在 30s 内结束")
         return self.win.cards
 
+    def test_compact_diagnostics_layout(self):
+        w = self.win
+        w.resize(660, 460)
+        w.show()
+        pump(50)
+        self.assertFalse(w.clear_files_btn.isVisible())
+        body = w.cards[0].body_label
+        self.assertGreaterEqual(body.height(), body.heightForWidth(body.width()))
+        self.assertLess(w.mode_btn.geometry().bottom(), w.scroll.y())
+        self.assertGreater(w.scroll.height(), 120)
+        tmp, root = make_instance(OOM_TEXT, ALC_TEXT)
+        self.addCleanup(tmp.cleanup)
+        w.add_custom_files([root / "logs" / "latest.log"])
+        for theme in (DARK_THEME, LIGHT_THEME):
+            w.set_theme(theme)
+            pump(40)
+            self.assertTrue(w.clear_files_btn.isVisible())
+            self.assertTrue(w.files_list.isVisible())
+            self.assertEqual(w.scroll.horizontalScrollBar().maximum(), 0)
+            self.assertTrue(w.rect().contains(w.close_btn.geometry()))
+        w.clear_files_btn.click()
+        self.assertTrue(w.clear_files_btn.isHidden())
+        self.assertTrue(w.files_list.isHidden())
+
     def test_卡片数量与优先级顺序(self):
         tmp, root = make_instance(OOM_TEXT, ALC_TEXT)
         self.addCleanup(tmp.cleanup)

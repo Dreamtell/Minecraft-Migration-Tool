@@ -2315,6 +2315,14 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "Choose the old modpack path first",
     "先选择新版整合包路径":
         "Choose the new modpack path first",
+    "实例目录、crash-reports 或 logs 文件夹": "Instance, crash-reports or logs folder",
+    "崩溃诊断": "Crash diagnostics",
+    "诊断结果": "Findings",
+    "开始分析": "Analyse",
+    "正在分析…": "Analysing…",
+    "尚未分析 · {k} 条规则未启用": "Ready · {k} rules disabled",
+    "已分析 {n} 个日志 · 命中 {m} 条 · {k} 条规则未启用": "{n} logs · {m} findings · {k} rules disabled",
+    "支持 latest.log、debug.log、崩溃报告和 hs_err 文件。": "Supports latest.log, debug.log, crash reports and hs_err files.",
     "实例目录 / crash-reports 文件夹，或直接把日志文件拖进窗口":
         "Instance folder / crash-reports folder, or drag log files into this window",
     "浏览文件夹（实例目录、crash-reports 或 logs 文件夹）":

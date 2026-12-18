@@ -48,7 +48,8 @@ from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
 from ui.qt_frame_anim import FrameAnim  # noqa: E402
 from ui.qt_button_icons import IconButton  # noqa: E402
-from ui.qt_main import look  # noqa: E402
+from ui import qt_button_icons as icons
+from ui.qt_main import fonts, look  # noqa: E402
 from ui.qt_main.dialog_style import theme_for  # noqa: E402
 from ui.qt_main.grad_button import GradientButton, tk  # noqa: E402
 from ui.qt_main.smooth import SmoothList, SmoothScrollArea  # noqa: E402
@@ -64,8 +65,8 @@ ACTION_HANDLERS = {}
 # 正在跑的线程（模块级持有，窗口销毁也不会把 running 的 QThread 一起带走）
 _LIVE_THREADS = set()
 
-CARD_RADIUS = 8
-CARD_GAP = 8
+CARD_RADIUS = 12
+CARD_GAP = 10
 
 
 # ======================================================================
@@ -87,16 +88,15 @@ def _mix(c0, c1, t):
 def card_colors(theme):
     """卡片配色（跟随主题；键名沿用 utils/theme.py 的语义）。"""
     th = dict(theme or {})
-    bg = th.get("bg") or "#f0f0f0"
     fg = th.get("fg") or "#000000"
     dark = look.is_dark(th)
     return {
-        "bg": th.get("card_bg") or _mix(bg, fg, 0.06 if dark else 0.02),
-        "edge": th.get("border") or _mix(bg, fg, 0.18 if dark else 0.14),
+        "bg": "#202b3c" if dark else "#ffffff",
+        "edge": "#344359" if dark else "#d7e1ee",
         "fg": fg,
-        "muted": th.get("muted_fg") or _mix(fg, bg, 0.45),
-        "accent": th.get("card_sel_bar") or ("#4da3f0" if dark else "#1565c0"),
-        "warn": th.get("warn_fg") or ("#ffb74d" if dark else "#c77700"),
+        "muted": "#b1c1d6" if dark else "#51647e",
+        "accent": "#89c3ff" if dark else "#175cb5",
+        "warn": "#ffc56e" if dark else "#9a500a",
         "fail": th.get("fail_fg") or ("#ff8a8a" if dark else "#c62828"),
     }
 
@@ -320,6 +320,7 @@ class FindingCard(_CardBase):
         self._has_plain = bool(str(item.get("plain_message") or "").strip())
 
         self.title_label = QtWidgets.QLabel(str(item.get("title") or ""), self)
+        self.title_label.setWordWrap(True)
         self.title_label.setFont(_title_font(self.title_label.font()))
 
         self.plain_title_label = QtWidgets.QLabel(self)
@@ -363,8 +364,8 @@ class FindingCard(_CardBase):
             self.logs_label.hide()
 
         lay = QtWidgets.QVBoxLayout(self)
-        lay.setContentsMargins(14, 12, 14, 12)
-        lay.setSpacing(6)
+        lay.setContentsMargins(18, 14, 18, 14)
+        lay.setSpacing(9)
         lay.addWidget(self.title_label)
         lay.addWidget(self.plain_box)
         lay.addWidget(self.tech_header_label)
@@ -410,14 +411,13 @@ class FindingCard(_CardBase):
         c = card_colors(self._theme)
         dark = look.is_dark(self._theme)
         plain_bg = _mix(c["bg"], c["accent"], 0.14 if dark else 0.08)
-        plain_edge = _mix(c["edge"], c["accent"], 0.45)
         # 高优先级（>0）用警示色标标题，普通规则用强调色
         self.title_label.setStyleSheet(
             "color: %s; background: transparent;"
-            % (c["warn"] if self.priority > 0 else c["accent"]))
+            % (c["warn"] if self.priority > 0 and not self.property("overview") else c["accent"]))
         self.plain_box.setStyleSheet(
-            "QFrame#crashPlainBox { background: %s; border: 1px solid %s; border-radius: 6px; }"
-            % (plain_bg, plain_edge))
+            "QFrame#crashPlainBox { background: %s; border: none; border-radius: 8px; }"
+            % plain_bg)
         self.plain_title_label.setStyleSheet("color: %s; background: transparent;" % c["accent"])
         self.plain_body_label.setStyleSheet("color: %s; background: transparent;" % c["fg"])
         self.tech_header_label.setStyleSheet("color: %s; background: transparent;" % c["muted"])
@@ -435,6 +435,7 @@ class InfoCard(_CardBase):
     def __init__(self, title, body, theme=None, parent=None):
         super().__init__(theme, parent)
         self.title_label = QtWidgets.QLabel(str(title or ""), self)
+        self.title_label.setWordWrap(True)
         self.title_label.setFont(_title_font(self.title_label.font(), 10.0))
         self.body_label = QtWidgets.QLabel(str(body or ""), self)
         self.body_label.setWordWrap(True)
@@ -443,8 +444,10 @@ class InfoCard(_CardBase):
         self.priority = 0
         self.action_buttons = []
         lay = QtWidgets.QVBoxLayout(self)
-        lay.setContentsMargins(14, 12, 14, 12)
-        lay.setSpacing(6)
+        lay.setContentsMargins(22, 22, 22, 22)
+        lay.setSpacing(10)
+        self.title_label.setAlignment(QtCore.Qt.AlignCenter)
+        self.body_label.setAlignment(QtCore.Qt.AlignCenter)
         lay.addWidget(self.title_label)
         lay.addWidget(self.body_label)
         self.set_theme(theme)
@@ -711,34 +714,54 @@ class CrashWindow(QtWidgets.QDialog):
         self.overview_card = None                # 顶部大白话速览卡（不计入 self.cards，避免影响卡片计数）
         self.skipped_count = _skipped_count()
 
-        self.setWindowTitle(tr("🩺 崩溃诊断"))
+        self.setWindowTitle(tr("崩溃诊断"))
+        self.setFont(fonts.body_font())
         self.setModal(False)
         self.setAcceptDrops(True)
         fit_window(self, 660, 460, 880, 680)
 
         root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(12, 12, 12, 10)
-        root.setSpacing(8)
+        self.setObjectName("crashWindow")
+        root.setContentsMargins(18, 16, 18, 14)
+        root.setSpacing(12)
+        header = QtWidgets.QHBoxLayout()
+        header.setSpacing(10)
+        mark = QtWidgets.QLabel(self)
+        mark.setObjectName("crashMark")
+        mark.setFixedSize(40, 40)
+        mark.setAlignment(QtCore.Qt.AlignCenter)
+        mark.setPixmap(QtGui.QIcon(icons._sprite("🩺", 64, "#ffffff")).pixmap(
+            QtCore.QSize(28, 28), self.devicePixelRatioF()))
+        header.addWidget(mark)
+        title = QtWidgets.QLabel(tr("崩溃诊断"), self)
+        title.setFont(_title_font(self.font(), 15))
+        header.addWidget(title)
+        root.addLayout(header)
+        source = QtWidgets.QFrame(self)
+        source.setObjectName("crashSource")
+        source_layout = QtWidgets.QVBoxLayout(source)
+        source_layout.setContentsMargins(14, 12, 14, 12)
+        source_layout.setSpacing(9)
+        root.addWidget(source)
 
-        # ---- 顶部一行：实例/日志目录 + 浏览 + 开始分析 + 状态行 ----
+        # ---- 分析来源与操作 ----
         top = QtWidgets.QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
         top.setSpacing(8)
         self.path_edit = QtWidgets.QLineEdit(self)
         self.path_edit.setPlaceholderText(
-            tr("实例目录 / crash-reports 文件夹，或直接把日志文件拖进窗口"))
+            tr("实例目录、crash-reports 或 logs 文件夹"))
         self.path_edit.setMinimumWidth(220)
         self.path_edit.returnPressed.connect(self.start_analysis)
         top.addWidget(self.path_edit, 3)
 
-        self.browse_btn = GradientButton("📂", kind="neutral", theme=self._theme,
-                                        height=30)
+        self.browse_btn = IconButton("📂", self)
         self.browse_btn.setToolTip(tr("浏览文件夹（实例目录、crash-reports 或 logs 文件夹）"))
         self.browse_btn.clicked.connect(self._browse)
         top.addWidget(self.browse_btn)
 
-        self.analyse_btn = GradientButton(tr("开始分析"), kind="add", theme=self._theme,
-                                          height=30)
+        self.analyse_btn = IconButton(tr("开始分析"), self)
+        self.analyse_btn.setObjectName("crashAnalyse")
         self.analyse_btn.setToolTip(tr("读取日志、崩溃报告、比对模组快照并跑规则"))
         self.analyse_btn.clicked.connect(self.start_analysis)
         top.addWidget(self.analyse_btn)
@@ -747,24 +770,22 @@ class CrashWindow(QtWidgets.QDialog):
             trf("尚未分析 · {k} 条规则未启用", k=self.skipped_count), self)
         self.status_label.setWordWrap(True)
         self.status_label.setMinimumWidth(150)
-        self.status_label.setMaximumWidth(340)
-        top.addWidget(self.status_label, 2)
-        root.addLayout(top)
+        self.status_label.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        header.addWidget(self.status_label, 1)
+        source_layout.addLayout(top)
 
         # ---- 自定义文件区：可自选文件 / 拖入窗口 / 移除 / 清空 ----
         custom_bar = QtWidgets.QHBoxLayout()
         custom_bar.setContentsMargins(0, 0, 0, 0)
         custom_bar.setSpacing(6)
 
-        self.add_files_btn = GradientButton(tr("➕ 添加文件"), kind="neutral",
-                                            theme=self._theme, height=28)
+        self.add_files_btn = IconButton(tr("➕ 添加文件"), self)
         self.add_files_btn.setToolTip(
             tr("手动选择一个或多个日志 / 崩溃报告文件（支持 .log / .txt / hs_err），也可以直接拖入本窗口"))
         self.add_files_btn.clicked.connect(self._browse_files)
         custom_bar.addWidget(self.add_files_btn)
 
-        self.clear_files_btn = GradientButton(tr("清空自选"), kind="neutral",
-                                              theme=self._theme, height=28)
+        self.clear_files_btn = IconButton(tr("清空自选"), self)
         self.clear_files_btn.setToolTip(tr("清空下方自选 / 拖入的文件列表"))
         self.clear_files_btn.clicked.connect(self.clear_custom_files)
         custom_bar.addWidget(self.clear_files_btn)
@@ -773,12 +794,10 @@ class CrashWindow(QtWidgets.QDialog):
         self.custom_hint_label.setWordWrap(True)
         custom_bar.addWidget(self.custom_hint_label, 1)
 
-        self.mode_btn = GradientButton(self._mode_btn_label(), kind="neutral",
-                                       theme=self._theme, height=28)
+        self.mode_btn = IconButton(self._mode_btn_label(), self)
         self.mode_btn.setToolTip(tr("切换分析结果展示方式：大白话+专业 / 仅大白话 / 仅专业详情"))
         self.mode_btn.clicked.connect(self._cycle_display_mode)
-        custom_bar.addWidget(self.mode_btn)
-        root.addLayout(custom_bar)
+        source_layout.addLayout(custom_bar)
 
         self.files_list = SmoothList(self)
         self.files_list.setObjectName("crashFilesList")
@@ -789,7 +808,14 @@ class CrashWindow(QtWidgets.QDialog):
         self.files_list.itemDoubleClicked.connect(lambda item: self.remove_custom_file(item.data(QtCore.Qt.UserRole)))
         self.files_list.setToolTip(tr("双击或右键可移除单条；支持直接把文件或文件夹拖入窗口"))
         self.files_list.hide()
-        root.addWidget(self.files_list)
+        source_layout.addWidget(self.files_list)
+        results = QtWidgets.QHBoxLayout()
+        heading = QtWidgets.QLabel(tr("诊断结果"), self)
+        heading.setFont(_title_font(self.font(), 11))
+        results.addWidget(heading)
+        results.addStretch()
+        results.addWidget(self.mode_btn)
+        root.addLayout(results)
 
         # ---- 结论卡片（可滚动；滚轮平滑，同设置窗） ----
         self.scroll = SmoothScrollArea(self)
@@ -799,7 +825,7 @@ class CrashWindow(QtWidgets.QDialog):
         self.inner = QtWidgets.QWidget()
         self.inner.setObjectName("crashInner")
         self.cards_layout = QtWidgets.QVBoxLayout(self.inner)
-        self.cards_layout.setContentsMargins(0, 0, 6, 0)
+        self.cards_layout.setContentsMargins(0, 0, 0, 0)
         self.cards_layout.setSpacing(CARD_GAP)
         self.cards_layout.addStretch(1)
         self.scroll.setWidget(self.inner)
@@ -808,23 +834,25 @@ class CrashWindow(QtWidgets.QDialog):
         # ---- 底部：打开实例日志文件夹 + 关闭（同设置窗的「✕ 关闭」，改完即生效） ----
         bar = QtWidgets.QHBoxLayout()
         bar.setContentsMargins(0, 0, 0, 0)
-        self.open_logs_btn = GradientButton(tr("📂 打开日志文件夹"), kind="neutral",
-                                            theme=self._theme, height=30)
+        self.open_logs_btn = IconButton(tr("📂 打开日志文件夹"), self)
         # 和主界面那颗同名按钮（本工具会话日志）不是一回事，tooltip 里说清楚，
         # 否则用户以为诊断窗里能翻到崩溃分析自己的记录
         self._logs_tip = tr("打开这个 MC 实例的 logs 文件夹。"
                             "不是主界面「执行日志」里的那份（那是本工具自己的会话日志）")
         self.open_logs_btn.clicked.connect(self._open_logs_folder)
         bar.addWidget(self.open_logs_btn)
-        self.copy_report_btn = GradientButton(tr("📋 复制诊断报告"), kind="neutral",
-                                              theme=self._theme, height=30)
+        self.copy_report_btn = IconButton(tr("📋 复制诊断报告"), self)
         self.copy_report_btn.setToolTip(tr("把当前环境摘要与全部诊断结论复制为纯文本，方便求助或存档"))
         self.copy_report_btn.setEnabled(False)
         self.copy_report_btn.clicked.connect(self._copy_report)
         bar.addWidget(self.copy_report_btn)
         bar.addStretch(1)
         self.close_btn = IconButton(tr("✕ 关闭"), self)
-        look.style_button(self.close_btn, "neutral")
+        for btn in (self.browse_btn, self.analyse_btn, self.add_files_btn, self.clear_files_btn,
+                    self.mode_btn, self.open_logs_btn, self.copy_report_btn, self.close_btn):
+            btn.setAutoDefault(False)
+            btn.setProperty("diagnostic", True)
+            btn.setCursor(QtCore.Qt.PointingHandCursor)
         self.close_btn.clicked.connect(self.close)
         bar.addWidget(self.close_btn)
         root.addLayout(bar)
@@ -836,10 +864,17 @@ class CrashWindow(QtWidgets.QDialog):
         self.set_instance_dir(instance_dir)
         self._refresh_open_logs_btn()
         self._refresh_custom_files_ui()
-        self._add_info(tr("先选择实例目录或添加日志文件"), tr(
-            "点开上方的「📂」选整合包实例 / crash-reports / logs 文件夹，"
-            "或直接把崩溃报告、latest.log、hs_err 等文件拖入窗口，再点「开始分析」。"
-            "分析在后台线程跑，窗口不会卡住。"))
+        self._add_info(tr("先选择实例目录或添加日志文件"),
+                       tr("支持 latest.log、debug.log、崩溃报告和 hs_err 文件。"))
+        empty = self.cards[0]
+        empty.layout().insertStretch(0)
+        symbol = QtWidgets.QLabel(empty)
+        symbol.setPixmap(QtGui.QIcon(icons._sprite("📄", 128, "#ffffff")).pixmap(
+            QtCore.QSize(60, 60), self.devicePixelRatioF()))
+        empty.layout().insertWidget(1, symbol, 0, QtCore.Qt.AlignCenter)
+        empty.layout().addStretch()
+        self.cards_layout.setStretch(0, 1)
+        self.cards_layout.setStretch(1, 0)
 
     # ---------------- 对外 ----------------
     def set_instance_dir(self, path):
@@ -860,10 +895,6 @@ class CrashWindow(QtWidgets.QDialog):
             return
         self._theme = dict(theme)
         self._apply_style()
-        for widget in (self.browse_btn, self.analyse_btn, self.open_logs_btn,
-                       self.copy_report_btn, self.add_files_btn, self.clear_files_btn,
-                       self.mode_btn):
-            widget.set_theme(self._theme)
         if self.overview_card is not None:
             self.overview_card.set_theme(self._theme)
         for card in self.cards:
@@ -903,16 +934,34 @@ class CrashWindow(QtWidgets.QDialog):
     # ---------------- 样式 ----------------
     def _apply_style(self):
         th = self._theme
-        bg = th.get("bg", "#f0f0f0")
-        fg = th.get("fg", "#000000")
-        muted = th.get("muted_fg", "#6b6b6b")
-        entry_bg = th.get("entry_bg", "#ffffff")
-        entry_fg = th.get("entry_fg", "#000000")
-        edge = look.entry_border(th)
+        c = card_colors(th)
+        dark = look.is_dark(th)
+        bg = "#141d2c" if dark else "#f2f6fc"
+        fg, muted, edge = c["fg"], c["muted"], c["edge"]
+        entry_bg, entry_fg = ("#152031" if dark else "#f7faff"), fg
+        hover = "#304866" if dark else "#e5f0ff"
         sel_bg = th.get("text_sel_bg", "#bcdcff")
         sel_fg = th.get("text_sel_fg", "#0b2b45")
         self.setStyleSheet(look.button_rules(th) + f"""
-            QDialog {{ background: {bg}; }}
+            QDialog#crashWindow {{ background: {bg}; }}
+            QFrame#crashSource {{ background: {c["bg"]}; border: 1px solid {edge}; border-radius: 12px; }}
+            QLabel#crashMark {{ background: #175cba; border-radius: 11px; }}
+            QPushButton[diagnostic="true"] {{
+                background: {c["bg"]}; color: {fg}; border: 1px solid {edge};
+                border-radius: 8px; min-height: 30px; padding: 0 12px; font-size: 9pt;
+            }}
+            QPushButton[diagnostic="true"]:hover {{ background: {hover}; border-color: {c["accent"]}; }}
+            QPushButton[diagnostic="true"]:pressed {{ background: {edge}; }}
+            QPushButton[diagnostic="true"]:focus {{ border-color: {c["accent"]}; }}
+            QPushButton#crashAnalyse {{
+                background: #2064cf; color: white; border: 1px solid #2064cf;
+                min-width: 92px; font-weight: bold;
+            }}
+            QPushButton#crashAnalyse:hover {{ background: #2874e4; }}
+            QPushButton#crashAnalyse:pressed {{ background: #164fae; }}
+            QPushButton[diagnostic="true"]:disabled, QPushButton#crashAnalyse:disabled {{
+                background: {entry_bg}; color: {muted}; border-color: {edge};
+            }}
             QLabel {{ color: {fg}; }}
             QLineEdit {{
                 background: {entry_bg}; color: {entry_fg};
@@ -920,7 +969,18 @@ class CrashWindow(QtWidgets.QDialog):
                 min-height: 28px; max-height: 28px;
                 selection-background-color: {sel_bg}; selection-color: {sel_fg};
             }}
+            QLineEdit:focus {{ border-color: {c["accent"]}; }}
             QScrollArea {{ background: transparent; }}
+            QScrollArea QScrollBar:vertical {{ background: transparent; width: 10px; margin: 0; }}
+            QScrollArea QScrollBar::handle:vertical {{
+                background: {muted}; border-radius: 3px; min-height: 30px; margin: 0 0 0 4px;
+            }}
+            QScrollArea QScrollBar::add-page:vertical, QScrollArea QScrollBar::sub-page:vertical {{
+                background: transparent;
+            }}
+            QScrollArea QScrollBar::add-line:vertical, QScrollArea QScrollBar::sub-line:vertical {{
+                height: 0;
+            }}
             QWidget#crashInner {{ background: transparent; }}
             QListWidget#crashFilesList {{
                 background: {entry_bg}; color: {entry_fg};
@@ -968,6 +1028,7 @@ class CrashWindow(QtWidgets.QDialog):
             card.setParent(None)
             card.deleteLater()
         self.cards = []
+        self.cards_layout.setStretch(0, 1)
 
     def _add_widget(self, widget):
         # 末尾永远留一根 stretch：卡片按顺序插在它前面
@@ -991,6 +1052,8 @@ class CrashWindow(QtWidgets.QDialog):
             self._theme, self.inner, display_mode="tech",
         )
         # 插入到所有 FindingCard 之前，但单独挂在 self.overview_card 上不干扰 self.cards 顺序/数量
+        card.setProperty("overview", True)
+        card.set_theme(self._theme)
         self.cards_layout.insertWidget(0, card)
         self.overview_card = card
         self.overview_card.setVisible(self.display_mode in ("both", "plain"))
@@ -1104,6 +1167,7 @@ class CrashWindow(QtWidgets.QDialog):
         has_items = bool(self.custom_files)
         self.files_list.setVisible(has_items)
         self.clear_files_btn.setEnabled(has_items and not self._busy)
+        self.clear_files_btn.setVisible(has_items)
         if has_items:
             self.custom_hint_label.setText(
                 trf("已自选 {n} 项（可继续拖入文件/文件夹，双击条目可移除）", n=len(self.custom_files)))
