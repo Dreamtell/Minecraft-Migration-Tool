@@ -28,7 +28,7 @@ from ui.qt_main import fonts
 from ui.qt_main.grad_button import GradientButton, HoloGradientButton, RadarGradientButton, tk
 from ui.qt_main.rounded_edit import RoundedLineEdit
 from ui.qt_big_view import SmoothTextEdit
-from ui.qt_frame_anim import FrameAnim
+from ui.qt_frame_anim import FrameAnim, FrameTimer
 from ui.qt_palette import apply_palette
 from ui.qt_main.switch_row import SwitchRow
 from ui.qt_main.settings_widgets import SegmentedControl, _c, _mix, _fg_on
@@ -3292,13 +3292,12 @@ class QtMainWindow(QtWidgets.QMainWindow):
             return
         timer = getattr(self, "_prog_timer", None)
         if timer is None:
-            timer = QtCore.QTimer(self)
-            timer.setTimerType(QtCore.Qt.PreciseTimer)
+            timer = FrameTimer(self)
             timer.timeout.connect(self._prog_tick)
             self._prog_timer = timer
         if not timer.isActive():
             self._prog_t_last = time.perf_counter()
-            timer.start(16)
+            timer.start()
 
     def _stop_prog_timer(self):
         timer = getattr(self, "_prog_timer", None)
@@ -3528,10 +3527,9 @@ class QtMainWindow(QtWidgets.QMainWindow):
             self.start_btn.flip_to_back(self._start_back_text())
         except Exception:
             pass
-        self._countdown_timer = QtCore.QTimer(self)
-        self._countdown_timer.setTimerType(QtCore.Qt.PreciseTimer)
+        self._countdown_timer = FrameTimer(self)
         self._countdown_timer.timeout.connect(self._countdown_tick)
-        self._countdown_timer.start(16)
+        self._countdown_timer.start()
         self._countdown_tick()
         self.log(trp("⏳ 开始前倒计时 {0} 秒:期间再点一下「开始迁移」可取消", secs), "INFO")
         self._refresh_busy_state()

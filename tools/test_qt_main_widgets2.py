@@ -507,7 +507,8 @@ class MainTabsTests(unittest.TestCase):
         self.assertEqual((pix.width(), pix.height()),
                          (t.pages.width(), t.pages.height()))
         pump(60)
-        self.assertTrue(0 < pg._slide.y() < 10)                # 位图真的在往上滑
+        self.assertEqual(pg._slide.y(), 0)
+        self.assertTrue(0 < pg._slide.offset < 10)             # 控件固定，位图上滑
         self.assertFalse(t.widget(1).isVisible())
         self.assertEqual(t.widget(1).y(), 0)
         pump(220)

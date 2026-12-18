@@ -1479,18 +1479,15 @@ class _SmoothWheel:
             timer = ScrollClock(self)
             timer.timeout.connect(self._sw_step)
             self._sw_timer = timer
-        win = QtWidgets.QWidget.window(self)
-        hz = anim.refresh_hz(win) or 60
-        if anim.FPS_CAP > 0:
-            hz = min(hz, anim.FPS_CAP)
         self._sw_hold()                   # 只有动画期间才占高精度定时器
-        timer.start(hz)
+        timer.follow(QtWidgets.QWidget.window(self))
 
     def _sw_step(self):
         if not self.isVisible():          # 窗口已经藏了：动画没人看，收掉并还精度
             self._sw_cancel()
             return
-        self.tick_scroll()
+        if self.tick_scroll():
+            self._sw_timer.follow(QtWidgets.QWidget.window(self))
 
     def wheelEvent(self, ev):
         # 历史窗在第一次滚动前就可能调用 _sw_cancel，不能用 _sw_active 判断初始化。

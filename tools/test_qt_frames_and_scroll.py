@@ -85,13 +85,10 @@ class FrameAnimTests(unittest.TestCase):
         return frames
 
     def test_it_emits_far_more_frames_than_qvariantanimation(self):
-        """QVariantAnimation 固定 16ms 推进;190ms 只有十来帧。这里要显著更多。
-
-        阈值不能写死帧数：这台机器上 190ms 出 27 帧（约 142fps）本身是正常的，
-        固定 >30 会在稍慢的机器/稍忙的时刻稳定失败。改成和同进程的
-        QVariantAnimation 比，才是这个用例本来要表达的意思。
-        """
-        _, values, frames, _, elapsed = self._run(190)
+        """显式模拟高刷屏；60Hz 电脑上按真实刷新率运行本就不应多出两倍帧。"""
+        from unittest.mock import patch
+        with patch("utils.anim.refresh_hz", return_value=240):
+            _, values, frames, _, elapsed = self._run(190)
         基准 = len(self._run_variant(190))
         self.assertGreaterEqual(len(frames), 20, "190ms 的动画只出了 %d 帧" % len(frames))
         self.assertGreater(len(frames), 2 * 基准,
@@ -99,6 +96,64 @@ class FrameAnimTests(unittest.TestCase):
                            % (基准, len(frames)))
         self.assertTrue(0.15 <= elapsed <= 1.2, "总时长应仍在 190ms 量级,实际 %.3fs" % elapsed)
         self.assertAlmostEqual(values[-1], 1.0, places=3)
+
+    def test_shared_clock_tracks_screen_without_restarting_animation(self):
+        from unittest.mock import patch
+        from ui.qt_frame_anim import FrameAnim, active_count
+        from utils import anim
+        window = QtWidgets.QWidget()
+        child = QtWidgets.QWidget(window)
+        other = QtWidgets.QWidget()
+        a, b, c = FrameAnim(window), FrameAnim(child), FrameAnim(other)
+        before = active_count()
+        with patch.object(window, "screen") as screen, patch.object(anim, "FPS_CAP", 0):
+            screen.return_value.refreshRate.return_value = 60
+            for item in (a, b, c):
+                item.setDuration(400)
+                item.setStartValue(0.0)
+                item.setEndValue(1.0)
+                item.start()
+            clock = a._timer
+            self.assertIs(clock, b._timer)
+            self.assertIsNot(clock, c._timer)
+            self.assertEqual(clock._period, round(1e9 / 60))
+            start = a._t0
+            for hz in (90, 120, 144, 165, 240, 360, 59.94):
+                screen.return_value.refreshRate.return_value = hz
+                clock.timeout.emit()
+                self.assertEqual(clock._period, round(1e9 / hz))
+                self.assertEqual(a._t0, start)
+                self.assertEqual(a.duration(), 400)
+            a.stop()
+            self.assertTrue(clock.isActive())
+            child.deleteLater()
+            QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
+            self.assertFalse(clock.isActive())
+            self.assertTrue(c._timer.isActive())
+            c.stop()
+            self.assertEqual(active_count(), before)
+
+    def test_slide_really_blends_subpixel_offsets_and_lands_sharp(self):
+        from ui.qt_frame_anim import draw_slide
+        for scale in (1.0, 1.25, 1.5, 2.0):
+            pix = QtGui.QPixmap(16, 16)
+            pix.fill(QtCore.Qt.black)
+            p = QtGui.QPainter(pix)
+            p.fillRect(0, 4, 16, 5, QtCore.Qt.white)
+            p.end()
+            pix.setDevicePixelRatio(scale)
+            rows = []
+            for step in range(5):
+                img = QtGui.QImage(16, 16, QtGui.QImage.Format_RGB32)
+                img.setDevicePixelRatio(scale)
+                img.fill(QtCore.Qt.black)
+                p = QtGui.QPainter(img)
+                draw_slide(p, pix, step / (4 * scale))
+                p.end()
+                rows.append(img.pixelColor(3, 4).red())
+            self.assertEqual(rows[0], 255)
+            self.assertEqual(rows[-1], 0)
+            self.assertTrue(all(a > b for a, b in zip(rows, rows[1:])), (scale, rows))
 
     def test_finished_fires_exactly_once(self):
         _, _, _, fin, _ = self._run(60)
@@ -145,7 +200,7 @@ class FrameAnimTests(unittest.TestCase):
         from ui.qt_frame_anim import FrameAnim, _frame_ms
         w = QtWidgets.QWidget()
         a = FrameAnim(w)
-        self.assertEqual(_frame_ms(w), a._timer.interval() if a._timer.isActive() else _frame_ms(w))
+        self.assertIsNone(a._timer)
         a.setDuration(100)
         a.setStartValue(0.0)
         a.setEndValue(1.0)

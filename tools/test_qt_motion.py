@@ -129,7 +129,7 @@ class Feedback(unittest.TestCase):
         tabs.add("A")
         tabs.add("B")
         self.show(button, tabs)
-        with patch("utils.anim.frame_ms", return_value=7):
+        with patch("utils.anim.refresh_hz", return_value=144):
             from PySide6.QtGui import QEnterEvent
             pos = C.QPointF(button.rect().center())
             APP.sendEvent(button, QEnterEvent(pos, pos, pos))

@@ -31,7 +31,7 @@ from ui.qt_main.dialog_style import apply_button_styles, set_button_kind, set_mu
 from ui.qt_main.grad_button import GradientButton, tk as _tk  # noqa: E402
 from ui.qt_main.smooth import SmoothScrollArea, SmoothTree  # noqa: E402
 from ui.qt_main.settings_bg import SettingsBg  # noqa: E402
-from ui.qt_frame_anim import FrameAnim  # noqa: E402
+from ui.qt_frame_anim import FrameAnim, _frame_ms, draw_slide  # noqa: E402
 from ui.qt_button_icons import IconButton  # noqa: E402
 from ui.qt_main.switch_row import SwitchRow  # noqa: E402
 from ui.qt_main.settings_widgets import (  # noqa: E402
@@ -483,6 +483,61 @@ class _BackgroundName(MutedLabel):
         self.show_name(self.toolTip())
 
 
+class _PageSlide(QtWidgets.QWidget):
+    """只移动一次性透明快照，底下的真实页面始终保留布局和输入。"""
+
+    def __init__(self, dialog):
+        super().__init__(dialog)
+        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+        self.setAttribute(QtCore.Qt.WA_OpaquePaintEvent)
+        self.hide()
+        self.pix = None
+        self.offset = 0.0
+        self.anim = FrameAnim(self)
+        self.anim.setDuration(_PAGE_SLIDE_MS)
+        self.anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
+        self.anim.setStartValue(float(_PAGE_SLIDE_DY))
+        self.anim.setEndValue(0.0)
+        self.anim.valueChanged.connect(self._move)
+        self.anim.finished.connect(self.cancel)
+
+    def play(self, page):
+        dpr = page.devicePixelRatioF()
+        pix = QtGui.QPixmap(page.size() * dpr)
+        if pix.isNull():
+            return
+        pix.setDevicePixelRatio(dpr)
+        pix.fill(QtCore.Qt.transparent)
+        page.render(pix, QtCore.QPoint(), QtGui.QRegion(), QtWidgets.QWidget.DrawChildren)
+        self.pix = pix
+        self.setGeometry(QtCore.QRect(page.mapTo(self.parentWidget(), QtCore.QPoint()), page.size()))
+        self.offset = float(_PAGE_SLIDE_DY)
+        self.show()
+        self.raise_()
+        self.anim.start()
+
+    def _move(self, offset):
+        self.offset = float(offset)
+        self.update()
+
+    def cancel(self):
+        self.anim.stop()
+        self.hide()
+        self.pix = None
+
+    def paintEvent(self, event):
+        dialog = self.parentWidget()
+        p = QtGui.QPainter(self)
+        bg = getattr(dialog, "_bg_frame_pm", None)
+        if bg is not None:
+            p.drawPixmap(-self.pos(), bg)
+        else:
+            p.fillRect(self.rect(), dialog.palette().window())
+        if self.pix is not None:
+            draw_slide(p, self.pix, self.offset)
+        p.end()
+
+
 class SettingsDialog(QtWidgets.QDialog):
     """五页设置窗。改任何一项都立刻经主窗口落地（同 Tk），没有确定/取消。"""
 
@@ -503,6 +558,7 @@ class SettingsDialog(QtWidgets.QDialog):
                               self.devicePixelRatioF())
         self._bg_last = 0.0
         self._bg_interval = 33
+        self._bg_cost_ms = 0.0
         self._bg_timer = QtCore.QTimer(self)
         self._bg_timer.setTimerType(QtCore.Qt.PreciseTimer)
         self._bg_timer.timeout.connect(self._bg_tick)
@@ -559,7 +615,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self._sync_button_styles()
         self._tabs.setStyleSheet("QTabWidget::pane { border: none; }")
         self._tab_style()
-        self._page_anim = None
+        self._page_slide = _PageSlide(self)
         self._tabs.currentChanged.connect(self._on_tab_changed)
         self._sections = [
             [(sec, self._search_terms(i, sec)) for sec in self._tabs.widget(i).findChildren(SettingsSection)]
@@ -578,6 +634,8 @@ class SettingsDialog(QtWidgets.QDialog):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if hasattr(self, "_page_slide"):
+            self._page_slide.cancel()
         if hasattr(self, "_tabs"):
             self._layout_navigation()
 
@@ -600,6 +658,7 @@ class SettingsDialog(QtWidgets.QDialog):
         return " ".join(labels).casefold()
 
     def _filter_sections(self, text):
+        self._page_slide.cancel()
         # 只检索显示文本，绝不读取密码输入框、配置值或持久化搜索词。
         words = text.casefold().split()
         if words and self._search_origin is None:
@@ -635,25 +694,20 @@ class SettingsDialog(QtWidgets.QDialog):
 
     # ================= 动态背景 =================
     def _bg_refresh_interval(self):
-        """按屏幕刷新率算帧间隔（夹 24~240Hz）；拿不到就按 60。"""
-        hz = 0.0
-        try:
-            scr = self.screen() or QtGui.QGuiApplication.primaryScreen()
-            if scr is not None:
-                hz = float(scr.refreshRate())
-        except Exception:
-            hz = 0.0
-        if not (hz and hz > 1.0):
-            hz = 60.0
-        hz = max(24.0, min(240.0, hz))
-        return max(3, int(round(1000.0 / hz)))
+        # 背景绘制昂贵时给前景留时间。只限制装饰帧，低负载时跟随屏幕。
+        return max(_frame_ms(self), min(50, round(self._bg_cost_ms * 2)))
+
+    def _sync_bg_interval(self):
+        self._bg_interval = self._bg_refresh_interval()
+        if self._bg_timer.interval() != self._bg_interval:
+            self._bg_timer.setInterval(self._bg_interval)
 
     def _bg_start(self):
         """起表。off 档不起；已经在跑就不重起（重起会让 dt 断档、动画顿一下）。"""
-        if getattr(self, "_bg", None) is None or self._bg.is_off():
+        if not self.isVisible() or getattr(self, "_bg", None) is None or self._bg.is_off():
             self._bg_stop()
             return
-        self._bg_interval = self._bg_refresh_interval()
+        self._sync_bg_interval()
         if not self._bg_timer.isActive():
             self._bg_last = 0.0
             self._bg_timer.start(self._bg_interval)
@@ -679,9 +733,16 @@ class SettingsDialog(QtWidgets.QDialog):
         if not self.isVisible() or self._bg.is_off():
             self._bg_timer.stop()
             return
-        # 滚轮缓动期间让出主线程与重绘带宽：不每 4ms 整窗 update()，
-        # 而是缓存上一帧背景画面让 paintEvent 直接贴图，保证平滑滚动跑满高刷。
+        # 滚动和切页期间复用上一帧背景，避免整窗重绘挤占前景动画。
+        self._sync_bg_interval()
         if self._is_scrolling():
+            if self._page_slide.isVisible():
+                self._page_slide.cancel()
+            self._bg_last = 0.0
+            return
+        if (self._page_slide.isVisible()
+                or self._tabs.tabBar()._anim.state() == QtCore.QAbstractAnimation.Running):
+            self._bg_last = 0.0
             return
         now = time.perf_counter()
         dt = 0.0 if not self._bg_last else min(0.05, now - self._bg_last)
@@ -706,7 +767,10 @@ class SettingsDialog(QtWidgets.QDialog):
             self._bg.set_scale(self.devicePixelRatioF())
         except Exception:
             pass
-        self._bg_start()
+        self._bg_frame_dirty = True
+        self._page_slide.cancel()
+        if self.isVisible():
+            self._bg_start()
 
     def showEvent(self, e):
         super().showEvent(e)
@@ -723,6 +787,7 @@ class SettingsDialog(QtWidgets.QDialog):
             pass
 
     def hideEvent(self, e):
+        self._page_slide.cancel()
         self._bg_stop()
         if getattr(self, "_bg", None) is not None:
             self._bg.invalidate()          # 下次打开按新尺寸/主题重烘
@@ -744,16 +809,10 @@ class SettingsDialog(QtWidgets.QDialog):
             dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
             pw, ph = max(1, int(round(w * dpr))), max(1, int(round(h * dpr)))
             pm = getattr(self, "_bg_frame_pm", None)
-            need_bake = (
-                pm is None
-                or pm.width() != pw
-                or pm.height() != ph
-                or getattr(self, "_bg_frame_dirty", True)
-                or not self._is_scrolling()
-            )
-            if need_bake and not (self._is_scrolling() and pm is not None and pm.width() == pw and pm.height() == ph):
-                # 只有在非滚动或缓存尺寸失效时才重绘星空线段，滚动中直接贴缓存位图（14.7ms -> 4.5ms）
-                if pm is None or pm.width() != pw or pm.height() != ph:
+            resized = pm is None or pm.width() != pw or pm.height() != ph or pm.devicePixelRatioF() != dpr
+            if resized or (getattr(self, "_bg_frame_dirty", True) and not self._is_scrolling()):
+                start = time.perf_counter()
+                if resized:
                     pm = QtGui.QPixmap(pw, ph)
                     pm.setDevicePixelRatio(dpr)
                 pm.fill(QtGui.QColor(self._theme.get("bg") or "#2e2e2e"))
@@ -763,6 +822,8 @@ class SettingsDialog(QtWidgets.QDialog):
                 bp.end()
                 self._bg_frame_pm = pm
                 self._bg_frame_dirty = False
+                cost = (time.perf_counter() - start) * 1000
+                self._bg_cost_ms += 0.15 * (cost - self._bg_cost_ms)
             p = QtGui.QPainter(self)
             if pm is not None:
                 p.drawPixmap(0, 0, pm)
@@ -818,6 +879,7 @@ class SettingsDialog(QtWidgets.QDialog):
         th = self._resolve_theme(theme)
         if th == self._theme:
             return
+        self._page_slide.cancel()
         self._theme = th
         if getattr(self, "_bg", None) is not None:
             self._bg.set_theme(th)        # 缓存里带颜色，内部会作废重烘
@@ -912,6 +974,7 @@ class SettingsDialog(QtWidgets.QDialog):
         """把一项改动立刻落到主窗口 + 配置（Tk 的「改完即生效」）。"""
         if self._building or self._applying:
             return
+        self._page_slide.cancel()
         self._applying = True
         try:
             self._cfg.update(values)
@@ -1020,42 +1083,13 @@ class SettingsDialog(QtWidgets.QDialog):
             "QLineEdit:focus {border-color:%s;}" % (fg, bg, edge.name(QtGui.QColor.HexArgb), accent_color))
 
     def _on_tab_changed(self, index):
-        """切页时页面从下方 10px 滑到位（150ms OutCubic），同 Tk 的 _slide_page。"""
-        if self._building or index < 0:
+        self._page_slide.cancel()
+        if (self._building or index < 0 or not self.isVisible()
+                or fx.anim_scale() <= 0 or self._search_origin is not None):
             return
         page = self._tabs.widget(index)
-        if page is None:
-            return
-        anim = self._page_anim
-        if fx.anim_scale() <= 0 or self._search_origin is not None:
-            if anim is not None:
-                anim.stop()
-            page.move(0, 0)
-            return
-        if anim is None:
-            anim = FrameAnim(self)
-            anim.setDuration(_PAGE_SLIDE_MS)
-            anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
-            self._page_anim = anim
-        anim.stop()
-        page.move(0, _PAGE_SLIDE_DY)          # 先压到下方 10px，再滑回 0
-        anim.setStartValue(QtCore.QPoint(0, _PAGE_SLIDE_DY))
-        anim.setEndValue(QtCore.QPoint(0, 0))
-        # 每次切页的目标页面不同:用固定的槽 + 记住当前页,避免反复 connect/disconnect
-        self._slide_page = page
-        if not getattr(self, "_page_anim_hooked", False):
-            anim.valueChanged.connect(self._on_page_pos)
-            self._page_anim_hooked = True
-        anim.start()
-
-    def _on_page_pos(self, pos):
-        page = getattr(self, "_slide_page", None)
-        if page is None:
-            return
-        try:
-            page.move(pos.toPoint() if hasattr(pos, "toPoint") else pos)
-        except Exception:
-            pass
+        if page is not None and page.isVisible():
+            self._page_slide.play(page)
 
     # ================= 页 1：外观与启动 =================
     def _build_look_tab(self):

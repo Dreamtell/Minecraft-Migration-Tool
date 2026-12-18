@@ -1,5 +1,5 @@
 # utils/anim.py
-"""统一的动画帧节奏：跟随显示器刷新率（上限 240Hz），必要时降帧。
+"""统一的动画帧节奏：跟随显示器刷新率，必要时降帧。
 
 ## 系统定时器精度：不 raise 就快不了（这条是踩过坑的结论）
 
@@ -174,6 +174,16 @@ def _monitor_device(win):
 def refresh_hz(win=None):
     """窗口所在显示器的刷新率；查不到按主屏，再不行 60。"""
     global _hz_error
+    # Qt 可直接报告窗口当前的屏幕，换屏和系统变频后也不受设备名缓存影响。
+    # 不导入 Qt，不要求创建原生子窗口。Tk / 裸 HWND 仍按原路径查询。
+    screen = getattr(win, "screen", None)
+    if callable(screen):
+        try:
+            hz = float(screen().refreshRate())
+            if 24 <= hz <= 1000:
+                return hz
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            pass
     device = _monitor_device(win) if win is not None and not _hz_error else None
     if device is not None:
         hz = _hz_cache.get(device)
@@ -199,7 +209,7 @@ def refresh_hz(win=None):
 
 def frame_ms(win=None):
     """一帧隔多久（毫秒）。跟随显示器真实刷新率，不限制上限（FPS_CAP > 0 时才封顶）。"""
-    hz = int(refresh_hz(win) or _DEFAULT_HZ)
+    hz = refresh_hz(win) or _DEFAULT_HZ
     if FPS_CAP and FPS_CAP > 0:
         hz = min(hz, FPS_CAP)
     ms = int(round(1000.0 / float(max(1, hz))))

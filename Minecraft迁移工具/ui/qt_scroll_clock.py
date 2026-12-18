@@ -1,9 +1,11 @@
-"""滚轮用的按屏幕周期排帧的时钟，只在动画进行时唤醒 Qt 主线程。"""
+"""滚轮和补间用的按屏幕周期排帧的时钟，只在动画进行时唤醒 Qt 主线程。"""
 import ctypes
 import sys
 import time
 
 from PySide6 import QtCore
+
+from utils import anim
 
 
 def main_list_scrolling(window):
@@ -38,7 +40,7 @@ def _waitable_timer(parent):
     return notifier, kernel, ptr
 
 
-class ScrollClock(QtCore.QObject):
+class DisplayClock(QtCore.QObject):
     """Windows 上普通精确定时器也可能变成约 15.6ms 一拍。失败时沿用 Qt。"""
     timeout = QtCore.Signal()
 
@@ -64,10 +66,18 @@ class ScrollClock(QtCore.QObject):
     def interval(self):
         return self._qt.interval()
 
-    def start(self, hz):
+    def follow(self, window):
+        """刷新率未变时保持原截止时刻；只查询顶层窗口。"""
+        hz = anim.refresh_hz(window) or 60
+        self._set_rate(min(hz, anim.FPS_CAP) if anim.FPS_CAP > 0 else hz)
+
+    def _set_rate(self, hz):
+        period = round(1_000_000_000 / hz)
         if self.isActive():
-            return
-        self._period = round(1_000_000_000 / hz)
+            if self._period == period:
+                return
+            self.stop()
+        self._period = period
         self._qt.setInterval(max(1, round(1000 / hz)))
         if not self._native:
             self._qt.start()
@@ -106,3 +116,10 @@ class ScrollClock(QtCore.QObject):
             notifier.setEnabled(False)
             kernel.CancelWaitableTimer(ptr)
         self._qt.stop()
+
+
+class ScrollClock(DisplayClock):
+    """单独标识滚轮时钟，供装饰动画判断是否需要让路。"""
+
+    def start(self, hz):
+        self._set_rate(hz)

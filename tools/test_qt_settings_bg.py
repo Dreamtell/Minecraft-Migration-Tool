@@ -94,6 +94,51 @@ class SettingsBgTests(unittest.TestCase):
         pump(30)
         self.assertFalse(d._bg_timer.isActive(), "藏起来必须停表")
 
+    def test_screen_change_updates_running_background_and_respects_hide(self):
+        from unittest.mock import patch
+        d = self.d
+        d.show()
+        with patch("utils.anim.refresh_hz", return_value=60) as hz:
+            d._bg_cost_ms = 0
+            d._bg_on_screen()
+            self.assertEqual(d._bg_timer.interval(), 17)
+            hz.return_value = 165
+            d._bg_on_screen()
+            self.assertEqual(d._bg_timer.interval(), 6)
+            d._bg_cost_ms = 10
+            d._bg_tick()
+            self.assertEqual(d._bg_timer.interval(), 20)
+            d.hide()
+            d._bg_on_screen()
+            self.assertFalse(d._bg_timer.isActive())
+
+    def test_tab_slide_yields_background_and_releases_stale_snapshot(self):
+        from unittest.mock import patch
+        d = self.d
+        d.show()
+        pump(60)
+        with patch("utils.fx.anim_scale", return_value=1.0):
+            slide = d._page_slide
+            for index in (1, 2, 1):
+                d._tabs.setCurrentIndex(index)
+                self.assertTrue(slide.isVisible())
+                self.assertEqual(d._tabs.currentWidget().y(), 0)
+                self.assertFalse(slide.pix.isNull())
+                before = d._bg._t
+                d._bg_tick()
+                self.assertEqual(before, d._bg._t)
+            d.search.setText("test")
+            self.assertIsNone(slide.pix)
+            d.search.clear()
+            d._tabs.setCurrentIndex(3)
+            d.resize(d.width() + 10, d.height())
+            self.assertIsNone(slide.pix)
+            d._tabs.setCurrentIndex(0)
+            pump(300)
+            self.assertIsNone(slide.pix)
+            self.assertFalse(slide.isVisible())
+            self.assertTrue(d._bg_timer.isActive())
+
     def test_off_level_never_starts(self):
         self.d._live({"fx_level": "off"})
         self.d.show()

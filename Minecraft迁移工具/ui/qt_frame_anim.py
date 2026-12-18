@@ -10,7 +10,7 @@
 Qt 6 已经删掉了 `QAbstractAnimation.setUpdateInterval`（实测 `dir()` 里没有任何
 interval 成员），所以只能自己排帧：内部仍用 `QVariantAnimation` **算插值**（缓动曲线
 仍由 `QEasingCurve` 算，结果与原来逐帧一致），但从不 `start()` 它，只按真实经过时间
-`setCurrentTime()`；真正的节拍来自一个 `PreciseTimer`。
+`setCurrentTime()`；同窗补间共用一个 DisplayClock，Windows 优先使用高精度周期。
 
 对外接口是 `QVariantAnimation` 的一个子集，把
 `QtCore.QVariantAnimation(self)` 直接换成 `FrameAnim(self)` 即可，其余调用一行不用改：
@@ -22,24 +22,60 @@ interval 成员），所以只能自己排帧：内部仍用 `QVariantAnimation`
   · `valueChanged` 不能做信号对信号连接（PySide6 6.12 直接抛 RuntimeError），只能转一道；
   · 调用方会用 `state()` 判断"动画还在跑"（停止时不要去抢滚动位置），所以必须实现。
 
-**帧间隔取 `anim.frame_ms(widget.window())`**：`utils/anim.frame_ms` 走 `winId()`，对
-一个从没创建过原生窗口的子控件调它会强制它变成原生窗口，所以一律传顶层窗口。
-`utils/anim.py` 只 import ctypes/time/wintypes，Qt 进程可以直接用。
+只向顶层窗口查询刷新率，避免把普通子控件升级成原生窗口。
 """
 import time
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
+from shiboken6 import isValid
+
+from ui.qt_scroll_clock import DisplayClock
+from utils import anim
+
+
+def _window(widget):
+    # 历史窗口等控件将 window 用作宿主属性。
+    while isinstance(widget, QtCore.QObject):
+        if isinstance(widget, QtWidgets.QWidget):
+            return QtWidgets.QWidget.window(widget)
+        widget = widget.parent()
+    return None
 
 
 def _frame_ms(widget):
-    """这一帧应该隔多久（毫秒）。取不到就按 60Hz 兜底。"""
-    try:
-        from utils import anim
-        # 历史窗口等控件将 window 用作宿主属性，直接取 QWidget 的顶层窗口。
-        win = QtWidgets.QWidget.window(widget) if isinstance(widget, QtWidgets.QWidget) else None
-        return max(1, int(anim.frame_ms(win)))
-    except Exception:
-        return 16
+    return anim.frame_ms(_window(widget))
+
+
+def draw_slide(painter, pixmap, offset):
+    """平移切页快照，静止帧保持逐像素清晰。"""
+    painter.save()
+    device_y = offset * painter.device().devicePixelRatioF()
+    if abs(device_y - round(device_y)) > 0.001:
+        # Qt 栅格后端对纯平移直接取整，即使指定 SmoothPixmapTransform。
+        # 微小缩放让它走双线性采样，万像素高度的误差也只有 0.0001px。
+        painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
+        painter.scale(1.0, 1.00000001)
+    painter.drawPixmap(QtCore.QPointF(0, offset), pixmap)
+    painter.restore()
+
+
+class FrameTimer(DisplayClock):
+    """自绘进度使用的时钟。跨屏或系统变频时切换周期，不重置动画进度。"""
+
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.timeout.connect(self.start)
+
+    def start(self):
+        self.follow(_window(self.parent()))
+
+
+class _FrameClock(FrameTimer):
+    """同窗只唤醒一次。最后一个动画停止或销毁时立即停表。"""
+
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.users = 0
 
 
 _ACTIVE_ANIM_COUNT = 0
@@ -52,18 +88,24 @@ def active_count() -> int:
 
 class _AnimHold:
     """FrameAnim 专用的高精度定时器计数守卫，保证停下或销毁时成对 release()。"""
-    __slots__ = ("held",)
+    __slots__ = ("held", "clock", "connection")
 
     def __init__(self):
         self.held = False
+        self.clock = None
 
-    def acquire(self):
+    def acquire(self, clock, step):
         global _ACTIVE_ANIM_COUNT
+        if self.clock is not clock:
+            self.release()
+            self.connection = clock.timeout.connect(step)
+            self.clock = clock
+            clock.users += 1
+        clock.start()
         if not self.held:
             self.held = True
             _ACTIVE_ANIM_COUNT += 1
             try:
-                from utils import anim
                 anim.hold()
             except Exception:
                 self.held = False
@@ -71,11 +113,16 @@ class _AnimHold:
 
     def release(self):
         global _ACTIVE_ANIM_COUNT
+        clock, self.clock = self.clock, None
+        if clock is not None and isValid(clock):
+            QtCore.QObject.disconnect(self.connection)
+            clock.users -= 1
+            if not clock.users:
+                clock.stop()
         if self.held:
             self.held = False
             _ACTIVE_ANIM_COUNT = max(0, _ACTIVE_ANIM_COUNT - 1)
             try:
-                from utils import anim
                 anim.release()
             except Exception:
                 pass
@@ -92,9 +139,7 @@ class FrameAnim(QtCore.QObject):
         self._w = widget
         self._calc = QtCore.QVariantAnimation(self)     # 只借它算插值，从不 start()
         self._calc.valueChanged.connect(lambda v: self.valueChanged.emit(v))
-        self._timer = QtCore.QTimer(self)
-        self._timer.setTimerType(QtCore.Qt.PreciseTimer)
-        self._timer.timeout.connect(self._step)
+        self._timer = None
         self._t0 = 0.0
         self._prec = _AnimHold()
         self.destroyed.connect(lambda *_, _p=self._prec: _p.release())
@@ -127,28 +172,30 @@ class FrameAnim(QtCore.QObject):
     def setCurrentTime(self, ms):
         """跳到指定进度，播放中的下一帧从新位置继续。"""
         ms = max(0, min(int(ms), self.duration()))
-        if self._timer.isActive():
+        if self._prec.clock is not None:
             self._t0 = time.perf_counter() - ms / 1000.0
         self._advance(ms)
 
     def state(self):
         """Running / Stopped。调用方用它判断"动画还在跑"。"""
-        if self._timer.isActive():
+        if self._prec.clock is not None:
             return QtCore.QAbstractAnimation.Running
         return QtCore.QAbstractAnimation.Stopped
 
     def stop(self):
         """停下，但**保留当前值**：调用方常拿 currentValue() 当下一段的起点。"""
-        self._timer.stop()
         self._prec.release()
 
     def start(self, _delete_policy=None):
         """开始。参数只为兼容旧的 `start(DeleteWhenStopped)` 调用，一律忽略。"""
         self._calc.setCurrentTime(0)
-        self._timer.setInterval(_frame_ms(self._w))
+        owner = _window(self._w) or self
+        clock = getattr(owner, "_frame_anim_clock", None)
+        if clock is None or not isValid(clock):
+            clock = owner._frame_anim_clock = _FrameClock(owner)
+        self._timer = clock
         self._t0 = time.perf_counter()
-        self._prec.acquire()
-        self._timer.start()
+        self._prec.acquire(clock, self._step)
         self._step()                 # 第一帧立刻出，不留一帧的空窗
 
     # ---- 内部 ----
@@ -158,7 +205,7 @@ class FrameAnim(QtCore.QObject):
 
     def _advance(self, ms):
         self._calc.setCurrentTime(ms)
-        if ms < self.duration() or not self._timer.isActive():
+        if ms < self.duration() or self._prec.clock is None:
             return
         self.stop()
         self.finished.emit()         # setCurrentTime 不会发 finished，自己发

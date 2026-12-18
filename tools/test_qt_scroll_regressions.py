@@ -87,6 +87,11 @@ class QtScrollTests(unittest.TestCase):
             timer = self.view._sw_timer
             refresh.assert_called_once_with(self.view)
             self.assertEqual(timer._period, round(1e9 / 144))
+            target = self.view._sw_target
+            refresh.return_value = 59.94
+            self.view._sw_step()
+            self.assertEqual(timer._period, round(1e9 / 59.94))
+            self.assertEqual(self.view._sw_target, target)
             self.view._sw_cancel()
             refresh.return_value = 240
             anim.FPS_CAP = 165

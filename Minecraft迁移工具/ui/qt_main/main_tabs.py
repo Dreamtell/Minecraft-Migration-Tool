@@ -20,7 +20,7 @@ import time
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from ui.qt_frame_anim import FrameAnim
+from ui.qt_frame_anim import FrameAnim, FrameTimer, draw_slide
 from ui import qt_button_icons as icons
 from ui.qt_main import backdrop
 
@@ -68,8 +68,7 @@ class _Bar(QtWidgets.QWidget):
         self._tail_hover = -1
         self._press = -1                 # 正被按住的尾按钮
         self._press_t0 = 0.0
-        self._press_timer = QtCore.QTimer(self)
-        self._press_timer.setInterval(16)
+        self._press_timer = FrameTimer(self)
         self._press_timer.timeout.connect(self._tick_press)
         self._sel_x = 0.0
         self._sel_w = 0.0
@@ -420,6 +419,7 @@ class _SnapSlide(QtWidgets.QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._pix = None
+        self.offset = 0.0
         self._bg = QtGui.QColor("#f0f0f0")
         self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
         self.setAttribute(QtCore.Qt.WA_NoSystemBackground, True)
@@ -440,7 +440,7 @@ class _SnapSlide(QtWidgets.QWidget):
         if not backdrop.is_active_for(self.window()):
             p.fillRect(self.rect(), self._bg)
         if self._pix is not None and not self._pix.isNull():
-            p.drawPixmap(0, 0, self._pix)
+            draw_slide(p, self._pix, self.offset)
         p.end()
 
 
@@ -521,7 +521,7 @@ class _Pages(QtWidgets.QWidget):
         self.update()
 
     def paintEvent(self, e):
-        # 快照滑动时控件下移 10px,顶上露出的那一条就是这里;页本身是透明的裸
+        # 快照滑动时位图下移 10px,顶上露出的那一条就是这里;页本身是透明的裸
         # QWidget,不铺底就透出未绘制的黑底。
         p = QtGui.QPainter(self)
         # 有背景图时留空,让图从页面上透出来(页本身是透明裸 QWidget)。
@@ -595,7 +595,8 @@ class _Pages(QtWidgets.QWidget):
                 # 页继续藏,动画只挪位图;结束(或窗口尺寸变了)再把它显示出来
                 self._sliding = True
                 self._dy = 10
-                self._slide.setGeometry(0, 10, w, h)
+                self._slide.setGeometry(0, 0, w, h)
+                self._slide.offset = 10.0
                 self._slide.set_pixmap(pix)
                 self._slide.show()
                 self._slide.raise_()
@@ -648,10 +649,11 @@ class _Pages(QtWidgets.QWidget):
         return None if pix.isNull() else pix
 
     def _on_anim(self, v):
-        self._dy = int(round(float(v)))
         if self._sliding:
-            self._slide.move(0, self._dy)      # 只挪位图,页不动
+            self._slide.offset = float(v)
+            self._slide.update()
         else:
+            self._dy = round(float(v))
             self._place()
 
     def _on_anim_done(self):
