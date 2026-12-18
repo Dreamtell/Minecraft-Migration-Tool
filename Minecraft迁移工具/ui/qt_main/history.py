@@ -174,15 +174,20 @@ def _mix(a, b, t):
 
 
 def _palette(theme):
-    """档案列表、统计区和日志共用同一组表面色。"""
-    dark = _color(theme.get("bg"), "#ffffff").lightness() < 128
-    if dark:
-        return dict(bg="#131b23", panel="#1c2631", edge="#30404e", log="#111922",
-                    ink="#edf5fa", soft="#a3b5c6", accent="#57dfc3", tint="#203e40",
-                    hover="#233341", tile="#253341", danger="#ff918b", rail="#465b6b")
-    return dict(bg="#f0f4f8", panel="#ffffff", edge="#d7e1ea", log="#f6f9fc",
-                ink="#182c3e", soft="#53687b", accent="#007565", tint="#e2f6f1",
-                hover="#edf5f8", tile="#eff4f9", danger="#b7333c", rail="#b4c4d1")
+    """沿用旧版主题底色，卡片悬停和选中分别混入 5% 和 10% 的强调色。"""
+    bg = _color(theme.get("bg"), "#f0f0f0")
+    dark = bg.lightness() < 128
+    panel = _color(theme.get("panel_bg"), "#333333" if dark else "#fafafa")
+    edge = _color(theme.get("border"), "#3f3f3f" if dark else "#d6d6d6")
+    accent = _color(theme.get("accent"), "#64b5f6" if dark else "#1e88e5")
+    return dict(
+        bg=bg.name(), panel=panel.name(), edge=edge.name(), log=bg.name(),
+        ink=theme.get("fg", "#ffffff" if dark else "#000000"),
+        soft=theme.get("muted_fg", "#aaaaaa" if dark else "#6b6b6b"),
+        accent=accent.name(), tint=_mix(panel, accent, .10).name(),
+        hover=_mix(panel, accent, .05).name(), tile=bg.name(),
+        rail=_mix(edge, accent, .40).name(),
+    )
 
 
 def _result_color(rec, theme):
@@ -710,16 +715,25 @@ class HistoryDialog(QtWidgets.QDialog):
             QPushButton#histApply, QPushButton#histRollback, QPushButton#histIssues, QPushButton#histZoom {
                 background:%(panel)s; color:%(ink)s; border:1px solid %(edge)s;
                 border-radius:8px; padding:0 15px; min-height:32px; font:10pt 'Microsoft YaHei';}
+            QPushButton#histDelete, QPushButton#histClear, QPushButton#histRollback,
+            QPushButton#histApply, QPushButton#histClose {
+                color:white; border-color:transparent; font-weight:bold;}
             QPushButton#histDelete, QPushButton#histClear {
-                color:%(danger)s; background:transparent; border-color:transparent; padding:0 8px;}
+                background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #e53935,stop:1 #b71c1c); padding:0 8px;}
+            QPushButton#histRollback {
+                background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #e53935,stop:1 #ff7043);}
+            QPushButton#histApply {
+                background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #1e88e5,stop:1 #42a5f5);}
+            QPushButton#histClose {
+                background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #00bcd4,stop:1 #3f51b5);}
             QPushButton#histIssues, QPushButton#histZoom {
                 font-size:9pt; padding:0 10px; min-height:26px; border-radius:7px;}
-            QPushButton#histClose:hover, QPushButton#histRollback:hover, QPushButton#histZoom:hover,
-            QPushButton#histIssues:hover, QPushButton#histClear:hover, QPushButton#histDelete:hover
+            QPushButton#histZoom {color:%(accent)s;}
+            QPushButton#histZoom:hover, QPushButton#histIssues:hover
                 {background:%(hover)s; border-color:%(rail)s;}
+            QPushButton#histClose:hover, QPushButton#histRollback:hover, QPushButton#histApply:hover,
+            QPushButton#histClear:hover, QPushButton#histDelete:hover {border-color:white;}
             QPushButton#histIssues:checked {background:%(tint)s; border-color:%(accent)s; color:%(accent)s;}
-            QPushButton#histApply {background:#087d70; border-color:#087d70; color:white; font-weight:bold;}
-            QPushButton#histApply:hover {background:#096d63;}
             QPushButton#histRollback:disabled, QPushButton#histApply:disabled,
             QPushButton#histClear:disabled, QPushButton#histDelete:disabled, QPushButton#histIssues:disabled
                 {color:%(soft)s; background:%(bg)s; border-color:%(edge)s;}

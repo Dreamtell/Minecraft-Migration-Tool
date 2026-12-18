@@ -220,6 +220,23 @@ class _WinBase(unittest.TestCase):
 
 
 class HistoryDialogViewTests(_WinBase):
+    def test_history_uses_classic_theme_colors(self):
+        history_store.save_record(rec())
+        for _ in range(2):
+            d = self.dialog()
+            d.show()
+            pump(30)
+            theme = self.w.theme
+            dark = QtGui.QColor(theme["bg"]).lightness() < 128
+            self.assertEqual(d.colors["accent"], "#64b5f6" if dark else "#1e88e5")
+            self.assertEqual(d.colors["ink"], theme["fg"])
+            self.assertEqual(d.colors["soft"], theme["muted_fg"])
+            self.assertEqual(d.log_view.palette().base().color().name(), theme["bg"])
+            self.assertEqual(d.grab().toImage().pixelColor(4, 4).name(), theme["bg"])
+            d.hide()
+            self.w._toggle_theme()
+            pump(40)
+
     def test_filter_search_and_delete_only_the_match(self):
         history_store.save_record(rec(id="a", epoch=1, source="D:/Builder", result="有失败"))
         history_store.save_record(rec(id="b", epoch=2, source="D:/Sky", result="成功"))
