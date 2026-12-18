@@ -111,7 +111,8 @@ class ListScrollingTests(unittest.TestCase):
                         values.append(bar.value())
                     steps = [b - a for a, b in zip(values, values[1:])]
                     self.assertGreaterEqual(min(steps), 0)
-                    self.assertLessEqual(max(steps), 1 + height * 0.75 / (.160 * hz))
+                    self.assertLessEqual(max(steps), 1 + height * 0.75 / (.135 * hz))
+                    self.assertEqual(values[round(.150 * hz)], height / 2)
                     self.assertEqual(bar.value(), height / 2)
                     self.assertFalse(view._sw_busy())
                     wheel(view, angle=0, pixels=7)
