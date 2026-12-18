@@ -7,6 +7,7 @@ Rectangle {
     required property var monitor
     readonly property real refreshHz: monitor ? monitor.refreshRate : 60
     required property int pitch
+    required property int wheelStep
     readonly property real offset: list.contentY - list.originY
     readonly property color ink: colors.fg
     readonly property color accent: colors.card_sel_bar
@@ -32,10 +33,10 @@ Rectangle {
         verticalAlignment: Text.AlignVCenter
     }
 
-    // 单格速度在 28ms 内升到峰值，匀速后对称收尾。相邻输入相隔 70ms 时
+    // 单格速度在 18ms 内升到峰值，匀速后对称收尾。相邻输入相隔 70ms 时
     // 前一格的减速和后一格的加速正好互补，保持原来的连滚速度。
     function wheelProgress(seconds) {
-        const ramp = 0.028
+        const ramp = 0.018
         const stride = 0.070
         if (seconds < ramp) return seconds * seconds / (2 * ramp * stride)
         if (seconds < stride) return (seconds - ramp / 2) / stride
@@ -162,7 +163,7 @@ Rectangle {
                         list.stopWheel()
                         list.advance(-event.pixelDelta.y)
                     } else if (event.angleDelta.y) {
-                        const delta = -event.angleDelta.y * root.pitch / 180
+                        const delta = -event.angleDelta.y * root.wheelStep / 120
                         if (list.pulses.length && list.pulses[0].distance * delta < 0)
                             list.stopWheel()
                         list.cancelFlick()

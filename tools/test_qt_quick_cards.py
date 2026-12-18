@@ -35,29 +35,29 @@ class QuickTests(unittest.TestCase):
     def test_wheel_response(self):
         # 按动画时间检查起步和收尾，避免把测试机的调度抖动当成回归。
         def position(ms):
-            return self.root.wheelProgress(ms / 1000) * 52
+            return self.root.wheelProgress(ms / 1000) * 60
 
         self.assertEqual(position(0), 0)
-        self.assertGreater(position(14), 2)
-        self.assertAlmostEqual(position(49), 26)
-        self.assertAlmostEqual(position(98), 52)
-        self.assertAlmostEqual(position(160), 52)
-        for ms in range(28):
+        self.assertGreater(position(14), 4)
+        self.assertAlmostEqual(position(44), 30)
+        self.assertAlmostEqual(position(88), 60)
+        self.assertAlmostEqual(position(160), 60)
+        for ms in range(18):
             step = position(ms + 1) - position(ms)
             tail = position(ms + 71) - position(ms + 70)
             self.assertGreaterEqual(min(step, tail), 0)
-            self.assertAlmostEqual(step + tail, 52 / 70)
+            self.assertAlmostEqual(step + tail, 60 / 70)
 
     def test_wheel(self):
         proto.wheel(self.view)
         proto.wait(320)
-        self.assertAlmostEqual(self.offset(), 52)
+        self.assertAlmostEqual(self.offset(), 60)
         proto.wheel(self.view, -60)
         proto.wheel(self.view, -120)
         proto.wait(320)
-        self.assertAlmostEqual(self.offset(), 130)
+        self.assertAlmostEqual(self.offset(), 150)
         proto.wheel(self.view, 0, 21)
-        self.assertAlmostEqual(self.offset(), 109)
+        self.assertAlmostEqual(self.offset(), 129)
         proto.wheel(self.view, 0, 999)
         self.assertEqual(self.offset(), 0)
         proto.wheel(self.view, 0, -100000)
@@ -70,11 +70,11 @@ class QuickTests(unittest.TestCase):
         proto.wheel(self.view)
         proto.wheel(self.view, 120)
         proto.wait(320)
-        self.assertAlmostEqual(self.offset(), 208)
+        self.assertAlmostEqual(self.offset(), 200)
         proto.wheel(self.view)
         proto.wheel(self.view, 0, -7)
         proto.wait(320)
-        self.assertAlmostEqual(self.offset(), 215)
+        self.assertAlmostEqual(self.offset(), 207)
 
     def test_detail(self):
         proto.wheel(self.view, 0, -780)

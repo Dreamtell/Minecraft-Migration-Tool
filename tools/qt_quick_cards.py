@@ -22,6 +22,9 @@ from ui.qt_mod_style import cards_qss, fallback_icon
 from utils.theme import DARK_THEME, LIGHT_THEME
 
 
+WHEEL_STEP = 60  # 逻辑像素，两个实验窗口用同一距离。
+
+
 def demo():
     names = ("群星地图", "远景优化", "暮色森林", "机械工坊", "云间小屋", "旅人背包")
     store = big.Store([f"mod-{i:04}.jar" for i in range(600)], True, "", False)
@@ -104,7 +107,8 @@ def quick(store, theme):
     view.setResizeMode(Q.QQuickView.SizeRootObjectToView)
     view.setTitle("模组卡片 · Qt Quick 实验")
     view.cards = Cards(store, view)
-    view.setInitialProperties(dict(cards=view.cards, colors=theme, pitch=big.CARD_H, monitor=view.screen()))
+    view.setInitialProperties(dict(cards=view.cards, colors=theme, pitch=big.CARD_H,
+                                   wheelStep=WHEEL_STEP, monitor=view.screen()))
     view.setSource(C.QUrl.fromLocalFile(str(Path(__file__).with_name("QuickCards.qml"))))
     if not view.rootObject():
         raise RuntimeError(str(view.errors()))
@@ -115,8 +119,13 @@ def quick(store, theme):
     return view
 
 
+class ComparisonCards(big.SmoothCards):
+    def wheel_px(self):
+        return WHEEL_STEP
+
+
 def widgets(store, theme):
-    view = big.SmoothCards()
+    view = ComparisonCards()
     view.setModel(big.CardModel(store, view))
     view.setUniformItemSizes(True)
     view.setVerticalScrollMode(W.QAbstractItemView.ScrollPerPixel)
@@ -189,7 +198,7 @@ def measure(view, count=24):
     samples = recorder.samples
     hz = view.screen().refreshRate() or 60
     distance = samples[-1][1] - samples[0][1]
-    if len(samples) < 3 or abs(distance - count * big.CARD_H * 2 / 3) > 1:
+    if len(samples) < 3 or abs(distance - count * WHEEL_STEP) > 1:
         raise RuntimeError(f"{name}: unexpected travel {distance}, {len(samples)} samples")
     dt = sorted((b[0] - a[0]) * 1000 for a, b in zip(samples[1:], samples[2:]))
     # 去掉起步和收尾各 150ms，统计匀速阶段可见位置的跳幅。
