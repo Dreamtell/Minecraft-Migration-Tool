@@ -12,6 +12,7 @@ Qt 版原来用的是 QComboBox / QCheckBox / QSpinBox,观感和 Tk 差得很远
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ui.qt_frame_anim import FrameAnim
+from ui.qt_button_icons import IconButton
 from utils import fx
 
 from utils.i18n import tr
@@ -441,8 +442,8 @@ class StepperRow(QtWidgets.QWidget):
         lay = QtWidgets.QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(8)
-        self.minus_btn = QtWidgets.QPushButton("－")
-        self.plus_btn = QtWidgets.QPushButton("＋")
+        self.minus_btn = IconButton("－")
+        self.plus_btn = IconButton("＋")
         for b in (self.minus_btn, self.plus_btn):
             b.setFixedSize(28, 26)
             b.setCursor(QtCore.Qt.PointingHandCursor)

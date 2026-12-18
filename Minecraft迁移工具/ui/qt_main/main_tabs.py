@@ -21,6 +21,7 @@ import time
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ui.qt_frame_anim import FrameAnim
+from ui import qt_button_icons as icons
 from ui.qt_main import backdrop
 
 BAR_H = 44
@@ -211,6 +212,7 @@ class _Bar(QtWidgets.QWidget):
                        else QtCore.Qt.ArrowCursor)
         new_h = i if tail < 0 else -1
         if new_h != self._hover or tail != self._tail_hover:
+            icons.forget(self)
             self._hover, self._tail_hover = new_h, tail
             self.update()
 
@@ -362,6 +364,7 @@ class _Bar(QtWidgets.QWidget):
                 p.restore()
         # 字
         cy = PILL_Y + PILL_H / 2.0
+        animated = None
         for i, (x, w) in enumerate(tabs):
             label = self._tabs._labels[i]
             m = _TAIL_NUM.match(label)
@@ -370,25 +373,38 @@ class _Bar(QtWidgets.QWidget):
             total = max(fm.horizontalAdvance(main) + (fm.horizontalAdvance(num) if num else 0),
                         fm.horizontalAdvance(label))
             x0 = x + max(0, (w - total) // 2)
-            rect_h = QtCore.QRectF(0, cy - 20, 0, 40)
             p.setPen(sel_fg if is_sel else QtGui.QColor(th.get("fg", "#000000")))
-            p.drawText(QtCore.QRectF(x0, cy - 20, fm.horizontalAdvance(main) + 4, 40),
-                       QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, main)
+            rect = QtCore.QRectF(x0, cy - 20, fm.horizontalAdvance(main) + 4, 40)
+            active = i == self._hover and not self._tabs.locked
+            area = icons.paint_label(self, p, rect, main, centered=False, schedule=False,
+                                     hovered=active)
+            if active and area:
+                animated = area
             if num:
                 key = "tab_num_sel_fg" if is_sel else "tab_num_fg"
                 p.setPen(QtGui.QColor(th.get(key) or th.get("data_num_fg") or th.get("fg", "#000")))
                 p.drawText(QtCore.QRectF(x0 + fm.horizontalAdvance(main), cy - 20,
                                          fm.horizontalAdvance(num) + 4, 40),
                            QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, num)
-            del rect_h
         for j, (x, w) in enumerate(tails):
             t = self._tabs._tails[j]
             p.setPen(QtGui.QColor(self._tail_fg(t["kind"]) if t.get("enabled", True)
                                   else th.get("muted_fg", "#888888")))
             # 宽度被压缩过就右端省略(见 _tail_text),别让文字压在邻居身上
             txt = self._tail_text(j, w)
-            p.drawText(QtCore.QRectF(x, PILL_Y, w, PILL_H), QtCore.Qt.AlignCenter, txt)
+            rect = QtCore.QRectF(x, PILL_Y, w, PILL_H)
+            if t.get("enabled", True):
+                active = j == self._tail_hover and not self._tabs.locked
+                area = icons.paint_label(self, p, rect, txt, schedule=False, hovered=active)
+                if active and area:
+                    animated = area
+            else:
+                p.drawText(rect, QtCore.Qt.AlignCenter, txt)
         p.end()
+        if animated is not None and self.isVisible() and self.isEnabled():
+            icons.schedule_area(self, animated)
+        else:
+            icons.forget(self)
 
 
 class _SnapSlide(QtWidgets.QWidget):

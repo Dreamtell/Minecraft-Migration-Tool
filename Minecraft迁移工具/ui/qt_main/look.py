@@ -744,10 +744,14 @@ class SectionFrame(QtWidgets.QFrame):
         super().changeEvent(e)
 
     def paintEvent(self, e):
+        # 半透明列表滚动也会通知父框重画。框内没有底色，脏区完全落在
+        # 标题和两圈边线以内时，不必重新量字、计算描边的物理像素坐标。
+        th = self._title_h()
+        if self.rect().adjusted(4, th + 4, -4, -4).contains(e.rect()):
+            return
         p = QtGui.QPainter(self)
         bg = self._theme.get("labelframe_bg", self._theme.get("bg", "#f0f0f0"))
         fg = self._theme.get("labelframe_fg", self._theme.get("fg", "#000000"))
-        th = self._title_h()
         top = th // 2
         tw = p.fontMetrics().horizontalAdvance(self._title) if self._title else 0
         # 标题压在上边线上(Tk 的 LabelFrame 就是这规矩)。纯色底:画完边再铺一块底色把线擦掉。

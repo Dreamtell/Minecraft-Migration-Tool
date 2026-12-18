@@ -18,6 +18,7 @@ if _QT_DIR.is_dir() and str(_QT_DIR) not in sys.path:
     sys.path.insert(0, str(_QT_DIR))
 
 from PySide6 import QtWidgets, QtCore  # noqa: E402
+from ui.qt_button_icons import IconButton  # noqa: E402
 
 from ui.qt_win import fit_window
 from ui.qt_main.smooth import SmoothTree  # noqa: E402
@@ -127,8 +128,8 @@ class ButtonPrefsDialog(QtWidgets.QDialog):
         self.tree.setHeaderHidden(True)
         row.addWidget(self.tree, 1)
         side = QtWidgets.QVBoxLayout()
-        up = QtWidgets.QPushButton(tr("↑ 上移"))
-        down = QtWidgets.QPushButton(tr("↓ 下移"))
+        up = IconButton(tr("↑ 上移"))
+        down = IconButton(tr("↓ 下移"))
         reset = QtWidgets.QPushButton(tr("恢复默认"))
         up.clicked.connect(lambda: self._move(-1))
         down.clicked.connect(lambda: self._move(1))

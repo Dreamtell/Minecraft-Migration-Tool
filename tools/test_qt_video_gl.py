@@ -122,14 +122,13 @@ class PlaneTests(unittest.TestCase):
         self.assertTrue(blend.isNull())
         self.assertEqual(opacity, 0.0)
 
-    def test_only_idle_decorations_yield_to_scrolling_on_gpu(self):
+    def test_only_idle_decorations_yield_for_lists_and_log_with_or_without_video(self):
         from ui.qt_main.grad_button import GradientButton
         win = W.QWidget()
         self.addCleanup(win.deleteLater)
         btn = GradientButton(parent=win)
         win.config_text = mock.Mock(_sw_active=True)
-        with mock.patch.object(backdrop, "gpu_video_for", return_value=True) as active, \
-                mock.patch.object(btn, "underMouse", return_value=False) as hover, \
+        with mock.patch.object(btn, "underMouse", return_value=False) as hover, \
                 mock.patch.object(btn, "update") as update:
             btn._update_decoration(1.0)
             btn._update_decoration(1.007)
@@ -141,12 +140,13 @@ class PlaneTests(unittest.TestCase):
             btn._holo_scanning = True
             btn._update_decoration(1.05)
             btn._holo_scanning = False
-            active.return_value = False
-            btn._update_decoration(1.055)
-            active.return_value = True
             win.config_text._sw_active = False
+            win.log_text = mock.Mock(_sw_active=True)
+            btn._update_decoration(1.055)
+            self.assertEqual(update.call_count, 4)
+            win.log_text._sw_active = False
             btn._update_decoration(1.06)
-            self.assertEqual(update.call_count, 6)
+            self.assertEqual(update.call_count, 5)
 
 
 @unittest.skipUnless(mm and app.platformName() == "windows", "需要 Windows 桌面 OpenGL")
@@ -225,6 +225,24 @@ class NativeTests(unittest.TestCase):
         self.win.resize(182, 125)
         _pump()
         self.assertEqual(self.bg._video_layer.geometry(), self.bg.rect())
+
+    def test_scroll_shares_composition_and_last_video_frame_cannot_stall(self):
+        layer = self.bg._video_layer
+        self.win.config_text = mock.Mock(_sw_active=True)
+        with mock.patch.object(self.bg, "update", wraps=self.bg.update) as update:
+            layer.request_frame()
+            layer.request_frame()
+            self.assertTrue(layer._flush.isActive())
+            update.assert_not_called()
+            layer._compose()
+            self.assertFalse(layer._flush.isActive())
+            self.assertFalse(layer.pending)
+            # 位置未变，没有前景绘制；末帧也必须在兜底定时器到时送去合成。
+            layer.request_frame()
+            self.win.config_text._sw_active = False
+            _pump(80)
+            self.assertFalse(layer.pending)
+            self.assertFalse(layer._flush.isActive())
 
     def test_gpu_failure_preserves_frame_and_returns_to_raster(self):
         self._send(_frame(120))

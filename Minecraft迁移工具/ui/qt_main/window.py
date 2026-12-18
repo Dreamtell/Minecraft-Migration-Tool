@@ -1267,6 +1267,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
         # 3d) 特效强度:存档位 + 立刻刷新缓存(吐司动画/浮标粒子/全息与雷达按钮读它)
         level = fx.normalize(vals.get("fx_level", self.config.get("fx_level")))
         fx.set_level(level)
+        from ui.qt_button_icons import sync_effects
+        sync_effects()
         self.config["fx_level"] = level
         for fx_btn in (self._scan_button(), getattr(self, "crash_btn", None)):
             if fx_btn is not None and hasattr(fx_btn, "sync_fx"):

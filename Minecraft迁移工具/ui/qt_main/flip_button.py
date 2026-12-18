@@ -17,6 +17,8 @@ import time
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ui import qt_button_icons as icons
+
 # ---- 配色（与 ui/flip_button.py 同值）----
 FACE_IDLE = {"face_top": "#1b2a20", "face_bot": "#0a120d",
              "face_top_hover": "#25382b", "face_bot_hover": "#0f1a13",
@@ -305,6 +307,7 @@ class FlipButton(QtWidgets.QPushButton):
         super().enterEvent(e)
 
     def leaveEvent(self, e):
+        icons.forget(self)
         self._hv_target = 0.0
         self._sweep_t0 = None           # 扫光：每次悬停重新扫
         self._ensure_tick()
@@ -523,13 +526,21 @@ class FlipButton(QtWidgets.QPushButton):
             p.setFont(f)
             rect = QtCore.QRectF(_ACCENT_INSET_X + _ACCENT_W, 0,
                                  w - _ACCENT_INSET_X - _ACCENT_W, h)
-            if side == "front" and self._wave and label:
+            if side == "front" and self._wave and label and self.isEnabled():
                 self._draw_wave_text(p, rect, label, pal, text_alpha)
             else:
                 c = QtGui.QColor(pal["title"])
                 c.setAlphaF(_clamp(text_alpha))
                 p.setPen(c)
-                p.drawText(rect, QtCore.Qt.AlignCenter, label)
+                if side == "back":
+                    p.save()
+                    p.setOpacity(_clamp(text_alpha))
+                    p.setPen(QtGui.QColor(pal["title"]))
+                    # 复用背面斜纹时钟，只有悬停时图标才换帧。
+                    icons.paint_label(self, p, rect, label, schedule=False, busy=True)
+                    p.restore()
+                else:
+                    p.drawText(rect, QtCore.Qt.AlignCenter, label)
 
     def _draw_sweep(self, p, w, h, hv, now=None):
         """悬停白色斜扫光（对齐 Tk 的 _sweep_layer）：
@@ -603,12 +614,11 @@ class FlipButton(QtWidgets.QPushButton):
         fm = QtGui.QFontMetricsF(self.font())
         pref_w = fm.horizontalAdvance(pref) if pref else 0.0
         body_w = fm.horizontalAdvance(body)
-        base_y = rect.center().y() + (fm.ascent() - fm.descent()) / 2.0
         x0 = rect.center().x() - (pref_w + body_w) / 2.0
-        if pref:
+        if pref.strip():
             p.setOpacity(_clamp(text_alpha))
-            p.setPen(color)
-            p.drawText(QtCore.QPointF(x0, base_y), pref)
+            slot = QtCore.QRectF(x0, rect.top(), pref_w, rect.height())
+            icons.draw(self, p, pref.strip(), slot, color, schedule=False)
             p.setOpacity(1.0)
         src = self._wave_source(body, color)
         lo = 1.0 - 0.70 * _WAVE_AMP

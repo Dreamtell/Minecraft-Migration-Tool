@@ -6,6 +6,7 @@ from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from shiboken6 import VoidPtr
 
 from ui.qt_main.backdrop import VIDEO_VEIL_ALPHA, _cover_draw_rects
+from ui.qt_scroll_clock import main_list_scrolling
 
 
 class VideoPlanes:
@@ -111,12 +112,27 @@ class VideoLayer(QOpenGLWidget):
         self._sizes = {}
         self._program = self._vao = None
         self.aboutToCompose.connect(self._compose)
+        self._flush = QtCore.QTimer(self)
+        self._flush.setSingleShot(True)
+        self._flush.setTimerType(QtCore.Qt.PreciseTimer)
+        self._flush.timeout.connect(self._request_composition)
 
     def request_frame(self):
         if self.isVisible() and not self.isValid():
             self._fail()
             return
         self.pending = True
+        if main_list_scrolling(self.window()):
+            # 优先随下一次清单绘制一起合成，避免在两个滚动帧之间再阻塞一次交换。
+            # 慢滚或即将停下时，整数滚动位置可能没有变化，不能一直等前景。
+            if not self._flush.isActive():
+                self._flush.start(6)
+            return
+        self._request_composition()
+
+    def _request_composition(self):
+        if not self.pending or self.failed or not self.isVisible():
+            return
         # GL 控件与普通控件同时 update 时 Qt 会把整张纹理范围并入重绘区。
         # 只请求一次普通合成，在 aboutToCompose 中刷新已保留的纹理。
         self.parentWidget().update(0, 0, 1, 1)
@@ -233,6 +249,7 @@ class VideoLayer(QOpenGLWidget):
         if self.failed or self._program is None:
             return
         self.pending = False
+        self._flush.stop()
         bg = self.parentWidget()
         try:
             f = self.context().functions()

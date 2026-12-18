@@ -17,6 +17,7 @@ import time
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ui.qt_main import backdrop
+from ui.qt_button_icons import IconToolButton
 
 HEIGHT = 22
 SPARK_W, SPARK_H = 84, 16
@@ -134,7 +135,7 @@ class BottomBar(QtWidgets.QFrame):
         lay.addWidget(self.pin_btn)
         lay.addStretch(1)
 
-        self.bell = QtWidgets.QToolButton()
+        self.bell = IconToolButton()
         self.bell.setAutoRaise(True)
         self.bell.setCursor(QtCore.Qt.PointingHandCursor)
         lay.addWidget(self.bell)

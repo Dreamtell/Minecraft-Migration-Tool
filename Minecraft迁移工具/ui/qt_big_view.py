@@ -61,6 +61,7 @@ from utils.helpers import SmoothScroller as _TkSmoothScroller      # noqa: E402
 from utils.i18n import tr, trf, trp                                 # noqa: E402
 from ui.qt_win import fit_window                          # noqa: E402
 from ui.qt_frame_anim import FrameAnim                     # noqa: E402
+from ui import qt_button_icons                             # noqa: E402
 from ui import qt_mod_style as mod_style                   # noqa: E402
 from utils import fx                                        # noqa: E402
 # 滚轮缓动的帧节奏：跟随显示器刷新率（本机 4ms），动画期间把系统定时器精度提到 1ms。
@@ -1139,7 +1140,7 @@ class AnimButton(QtWidgets.QPushButton):
             p.setClipping(False)
         p.setPen(QtGui.QColor(fg))
         p.setFont(self.font())
-        p.drawText(r, QtCore.Qt.AlignCenter, self.text())
+        qt_button_icons.paint_label(self, p, r, self.text())
         p.end()
 
 
@@ -1287,15 +1288,6 @@ class TableModel(QtCore.QAbstractTableModel):
         return None
 
 
-# 滚轮动画定时器的类型。实测（大视图连续滚 1.4s，真 app.exec()，本机 240Hz）：
-#   CoarseTimer  381 帧 244fps  p50 4.01  p90 5.00  max 9.16ms
-#   PreciseTimer 378 帧 244fps  p50 4.01  p90 4.97  max 9.31ms
-# 结论：4ms 两种类型都排得出来 —— Qt 在 Windows 上不吃 GetMessage 那 15.6ms 粒度
-# （和 Tk 的 after 完全不同，见 utils/anim.py），所以"4ms 排不出来"这条不用 Precise 也能过。
-# 选 Precise 只是不想让 CoarseTimer 那 5% 容差/整数对齐在大视图"边滚边重绘"时冒出来。
-SW_TIMER_TYPE = QtCore.Qt.PreciseTimer
-
-
 _ACTIVE_SCROLL_COUNT = 0
 
 
@@ -1333,7 +1325,7 @@ class _PrecHold:
 
 
 class _SmoothWheel:
-    """Qt 主窗口与独立 Qt 宿主共用的滚轮缓动。由控件自己的 QTimer 驱动。
+    """Qt 主窗口与独立 Qt 宿主共用的滚轮缓动。由控件自己的 ScrollClock 驱动。
 
     Qt 的 `ScrollPerPixel` 只指定滚动单位，滚轮本身还是一次跳到位。
 
@@ -1480,26 +1472,19 @@ class _SmoothWheel:
         return self._sw_active
 
     def _sw_ensure_timer(self):
-        """滚轮动画**自驱动**：收到滚轮就起一个跟随刷新率的 QTimer，走完自己停。
-
-        间隔每次启动都重新问 `anim.frame_ms(self.window())`：窗口被拖到另一块屏就不一样了。
-        ⚠ 必须传顶层窗口 `self.window()` 而不是 `self`：`anim.frame_ms` 内部会调 `winId()`，
-        对子控件调 `winId()` 会把控件强制升级成 Windows 原生 HWND（`WA_NativeWindow`），
-        破坏 Qt 轻量合成与透明叠加，并显著拉低滚动重绘帧率。
-        """
+        """每次起滚按当前屏幕重新排帧。只查顶层窗口，避免把子控件升级为原生 HWND。"""
         timer = getattr(self, "_sw_timer", None)
         if timer is None:
-            timer = QtCore.QTimer(self)
-            timer.setTimerType(SW_TIMER_TYPE)
+            from ui.qt_scroll_clock import ScrollClock
+            timer = ScrollClock(self)
             timer.timeout.connect(self._sw_step)
             self._sw_timer = timer
         win = QtWidgets.QWidget.window(self)
-        ms = anim.frame_ms(win)           # 本机 4ms（240Hz -> 约 228fps）
-        if timer.interval() != ms:
-            timer.setInterval(ms)
+        hz = anim.refresh_hz(win) or 60
+        if anim.FPS_CAP > 0:
+            hz = min(hz, anim.FPS_CAP)
         self._sw_hold()                   # 只有动画期间才占高精度定时器
-        if not timer.isActive():
-            timer.start()
+        timer.start(hz)
 
     def _sw_step(self):
         if not self.isVisible():          # 窗口已经藏了：动画没人看，收掉并还精度
@@ -2020,16 +2005,18 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
         self._hover_anim.valueChanged.connect(self._hover_frame)
         self._intro = FrameAnim(parent)
         self._intro.valueChanged.connect(self._intro_frame)
+        self._hover_action = None
         if parent is not None:
-            parent.verticalScrollBar().valueChanged.connect(self._finish_intro)
-        self.hover_action = None
+            self._rehit = QtCore.QTimer(self)
+            self._rehit.setSingleShot(True)
+            self._rehit.timeout.connect(self._refresh_hover)
+            parent.verticalScrollBar().valueChanged.connect(self._on_scroll)
         self._pix = {}
         self._row_tiles = {}
         # 字号对齐 Tk 卡片（ui/card_list.py：标题 11pt 粗，副标题/描述/chip 都是 9pt）
         self._f_title = QtGui.QFont("Microsoft YaHei", 11)
         self._f_title.setBold(True)
         self._f_small = QtGui.QFont("Microsoft YaHei", 9)
-        self._f_icon = QtGui.QFont("Microsoft YaHei", 10)
 
     def _get_hover_row(self):
         return self._hover_row
@@ -2049,6 +2036,8 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
             return
         self._hover_anim.stop()
         view = self.parent()
+        if view is not None:
+            qt_button_icons.forget(view.viewport())
         if view is not None and self._leaving >= 0 and self._hover_t < 1:
             view.update(view.model().index(self._leaving, 0))
         # 快速划回上一行时，两张卡都从当前画面续播。
@@ -2070,6 +2059,18 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
         self._hover_anim.start()
 
     hover_row = property(_get_hover_row, _set_hover_row)
+
+    @property
+    def hover_action(self):
+        return self._hover_action
+
+    @hover_action.setter
+    def hover_action(self, action):
+        if self._hover_action != action:
+            self._hover_action = action
+            # 放大查看与差异窗口都从新命中按钮的静止帧开始。
+            if self.parent() is not None:
+                qt_button_icons.forget(self.parent().viewport())
 
     def _hover_frame(self, value):
         self._hover_t = value
@@ -2101,6 +2102,42 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
 
     def sizeHint(self, option, index):
         return QtCore.QSize(200, CARD_H)
+
+    def _on_scroll(self):
+        self._finish_intro()
+        if not self.actions:
+            return
+        # 滚动时旧按钮已离开指针；等滚动停止后只重新命中一次。
+        if self.hover_action is not None:
+            self.hover_action = None
+            self.parent().setCursor(QtCore.Qt.ArrowCursor)
+        if self.parent().viewport().underMouse():
+            self._rehit.start(70)
+
+    def _refresh_hover(self):
+        viewport = self.parent().viewport()
+        if viewport.isVisible() and viewport.underMouse():
+            self.hover_at(viewport.mapFromGlobal(QtGui.QCursor.pos()))
+
+    def target_at(self, pos):
+        view = self.parent()
+        idx = view.indexAt(pos)
+        if idx.isValid():
+            rect = view.visualRect(idx)
+            for i, (name, _) in enumerate(self.actions):
+                if self.action_rect(rect, i).contains(pos):
+                    return idx.row(), name
+        return idx.row(), None
+
+    def hover_at(self, pos):
+        view = self.parent()
+        row, action = self.target_at(pos)
+        if (row, action) != (self.hover_row, self.hover_action):
+            self.hover_row = row
+            self.hover_action = action
+            if row >= 0:
+                view.update(view.model().index(row, 0))
+        view.setCursor(QtCore.Qt.PointingHandCursor if action else QtCore.Qt.ArrowCursor)
 
     def action_rect(self, rect, i) -> QtCore.QRect:
         """第 i 个操作图标的矩形（从右往左排）。"""
@@ -2354,16 +2391,26 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
                              self._elide(painter, it.desc, right - x))
 
         if hover and self.actions:
-            painter.setFont(self._f_icon)
             painter.setOpacity(painter.opacity() * hover)
+            viewport = self.parent().viewport() if self.parent() is not None else None
+            area = QtCore.QRect()
             for i, (name, glyph) in enumerate(self.actions):
                 r = self.action_rect(option.rect, i)
                 active = row == self.hover_row and name == self.hover_action
                 painter.setPen(QtCore.Qt.NoPen)
                 painter.setBrush(_qcolor(fg, 38 if active else 12))
                 painter.drawRoundedRect(QtCore.QRectF(r.adjusted(2, 0, -2, 0)), 6, 6)
-                painter.setPen(QtGui.QColor(fg))
-                painter.drawText(r, QtCore.Qt.AlignCenter, glyph)
+                # 浮起整张卡时仍只让鼠标命中的操作图标动。
+                if active:
+                    area = r
+                slot = QtCore.QRectF(r.adjusted(5, 2, -5, -2))
+                qt_button_icons.draw(viewport, painter, glyph.rstrip("\ufe0f"), slot,
+                                     fg, schedule=False, hovered=active)
+            if viewport is not None and row == self.hover_row and viewport.isVisible():
+                if area.isEmpty() or not viewport.isEnabled():
+                    qt_button_icons.forget(viewport)
+                else:
+                    qt_button_icons.schedule_area(viewport, area.adjusted(0, -3, 0, 0))
         painter.restore()
 
     @staticmethod
@@ -4079,26 +4126,14 @@ class QtBigView(QtWidgets.QWidget):
 
     # ---------------- 交互：卡片 ----------------
     def _card_target(self, pos):
-        idx = self.cards.indexAt(pos)
-        if idx.isValid():
-            rect = self.cards.visualRect(idx)
-            for i, (name, _) in enumerate(self.card_delegate.actions):
-                if self.card_delegate.action_rect(rect, i).contains(pos):
-                    return idx.row(), name
-        return idx.row(), None
+        return self.card_delegate.target_at(pos)
 
     def _card_mouse_move(self, ev):
         pos = ev.position().toPoint()
         click = self._card_down or self._last_click
         if click and not self._near_click(pos, click[2]):
             self._cancel_card_click()
-        row, action = self._card_target(pos)
-        if (row, action) != (self.card_delegate.hover_row, self.card_delegate.hover_action):
-            self.card_delegate.hover_row = row
-            self.card_delegate.hover_action = action
-            if row >= 0:
-                self.cards.update(self.card_model.index(row, 0))
-        self.cards.setCursor(QtCore.Qt.PointingHandCursor if action else QtCore.Qt.ArrowCursor)
+        self.card_delegate.hover_at(pos)
 
     def _card_leave(self, ev=None):
         self._cancel_card_click()

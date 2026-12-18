@@ -32,6 +32,7 @@ from ui.qt_main.grad_button import GradientButton, tk as _tk  # noqa: E402
 from ui.qt_main.smooth import SmoothScrollArea, SmoothTree  # noqa: E402
 from ui.qt_main.settings_bg import SettingsBg  # noqa: E402
 from ui.qt_frame_anim import FrameAnim  # noqa: E402
+from ui.qt_button_icons import IconButton  # noqa: E402
 from ui.qt_main.switch_row import SwitchRow  # noqa: E402
 from ui.qt_main.settings_widgets import (  # noqa: E402
     MutedLabel, OptionCards, SegmentedControl, SettingsSection, SliderRow, StepperRow, make_row)
@@ -425,7 +426,7 @@ class SettingsDialog(QtWidgets.QDialog):
         bar_lay = QtWidgets.QHBoxLayout(bar)
         bar_lay.setContentsMargins(14, 8, 14, 10)
         bar_lay.addStretch(1)
-        self.close_btn = QtWidgets.QPushButton(tr("✕ 关闭"))
+        self.close_btn = IconButton(tr("✕ 关闭"))
         set_button_kind(self.close_btn, "danger")
         self.close_btn.clicked.connect(self.close)
         bar_lay.addWidget(self.close_btn)
@@ -963,7 +964,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self.sfx_switch.setChecked(bool(self._cfg.get("sfx_on", False)))
         self.sfx_switch.toggle = self._wrap_toggle(self.sfx_switch, "sfx_on")
         sl.addWidget(self.sfx_switch)
-        self.sfx_test_btn = QtWidgets.QPushButton(tr("▶ 试听"))
+        self.sfx_test_btn = IconButton(tr("▶ 试听"))
         set_button_kind(self.sfx_test_btn, "neutral")
         self.sfx_test_btn.clicked.connect(self._test_sfx)
         sl.addWidget(self.sfx_test_btn)
@@ -990,7 +991,7 @@ class SettingsDialog(QtWidgets.QDialog):
         cfg_row = QtWidgets.QWidget()
         cl = QtWidgets.QHBoxLayout(cfg_row)
         cl.setContentsMargins(0, 0, 0, 0)
-        self.open_cfg_btn = QtWidgets.QPushButton(tr("📝 打开配置文件"))
+        self.open_cfg_btn = IconButton(tr("📝 打开配置文件"))
         set_button_kind(self.open_cfg_btn, "neutral")
         self.open_cfg_btn.clicked.connect(self.open_config_file)
         cl.addWidget(self.open_cfg_btn)
@@ -1273,7 +1274,7 @@ class SettingsDialog(QtWidgets.QDialog):
                                (tr("↑ 上移"), lambda: self._move_btn(-1), "neutral"),
                                (tr("↓ 下移"), lambda: self._move_btn(1), "neutral"),
                                (tr("恢复默认"), self._reset_btns, "danger")):
-            b = QtWidgets.QPushButton(text)
+            b = IconButton(text)
             set_button_kind(b, kind)
             b.clicked.connect(fn)
             ol.addWidget(b)

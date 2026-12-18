@@ -24,6 +24,7 @@ from ui.qt_main import fonts, look  # noqa: E402
 from ui.qt_main.grad_button import GradientButton, tk  # noqa: E402
 from utils.dpi import px as _dpi_px  # noqa: E402
 from ui.qt_frame_anim import FrameAnim  # noqa: E402
+from ui.qt_button_icons import IconToolButton  # noqa: E402
 from utils.message_store import 外观, 级别名  # noqa: E402
 
 # 设计尺寸全部照抄 Tk ui/message_center.py（Tk 里是物理像素）：
@@ -406,7 +407,7 @@ class MessageDock(QtWidgets.QDockWidget):
         self.badge_label = QtWidgets.QLabel("", header)
         self.badge_label.setFont(fonts.role_font(_MSG_META_PT))
         h.addWidget(self.badge_label)
-        self.header_close = QtWidgets.QToolButton(header)
+        self.header_close = IconToolButton(header)
         self.header_close.setText("✕")
         self.header_close.setFont(fonts.role_font(_MSG_TITLE_PT))
         self.header_close.setAutoRaise(True)

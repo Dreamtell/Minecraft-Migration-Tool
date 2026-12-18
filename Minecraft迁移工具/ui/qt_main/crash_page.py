@@ -47,6 +47,7 @@ if _QT_DIR.is_dir() and str(_QT_DIR) not in sys.path:
 from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
 from ui.qt_frame_anim import FrameAnim  # noqa: E402
+from ui.qt_button_icons import IconButton  # noqa: E402
 from ui.qt_main import look  # noqa: E402
 from ui.qt_main.dialog_style import theme_for  # noqa: E402
 from ui.qt_main.grad_button import GradientButton, tk  # noqa: E402
@@ -822,7 +823,7 @@ class CrashWindow(QtWidgets.QDialog):
         self.copy_report_btn.clicked.connect(self._copy_report)
         bar.addWidget(self.copy_report_btn)
         bar.addStretch(1)
-        self.close_btn = QtWidgets.QPushButton(tr("✕ 关闭"), self)
+        self.close_btn = IconButton(tr("✕ 关闭"), self)
         look.style_button(self.close_btn, "neutral")
         self.close_btn.clicked.connect(self.close)
         bar.addWidget(self.close_btn)

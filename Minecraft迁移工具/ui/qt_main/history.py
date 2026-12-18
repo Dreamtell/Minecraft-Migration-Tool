@@ -22,6 +22,7 @@ from ui.qt_win import fit_window
 from utils.i18n import tr, trp  # noqa: E402
 from utils import history_store  # noqa: E402
 from ui.qt_frame_anim import FrameAnim  # noqa: E402
+from ui.qt_button_icons import IconButton  # noqa: E402
 from ui.qt_main.dialog_style import apply_button_styles, set_button_kind, theme_for  # noqa: E402
 from ui.qt_main.smooth import _SmoothWheel  # noqa: E402
 
@@ -627,7 +628,7 @@ class HistoryDialog(QtWidgets.QDialog):
         self.issues_btn.setCursor(QtCore.Qt.PointingHandCursor)
         self.issues_btn.clicked.connect(self._filter_log)
         log_bar.addWidget(self.issues_btn)
-        self.zoom_btn = QtWidgets.QPushButton(tr("⤢  放大"))
+        self.zoom_btn = IconButton(tr("⤢  放大"))
         self.zoom_btn.setObjectName("histZoom")
         # Tk 是无底色的平面标签:没有选中态,只切文字;放大与否自己记(别用 checkable)
         self._zoomed = False

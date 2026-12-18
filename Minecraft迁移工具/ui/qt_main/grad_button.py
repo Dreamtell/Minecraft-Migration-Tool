@@ -23,7 +23,9 @@ import time
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ui.qt_main import backdrop, look
+from ui import qt_button_icons as icons
 from ui.qt_frame_anim import FrameAnim
+from ui.qt_scroll_clock import main_list_scrolling
 
 PADX, PADY = 1.5, 2.0        # Tk:面四周留白(物理像素)
 SYM_GAP = 6                  # Tk:图标和文字之间的空隙(物理像素)
@@ -175,6 +177,7 @@ class GradientButton(QtWidgets.QPushButton):
             self._terrain.sync()
 
     def hideEvent(self, e):
+        icons.forget(self)
         if self._terrain is not None:
             self._terrain.stop()
         super().hideEvent(e)
@@ -235,6 +238,7 @@ class GradientButton(QtWidgets.QPushButton):
         return self._text
 
     def setText(self, text):
+        icons.forget(self)
         self._text = str(text or "")
         if self._explicit_w is None:
             self._apply_width()
@@ -331,15 +335,13 @@ class GradientButton(QtWidgets.QPushButton):
         self.update()
 
     def _update_decoration(self, now):
-        # 视频已和前景分层。清单滚动时别让三个相距很远的装饰动画每帧都扩大
-        # 前景上传范围。相位照常推进，仅限制空闲装饰的重绘，交互和忙态不降频。
+        # 即使没有视频，三个空闲按钮也会占用滚动帧预算。相位照常推进，
+        # 清单和日志滚动时仅限制装饰重绘，交互和忙态不降频。
         win = self.window()
         if (not self.underMouse() and not self.isDown()
                 and not getattr(self, "_holo_scanning", False)
                 and not getattr(self, "_radar_scanning", False)
-                and any(getattr(getattr(win, name, None), "_sw_active", False)
-                        for name in ("mod_text", "config_text", "extra_text"))
-                and backdrop.gpu_video_for(win)):
+                and main_list_scrolling(win)):
             if now - getattr(self, "_last_decoration", 0.0) < 1 / 30:
                 return
         self._last_decoration = now
@@ -370,6 +372,7 @@ class GradientButton(QtWidgets.QPushButton):
 
     def leaveEvent(self, e):
         # 离开 150ms OutCubic 落回静止(同 Tk);扫光不打断,自己走完
+        icons.forget(self)
         self._anim(self._a, 0.0, 150, QtCore.QEasingCurve.OutCubic)
         super().leaveEvent(e)
 
@@ -405,6 +408,7 @@ class GradientButton(QtWidgets.QPushButton):
 
     def changeEvent(self, e):
         if e.type() == QtCore.QEvent.EnabledChange and not self.isEnabled():
+            icons.forget(self)
             # 同 Tk set_state("disabled"):把动画收干净,不许停在浮起/按下/扫光的样子
             for anim in (getattr(self, "_a", None), getattr(self, "_pa", None),
                          getattr(self, "_sw", None)):
@@ -481,9 +485,11 @@ class GradientButton(QtWidgets.QPushButton):
             size = tk(22) if not self._icon_only else tk(22)
             icon_rect = QtCore.QRectF(r.center().x() - size / 2, r.center().y() - size / 2,
                                       size, size)
+            if enabled:
+                return self._icon, icon_rect, fg
             _IconPainter.paint(self._icon, p, icon_rect, fg)
             return
-        self._paint_text(p, r, fg, dpr)
+        return self._paint_text(p, r, fg, dpr)
 
     def paintEvent(self, _e):
         dpr = _dpr()
@@ -513,25 +519,34 @@ class GradientButton(QtWidgets.QPushButton):
                 pm.fill(QtCore.Qt.transparent)
                 cp = QtGui.QPainter(pm)
                 cp.setRenderHint(QtGui.QPainter.Antialiasing, True)
-                self._render_face(cp, dpr, enabled, 0.0, 0.0, corner)
+                self._cached_icon = self._render_face(cp, dpr, enabled, 0.0, 0.0, corner)
                 cp.end()
                 self._face_cache = pm
                 self._face_cache_key = key
             p = QtGui.QPainter(self)
             p.drawPixmap(0, 0, pm)
+            if self._cached_icon:
+                icons.draw(self, p, *self._cached_icon)
             p.end()
             return
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
-        self._render_face(p, dpr, enabled, t, press, corner)
+        icon = self._render_face(p, dpr, enabled, t, press, corner)
+        if icon:
+            icons.draw(self, p, *icon)
         p.end()
 
     def _paint_text(self, p, r, fg, dpr):
         text = _clean(self._text)
-        lead, rest = split_lead_symbol(text)
+        lead, rest = icons.split(text)
         p.setPen(QtGui.QColor(fg))
         p.setFont(self.font())
         fm = QtGui.QFontMetrics(self.font())
+        if lead and not rest and self.isEnabled():
+            size = min(r.height(), tk(24))
+            slot = QtCore.QRectF(0, 0, size, size)
+            slot.moveCenter(r.center())
+            return lead, slot, fg
         if lead and rest:
             # 图标单独画、按符号上提(9 号粗体:默认 3,➕ 不提;字号 > 10 也不提),
             # 文字跟在 6px 之后(同 Tk draw_content)
@@ -540,13 +555,25 @@ class GradientButton(QtWidgets.QPushButton):
             rest_w = fm.horizontalAdvance(rest)
             total = sym_w + gap + rest_w
             x0 = r.center().x() - total / 2.0
+            p.drawText(QtCore.QRectF(x0 + sym_w + gap, r.top(), rest_w + 2, r.height()),
+                       QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, rest)
+            if self.isEnabled():
+                size = min(r.height(), sym_w + gap, tk(26))
+                slot = QtCore.QRectF(0, 0, size, size)
+                slot.moveCenter(QtCore.QPointF(x0 + sym_w / 2, r.center().y()))
+                return lead, slot, fg
             up = tk(_sym_dy(lead, self._font_pt))
             p.drawText(QtCore.QRectF(x0, r.top() - up, sym_w + 2, r.height()),
                        QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, lead)
-            p.drawText(QtCore.QRectF(x0 + sym_w + gap, r.top(), rest_w + 2, r.height()),
-                       QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, rest)
             return
         p.drawText(r, QtCore.Qt.AlignCenter, text)
+
+    def _paint_scanner_label(self, p, r, dpr):
+        # 扫描按钮本身已有高刷时钟，阴影只画文字，图标只画一次。
+        self._paint_text(p, r.translated(0.0, 0.8), "#00000055", dpr)
+        icon = self._paint_text(p, r, "#ffffff", dpr)
+        if icon:
+            icons.draw(self, p, *icon, schedule=False)
 
 
 class _ChunkTerrain(QtCore.QTimer):
@@ -600,7 +627,8 @@ class _ChunkTerrain(QtCore.QTimer):
         label = split_lead_symbol(_clean(btn.text()))[1]
         label_w = btn.fontMetrics().horizontalAdvance(label) / unit
         cx = (width - label_w - 26) / 2 + 10
-        self._paint_block(p, cx, math.sin(math.tau * phase), hover, press)
+        wave = math.sin(math.tau * icons.hover_seconds(btn) / 3.2)
+        self._paint_block(p, cx, wave, hover, press)
         p.restore()
         p.setFont(btn.font())
         rect = QtCore.QRectF(r.left() + (cx + 16) * unit, r.top(), label_w * unit + 2, r.height())
@@ -927,8 +955,7 @@ class HoloGradientButton(GradientButton):
         p.drawRoundedRect(inset_r, ir, ir)
 
         # 6) 文字 + 极淡 1px 阴影，保证全息高光滑过时文字依然清晰锐利
-        self._paint_text(p, r.translated(0.0, 0.8), "#00000055", dpr)
-        self._paint_text(p, r, "#ffffff", dpr)
+        self._paint_scanner_label(p, r, dpr)
 
     def paintEvent(self, _e):
         p = QtGui.QPainter(self)
@@ -1179,8 +1206,7 @@ class RadarGradientButton(GradientButton):
         p.drawRoundedRect(inset_r, ir, ir)
 
         # 7) 文字 + 极淡 1px 阴影，保证激光扫过时文字依然清晰锐利
-        self._paint_text(p, r.translated(0.0, 0.8), "#00000055", dpr)
-        self._paint_text(p, r, "#ffffff", dpr)
+        self._paint_scanner_label(p, r, dpr)
 
     def paintEvent(self, _e):
         p = QtGui.QPainter(self)

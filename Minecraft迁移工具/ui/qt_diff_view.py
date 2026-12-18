@@ -320,7 +320,6 @@ class QtDiffView(QtWidgets.QWidget):
         fit_window(self, 900, 480, 1040, 580,
                    screen=QtWidgets.QApplication.screenAt(QtGui.QCursor.pos()))
         self._dc_row = None
-        self._card_hit = (-1, None)   # 卡片上悬停图标的命中结果（点击时复用）
         self._dialogs = []
         self._sel_anims = {}          # id(Entry) -> Tk after job（卡片选中动画）
         self._build()
@@ -686,7 +685,7 @@ class QtDiffView(QtWidgets.QWidget):
                 pass
 
     def _on_card_click(self, index):
-        row, act = getattr(self, "_card_hit", (-1, None))
+        row, act = self.card_delegate.hover_row, self.card_delegate.hover_action
         if act and row == index.row():
             self._card_action(row, act)     # 点的是图标：只执行图标动作，不改勾选
             return
@@ -694,7 +693,7 @@ class QtDiffView(QtWidgets.QWidget):
         self._update_summary()
 
     def _on_card_double(self, index):
-        row, act = getattr(self, "_card_hit", (-1, None))
+        row, act = self.card_delegate.hover_row, self.card_delegate.hover_action
         if act and row == index.row():
             return                          # 连点悬停图标不算"双击开详情"
         self._animate_sel(self.store.toggle(index.row()))   # 撤回第一下
@@ -704,7 +703,8 @@ class QtDiffView(QtWidgets.QWidget):
     def eventFilter(self, obj, ev):
         """表头滚轮转发 + 表格/卡片的悬停（都盯 viewport，原因见 qt_big_view 里的说明）。"""
         t = ev.type()
-        if t not in (QtCore.QEvent.Wheel, QtCore.QEvent.MouseMove, QtCore.QEvent.Leave):
+        if t not in (QtCore.QEvent.Wheel, QtCore.QEvent.MouseMove, QtCore.QEvent.Leave,
+                     QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonDblClick):
             return super().eventFilter(obj, ev)
         if not isValid(self.table):
             return super().eventFilter(obj, ev)
@@ -720,7 +720,9 @@ class QtDiffView(QtWidgets.QWidget):
             # getattr：表格的过滤器装得比卡片早，建窗口期间就可能进来事件
             cards = getattr(self, "cards", None)
             if cards is not None and isValid(cards) and obj is cards.viewport():
-                if t == QtCore.QEvent.MouseMove:
+                # 滚动刚停就点击时，不能等延迟的悬停命中，否则会误切换行勾选。
+                if t in (QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonPress,
+                         QtCore.QEvent.MouseButtonDblClick):
                     self._card_mouse_move(ev)
                 elif t == QtCore.QEvent.Leave:
                     self._card_leave(ev)
@@ -738,34 +740,12 @@ class QtDiffView(QtWidgets.QWidget):
             self.table.viewport().update()
 
     def _card_mouse_move(self, ev):
-        """卡片上的悬停操作图标（ℹ 详情 / 📂 打开位置）也要能点中。
-
-        命中在鼠标移动时算好存进 `_card_hit`，点击时直接复用 —— 和放大窗口同一套。
-        """
-        pos = ev.position().toPoint()
-        idx = self.cards.indexAt(pos)
-        row = idx.row() if idx.isValid() else -1
-        action = None
-        if row >= 0:
-            rect = self.cards.visualRect(idx)
-            for i, (name, _g) in enumerate(self.card_delegate.actions):
-                if self.card_delegate.action_rect(rect, i).contains(pos):
-                    action = name
-                    break
-        if (row, action) != (self.card_delegate.hover_row,
-                             self.card_delegate.hover_action):
-            self.card_delegate.hover_row = row
-            self.card_delegate.hover_action = action
-            self.cards.viewport().update()
-        self._card_hit = (row, action)
-        self.cards.setCursor(QtCore.Qt.PointingHandCursor if action
-                             else QtCore.Qt.ArrowCursor)
+        self.card_delegate.hover_at(ev.position().toPoint())
 
     def _card_leave(self, ev=None):
         if self.card_delegate.hover_row != -1:
             self.card_delegate.hover_row = -1
             self.card_delegate.hover_action = None
-            self._card_hit = (-1, None)
             self.cards.viewport().update()
 
     def _on_header_click(self, col):
