@@ -330,6 +330,7 @@ class ArchiveListWidget(_SmoothWheel, QtWidgets.QListWidget):
         # Tk 版是逐像素平滑滚动;按行跳在 92px 的卡片上看得出"跳格"
         self.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
 
+    CARD_SCROLL = True
     WHEEL_DURATION_S = CARD_GLIDE_S
 
     def wheel_px(self) -> float:

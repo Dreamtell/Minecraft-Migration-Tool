@@ -787,11 +787,13 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "大小：%s KB": "Size: %s KB",
     "状态：%s": "Status: %s",
     "路径：%s": "Path: %s",
-    "单击=选中 · 双击=详情 · 右键=菜单 · Ctrl+V=粘贴文件 · Esc=关闭":
-        "Click = select · Double-click = details · Right-click = menu · Ctrl+V = paste "
-        "files · Esc = close",
-    "单击=勾选 · 双击=模组详情 · Ctrl+A=全选 · Ctrl+F=搜索 · Esc=关闭":
-        "Click = tick · Double-click = mod details · Ctrl+A = select all · Ctrl+F = "
+    "← 返回列表": "← Back to list",
+    "单击=选中 · 右键或双击=详情 · Ctrl+V=粘贴文件 · Esc=关闭":
+        "Click = select · Right-click or double-click = details · Ctrl+V = paste files · Esc = close",
+    "单击=选中 · 右键=菜单 · Ctrl+V=粘贴文件 · Esc=关闭":
+        "Click = select · Right-click = menu · Ctrl+V = paste files · Esc = close",
+    "单击=勾选 · 右键或双击=模组详情 · Ctrl+A=全选 · Ctrl+F=搜索 · Esc=关闭":
+        "Click = tick · Right-click or double-click = mod details · Ctrl+A = select all · Ctrl+F = "
         "search · Esc = close",
 
     # ---------- 第 3 批：执行日志正文 ----------

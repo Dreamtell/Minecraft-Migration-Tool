@@ -19,7 +19,7 @@ from shiboken6 import isValid
 
 from ui import qt_big_view as Q
 from ui.qt_win import fit_window
-from ui.qt_big_view import (AnimButton, CardDelegate, CardModel, DetailDialog,
+from ui.qt_big_view import (AnimButton, CardDelegate, CardModel,
                             Entry, OverviewBar, ScrollProgress, SmoothCards,
                             SmoothTable, TableDelegate, _header_qss, _mix,
                             _style_view_palette, ensure_app)
@@ -320,7 +320,6 @@ class QtDiffView(QtWidgets.QWidget):
         fit_window(self, 900, 480, 1040, 580,
                    screen=QtWidgets.QApplication.screenAt(QtGui.QCursor.pos()))
         self._dc_row = None
-        self._dialogs = []
         self._sel_anims = {}          # id(Entry) -> Tk after job（卡片选中动画）
         self._build()
         # 图标懒解析：**用 Tk 的 after 驱动，不用 QTimer**。
@@ -341,7 +340,8 @@ class QtDiffView(QtWidgets.QWidget):
         frame = QtWidgets.QFrame()
         self.frame = frame
         frame.setObjectName("root")
-        outer.addWidget(frame)
+        self.pages = Q.DetailStack(self, frame)
+        outer.addWidget(self.pages)
         lay = QtWidgets.QVBoxLayout(frame)
         lay.setContentsMargins(12, 8, 12, 10)
         lay.setSpacing(8)
@@ -506,6 +506,7 @@ class QtDiffView(QtWidgets.QWidget):
         self.cards.doubleClicked.connect(self._on_card_double)
         self.cards.viewport().setMouseTracking(True)
         self.cards.viewport().installEventFilter(self)
+        self.pages.bind_cards(self.cards, lambda row: self._show_detail(row))
 
         self.stack = QtWidgets.QStackedWidget()
         self.stack.addWidget(self.table)
@@ -529,7 +530,7 @@ class QtDiffView(QtWidgets.QWidget):
         # ---- 底栏 ----
         bottom = QtWidgets.QHBoxLayout()
         self.hint = QtWidgets.QLabel(
-            tr("单击=勾选 · 双击=模组详情 · Ctrl+A=全选 · Ctrl+F=搜索 · Esc=关闭"))
+            tr("单击=勾选 · 右键或双击=模组详情 · Ctrl+A=全选 · Ctrl+F=搜索 · Esc=关闭"))
         bottom.addWidget(self.hint)
         bottom.addStretch(1)
         lay.addLayout(bottom)
@@ -571,6 +572,7 @@ class QtDiffView(QtWidgets.QWidget):
     def apply_theme(self, theme):
         """主界面切主题时调用（Qt 控件不吃 Tk 的 apply_theme_to_widget_tree）。"""
         self.theme = dict(theme)
+        self.pages.set_theme(self.theme)
         self.table_model.theme = self.theme
         self.table_model._bg_cache.clear()
         self.table_model._dot_cache.clear()
@@ -815,72 +817,7 @@ class QtDiffView(QtWidgets.QWidget):
         except Exception:
             fn()
 
-    def _prune_dialogs(self):
-        """清掉已经关掉的详情窗。
-
-        **释放动作要延后到 Tk 的 after**：这里是 Qt 回调（processEvents）栈里，
-        在这个栈上让 wrapper 引用归零会让 shiboken 在事件处理中析构 Qt 对象，
-        踩到它的 tstate 保存/恢复 —— 就是那个致命的 PyEval_RestoreThread。
-        """
-        live, dead = [], []
-        for d in getattr(self, "_dialogs", []):
-            try:
-                (live if d.isVisible() else dead).append(d)
-            except RuntimeError:
-                dead.append(d)
-        self._dialogs = live
-        if not dead:
-            return
-
-        def _drop():
-            for d in list(dead):
-                try:
-                    d.deleteLater()
-                except Exception:
-                    pass
-            dead.clear()
-
-        defer = self.hooks.get("defer")
-        if defer is not None:
-            try:
-                defer(_drop)
-                return
-            except Exception:
-                pass
-        _drop()
-
     def _show_detail(self, row):
-        """打开模组详情。
-
-        **建窗/显示这一步要回到 Tk 的 after 里做**：双击/点 ℹ 都跑在 Qt 的
-        `processEvents` 回调栈上，在事件处理中途 `show()` 一个新窗口会让 shiboken
-        重入线程状态的保存/恢复 —— 那就是致命的 `PyEval_RestoreThread`（用户实测崩过）。
-        """
-        defer = self.hooks.get("defer")
-        if defer is None:
-            return self._show_detail_now(row)
-        结果 = {"v": None}
-        try:
-            defer(lambda: 结果.__setitem__("v", self._show_detail_now(row)))
-        except Exception:
-            pass
-        return 结果["v"]          # 真实 after 是异步的，这里通常是 None
-
-    def _show_detail_now(self, row):
-        if not (0 <= row < len(self.store.order)):
-            return None
-        self._prune_dialogs()
-        it = self.store.at(row)
-        # 同一个模组只开一个窗：连点 ℹ 不该堆窗口
-        for d in self._dialogs:
-            try:
-                if getattr(d, "_detail_key", None) == it.key and d.isVisible():
-                    d.raise_()
-                    d.activateWindow()
-                    return d
-            except RuntimeError:
-                continue
-
         def _reveal(path):
             """在资源管理器里定位文件（Qt 的 QProcess，不碰 Windows 消息层）。"""
             try:
@@ -888,18 +825,14 @@ class QtDiffView(QtWidgets.QWidget):
             except Exception:
                 pass
 
-        dlg = DetailDialog(it, self.theme, _reveal, self, env=getattr(self, "env", None))
-        dlg._detail_key = it.key
-        self._dialogs.append(dlg)
-        dlg.show()
-        dlg.raise_()
-        dlg.activateWindow()
-        try:
-            from utils.helpers import trace_line
-            trace_line(tr("差异窗口打开详情 row=%d %s") % (row, it.name))
-        except Exception:
-            pass
-        return dlg
+        from copy import copy
+        if not 0 <= row < len(self.store.order):
+            return
+        # 差异表格复用 path 显示备注。详情使用真实文件路径，保留原行供返回定位。
+        item = self.store.at(row)
+        display = copy(item)
+        display.path = self.store.jar_of(item)
+        return self.pages.open_item(row, _reveal, display_item=display)
 
     # ------------------------------------------------------------------ 应用
     def _apply(self):
@@ -1028,6 +961,10 @@ class QtDiffView(QtWidgets.QWidget):
         self._icon_job = None
         if not self._icon_queue or not self._alive:
             return
+        # 解压和解码会占掉高刷屏的一整帧。滚动和详情过渡期间保留队首，空闲再取。
+        if self.cards._sw_busy() or not self.pages.reveal.isHidden():
+            self._schedule_icon()
+            return
         row = self._icon_queue.pop(0)
         it = self.store.items[row] if 0 <= row < len(self.store.items) else None
         if it is not None:
@@ -1047,6 +984,10 @@ class QtDiffView(QtWidgets.QWidget):
 
     def keyPressEvent(self, ev):
         k = ev.key()
+        if self.pages.detail is not None:
+            if k == QtCore.Qt.Key_Escape:
+                self.pages.back()
+            return
         if k == QtCore.Qt.Key_Escape:
             self.close()
         elif ev.modifiers() & QtCore.Qt.ControlModifier:
@@ -1104,6 +1045,8 @@ class QtDiffView(QtWidgets.QWidget):
 
     def closeEvent(self, ev):
         self._alive = False
+        self.pages.setCurrentIndex(0)
+        self.pages.finish()
         self._t(tr("关闭"))
         try:
             self.scroll_progress.stop()
@@ -1128,31 +1071,6 @@ class QtDiffView(QtWidgets.QWidget):
                 except Exception:
                     pass
         self._sel_anims = {}
-        for d in list(self._dialogs):
-            try:
-                d.close()
-            except Exception:
-                pass
-        # 引用归零也放到 Tk 的 after 里做（closeEvent 同样是 Qt 的处理栈）
-        dialogs, self._dialogs = self._dialogs, []
-        if dialogs:
-            defer = self.hooks.get("defer")
-
-            def _drop():
-                for d in list(dialogs):
-                    try:
-                        d.deleteLater()
-                    except Exception:
-                        pass
-                dialogs.clear()
-
-            if defer is not None:
-                try:
-                    defer(_drop)
-                except Exception:
-                    _drop()
-            else:
-                _drop()
         super().closeEvent(ev)
 
 

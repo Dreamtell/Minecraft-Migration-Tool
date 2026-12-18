@@ -3,7 +3,7 @@ import os
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
 
@@ -109,3 +109,100 @@ class CardClickTests(unittest.TestCase):
         self.click(1210, self.win.card_delegate.action_rect(rect, 0).center())
         self.win._card_action.assert_called_once_with(1, action)
         self.win._open_detail.assert_not_called()
+
+    def test_right_click_opens_in_place_and_returns_to_same_position(self):
+        from PySide6.QtTest import QTest
+        del self.win._open_detail
+        bar = self.cards.verticalScrollBar()
+        bar.setValue(530)
+        pos = QtCore.QPoint(100, 100)
+        item = self.win.store.at(self.cards.indexAt(pos).row())
+        before = item.checked
+        pages = self.win.pages
+        QTest.mouseClick(self.cards.viewport(), QtCore.Qt.RightButton, pos=pos)
+        detail = pages.detail
+        self.assertIs(detail.window(), self.win)
+        self.assertIs(pages.item, item)
+        self.assertIsNone(app.activePopupWidget())
+        self.assertEqual(item.checked, before)
+        self.assertFalse(hasattr(detail, "_search_panel"))
+        self.assertTrue(pages.reveal.isVisible())
+        pages.reveal.anim.setCurrentTime(pages.reveal.anim.duration())
+        app.processEvents()
+        self.assertEqual(detail.close_btn.visibleRegion().boundingRect(), detail.close_btn.rect())
+        with patch.object(self.win, "_on_remove") as remove:
+            QTest.keyClick(self.win, QtCore.Qt.Key_Delete)
+            remove.assert_not_called()
+        with patch.object(view.OnlineSearchDialog, "_auto_searched", True, create=True):
+            detail.tabs.setCurrentIndex(1)
+            app.processEvents()
+            self.assertIs(detail._search_panel.window(), self.win)
+            QTest.keyClick(detail._search_panel.entry, QtCore.Qt.Key_Escape)
+        pages.reveal.anim.setCurrentTime(pages.reveal.anim.duration())
+        self.assertIsNone(pages.detail)
+        self.assertEqual(pages.count(), 1)
+        self.assertIsNone(pages.reveal.cards)
+        self.assertTrue(self.cards.isVisible())
+        self.assertEqual(bar.value(), 530)
+        self.assertEqual(item.checked, before)
+
+    def test_reverse_mid_open_then_switch_theme(self):
+        from utils.theme import DARK_THEME
+        del self.win._open_detail
+        self.click(1000)
+        self.click(1120, native_double=True)
+        pages = self.win.pages
+        anim = pages.reveal.anim
+        anim.setCurrentTime(80)
+        progress = pages.reveal.progress
+        self.assertTrue(0 < progress < 1)
+        pages.back()
+        self.assertAlmostEqual(anim.startValue(), progress)
+        anim.setCurrentTime(anim.duration())
+        self.assertIsNone(pages.detail)
+        self.win._card_action(0, "info")
+        self.win.set_theme(DARK_THEME)
+        self.assertTrue(pages.reveal.isHidden())
+        self.assertEqual(pages.detail.theme, DARK_THEME)
+        pages.detail.close_btn.click()
+        self.win.resize(self.win.width() + 7, self.win.height())
+        app.processEvents()
+        self.assertIsNone(pages.detail)
+        self.assertEqual(pages.count(), 1)
+
+    def test_diff_right_click_uses_jar_path_without_changing_note(self):
+        from PySide6.QtTest import QTest
+        from ui.qt_diff_view import QtDiffView
+        from utils.theme import DARK_THEME
+        diff = QtDiffView([("sample.jar", "新增", "", "1", "note", "", "", "", "D:/sample.jar")],
+                          DARK_THEME)
+        self.addCleanup(diff.close)
+        diff.show()
+        app.processEvents()
+        with patch.object(diff, "_schedule_icon") as schedule, patch.object(
+                diff.cards, "_sw_busy", return_value=True):
+            diff._icon_queue = [0]
+            diff._icon_tick()
+            schedule.assert_called_once()
+            self.assertEqual(diff._icon_queue, [0])
+        pos = diff.cards.visualRect(diff.card_model.index(0, 0)).center()
+        with patch.object(view.fx, "anim_scale", return_value=0):
+            QTest.mouseClick(diff.cards.viewport(), QtCore.Qt.RightButton, pos=pos)
+            self.assertTrue(diff.pages.reveal.isHidden())
+            self.assertEqual(diff.pages.detail.path_field.text(), "D:/sample.jar")
+            self.assertEqual(diff.store.at(0).path, "note")
+            self.assertTrue(diff.store.at(0).checked)
+            diff.pages.detail.close_btn.click()
+            self.assertIsNone(diff.pages.detail)
+            self.assertTrue(diff.cards.isVisible())
+
+    def test_config_keeps_file_actions(self):
+        from utils.theme import LIGHT_THEME
+        win = view.QtBigView(["a.cfg"], False, "", "config", LIGHT_THEME, online_tags=False)
+        self.addCleanup(win.close)
+        win.show()
+        app.processEvents()
+        with patch.object(win, "_row_menu") as menu:
+            win.cards.customContextMenuRequested.emit(QtCore.QPoint(60, 40))
+            menu.assert_called_once()
+        self.assertIsNone(win.pages.detail)

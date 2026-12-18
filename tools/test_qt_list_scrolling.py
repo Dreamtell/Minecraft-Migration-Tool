@@ -126,6 +126,35 @@ class ListScrollingTests(unittest.TestCase):
                         view.tick_scroll(start + frame / hz)
                     self.assertEqual(bar.value(), height * 2)
 
+    def test_card_frame_stall_is_smoothed_at_display_rate(self):
+        from ui.qt_big_view import SmoothCards
+        view = SmoothCards()
+        self.addCleanup(view.deleteLater)
+        self.addCleanup(view.hide)
+        view.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
+        view.setModel(QtCore.QStringListModel([str(i) for i in range(200)], view))
+        view.show()
+        APP.processEvents()
+        bar = view.verticalScrollBar()
+        for hz in (60, 120, 144, 240):
+            with self.subTest(hz=hz), mock.patch("ui.qt_big_view.anim.refresh_hz", return_value=hz):
+                bar.setValue(0)
+                wheel(view)
+                now = view._sw_last
+                for frame in range(hz):
+                    if frame in (round(hz * .07), round(hz * .14)):
+                        wheel(view)
+                    stalled = frame == round(hz * .18)
+                    now += .035 if stalled else 1 / hz
+                    before = bar.value()
+                    with mock.patch("ui.qt_big_view.time.perf_counter", return_value=now):
+                        view.tick_scroll()
+                    if stalled:
+                        self.assertGreater(bar.value(), before)
+                        self.assertLessEqual(bar.value() - before, 1 + 1100 / hz)
+                self.assertEqual(bar.value(), 3 * view.wheel_px())
+                self.assertFalse(view._sw_busy())
+
     def test_continuous_wheel_keeps_moving_between_notches(self):
         view = self.make_list()
         bar = view.verticalScrollBar()
