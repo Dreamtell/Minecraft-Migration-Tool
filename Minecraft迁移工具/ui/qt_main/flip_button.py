@@ -18,6 +18,7 @@ import time
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ui import qt_button_icons as icons
+from utils import fx
 
 # ---- 配色（与 ui/flip_button.py 同值）----
 FACE_IDLE = {"face_top": "#1b2a20", "face_bot": "#0a120d",
@@ -302,7 +303,8 @@ class FlipButton(QtWidgets.QPushButton):
     def enterEvent(self, e):
         if self._hover_ok():
             self._hv_target = 1.0
-            self._sweep_t0 = time.perf_counter()
+            self._sweep_t0 = time.perf_counter() if (
+                self._target == "back" or fx.anim_scale() > 0) else None
             self._ensure_tick()
         super().enterEvent(e)
 
@@ -349,6 +351,11 @@ class FlipButton(QtWidgets.QPushButton):
         self._target = target
         self._anim_dir = direction
         self._anim_t0 = time.perf_counter()
+        # 正面反光结束后指针可能还在，翻到背面时恢复原有循环扫光。
+        if target == "back" and self._hv_target and self._sweep_t0 is None:
+            self._sweep_t0 = self._anim_t0
+        elif target == "front":
+            self._sweep_t0 = None
         self._last_f = self._f
         # 翻面用的是常色帧，悬停亮度必须先归零（Tk _animate 同）：否则
         # 「点开始 → 取消 → 翻回正面」第一帧就是最亮的悬停色。
@@ -398,7 +405,7 @@ class FlipButton(QtWidgets.QPushButton):
         if self._anim_t0 is not None or abs(self._hv - self._hv_target) > 1e-3:
             return self._frame_ms()
         if self._sweep_t0 is not None and self._hv > 0:
-            return self._frame_ms()     # 扫光：悬停期间循环扫（同 Tk 的相位表循环）
+            return self._frame_ms()     # 正面只掠过一次，背面循环扫光
         if self._shown_side == "front" and self._wave and self.isVisible() \
                 and self.isEnabled():
             return _WAVE_FRAME
@@ -412,6 +419,9 @@ class FlipButton(QtWidgets.QPushButton):
         now = time.perf_counter()
         dt = (now - self._t_last) * 1000.0
         self._t_last = now
+        if (self._target == "front" and self._sweep_t0 is not None
+                and (now - self._sweep_t0) * 1000 >= _SWEEP_MS * fx.anim_scale()):
+            self._sweep_t0 = None
         # 波浪相位：按真实时间推进，暂停/翻面都不会跳一下
         _wt = now - self._wave_t
         self._wave_t = now
@@ -499,7 +509,16 @@ class FlipButton(QtWidgets.QPushButton):
                 if frac > 1e-4:
                     p.fillRect(QtCore.QRectF(0, h - _PROGRESS_H, w * frac, _PROGRESS_H),
                                QtGui.QBrush(QtGui.QColor(pal["accent"])))
-        if hv > 0:
+        if side == "front" and show_bar and self.isEnabled() and not self._inert:
+            if self.isDown():
+                shadow = QtGui.QLinearGradient(0, 0, 0, h)
+                shadow.setColorAt(0, QtGui.QColor(0, 0, 0, 95))
+                shadow.setColorAt(.24, QtGui.QColor(0, 0, 0, 36))
+                shadow.setColorAt(1, QtGui.QColor(0, 0, 0, 12))
+                p.fillPath(path, shadow)
+            elif hv > 0 and fx.anim_scale() > 0:
+                self._draw_glint(p, w, h, pal, hv, now)
+        elif side == "back" and hv > 0:
             self._draw_sweep(p, w, h, hv, now)
         if shade > 0:
             p.fillRect(QtCore.QRectF(0, 0, w, h), QtGui.QColor(0, 0, 0, int(255 * shade)))
@@ -541,6 +560,32 @@ class FlipButton(QtWidgets.QPushButton):
                     p.restore()
                 else:
                     p.drawText(rect, QtCore.Qt.AlignCenter, label)
+
+    def _draw_glint(self, p, w, h, pal, hv, now):
+        """点亮左侧竖条周围，上沿的反光只走一遍，避开图标和文字。"""
+        tint = QtGui.QColor(pal["edge_hot"])
+        halo = QtGui.QRadialGradient(_ACCENT_INSET_X, h / 2, h * .78)
+        tint.setAlpha(round(55 * hv))
+        halo.setColorAt(0, tint)
+        tint.setAlpha(0)
+        halo.setColorAt(1, tint)
+        p.fillRect(QtCore.QRectF(0, 0, h, h), halo)
+        if self._sweep_t0 is None:
+            return
+        t = _clamp((now - self._sweep_t0) * 1000 / fx.ms(_SWEEP_MS))
+        radius = min(42.0, w * .22)
+        x = -radius + (w + 2 * radius) * t
+        shine = QtGui.QRadialGradient(0, 0, 1)
+        shine.setColorAt(0, QtGui.QColor(255, 255, 240, round(205 * hv)))
+        tint.setAlpha(round(75 * hv))
+        shine.setColorAt(.35, tint)
+        tint.setAlpha(0)
+        shine.setColorAt(1, tint)
+        p.save()
+        p.translate(x, 1.5)
+        p.scale(radius, min(9.0, h * .2))
+        p.fillRect(QtCore.QRectF(-1, -1, 2, 2), shine)
+        p.restore()
 
     def _draw_sweep(self, p, w, h, hv, now=None):
         """悬停白色斜扫光（对齐 Tk 的 _sweep_layer）：

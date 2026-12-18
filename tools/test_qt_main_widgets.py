@@ -47,8 +47,7 @@ class FlipButtonTests(unittest.TestCase):
     def idle(self):
         """把 hover/扫光清干净：这几个断言要的是「静止态」的像素。
 
-        离屏平台会把指针默认放在控件上，扫光会按 Tk 的行为在悬停期间循环，
-        画面本来就在动。
+        离屏平台会把指针默认放在控件上，触发上沿反光。
         """
         self.btn._hv = 0.0
         self.btn._hv_target = 0.0
@@ -73,6 +72,49 @@ class FlipButtonTests(unittest.TestCase):
         pump(30)
         lit = QtGui.QColor(grab(self.btn).pixel(5, 19))
         self.assertGreater(lit.green(), acc.green() + 40)
+
+    def test_front_glint_and_pressed_shadow(self):
+        from unittest.mock import patch
+        self.btn.set_wave(False)
+        self.idle()
+        self.btn._hv = self.btn._hv_target = 1.0
+        for dark in (True, False):
+            self.btn.set_dark(dark)
+            for dry in (True, False):
+                self.btn.set_dry_run(dry)
+                with patch.object(fb.fx, "anim_scale", return_value=1.0), \
+                        patch.object(fb.time, "perf_counter", return_value=10.0):
+                    self.btn._sweep_t0 = None
+                    base = grab(self.btn)
+                    self.btn._sweep_t0 = 10 - fb._SWEEP_MS / 2000
+                    lit = grab(self.btn)
+                    x = lit.width() // 2
+                    y = round(2 * lit.devicePixelRatio())
+                    self.assertGreater(lit.pixelColor(x, y).blue(), base.pixelColor(x, y).blue())
+                    center = QtCore.QRect(0, lit.height() // 4, lit.width(), lit.height() // 2)
+                    self.assertEqual(lit.copy(center), base.copy(center))
+                    self.btn.setDown(True)
+                    self.assertLess(grab(self.btn).pixelColor(x, y).green(),
+                                    base.pixelColor(x, y).green())
+                    self.btn.setDown(False)
+                    self.btn._sweep_t0 = 8
+                    self.btn._tick()
+                    self.assertIsNone(self.btn._sweep_t0)
+                    self.assertIsNone(self.btn._wanted_interval())
+                    self.assertEqual(grab(self.btn), base)
+
+    def test_hover_across_flip_keeps_back_sweep(self):
+        from unittest.mock import patch
+        self.idle()
+        with patch.object(fb.fx, "anim_scale", return_value=0.0):
+            pos = QtCore.QPointF(10, 10)
+            APP.sendEvent(self.btn, QtGui.QEnterEvent(pos, pos, pos))
+            self.assertIsNone(self.btn._sweep_t0)
+            self.btn.flip_to_back()
+            self.btn._tick()
+            self.assertIsNotNone(self.btn._sweep_t0)
+            self.btn.flip_to_front()
+            self.assertIsNone(self.btn._sweep_t0)
 
     def test_knife_frame_at_half(self):
         self.btn._anim_t0 = time.perf_counter()
