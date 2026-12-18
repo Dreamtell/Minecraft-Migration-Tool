@@ -106,6 +106,7 @@ class VideoLayer(QOpenGLWidget):
         self.setAutoFillBackground(False)
         self.setGeometry(parent.rect())
         self.pending = False
+        self._foreground_veil = False
         self.failed = False
         self.renderer = ""
         self._textures = {}
@@ -116,6 +117,12 @@ class VideoLayer(QOpenGLWidget):
         self._flush.setSingleShot(True)
         self._flush.setTimerType(QtCore.Qt.PreciseTimer)
         self._flush.timeout.connect(self._request_composition)
+
+    def set_foreground_veil(self, active):
+        """换肤快照已经包含主题纱，切换期间只合成原视频。暂停帧也要重画。"""
+        if self._foreground_veil != active:
+            self._foreground_veil = active
+            self.request_frame()
 
     def request_frame(self):
         if self.isVisible() and not self.isValid():
@@ -269,7 +276,8 @@ class VideoLayer(QOpenGLWidget):
                 f.glPixelStorei(_ALIGNMENT, 1)
                 for index, key in enumerate(("luma", "chroma", "planeV")):
                     f.glUniform1i(self._loc[key], index)
-                f.glUniform4f(self._loc["veil"], *color[:3], VIDEO_VEIL_ALPHA / 255.0)
+                veil = 0.0 if self._foreground_veil else VIDEO_VEIL_ALPHA / 255.0
+                f.glUniform4f(self._loc["veil"], *color[:3], veil)
                 self._draw(f, bg._video_img, 1.0)
                 if bg._video_blend_alpha > 0 and not bg._video_blend_img.isNull():
                     f.glEnable(_BLEND)

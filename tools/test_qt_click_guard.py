@@ -5,7 +5,7 @@
   · 守卫过期后恢复可点；click_guard_ms=0 关掉守卫
   · 被吞掉的按下不留「按下」状态、不触发 clicked
   · 代码里直接 .click() 不受守卫影响（保持现有测试与脚本调用的行为）
-  · 主题按钮的守卫长于 600ms 揭示动画，主界面里连点只切一次
+  · 主题按钮的守卫长于全开档揭示动画，主界面里连点只切一次
 """
 import os
 import sys
@@ -158,7 +158,17 @@ class MainWindowGuardTests(unittest.TestCase):
         pump(30)
 
     def test_theme_button_guard_outlasts_the_reveal_animation(self):
-        self.assertGreaterEqual(self.w.theme_btn._click_guard_ms, 650)
+        from unittest.mock import patch
+        from ui.qt_main.window import FrameAnim, fx
+
+        with patch.object(fx, "anim_scale", return_value=fx.PRESETS["full"]["anim"]):
+            self.w._toggle_theme()
+        overlay = next(c for c in self.w.children() if getattr(c, "_reveal", None))
+        duration = overlay.findChild(FrameAnim).duration()
+        self.assertGreater(duration, 0)
+        self.assertLessEqual(duration, 320)
+        self.assertGreater(self.w.theme_btn._click_guard_ms, duration)
+        self.assertLessEqual(self.w.theme_btn._click_guard_ms, 500)
 
     def test_rapid_theme_clicks_switch_only_once(self):
         before = self.w.theme
@@ -167,8 +177,7 @@ class MainWindowGuardTests(unittest.TestCase):
             pump(60)
         self.assertIsNot(self.w.theme, before, "第一下应当切了主题")
         after_burst = self.w.theme
-        # 真实的长守卫(>=650ms)由 test_theme_button_guard_outlasts_the_reveal_animation
-        # 断言；这里只验证"守卫过期后能再切"，把实例上的守卫缩短，免得真等 750ms。
+        # 缩短实例上的守卫，只验证过期后能再切。
         self.w.theme_btn._click_guard_ms = 60
         pump(80)                                      # 守卫过期
         QtTest.QTest.mouseClick(self.w.theme_btn, LEFT)

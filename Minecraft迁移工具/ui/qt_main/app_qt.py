@@ -107,6 +107,9 @@ def run(icon_path=None):
     from utils import i18n
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+    # 与大视图 ensure_app 一致，避免第一次换肤才切换样式、重新初始化整窗控件。
+    if app.style().objectName().lower() != "fusion":
+        app.setStyle("Fusion")
     from ui.qt_main import fonts          # 字体分层：全局基准 9pt，具体控件按角色覆写
     fonts.install(app)
     from ui import qt_motion

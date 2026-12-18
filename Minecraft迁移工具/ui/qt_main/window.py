@@ -61,6 +61,7 @@ def _btn_row_gap():
 
 # 主题圆形揭示的羽化宽度(像素):固定值,不随半径缩放(见 _play_theme_reveal)。
 _REVEAL_FEATHER = 8.0
+_REVEAL_MAX_MS = 320
 
 
 
@@ -510,12 +511,25 @@ class _LiveThemeCover(QtWidgets.QWidget):
         self.setAttribute(QtCore.Qt.WA_OpaquePaintEvent)
         self.setGeometry(window.rect())
         background.destroyed.connect(self.deleteLater)
-        self.show()
-        self.raise_()
+        if background._video_layer is None:
+            self.show()
+            self.raise_()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        layer = self.background._video_layer
+        if layer is not None:
+            layer.set_foreground_veil(True)
+
+    def hideEvent(self, event):
+        layer = self.background._video_layer
+        if layer is not None:
+            layer.set_foreground_veil(False)
+        super().hideEvent(event)
 
     def present(self):
         # 全窗 QSS 会同步重设大量控件。只取已经解码好的帧，不嵌套事件循环。
-        if self.background.take_pending_frame():
+        if self.background._video_layer is None and self.background.take_pending_frame():
             self.repaint()
 
     def paintEvent(self, event):
@@ -532,6 +546,13 @@ class _LiveThemeCover(QtWidgets.QWidget):
             ip.end()
             st["drawn_radius"] = st["r"]
         p = QtGui.QPainter(self)
+        if self.background._video_layer is not None:
+            # 直接替换 backing store 中的前景（含 alpha），视频仍由底层 GL 合成。
+            # 保留 WA_OpaquePaintEvent 避免把被快照覆盖的控件全部重画。
+            p.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
+            p.drawPixmap(0, 0, self.front)
+            p.end()
+            return
         offset = self.background.mapTo(self.window(), QtCore.QPoint())
         p.translate(offset)
         self.background.draw_media(p, event.rect().translated(-offset))
@@ -713,7 +734,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
     def _toggle_theme(self):
         """浅/深主题切换:换 theme → 重套样式表 → 刷新手动上色的控件 → 存配置。
 
-        同 Tk：切换时有一个 600ms 的圆形揭示（从鼠标点扩散，圆内是新界面）。
+        切换时从鼠标点扩散，圆内是新界面。
         这里先截下旧画面盖一层，再把圆形区域逐步「擦掉」露出新界面；
         任一步失败就直接切，功能不受影响。
         """
@@ -737,13 +758,14 @@ class QtMainWindow(QtWidgets.QMainWindow):
         try:
             from ui.qt_main.backdrop import Backdrop
             bg = self.findChild(Backdrop)
+            # 连续点击或途中关闭特效也要先撤掉旧浮层，避免抓到上一帧。
+            for child in self.children():
+                if getattr(child, "_reveal", None) is not None:
+                    child.hide()
+                    child.deleteLater()
             if fx.anim_scale() > 0:
-                if bg is not None and bg.isVisible() and bg.is_animated():
-                    # 第二次切换时，不能把上一次合成的视频帧烘进透明前景。
-                    for child in self.children():
-                        if getattr(child, "_reveal", None) is not None:
-                            child.hide()
-                            child.deleteLater()
+                if bg is not None and bg.isVisible() and bg.is_animated() and (
+                        reveal or bg._video_layer is None):
                     old_shot = bg.grab_foreground()
                     if not old_shot.isNull():
                         cover = _LiveThemeCover(self, bg, old_shot)
@@ -753,7 +775,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
             old_shot = None
         self.theme = theme
         # 应用级过滤器只处理鼠标按下，批量换肤时无需为每次样式变动回调 Python。
-        suspend_filter = cover is not None and self._app_filter_on
+        suspend_filter = self._app_filter_on
         animating = False
         if suspend_filter:
             self._detach_app_event_filter()
@@ -777,7 +799,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 cover.deleteLater()
 
     def _play_theme_reveal(self, shot, cover=None):
-        """主题切换的圆形揭示（同 Tk 的 circular_reveal：600ms，从鼠标位置扩散）。
+        """主题切换的圆形揭示，从鼠标位置扩散。
 
         不用 setMask：窗口遮罩只有 0/1 两档，圆边会是硬锯齿，和这套自绘控件的圆角
         观感打架。这里把旧画面画进一个浮层，每帧挖掉圆内的旧像素，边缘带抗锯齿过渡。
@@ -803,7 +825,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
             # 末帧半径 = 到最远角的距离 + 羽化宽度(不再像以前那样留 20% 余量)。
             # 以前羽化带是半径的 10%,半径越大带越宽,只能多跑一截才能把最远角
             # 擦干净;现在羽化固定 8px,半径走满时内径正好 = far,最远角落在
-            # 渐变实心区里(alpha=1),一定擦得掉。少掉的余量还让圆在 600ms 里
+            # 渐变实心区里(alpha=1),一定擦得掉。少掉的余量还让圆在动画期间
             # 一直在动 —— 以前跑到 85% 进度整窗就没变化了,后面 15% 白等。
             far = ((max(origin.x(), self.width() - origin.x()) ** 2
                     + max(origin.y(), self.height() - origin.y()) ** 2) ** 0.5)
@@ -923,7 +945,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
             anim = FrameAnim(overlay)
             anim.setStartValue(0.0)
             anim.setEndValue(1.0)
-            anim.setDuration(max(1, round(600 * scale)))
+            anim.setDuration(max(1, min(_REVEAL_MAX_MS, round(240 * scale))))
             anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
 
             def step(value):
@@ -931,7 +953,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
                     st = overlay._reveal
                     new_r = max(1.0, radius_max * float(value))
                     st["r"] = new_r
-                    if cover:
+                    if cover and cover.background._video_layer is None:
                         overlay.update()
                         return
                     # 圆只变大，所以「本帧圆形包围盒」就覆盖了所有需要更新的像素：
@@ -970,7 +992,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
 
             overlay.destroyed.connect(_release)
             anim.valueChanged.connect(step)
-            anim.finished.connect(lambda: (overlay.deleteLater(), _release()))
+            anim.finished.connect(lambda: (overlay.hide(), overlay.deleteLater(), _release()))
             _hold()
             anim.start()
             return True
@@ -1379,9 +1401,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
                                         theme=self.theme, height=34,
                                         font_pt=15.0, bold=False, icon_only=True,
                                         icon=("sun" if look.is_dark(self.theme) else "moon"),
-                                        # 揭示动画 600ms：期间再切会把半揭示的画面截进下一次，
-                                        # 守卫略长于动画，连点只认第一下
-                                        click_guard_ms=650)
+                                        # 从点击计时，给换肤和两张快照留出准备时间。
+                                        click_guard_ms=_REVEAL_MAX_MS + 160)
         self.theme_btn.setToolTip(tr("切换浅色 / 深色主题"))
         self.theme_btn.clicked.connect(self._toggle_theme)
         topbar.addWidget(self.theme_btn)

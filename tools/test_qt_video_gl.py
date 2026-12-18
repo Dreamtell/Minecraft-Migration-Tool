@@ -205,6 +205,37 @@ class NativeTests(unittest.TestCase):
         self._send(_frame(88, 90, 210))
         self.assertGreater(self._pixel().red(), self._pixel().blue() + 120)
 
+    def test_reveal_keeps_video_on_gpu_and_applies_veil_once(self):
+        from ui.qt_main.window import _LiveThemeCover
+
+        self._send(_frame(16))
+        self.bg.set_theme({"bg": "#000000"})
+        old = self.bg.grab_foreground()
+        self.bg.set_theme({"bg": "#ffffff"})
+        new = self.bg.grab_foreground()
+        cover = _LiveThemeCover(self.win, self.bg, old)
+        cover._reveal = dict(new=new, cx=5, cy=5, r=25, drawn_radius=0)
+        with mock.patch.object(self.bg, "draw_media") as raster:
+            cover.show()
+            cover.present()
+            _pump()
+            self.assertLessEqual(self._pixel().red(), 1)
+            self._send(_frame(235))
+            self.assertGreaterEqual(self._pixel().red(), 254)
+            self._send(_frame(16))
+            cover.update()
+            _pump()
+            raster.assert_not_called()
+            front = cover.front.toImage()
+            self.assertEqual(front.pixelColor(5, 5).alpha(), backdrop.VIDEO_VEIL_ALPHA)
+            self.assertEqual(front.pixelColor(5, 5).red(), 255)
+            self.assertEqual(front.pixelColor(front.width() - 5, 5).red(), 0)
+            cover.hide()
+            cover.deleteLater()
+            _pump()
+            self.assertFalse(self.bg._video_layer.pending)
+            self.assertAlmostEqual(self._pixel().red(), backdrop.VIDEO_VEIL_ALPHA, delta=1)
+
     def test_video_does_not_repaint_foreground(self):
         class Counter(W.QWidget):
             count = 0
