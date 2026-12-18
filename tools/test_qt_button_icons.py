@@ -127,6 +127,16 @@ class ButtonIconTests(unittest.TestCase):
                         self.assertEqual(sprite.call_args.args[3] != 0, hovered)
         self.assertFalse(self.win.findChildren(icons._IconClock))
 
+    def test_diagnostic_wave_moves_across_the_display(self):
+        def frame(n):
+            return icons._sprite("🩺", 22, "#ffffff", n).toImage()
+
+        first, moved = frame(0), frame(9)
+        changed = [x for x in range(22) if any(
+            first.pixel(x, y) != moved.pixel(x, y) for y in range(22))]
+        self.assertGreaterEqual(len(changed), 10)
+        self.assertEqual(first, frame(36))
+
     def test_effect_level_off_and_resume(self):
         btn = GradientButton("☀", icon="sun", icon_only=True)
         self.show(btn)

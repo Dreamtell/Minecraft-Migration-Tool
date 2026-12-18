@@ -536,7 +536,7 @@ class GradientButton(QtWidgets.QPushButton):
             icons.draw(self, p, *icon)
         p.end()
 
-    def _paint_text(self, p, r, fg, dpr):
+    def _paint_text(self, p, r, fg, dpr, *, keep_icon=False):
         text = _clean(self._text)
         lead, rest = icons.split(text)
         p.setPen(QtGui.QColor(fg))
@@ -557,7 +557,7 @@ class GradientButton(QtWidgets.QPushButton):
             x0 = r.center().x() - total / 2.0
             p.drawText(QtCore.QRectF(x0 + sym_w + gap, r.top(), rest_w + 2, r.height()),
                        QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, rest)
-            if self.isEnabled():
+            if self.isEnabled() or keep_icon:
                 size = min(r.height(), sym_w + gap, tk(26))
                 slot = QtCore.QRectF(0, 0, size, size)
                 slot.moveCenter(QtCore.QPointF(x0 + sym_w / 2, r.center().y()))
@@ -968,16 +968,7 @@ class HoloGradientButton(GradientButton):
 
 
 class RadarGradientButton(GradientButton):
-    """雷达激光扫描仪按钮（方案 A）—— 用于主界面顶栏「🩺 崩溃诊断」。
-
-    视觉与交互：
-      · 深海青蓝 → 翡翠青底面，与顶栏工具按钮同高、同圆角、同三层柔影与点击手感；
-      · 细密雷达矩阵刻度底纹 + 细锐青白激光扫描束（带柔和青绿尾迹）从左向右无缝扫过
-        并在扫过后短暂呼吸停顿，扫过处点亮青/琥珀微光检出点；
-      · 无论平时还是悬停高亮均保持连续自动扫描，悬停时仅提亮光束与底面并浮起；
-      · 完整出界行程确保周期回绕 0 像素跳变，禁用态自动降为哑光灰面并停表；
-      · 联动 utils.fx：fx=off 时自动停表；窗口隐藏/不可见时自动停表零耗电。
-    """
+    """崩溃诊断按钮。底边扫描与悬停波形共用时钟，不遮挡文字。"""
 
     def __init__(self, text="", kind="tool", theme=None, height=34, width=None,
                  font_pt=9.0, bold=True, parent=None, click_guard_ms=300):
@@ -1110,7 +1101,12 @@ class RadarGradientButton(GradientButton):
             face, fg = disabled_colors(self._theme, self._corner_color())
             p.setBrush(QtGui.QColor(face))
             p.drawRoundedRect(r, radius, radius)
-            self._paint_text(p, r, fg, dpr)
+            icon = self._paint_text(p, r, fg, dpr, keep_icon=True)
+            if icon:
+                p.save()
+                p.setOpacity(.55)
+                icons.draw(self, p, *icon, schedule=False, hovered=False)
+                p.restore()
             return
 
         w, h = r.width(), r.height()
@@ -1122,90 +1118,35 @@ class RadarGradientButton(GradientButton):
         p.save()
         p.setClipPath(path)
 
-        # 1) 方案 A 底面：深海青蓝 → 翡翠青（悬停向白轻提亮）
-        top_c = _mix("#0c7c73" if is_dark else "#0e8e84", "#ffffff", 0.16 * hv)
-        bot_c = _mix("#095566" if is_dark else "#0a687c", "#ffffff", 0.16 * hv)
-        bg = QtGui.QLinearGradient(r.topLeft(), r.bottomLeft())
-        bg.setColorAt(0.0, QtGui.QColor(top_c))
-        bg.setColorAt(1.0, QtGui.QColor(bot_c))
-        p.setBrush(QtGui.QBrush(bg))
-        p.drawRect(r)
+        # 蓝色面板，中央保留稳定的文字对比度。
+        top = "#20589b" if is_dark else "#2468b8"
+        bottom = "#103460" if is_dark else "#17488a"
+        bg = QtGui.QLinearGradient(r.topLeft(), r.bottomRight())
+        bg.setColorAt(0, _mix(top, "#60acff", .26 * hv))
+        bg.setColorAt(1, _mix(bottom, "#2679db", .38 * hv))
+        p.fillPath(path, bg)
 
-        # 2) 微弱雷达矩阵刻度底纹（科技感但不抢文字）
-        grid_step = max(6.0, h * 0.26)
-        p.setPen(QtGui.QPen(QtGui.QColor(150, 255, 240, int(18 + 14 * hv)), 0.7))
-        gx = r.left() + grid_step * 0.5
-        while gx < r.right():
-            p.drawLine(QtCore.QPointF(gx, r.top()), QtCore.QPointF(gx, r.bottom()))
-            gx += grid_step
-        gy = r.top() + grid_step * 0.5
-        while gy < r.bottom():
-            p.drawLine(QtCore.QPointF(r.left(), gy), QtCore.QPointF(r.right(), gy))
-            gy += grid_step
-
-        # 3) 主激光扫描束（带柔和青绿拖尾）
-        #    行程 [-0.15*w, +1.50*w]：起点前置辉光在左边界外，终点拖尾(0.38*w)及检出点余晖
-        #    均完全离开右边界，保证跨 1.0→0.0 循环边界 0 像素跳变。
-        sweep_end = 1.0 if scanning else 0.80
-        if cycle < sweep_end:
-            u_beam = cycle / sweep_end
-            bx = r.left() - w * 0.15 + u_beam * (w * 1.65)
-            tail_w = w * 0.34
-            lead_w = w * 0.06
-            tg = QtGui.QLinearGradient(bx - tail_w, r.top(), bx + lead_w, r.top())
-            tg.setColorAt(0.00, QtGui.QColor(72, 255, 224, 0))
-            tg.setColorAt(0.72, QtGui.QColor(72, 255, 224, int(52 + 34 * hv + (28 if scanning else 0))))
-            tg.setColorAt(0.92, QtGui.QColor(225, 255, 250, int(115 + 45 * hv)))
-            tg.setColorAt(1.00, QtGui.QColor(225, 255, 250, 0))
-            p.setPen(QtCore.Qt.NoPen)
-            p.setBrush(QtGui.QBrush(tg))
-            p.drawRect(QtCore.QRectF(bx - tail_w, r.top(), tail_w + lead_w, h))
-
-            # 细锐激光核心线
-            core_pen = QtGui.QPen(QtGui.QColor(220, 255, 252, int(170 + 60 * hv)), max(1.2, h * 0.05))
-            p.setPen(core_pen)
-            p.drawLine(QtCore.QPointF(bx, r.top()), QtCore.QPointF(bx, r.bottom()))
-
-            # 4) 检出微光点：激光刚扫过时短暂亮起的青/琥珀点（象征检测到崩溃线索）
-            blips = (
-                (0.22, 0.26, QtGui.QColor(130, 255, 215)),
-                (0.46, 0.74, QtGui.QColor(255, 214, 102)),
-                (0.74, 0.30, QtGui.QColor(130, 255, 215)),
-                (0.86, 0.68, QtGui.QColor(255, 160, 122)),
-            )
-            p.setPen(QtCore.Qt.NoPen)
-            fade_span = w * 0.38
-            for bu, bv, bcol in blips:
-                px = r.left() + w * bu
-                py = r.top() + h * bv
-                dist = bx - px
-                if 0.0 <= dist <= fade_span:
-                    k = (1.0 - dist / fade_span) ** 1.6
-                    halo = QtGui.QColor(bcol)
-                    halo.setAlpha(int(110 * k))
-                    p.setBrush(halo)
-                    rad_h = h * 0.14 * (0.7 + 0.5 * (1.0 - k))
-                    p.drawEllipse(QtCore.QPointF(px, py), rad_h, rad_h)
-                    core_c = QtGui.QColor(255, 255, 255, int(225 * k))
-                    p.setBrush(core_c)
-                    rad_c = max(1.2, h * 0.05)
-                    p.drawEllipse(QtCore.QPointF(px, py), rad_c, rad_c)
-
-        # 5) 顶边 1px 亮青高光
-        p.fillRect(QtCore.QRectF(r.left(), r.top(), w, 1.0),
-                   QtGui.QColor(160, 255, 245, int(75 + 60 * hv)))
-
+        # 下沿的光点和短尾迹整段出界后再回绕。
+        span = w * .30
+        x = r.left() - span + (w + 2 * span) * cycle
+        y = r.bottom() - 1.6
+        trail = QtGui.QLinearGradient(x - span, y, x + 5, y)
+        trail.setColorAt(0, QtGui.QColor(65, 153, 255, 0))
+        trail.setColorAt(.72, QtGui.QColor(90, 198, 255, 165))
+        trail.setColorAt(.90, QtGui.QColor(224, 250, 255, 245))
+        trail.setColorAt(1, QtGui.QColor(105, 200, 255, 0))
+        p.fillRect(QtCore.QRectF(x - span, y - .9, span + 5, 1.8), trail)
+        glow = QtGui.QRadialGradient(x, y, h * .34)
+        glow.setColorAt(0, QtGui.QColor(98, 213, 255, int(125 + 80 * hv)))
+        glow.setColorAt(1, QtGui.QColor(55, 160, 255, 0))
+        p.fillRect(r, glow)
         p.restore()
 
-        # 6) 精致雷达青光内描边
-        inset_r = r.adjusted(0.6, 0.6, -0.6, -0.6)
-        ir = max(1.0, radius - 0.6)
-        edge = QtGui.QColor(115, 255, 235, int(95 + 115 * hv + (40 if scanning else 0)))
+        edge = QtGui.QColor(119, 194, 255, int(100 + 100 * hv + (40 if scanning else 0)))
         p.setBrush(QtCore.Qt.NoBrush)
         p.setPen(QtGui.QPen(edge, 1.0))
-        p.drawRoundedRect(inset_r, ir, ir)
-
-        # 7) 文字 + 极淡 1px 阴影，保证激光扫过时文字依然清晰锐利
+        ir = max(1.0, radius - .6)
+        p.drawRoundedRect(r.adjusted(.6, .6, -.6, -.6), ir, ir)
         self._paint_scanner_label(p, r, dpr)
 
     def paintEvent(self, _e):

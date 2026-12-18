@@ -355,19 +355,24 @@ def _paint(p, glyph, phase, ink):
         box(10.5, 10, 3, 8, paper)
         box(9, 16, 6, 2, paper)
     elif glyph == "🩺":
-        # 听诊器的软管与搏动的胸件。
-        hose = QtGui.QPainterPath(QtCore.QPointF(4, 4))
-        hose.cubicTo(2, 15, 14, 15, 12, 4)
-        hose.moveTo(8, 12)
-        hose.cubicTo(8, 23, 19, 23, 19, 12)
-        p.setPen(QtGui.QPen(QtGui.QColor(paper), 2.4))
+        # 监测屏的波形向左滚动，两个周期正好接回静止帧。
+        box(8, 20, 8, 2, paper)
+        box(10, 17, 4, 4, paper)
+        box(1, 2, 22, 17, paper, 3.5)
+        box(2.8, 3.8, 18.4, 13.4, "#092c56", 2)
+        p.save()
+        p.setClipRect(QtCore.QRectF(3.5, 4, 17, 13))
+        trace = QtGui.QPainterPath()
+        for i in range(-1, 3):
+            x = 12 + 18 * (i - 2 * phase)
+            trace.moveTo(x - 9, 11)
+            for dx, y in ((-5, 11), (-3, 8.5), (-1, 14.5), (1, 6), (3.5, 11), (9, 11)):
+                trace.lineTo(x + dx, y)
         p.setBrush(QtCore.Qt.NoBrush)
-        p.drawPath(hose)
-        p.setPen(QtCore.Qt.NoPen)
-        for x in (4, 12):
-            dot(x, 4, 2, gold)
-        dot(19, 11, 3 + pulse, dark)
-        dot(19, 11, 1.5 + pulse, "#ff9083")
+        p.setPen(QtGui.QPen(QtGui.QColor(aqua), 1.9, QtCore.Qt.SolidLine,
+                            QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+        p.drawPath(trace)
+        p.restore()
     elif glyph == "📌":
         turn(30 + 12 * wave)
         box(11, 12, 2, 10, paper)
