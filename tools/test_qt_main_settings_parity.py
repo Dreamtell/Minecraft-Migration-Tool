@@ -160,6 +160,68 @@ class DialogThemeAndButtonsTests(_Base):
         d.close()
 
 
+class SettingsNavigationTests(_Base):
+    def test_resize_keeps_page_and_long_background_name_does_not_widen_form(self):
+        name = "scene" * 38 + ".mp4"
+        d = self.dialog(main_bg_image=name)
+        d.resize(960, 720)
+        d.show()
+        pump(60)
+        self.assertEqual(d._tabs.tabPosition(), QtWidgets.QTabWidget.West)
+        self.assertEqual(d.bg_name.toolTip(), name)
+        self.assertLess(len(d.bg_name.text()), len(name))
+        self.assertTrue(d.bg_name.text().endswith(".mp4"))
+        d._tabs.setCurrentIndex(3)
+        d.resize(760, 620)
+        pump(200)
+        self.assertEqual(d._tabs.tabPosition(), QtWidgets.QTabWidget.North)
+        self.assertEqual(d._tabs.currentIndex(), 3)
+        self.assertTrue(d.btn_tree.isVisible())
+
+    def test_search_and_escape_restore_page_scroll_and_values(self):
+        from PySide6 import QtTest
+        d = self.dialog()
+        d.show()
+        pump(60)
+        saved = d.values()
+        scroll = d._tabs.widget(0).verticalScrollBar()
+        scroll.setValue(180)
+        self.assertEqual(scroll.value(), 180)
+        d.search.setText("回滚 存档")
+        pump(40)
+        self.assertEqual(d._tabs.currentIndex(), 1)
+        self.assertTrue(d._rollback_switches["saves"].isVisible())
+        self.assertFalse(d.cf_key_edit.isVisible())
+        d.search.setText("托盘")
+        self.assertEqual(d._tabs.currentIndex(), 4)
+        self.assertTrue(d.close_cards.isVisible())
+        QtTest.QTest.keyClick(d.search, QtCore.Qt.Key_Escape)
+        pump(60)
+        self.assertTrue(d.isVisible())
+        self.assertEqual(d._tabs.currentIndex(), 0)
+        self.assertEqual(scroll.value(), 180)
+        self.assertEqual(d.values(), saved)
+
+    def test_empty_search_results_and_return_do_not_trigger_actions(self):
+        from PySide6 import QtTest
+        d = self.dialog()
+        d.show()
+        d.cf_key_edit.setText(FAKE_KEY)
+        d.search.setText(FAKE_KEY)
+        pump(40)
+        self.assertTrue(d.empty.isVisible())
+        self.assertFalse(d._tabs.isVisible())
+        d.search.setText("curseforge")
+        pump(40)
+        self.assertTrue(d.cf_key_edit.isVisible())
+        QtTest.QTest.keyClick(d.search, QtCore.Qt.Key_Return)
+        self.assertTrue(d.isVisible())
+        self.assertEqual(d.cf_key_edit.text(), FAKE_KEY)
+        self.assertFalse(SECRET.exists())
+        d.search.clear()
+        self.assertTrue(all(d._tabs.isTabEnabled(i) for i in range(5)))
+
+
 class ButtonsPageTreeTests(_Base):
     """「界面按钮」表对齐 Tk 的 Treeview：整行直角选中、列宽、分组淡彩底、隐藏行红字。"""
 

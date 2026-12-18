@@ -120,7 +120,8 @@ class SegmentedControl(QtWidgets.QWidget):
         fm = QtGui.QFontMetrics(self._font())
         widest = max(fm.horizontalAdvance(str(it[0])) for it in self._items)
         icon_w = 20 if any(it[2] for it in self._items) else 0
-        return max(self._min_seg_w, int(widest + icon_w + self.PAD_X * 2))
+        padding = 5 if len(self._items) > 5 else self.PAD_X
+        return max(self._min_seg_w, int(widest + icon_w + padding * 2))
 
     def _fit_width(self):
         """整条宽度按内容钉死：Tk 是 configure(width=...)，**不随父容器拉伸**。"""
@@ -423,7 +424,7 @@ class SliderRow(QtWidgets.QWidget):
         p.drawEllipse(QtCore.QPointF(cx, t.center().y()), radius, radius)
 
         p.setFont(self._value_font())
-        p.setPen(_c(th, "data_num_fg", "#6a1b9a"))
+        p.setPen(_c(th, "fg", "#23354a"))
         # 数值右端贴控件右边 1px(Tk 的 value 文本 anchor="e", x = w - 1)
         p.drawText(QtCore.QRectF(self.width() - 61, 0, 60, self.height()),
                    QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter, str(self._value))
@@ -494,6 +495,7 @@ class OptionCards(QtWidgets.QWidget):
         """cards: [(value, title, subtitle)]"""
         super().__init__(parent)
         self._cards = [(str(v), str(t), str(s)) for v, t, s in cards]
+        self.setAccessibleName(" ".join(f"{t} {s}" for _, t, s in self._cards))
         self._slide = FrameAnim(self)
         self._slide.setEasingCurve(QtCore.QEasingCurve.OutCubic)
         self._slide.valueChanged.connect(self._repaint_card)
@@ -608,59 +610,55 @@ class OptionCards(QtWidgets.QWidget):
 
 
 class SettingsSection(QtWidgets.QWidget):
-    """分区描边卡（对齐 Tk 的 ui/mw_settings.section()）。
-
-    Tk 的结构是：标题在描边框**外**的上方，标题左边一块 22px 的主色小色块；
-    框体是 1px 主色**直角**边框，里面左右各留 8、上下各留 6。
-    """
-
-    TINT_W = 22          # 标题左侧主色小色块的宽度（Tk 那颗「  」约 22px）
-    TINT_GAP = 6         # 色块与标题之间（Tk 的 padx=(0, 6)）
+    """半透明圆角卡片。仅绘制卡片底层，让动态背景从卡片之间透出。"""
 
     def __init__(self, icon, title, color, theme=None, parent=None):
         super().__init__(parent)
-        self._icon, self._title = icon, title
-        self._color = QtGui.QColor(color)
-        self._theme = dict(theme or {})
+        self._color = color
         outer = QtWidgets.QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(4)                   # Tk 的 pady=(4, 0)：标题行与框体之间
-        # ---- 标题行：在框体外面，色块 + 主色粗体标题 ----
+        outer.setContentsMargins(18, 15, 18, 16)
+        outer.setSpacing(12)
         head = QtWidgets.QHBoxLayout()
-        head.setContentsMargins(0, 0, 0, 0)
-        head.setSpacing(self.TINT_GAP)
+        head.setSpacing(9)
         self.tint = QtWidgets.QFrame()
-        self.tint.setFixedWidth(self.TINT_W)
+        self.tint.setFixedSize(4, 16)
         head.addWidget(self.tint)
-        self.head = QtWidgets.QLabel("%s %s" % (icon, title) if icon else title)
+        self.head = QtWidgets.QLabel(title)
+        self.head.setWordWrap(True)
         f = self.head.font()
-        f.setPointSizeF(10.0)
+        f.setPointSizeF(11.0)
         f.setBold(True)
         self.head.setFont(f)
-        head.addWidget(self.head)
-        head.addStretch(1)
+        head.addWidget(self.head, 1)
         outer.addLayout(head)
-        self.tint.setFixedHeight(QtGui.QFontMetrics(self.head.font()).height())
-        # ---- 框体：1px 主色直角描边，内边距左右 8 / 上下 6 ----
-        self.frame = QtWidgets.QFrame()
-        self.frame.setObjectName("sectionBody")
-        outer.addWidget(self.frame)
-        self.body = QtWidgets.QVBoxLayout(self.frame)
-        self.body.setContentsMargins(8, 6, 8, 6)
-        self.body.setSpacing(6)
+        self.body = QtWidgets.QVBoxLayout()
+        self.body.setSpacing(9)
+        outer.addLayout(self.body)
         self.set_theme(theme)
 
     def set_theme(self, theme):
-        self._theme = dict(theme or {})
-        col = self._theme["card_sel_bar"] if self._theme.get("theme_accent") else self._color.name()
-        self.tint.setStyleSheet("background: %s; border: none;" % col)
-        self.head.setStyleSheet("color: %s; background: transparent;" % col)
-        # 只给这一个 Frame 上边框：裸 QFrame 选择器会把里面所有 QFrame 一起描边。
-        # 底色完全透明：设置窗背后有动态背景，这里再铺一层灰就会把它盖成一片死灰。
-        # 只留 1px 主色描边做分组，控件自己该有的底色（输入框/胶囊）各自负责。
-        self.frame.setStyleSheet(
-            "QFrame#sectionBody { border: 1px solid %s; border-radius: 0px;"
-            " background: transparent; }" % col)
+        th = theme or {}
+        bg = _c(th, "bg", "#f0f3f8")
+        fg = _c(th, "fg", "#23354a")
+        accent = th.get("accent_fill") or th.get("card_sel_bar") or self._color
+        self.tint.setStyleSheet("background: %s; border: none; border-radius: 2px;" % accent)
+        self.head.setStyleSheet("color: %s; background: transparent;" % fg.name())
+        self._surface = _mix(bg, "#ffffff", .08 if bg.lightness() < 128 else .90)
+        self._surface.setAlpha(220)
+        self._edge = _mix(bg, fg, .14)
+        self.update()
+
+    def paintEvent(self, event):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        rect = QtCore.QRectF(self.rect()).adjusted(.5, .5, -.5, -2.5)
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(QtGui.QColor(18, 36, 59, 18))
+        p.drawRoundedRect(rect.translated(0, 2), 14, 14)
+        p.setPen(self._edge)
+        p.setBrush(self._surface)
+        p.drawRoundedRect(rect, 14, 14)
+        p.end()
 
     def add(self, widget, spacing=0):
         if spacing:
@@ -691,17 +689,15 @@ class MutedLabel(QtWidgets.QLabel):
         self.setStyleSheet("color: %s;" % (th.get("muted_fg") or "#888888"))
 
 
-def make_row(label_text, widget, theme=None):
-    """「左标签 + 紧跟其后的控件」一行（同 Tk 的 _行：控件侧 side="left"）。
-
-    控件**不吃拉伸**：分段条宽度是固定的（Tk 也是按文字算宽度），给了 stretch
-    会被挤到行尾，和 Tk 里"标签后面紧跟一条药丸"对不上。
-    """
+def make_row(label_text, widget, theme=None, *, stretch=False):
+    """表单标签在同一列，滑杆和背景文件名使用剩余宽度。"""
     box = QtWidgets.QWidget()
     lay = QtWidgets.QHBoxLayout(box)
     lay.setContentsMargins(0, 0, 0, 0)
     lay.setSpacing(8)
-    lab = QtWidgets.QLabel(label_text)
+    lab = QtWidgets.QLabel(label_text.rstrip("：:"))
+    lab.setFixedWidth(124)
+    lab.setWordWrap(True)
     f = lab.font()
     f.setPointSizeF(9.0)
     lab.setFont(f)
@@ -711,6 +707,9 @@ def make_row(label_text, widget, theme=None):
     lab.setProperty("rowLabel", True)
     lab.setStyleSheet("color: %s;" % (th.get("fg") or "#000000"))
     lay.addWidget(lab)
-    lay.addWidget(widget)
-    lay.addStretch(1)
+    if stretch:
+        lay.addWidget(widget, 1)
+    else:
+        lay.addWidget(widget)
+        lay.addStretch(1)
     return box, lab

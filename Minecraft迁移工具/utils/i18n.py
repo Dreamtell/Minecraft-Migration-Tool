@@ -1273,6 +1273,38 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "☑ 多选": "☑ Multi-select",
     "⇅ 排序": "⇅ Sort",
     "⚙ 设置": "⚙ Settings",
+    "搜索设置": "Search settings",
+    "关闭窗口时：": "When closing the window",
+    "后台继续运行": "Keep running in the background",
+    "最小化到托盘": "Minimize to tray",
+    "结束整个程序": "Stop the app",
+    "关闭时弹一次询问": "Prompt on close",
+    "后台静默执行任务": "Run tasks silently in the background",
+    "不弹出进度和结果窗口，任务完成后发送系统通知。":
+        "Hide progress and result windows. Show a system notification when the task finishes.",
+    "效果（{0}）：{1} create-1.20.1-6.0.9.jar": "Preview ({0})  {1} create-1.20.1-6.0.9.jar",
+    "本地分类缓存：{0} 条（{1}）": "Local tag cache • {0} entries ({1})",
+    "迁移历史保留份数（1–15，超出后删除最旧记录）": "History entries to keep (1–15, oldest removed first)",
+    "平滑滚动速度（1 最慢，5 最快，3 为默认值）": "Scroll speed (1 slowest, 5 fastest, 3 default)",
+    "填写个人 Key 可使用自己的配额。Key 单独保存在 {0}，不会写入主配置或日志。状态栏仅显示末 4 位和指纹。":
+        "Use your own key for a personal quota. It is stored separately in {0} and excluded from "
+        "the main configuration and logs. Only the last four characters and fingerprint are shown.",
+    "迁移只带「其它文件」清单里列出的东西（还有模组 / config / 存档这三个清单）。"
+    "清单是唯一依据：不在这里的一律不动。常用目录在「其它文件」页用「＋ 常用目录」加。":
+        "Only items listed under Mods, Config, Saves and Other files are migrated. "
+        "Use + Common folders on the Other files page to add directories.",
+    "没有匹配的设置": "No matching settings",
+    "主题与语言": "Theme and language",
+    "背景与取景": "Background and framing",
+    "启动与音效": "Startup and sound",
+    "网络浮标": "Network indicator",
+    "编辑与消息": "Editing and notifications",
+    "回滚范围": "Rollback scope",
+    "迁移确认与历史": "Confirmation and history",
+    "列表滚动": "List scrolling",
+    "主界面引擎": "Main window backend",
+    "配置文件与链接": "Configuration and links",
+    "更改自动保存，部分选项重启后生效": "Changes are saved immediately. Some options require a restart.",
     "按钮": "Buttons",
     "请先在列表里选中一个按钮。": "Select a button in the list first.",
     "主界面已锁定（操作按钮全部禁用）；下面是执行日志，不用关窗口也能看进度":

@@ -1,5 +1,5 @@
 # ui/qt_main/settings.py
-"""Qt 设置窗：**原样对标 Tk**（ui/mw_settings.py）。
+"""Qt 设置窗：响应式导航、分组检索与即时设置。
 
 五条契约（和 Tk 一致，别再退回旧做法）：
   · 五个标签页：🎨 外观与启动 / 🚚 迁移与分类 / 🗂 放大查看 / 🔘 界面按钮 / 🚪 后台与退出
@@ -227,51 +227,28 @@ def ask_close_action(parent):
     return result["action"], remember.isChecked()
 
 
-# 页签条参数：和 Tk 的 ui/rounded_tabs.py 逐项对过（改一边记得改另一边）
-_TAB_BAR_H = 44          # 标签条高度
-_TAB_PILL_H = 34         # 药丸高度
-_TAB_PILL_Y = 5          # 药丸上边距
-_TAB_PAD_X = 22          # 药丸左右内边距
-_TAB_GAP = 4             # 药丸之间的间隙
-_TAB_RADIUS = 12         # 药丸圆角
-_TAB_LEFT = 6            # 第一个药丸的左边距（Tk _layout_bar 里写死的 x = 6）
-_TAB_SLIDE_MS = 170      # 选中块滑动时长
-_PAGE_SLIDE_MS = 150     # 页面滑入时长
-_PAGE_SLIDE_DY = 10      # 页面从下方 10px 滑到位（Tk 的 place(y=10)）
-
-
-def _lighten(color, amount=40):
-    """整体调亮（同 Tk utils/helpers.lighten_color，页签悬停用）。"""
-    c = QtGui.QColor(color)
-    return QtGui.QColor(min(255, c.red() + amount),
-                        min(255, c.green() + amount),
-                        min(255, c.blue() + amount))
+_TAB_RADIUS = 10
+_TAB_SLIDE_MS = 170
+_PAGE_SLIDE_MS = 150
+_PAGE_SLIDE_DY = 10
 
 
 class _PillTabBar(QtWidgets.QTabBar):
-    """圆角药丸页签条（对齐 Tk 的 ui/rounded_tabs.RoundedTabs 的标签条）。
-
-    QTabBar 默认是直角标签，样式表也做不出「选中块滑过去」，所以整条自绘：
-      · 未选中底 button_bg、悬停 lighten(button_bg)、选中 card_sel_bar + 白字；
-      · 药丸高 34、圆角 12、左右内边距 22、间隙 4，整条高 44；
-      · 切页时选中块 170ms OutCubic 滑到新位置（参数同 Tk）。
-    """
+    """宽窗口使用左侧导航，窄窗口保留横向页签和键盘切页。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setDrawBase(False)
         self.setExpanding(False)
-        self.setUsesScrollButtons(False)
+        self.setUsesScrollButtons(True)
         self.setMouseTracking(True)
         self.setCursor(QtCore.Qt.PointingHandCursor)
-        self.setFixedHeight(_TAB_BAR_H)
         f = self.font()
-        f.setPointSizeF(9.0)               # 同 Tk ui/rounded_tabs 的 9 号粗体
+        f.setPointSizeF(10.0)
         f.setBold(True)
         self.setFont(f)
         self._hover = -1
         self._sel_rect = QtCore.QRectF()
-        self._theme = {}
         self._anim = FrameAnim(self)
         self._anim.setDuration(_TAB_SLIDE_MS)
         self._anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
@@ -283,14 +260,9 @@ class _PillTabBar(QtWidgets.QTabBar):
     def set_theme(self, theme):
         th = dict(theme or {})
         self._theme = th
-        self._bg = th.get("bg") or "#f0f0f0"
         self._fg = th.get("fg") or "#000000"
-        base = QtGui.QColor(self._bg)
-        深 = base.isValid() and (0.299 * base.red() + 0.587 * base.green()
-                                + 0.114 * base.blue()) < 140
-        base = th.get("button_bg") or ("#3a3a3a" if 深 else "#e0e0e0")
-        self._pill = QtGui.QColor(base)          # 未选中：button_bg
-        self._hover_pill = _lighten(base)        # 悬停：lighten(button_bg)
+        self._hover_pill = QtGui.QColor(self._fg)
+        self._hover_pill.setAlpha(18)
         sel = th.get("accent_fill") or th.get("card_sel_bar") or th.get("switch_on") or th.get("accent_bg") or "#2f7fd1"
         self._sel = QtGui.QColor(sel)
         c = self._sel
@@ -301,20 +273,25 @@ class _PillTabBar(QtWidgets.QTabBar):
         self.update()
 
     # ---- 几何 ----
+    def _vertical(self):
+        return self.shape() == QtWidgets.QTabBar.RoundedWest
+
     def tabSizeHint(self, index):
-        fm = QtGui.QFontMetrics(self.font())
-        w = fm.horizontalAdvance(self.tabText(index)) + _TAB_PAD_X * 2 + _TAB_GAP
-        if index == 0:
-            w += _TAB_LEFT
-        return QtCore.QSize(w, _TAB_PILL_H)
+        if self._vertical():
+            return QtCore.QSize(162, 49)
+        return QtCore.QSize(self.fontMetrics().horizontalAdvance(self.tabText(index)) + 26, 44)
+
+    def minimumTabSizeHint(self, index):
+        return self.tabSizeHint(index)
 
     def _pill_rect(self, i):
-        r = self.tabRect(i)
-        x, w = r.x(), r.width() - _TAB_GAP
-        if i == 0:
-            x += _TAB_LEFT                  # Tk 的第一个药丸从 x = 6 起
-            w -= _TAB_LEFT
-        return QtCore.QRectF(x, _TAB_PILL_Y, max(8, w), _TAB_PILL_H)
+        return QtCore.QRectF(self.tabRect(i)).adjusted(2, 4, -2, -4)
+
+    def tabLayoutChange(self):
+        super().tabLayoutChange()
+        if hasattr(self, "_anim"):
+            self._anim.stop()
+            self._sel_rect = self._current_pill()
 
     def _current_pill(self):
         i = self.currentIndex()
@@ -334,7 +311,7 @@ class _PillTabBar(QtWidgets.QTabBar):
         if index < 0 or index >= self.count():
             return
         目标 = self._pill_rect(index)
-        if self._sel_rect.isEmpty() or not self.isVisible():
+        if self._sel_rect.isEmpty() or not self.isVisible() or fx.anim_scale() <= 0:
             self._anim.stop()
             self._sel_rect = 目标
             self.update()
@@ -368,26 +345,47 @@ class _PillTabBar(QtWidgets.QTabBar):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
         p.setRenderHint(QtGui.QPainter.TextAntialiasing, True)
-        # 不铺整条底色：Tk 的药丸是直接画在窗口底色上的。这里若用主题 bg 填满
-        # 整条（宽度只到最后一个药丸），药丸右侧会露出一块与对话框底色（调色板的
-        # 窗口色）不同的灰带，看着就像"药丸背后有一条多余的背景"。
         p.setFont(self.font())
         cur = self.currentIndex()
         p.setPen(QtCore.Qt.NoPen)
-        # 先铺所有未选中的药丸（选中的那块单独按动画位置画，滑动时才能"飞"过去）
-        for i in range(self.count()):
-            if i == cur:
-                continue
-            p.setBrush(self._hover_pill if i == self._hover else self._pill)
-            p.drawRoundedRect(self._pill_rect(i), _TAB_RADIUS, _TAB_RADIUS)
-        if cur >= 0 and not self._sel_rect.isEmpty():
+        if 0 <= self._hover < self.count() and self._hover != cur and self.isTabEnabled(self._hover):
+            p.setBrush(self._hover_pill)
+            p.drawRoundedRect(self._pill_rect(self._hover), _TAB_RADIUS, _TAB_RADIUS)
+        if cur >= 0 and self.isTabEnabled(cur):
             p.setBrush(self._sel)
-            p.drawRoundedRect(self._sel_rect, _TAB_RADIUS, _TAB_RADIUS)
-        # 字全部压在药丸上面（边画边写的话，滑动中的选中块会盖住隔壁的字）
+            rect = self._sel_rect if self._anim.state() == QtCore.QAbstractAnimation.Running else self._current_pill()
+            p.drawRoundedRect(rect, _TAB_RADIUS, _TAB_RADIUS)
         for i in range(self.count()):
-            p.setPen(QtGui.QColor(self._sel_fg if i == cur else self._fg))
-            p.drawText(self._pill_rect(i), QtCore.Qt.AlignCenter, self.tabText(i))
+            enabled = self.isTabEnabled(i)
+            ink = QtGui.QColor(self._sel_fg if i == cur and enabled else self._fg)
+            if not enabled:
+                ink.setAlpha(95)
+            p.setPen(ink)
+            r = self._pill_rect(i)
+            flags = QtCore.Qt.AlignCenter
+            if self._vertical():
+                r.adjust(15, 0, -8, 0)
+                flags = QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter
+            p.drawText(r, flags, self.fontMetrics().elidedText(self.tabText(i), QtCore.Qt.ElideRight, int(r.width())))
         p.end()
+
+
+class _BackgroundName(MutedLabel):
+    """给操作按钮留空间，保留文件扩展名，悬停查看完整名称。"""
+
+    def __init__(self, theme):
+        super().__init__("", theme)
+        self.setTextFormat(QtCore.Qt.PlainText)
+        self.setWordWrap(False)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+
+    def show_name(self, name):
+        self.setToolTip(name)
+        self.setText(self.fontMetrics().elidedText(name, QtCore.Qt.ElideMiddle, self.width()))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.show_name(self.toolTip())
 
 
 class SettingsDialog(QtWidgets.QDialog):
@@ -413,19 +411,44 @@ class SettingsDialog(QtWidgets.QDialog):
         self._bg_timer = QtCore.QTimer(self)
         self._bg_timer.setTimerType(QtCore.Qt.PreciseTimer)
         self._bg_timer.timeout.connect(self._bg_tick)
-        fit_window(self, 660, 460, 760, 620)
+        fit_window(self, 660, 460, 960, 720)
 
+        self._search_origin = None
         self._tabs = QtWidgets.QTabWidget()
         self._tabs.setDocumentMode(True)
-        self._tabs.setTabBar(_PillTabBar(self._tabs))     # 圆角药丸页签（同 Tk）
+        self._tabs.setTabBar(_PillTabBar(self._tabs))
         root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(0)
+        root.setContentsMargins(16, 15, 16, 12)
+        root.setSpacing(10)
+        header = QtWidgets.QHBoxLayout()
+        header.setContentsMargins(6, 0, 6, 0)
+        self.heading = QtWidgets.QLabel(tr("设置"))
+        font = self.heading.font()
+        font.setPointSizeF(18)
+        font.setBold(True)
+        self.heading.setFont(font)
+        header.addWidget(self.heading)
+        header.addStretch()
+        self.search = QtWidgets.QLineEdit()
+        self.search.setPlaceholderText(tr("搜索设置") + "    Ctrl+F")
+        self.search.setAccessibleName(tr("搜索设置"))
+        self.search.setClearButtonEnabled(True)
+        self.search.setFixedWidth(276)
+        self.search.setMinimumHeight(36)
+        self.search_shortcut = QtGui.QShortcut(QtGui.QKeySequence.Find, self)
+        self.search_shortcut.activated.connect(self.search.setFocus)
+        self.search_shortcut.activated.connect(self.search.selectAll)
+        header.addWidget(self.search)
+        root.addLayout(header)
         root.addWidget(self._tabs, 1)
+        self.empty = QtWidgets.QLabel(tr("没有匹配的设置"))
+        self.empty.setAlignment(QtCore.Qt.AlignCenter)
+        self.empty.hide()
+        root.addWidget(self.empty, 1)
         bar = QtWidgets.QWidget()
         bar_lay = QtWidgets.QHBoxLayout(bar)
-        bar_lay.setContentsMargins(14, 8, 14, 10)
-        bar_lay.addStretch(1)
+        bar_lay.setContentsMargins(6, 0, 6, 0)
+        bar_lay.addWidget(MutedLabel(tr("更改自动保存，部分选项重启后生效"), self._theme), 1)
         self.close_btn = IconButton(tr("✕ 关闭"))
         set_button_kind(self.close_btn, "danger")
         self.close_btn.clicked.connect(self.close)
@@ -443,6 +466,77 @@ class SettingsDialog(QtWidgets.QDialog):
         self._tab_style()
         self._page_anim = None
         self._tabs.currentChanged.connect(self._on_tab_changed)
+        self._sections = [
+            [(sec, self._search_terms(i, sec)) for sec in self._tabs.widget(i).findChildren(SettingsSection)]
+            for i in range(self._tabs.count())
+        ]
+        self.search.textChanged.connect(self._filter_sections)
+        # 回车只处理搜索，不触发打开文件、清除或关闭。
+        for button in self.findChildren(QtWidgets.QPushButton):
+            button.setAutoDefault(False)
+        self._layout_navigation()
+
+    def _layout_navigation(self):
+        position = QtWidgets.QTabWidget.West if self.width() >= 900 else QtWidgets.QTabWidget.North
+        if self._tabs.tabPosition() != position:
+            self._tabs.setTabPosition(position)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "_tabs"):
+            self._layout_navigation()
+
+    def keyPressEvent(self, event):
+        if event.key() == QtCore.Qt.Key_Escape and self.search.text():
+            self.search.clear()
+            return
+        super().keyPressEvent(event)
+
+    def _search_terms(self, index, section):
+        # 只索引静态文案，不包含用户文件、密钥状态和输入内容。
+        dynamic = (self.bg_name, self.cf_status_label, self.tag_cache_label,
+                   self.marker_preview, self.extra_status_label)
+        labels = [self._tabs.tabText(index)]
+        labels.extend(w.text() for w in section.findChildren(QtWidgets.QLabel) if w not in dynamic)
+        labels.extend(w.text() for w in section.findChildren(QtWidgets.QAbstractButton))
+        labels.extend(w.text() + " " + w.description() for w in section.findChildren(SwitchRow))
+        labels.extend(str(item[0]) for w in section.findChildren(SegmentedControl) for item in w.items())
+        labels.extend(w.accessibleName() for w in section.findChildren(OptionCards))
+        return " ".join(labels).casefold()
+
+    def _filter_sections(self, text):
+        # 只检索显示文本，绝不读取密码输入框、配置值或持久化搜索词。
+        words = text.casefold().split()
+        if words and self._search_origin is None:
+            self._search_origin = (self._tabs.currentIndex(), [
+                self._tabs.widget(i).verticalScrollBar().value() for i in range(self._tabs.count())])
+        hits = []
+        for i, sections in enumerate(self._sections):
+            for section, haystack in sections:
+                match = all(word in haystack for word in words)
+                section.setVisible(match)
+                if match and i not in hits:
+                    hits.append(i)
+            page = self._tabs.widget(i)
+            page.widget().layout().activate()
+            # 滚动范围原本等下一轮事件循环才更新，提前同步以便恢复筛选前的位置。
+            QtCore.QCoreApplication.sendEvent(page, QtCore.QEvent(QtCore.QEvent.LayoutRequest))
+        current = self._tabs.currentIndex()
+        self._tabs.setVisible(bool(hits))
+        self.empty.setVisible(not hits)
+        for i in range(self._tabs.count()):
+            self._tabs.setTabEnabled(i, i in hits)
+        if words:
+            if hits:
+                self._tabs.setCurrentIndex(current if current in hits else hits[0])
+            for i in hits:
+                self._tabs.widget(i).verticalScrollBar().setValue(0)
+        elif self._search_origin is not None:
+            index, offsets = self._search_origin
+            self._search_origin = None
+            self._tabs.setCurrentIndex(index)
+            for i, offset in enumerate(offsets):
+                self._tabs.widget(i).verticalScrollBar().setValue(offset)
 
     # ================= 动态背景 =================
     def _bg_refresh_interval(self):
@@ -636,7 +730,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self._bg_frame_dirty = True
         # 1) 对话框级 QSS（语义按钮 / 调色板）
         self._sync_button_styles()
-        # 2) 药丸页签条（自绘，缓存了颜色）
+        # 2) 导航、标题与搜索框
         self._tab_style()
         # 3) 各页的自绘控件（分区卡 / 开关 / 分段条 / 滑杆 / 步进 / 选择卡 / 说明文字）
         for cls in (SettingsSection, SwitchRow, SegmentedControl, SliderRow, accent.AccentPicker,
@@ -678,7 +772,7 @@ class SettingsDialog(QtWidgets.QDialog):
         scroll = SmoothScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
         holder = QtWidgets.QWidget()
         # 透明：页面的底色交给设置窗 paintEvent 画的动态背景，这里不能再盖一层
         holder.setAutoFillBackground(False)
@@ -687,8 +781,8 @@ class SettingsDialog(QtWidgets.QDialog):
         scroll.viewport().setAutoFillBackground(False)
         scroll.setStyleSheet("QScrollArea{background:transparent;border:none;}")
         lay = QtWidgets.QVBoxLayout(holder)
-        lay.setContentsMargins(12, 12, 12, 12)
-        lay.setSpacing(10)
+        lay.setContentsMargins(12, 4, 10, 8)
+        lay.setSpacing(12)
         lay.addStretch(1)
         scroll.setWidget(holder)
         return scroll, lay
@@ -754,7 +848,7 @@ class SettingsDialog(QtWidgets.QDialog):
         from ui.qt_main import backdrop as _backdrop
         # 配置里有就用配置的;没有就问一下 backdrop(图可能是别处/上次装的)
         path = str(self._cfg.get("main_bg_image") or _backdrop.current_path() or "")
-        self.bg_name.setText(Path(path).name if path else tr("未设置（用纯色底）"))
+        self.bg_name.show_name(Path(path).name if path else tr("未设置（用纯色底）"))
         self.bg_clear_btn.setEnabled(bool(path))
         if not hasattr(self, "bg_off_x"):
             return
@@ -818,14 +912,18 @@ class SettingsDialog(QtWidgets.QDialog):
         return lab
 
     def _tab_style(self):
-        """页签条配色/尺寸都交给自绘的 _PillTabBar（样式表做不出滑动的选中块）。
-
-        Tk 的页签条：未选中 button_bg、悬停 lighten(button_bg)、选中 card_sel_bar 白字，
-        药丸高 34 / 圆角 12 / 左右内边距 22，整条高 44。
-        """
-        bar = self._tabs.tabBar()
-        if isinstance(bar, _PillTabBar):
-            bar.set_theme(self._theme)
+        th = self._theme
+        self._tabs.tabBar().set_theme(th)
+        fg = th.get("fg", "#23354a")
+        bg = th.get("entry_bg", "#ffffff")
+        accent_color = th.get("accent_fill") or th.get("card_sel_bar", "#347cc6")
+        edge = QtGui.QColor(fg)
+        edge.setAlpha(45)
+        self.heading.setStyleSheet("color: %s;" % fg)
+        self.empty.setStyleSheet("color: %s;" % fg)
+        self.search.setStyleSheet(
+            "QLineEdit {color:%s; background:%s; border:1px solid %s; border-radius:10px; padding:0 12px;}"
+            "QLineEdit:focus {border-color:%s;}" % (fg, bg, edge.name(QtGui.QColor.HexArgb), accent_color))
 
     def _on_tab_changed(self, index):
         """切页时页面从下方 10px 滑到位（150ms OutCubic），同 Tk 的 _slide_page。"""
@@ -835,6 +933,11 @@ class SettingsDialog(QtWidgets.QDialog):
         if page is None:
             return
         anim = self._page_anim
+        if fx.anim_scale() <= 0 or self._search_origin is not None:
+            if anim is not None:
+                anim.stop()
+            page.move(0, 0)
+            return
         if anim is None:
             anim = FrameAnim(self)
             anim.setDuration(_PAGE_SLIDE_MS)
@@ -863,7 +966,7 @@ class SettingsDialog(QtWidgets.QDialog):
     # ================= 页 1：外观与启动 =================
     def _build_look_tab(self):
         page, lay = self._page()
-        sec = self._add_section(lay, "look", "🎨", tr("外观与启动"))
+        sec = self._add_section(lay, "look", "🎨", tr("主题与语言"))
 
         self.theme_seg = SegmentedControl(
             [(tr("浅色"), "light"), (tr("深色"), "dark")],
@@ -877,6 +980,14 @@ class SettingsDialog(QtWidgets.QDialog):
         row, _ = make_row(tr("主题色："), self.accent_picker, self._theme)
         sec.add(row)
 
+        self.lang_seg = SegmentedControl(
+            [(tr("中文"), "zh", "cn"), ("English", "en", "us")],
+            i18n.language(), self._theme)
+        self.lang_seg.valueChanged.connect(lambda v: self._change_language(v))
+        row, _ = make_row(tr("界面语言："), self.lang_seg, self._theme)
+        sec.add(row, spacing=6)
+
+        sec = self._add_section(lay, "look", "", tr("背景与取景"))
         # 主窗口背景图:键 main_bg_image,和 Tk 侧共用(那边只负责保存时不丢)。
         # 选完立刻换图,不用重启。
         bg_row = QtWidgets.QWidget()
@@ -896,9 +1007,9 @@ class SettingsDialog(QtWidgets.QDialog):
         bgl.addWidget(self.bg_pick_btn)
         bgl.addWidget(self.bg_clear_btn)
         bgl.addWidget(self.bg_center_btn)
-        self.bg_name = MutedLabel("", self._theme)
+        self.bg_name = _BackgroundName(self._theme)
         bgl.addWidget(self.bg_name, 1)
-        row, _ = make_row(tr("主窗口背景图："), bg_row, self._theme)
+        row, _ = make_row(tr("主窗口背景图："), bg_row, self._theme, stretch=True)
         sec.add(row, spacing=6)
 
         # 取景位置:两个滑杆(-100..100 的百分比)。图是 cover 铺满的,所以「能挪的」
@@ -910,16 +1021,16 @@ class SettingsDialog(QtWidgets.QDialog):
             off_x, off_y = 0, 0
         self.bg_off_x = SliderRow(-100, 100, off_x, self._theme, width_hint=300)
         self.bg_off_x.valueChanged.connect(self._on_bg_offset)
-        row, _ = make_row(tr("水平取景："), self.bg_off_x, self._theme)
+        row, _ = make_row(tr("水平取景："), self.bg_off_x, self._theme, stretch=True)
         sec.add(row, spacing=2)
         self.bg_off_y = SliderRow(-100, 100, off_y, self._theme, width_hint=300)
         self.bg_off_y.valueChanged.connect(self._on_bg_offset)
-        row, _ = make_row(tr("垂直取景："), self.bg_off_y, self._theme)
+        row, _ = make_row(tr("垂直取景："), self.bg_off_y, self._theme, stretch=True)
         sec.add(row, spacing=2)
         self._muted(sec, tr("0 = 居中；负值取左/上，正值取右/下（松手生效）"))
         self._sync_bg_row()
 
-        # 「开始迁移」按钮的翻转手感。
+        sec = self._add_section(lay, "look", "", tr("启动与音效"))
         self.feel_seg = SegmentedControl(
             [(tr("干脆"), "crisp"), (tr("标准"), "standard"), (tr("沉"), "heavy")],
             str(self._cfg.get("start_btn_feel", "standard") or "standard"), self._theme)
@@ -935,9 +1046,11 @@ class SettingsDialog(QtWidgets.QDialog):
         f = hsl.font()
         f.setPointSizeF(9.0)
         hsl.setFont(f)
+        hsl.setProperty("rowLabel", True)
+        hsl.setStyleSheet("color: %s;" % self._theme["fg"])
         hl.addWidget(hsl)
-        hl.addStretch(1)
-        hl.addWidget(MutedLabel(tr("秒（1–10，点开始后再点一下可取消）"), self._theme))
+        hsl.setFixedWidth(124)
+        hl.addWidget(MutedLabel(tr("秒（1–10，点开始后再点一下可取消）"), self._theme), 1)
         sec.add(head, spacing=6)
         try:
             cd = max(1, min(10, int(self._cfg.get("start_countdown", 5))))
@@ -946,13 +1059,6 @@ class SettingsDialog(QtWidgets.QDialog):
         self.countdown_slider = SliderRow(1, 10, cd, self._theme)
         self.countdown_slider.valueChanged.connect(lambda v: self._live({"start_countdown": v}))
         sec.add(self.countdown_slider)
-
-        self.lang_seg = SegmentedControl(
-            [(tr("中文"), "zh", "cn"), ("English", "en", "us")],
-            i18n.language(), self._theme)
-        self.lang_seg.valueChanged.connect(lambda v: self._change_language(v))
-        row, _ = make_row(tr("界面语言："), self.lang_seg, self._theme)
-        sec.add(row, spacing=6)
 
         # 音效：开关 + 试听同一行
         sfx_row = QtWidgets.QWidget()
@@ -973,6 +1079,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self._sfx_hover = str(self._cfg.get("sfx_hover") or "")
         self._sfx_press = str(self._cfg.get("sfx_press") or "")
 
+        sec = self._add_section(lay, "look", "", tr("网络浮标"))
         try:
             fs = max(40, min(96, int(self._cfg.get("net_float_size", 56))))
         except Exception:
@@ -988,6 +1095,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self.float_dock_switch = self._switch(
             sec, "贴边时收纳浮标（只露一条边，鼠标移上去展开）", "", "net_float_dock", True, 6)
 
+        sec = self._add_section(lay, "look", "", tr("编辑与消息"))
         cfg_row = QtWidgets.QWidget()
         cl = QtWidgets.QHBoxLayout(cfg_row)
         cl.setContentsMargins(0, 0, 0, 0)
@@ -996,7 +1104,6 @@ class SettingsDialog(QtWidgets.QDialog):
         self.open_cfg_btn.clicked.connect(self.open_config_file)
         cl.addWidget(self.open_cfg_btn)
         cl.addWidget(MutedLabel(tr("改完要重启程序才生效"), self._theme), 1)
-        sec.add(cfg_row, spacing=10)
 
         self.blank_exit_switch = self._switch(
             sec, "点空白处取消清单文本框焦点", "关闭后只能用编辑开关自己关", "blank_exit_edit", True, 10)
@@ -1006,9 +1113,10 @@ class SettingsDialog(QtWidgets.QDialog):
         self.toast_switch = self._switch(
             sec, "显示消息提示（右下角弹出的小卡片）", "", "toast_on", True, 6)
 
-        links = self._add_section(lay, "links", "🔗", tr("快捷链接"))
+        links = self._add_section(lay, "links", "🔗", tr("配置文件与链接"))
+        links.add(cfg_row)
         link_row = QtWidgets.QWidget()
-        ll = QtWidgets.QHBoxLayout(link_row)
+        ll = QtWidgets.QGridLayout(link_row)
         ll.setContentsMargins(0, 0, 0, 0)
         ll.setSpacing(8)                       # Tk: pack(side="left", padx=(0, 8))
         self.link_buttons = {}
@@ -1018,16 +1126,16 @@ class SettingsDialog(QtWidgets.QDialog):
         # 圆角外露的是**对话框调色板**的窗口底色（深色系统下是 #1e1e1e，不是主题
         # bg 的 #2e2e2e），不显式给 corner bg 四角会露出方块。
         角落底色 = self.palette().color(QtGui.QPalette.Window).name()
-        for key, label, url, colors in _LINKS:
+        for index, (key, label, url, colors) in enumerate(_LINKS):
             btn = GradientButton(tr(label), theme=self._theme, height=28,
                                  width=int(round(_tk(150))),   # Tk 的 150 是物理像素
                                  font_pt=9.0, bold=True, colors=colors)
             btn.set_corner_bg(角落底色)
             btn.setToolTip(url)
             btn.clicked.connect(lambda _=False, u=url: self.open_link(u))
-            ll.addWidget(btn)
+            ll.addWidget(btn, index // 2, index % 2)
             self.link_buttons[key] = btn
-        ll.addStretch(1)
+        ll.setColumnStretch(2, 1)
         links.add(link_row)
         links.add(MutedLabel(LINK_GITHUB + tr(
             "\nMC百科：中文模组资料库　·　PCL：整合包启动器　·　欢迎反馈问题或提交建议。"),
@@ -1052,7 +1160,8 @@ class SettingsDialog(QtWidgets.QDialog):
         sec.add(self.marker_preview)
         self._refresh_marker_preview()
 
-        sec.add(MutedLabel(tr("回滚时默认还原："), self._theme), spacing=8)
+        sec = self._add_section(lay, "migrate", "", tr("回滚范围"))
+        sec.add(MutedLabel(tr("回滚时默认还原："), self._theme))
         rollback_items = (("mods", tr("模组（mods/）")), ("config", tr("配置（config/）")),
                           ("saves", tr("存档（saves/）")), ("files", tr("根目录文件（options.txt 等）")),
                           ("extras", tr("「其它文件」清单里的条目")))
@@ -1070,9 +1179,10 @@ class SettingsDialog(QtWidgets.QDialog):
         sec.add(MutedLabel(tr("注：回滚对话框里勾「记住我的选择」会用那一次的选择覆盖这里。"),
                            self._theme), spacing=2)
 
+        sec = self._add_section(lay, "migrate", "", tr("迁移确认与历史"))
         self.confirm_switch = self._switch(
             sec, "正式迁移前再确认一次", "", "confirm_migrate", True, 8)
-        sec.add(MutedLabel(tr("迁移历史最多保存　份（1–15，超出的删最旧）"), self._theme), spacing=8)
+        sec.add(MutedLabel(tr("迁移历史保留份数（1–15，超出后删除最旧记录）"), self._theme), spacing=8)
         try:
             hl_val = int(history_store.get_limit())
         except Exception:
@@ -1082,10 +1192,11 @@ class SettingsDialog(QtWidgets.QDialog):
         self.history_slider.valueChanged.connect(lambda v: self._live({"history_limit": v}))
         sec.add(self.history_slider)
 
+        sec = self._add_section(lay, "migrate", "", tr("列表滚动"))
         step_head = QtWidgets.QWidget()
         shl = QtWidgets.QHBoxLayout(step_head)
         shl.setContentsMargins(0, 0, 0, 0)
-        shl.addWidget(MutedLabel(tr("平滑滚动速度　档（1 最慢 – 5 最快，3 = 原速）"), self._theme), 1)
+        shl.addWidget(MutedLabel(tr("平滑滚动速度（1 最慢，5 最快，3 为默认值）"), self._theme), 1)
         sec.add(step_head, spacing=8)
         self.scroll_stepper = StepperRow(1, 5, self._scroll_speed_value(), self._theme)
         self.scroll_stepper.valueChanged.connect(lambda v: self._live({"scroll_speed": v}))
@@ -1127,11 +1238,9 @@ class SettingsDialog(QtWidgets.QDialog):
         self._cf_testing = False
         self._cf_test_done.connect(self._on_cf_test_done)
         self._update_cf_status()
-        tags.add(MutedLabel(tr(
-            "不填也能用：程序内置了一把共享 Key 时直接用它；填了就用你自己的配额（更稳，共享那把可能被限流）。"
-            "\nKey 只存在 %s，不进主配置、不进日志。"
-            "\n状态行只显示末 4 位和指纹，贴图报障不会泄露整把 Key。" % secrets.where_text()),
-            self._theme), spacing=4)
+        tags.add(MutedLabel(trp(
+            "填写个人 Key 可使用自己的配额。Key 单独保存在 {0}，不会写入主配置或日志。"
+            "状态栏仅显示末 4 位和指纹。", secrets.where_text()), self._theme), spacing=4)
 
         # ---- 默认携带的目录 ----
         extra = self._add_section(lay, "extra", "📦", tr("默认携带的目录"))
@@ -1190,9 +1299,10 @@ class SettingsDialog(QtWidgets.QDialog):
         sec.add(self.pyside_switch)
         sec.add(MutedLabel(self._pyside_state_text(), self._theme))
 
-        sec.add(MutedLabel(tr("主界面用哪个实现（重启后生效）："), self._theme), spacing=8)
+        sec = self._add_section(lay, "view", "", tr("主界面引擎"))
+        sec.add(MutedLabel(tr("主界面用哪个实现（重启后生效）："), self._theme))
         self.backend_seg = SegmentedControl(
-            [(tr("PySide6 主界面（当前）"), "qt"), (tr("经典 Tk 主界面"), "tk")],
+            [(tr("PySide6 主界面(当前)"), "qt"), (tr("经典 Tk 主界面"), "tk")],
             str(self._cfg.get("main_window_backend", "qt") or "qt"), self._theme, min_seg_w=140)
         self.backend_seg.valueChanged.connect(lambda v: self._live({"main_window_backend": v}))
         sec.add(self.backend_seg)
@@ -1202,7 +1312,7 @@ class SettingsDialog(QtWidgets.QDialog):
         sec.add(MutedLabel(tr("放大查看：固定使用 Qt 卡片视图"), self._theme), spacing=8)
         sec.add(MutedLabel(tr("差异扫描：固定使用 Qt 卡片视图"), self._theme))
         sec.add(MutedLabel(tr(
-            "两个列表窗口优先使用 Qt 卡片视图，不提供表格 / 卡片切换；PySide6 不可用时自动回退到经典窗口。"),
+            "两个列表窗口优先使用 Qt 卡片视图，不提供表格 / 卡片切换；PySide6 不可用时才退回经典窗口。"),
             self._theme))
         self._tabs.addTab(page, tr("🗂 放大查看"))
 
@@ -1265,6 +1375,9 @@ class SettingsDialog(QtWidgets.QDialog):
         self._style_btn_tree()
         self.btn_tree.itemDoubleClicked.connect(lambda *_: self._toggle_btn_visible())
         sec.add(self.btn_tree)
+        lay.setStretch(0, 1)
+        lay.setStretch(1, 0)
+        sec.body.setStretch(0, 1)
         self._fill_btn_tree(hidden)
 
         op_row = QtWidgets.QWidget()
@@ -1472,15 +1585,15 @@ class SettingsDialog(QtWidgets.QDialog):
         sec = self._add_section(lay, "close", "🚪", tr("关闭与后台"))
         sec.add(MutedLabel(tr("关闭窗口时："), self._theme))
         self.close_cards = OptionCards(
-            [("tray", tr("收进系统托盘"), tr("程序继续在后台跑")),
+            [("tray", tr("最小化到托盘"), tr("后台继续运行")),
              ("exit", tr("直接退出程序"), tr("结束整个程序")),
              ("ask", tr("每次问我"), tr("关闭时弹一次询问"))],
             str(self._cfg.get("close_action", "ask") or "ask"), self._theme)
         self.close_cards.valueChanged.connect(lambda v: self._live({"close_action": v}))
         sec.add(self.close_cards)
         self.silent_switch = self._switch(
-            sec, "后台静默执行任务（不弹进度/结果窗口，完成后系统通知）", "",
-            "silent_background", False, 8)
+            sec, "后台静默执行任务", "", "silent_background", False, 8)
+        sec.add(MutedLabel(tr("不弹出进度和结果窗口，任务完成后发送系统通知。"), self._theme))
         self._tabs.addTab(page, tr("🚪 后台与退出"))
 
     # ================= 取值（保持旧接口，测试与 _apply_settings 都靠它） =================
