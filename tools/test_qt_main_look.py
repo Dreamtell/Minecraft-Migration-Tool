@@ -432,6 +432,27 @@ class WindowLookTests(unittest.TestCase):
             dialog.close()
             pump(20)
 
+    def test_tray_menu_tracks_theme_while_hidden(self):
+        from ui.qt_main import look
+        from ui.qt_main.tray import QtTray
+        from utils.theme import LIGHT_THEME
+        w = self.make("dark")
+        tray = QtTray(parent=w)
+        menu = tray.tray.contextMenu()
+        self.assertEqual(menu.styleSheet(), look.menu_qss(w.theme))
+        tray.set_close_to_tray(True)
+        w._switch_theme(LIGHT_THEME)
+        w.hide()
+        menu.popup(QtCore.QPoint(40, 40))
+        try:
+            pump(30)
+            self.assertEqual(menu.styleSheet(), look.menu_qss(w.theme))
+            self.assertTrue(menu.testAttribute(QtCore.Qt.WA_TranslucentBackground))
+            self.assertTrue(tray.act_close_to_tray.isChecked())
+            self.assertEqual(menu.grab().toImage().pixelColor(0, 0).alpha(), 0)
+        finally:
+            menu.close()
+
     def test_theme_button_is_icon_only_with_tooltip(self):
         w = self.make("dark")
         self.assertEqual(w.theme_btn.text(), "☀")

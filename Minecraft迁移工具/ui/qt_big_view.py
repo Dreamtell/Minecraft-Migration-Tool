@@ -1593,7 +1593,7 @@ class SmoothCards(_SolidListView, QtWidgets.QListView):
 
     def enable_card_surface(self):
         from ui.qt_card_surface import CardMotion, attach
-        self.motion = CardMotion(self)
+        self.motion = CardMotion(self, CARD_H)
         self.WHEEL_DURATION_S = self.motion.duration
         self.surface = attach(self, CARD_H)
         self.model().modelAboutToBeReset.connect(self._sw_cancel)
@@ -1637,7 +1637,7 @@ class SmoothCards(_SolidListView, QtWidgets.QListView):
         if getattr(self, "surface", None) is None or self.surface.widget.isHidden():
             return super().scrollContentsBy(dx, dy)
         # 由场景图直接合成新位置，不再让 QWidget 移动原生子窗口。
-        self.surface.sync()
+        self.surface.set_offset(self.verticalScrollBar().value())
 
     def paintEvent(self, event):
         if self.surface is not None and not self.surface.widget.isHidden():

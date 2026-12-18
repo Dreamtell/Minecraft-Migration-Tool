@@ -165,7 +165,7 @@ def run(icon_path=None):
     tray = None
     if QtTray.available():
         try:
-            tray = QtTray(icon_path)
+            tray = QtTray(icon_path, parent=win)
             tray.show()
             win.attach_tray(tray, notify_cb=lambda t, m: _send_toast(t, m) or tray.notify(t, m))
         except Exception:

@@ -75,7 +75,7 @@ class ProductionCards(unittest.TestCase):
                         self.assertGreaterEqual(self.bar.value(), before)
                         if not v._sw_busy():
                             break
-                    self.assertEqual(self.bar.value(), 70)
+                    self.assertEqual(self.bar.value(), 78)
                     self.assertFalse(v._sw_busy())
                     frames.append(i)
             self.assertGreater(frames[0], frames[1])
@@ -88,16 +88,16 @@ class ProductionCards(unittest.TestCase):
         wheel(v)
         self.assertEqual(first, self.bar.value())
         wait(280)
-        self.assertEqual(self.bar.value(), 140)
+        self.assertEqual(self.bar.value(), 156)
         wheel(v, -60)
         wait(250)
-        self.assertEqual(self.bar.value(), 175)
+        self.assertEqual(self.bar.value(), 195)
         wheel(v)
         wheel(v, 120)
-        self.assertEqual(self.bar.value(), 175)
+        self.assertEqual(self.bar.value(), 195)
         wheel(v, 0, 11)
         self.assertFalse(v._sw_busy())
-        self.assertEqual(self.bar.value(), 164)
+        self.assertEqual(self.bar.value(), 184)
         wheel(v)
         self.win._jump_to_overview(.6)
         self.assertFalse(v._sw_busy())
@@ -122,13 +122,27 @@ class ProductionCards(unittest.TestCase):
             cards = self.show(win)
             wheel(cards)
             wait(300)
-            self.assertEqual(cards.verticalScrollBar().value(), 70)
+            self.assertEqual(cards.verticalScrollBar().value(), 78)
             if GPU:
-                self.assertEqual(cards.surface.root.property("offset"), 70)
+                self.assertEqual(cards.surface.root.property("offset"), 78)
                 self.assertTrue(cards.surface.keys)
             wheel(cards)
             win.hide()
             self.assertFalse(cards._sw_busy())
+
+    @unittest.skipUnless(GPU, "需要桌面渲染")
+    def test_offset_reuses_rows_until_boundary(self):
+        s = self.view.surface
+        with patch.object(s, "sync", wraps=s.sync) as sync:
+            for pos in (1, 27, 77):
+                self.bar.setValue(pos)
+                self.assertEqual(s.root.property("offset"), pos)
+            sync.assert_not_called()
+            self.bar.setValue(78)
+            sync.assert_called_once()
+            self.assertEqual(min(s.keys), 1)
+            self.bar.setValue(77)
+            self.assertEqual(min(s.keys), 0)
 
     @unittest.skipUnless(GPU, "需要桌面渲染")
     def test_hover_after_wheel(self):
@@ -169,7 +183,7 @@ class ProductionCards(unittest.TestCase):
         self.assertIsNone(v.surface)
         wheel(v)
         wait(250)
-        self.assertEqual(self.bar.value(), 600)
+        self.assertEqual(self.bar.value(), 608)
 
 
 if __name__ == "__main__":

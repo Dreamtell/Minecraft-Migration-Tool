@@ -115,8 +115,17 @@ class QtTray(QtCore.QObject):
         act_exit = menu.addAction(tr("退出"))
         act_exit.triggered.connect(self.exit_requested.emit)
         self._menu = menu               # 持有引用,防止被回收
+        self._sync_menu_theme()
+        menu.aboutToShow.connect(self._sync_menu_theme)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._on_activated)
+
+    def _sync_menu_theme(self):
+        # 托盘菜单是独立弹窗，主窗口隐藏后仍须跟随最近一次换色。
+        from ui.qt_main import look
+        theme = getattr(self.parent(), "theme", None)
+        if theme and self._menu.styleSheet() != look.menu_qss(theme):
+            look.style_menu(self._menu, theme)
 
     @staticmethod
     def available():

@@ -14,10 +14,10 @@ from utils.helpers import trace_exc
 
 class CardMotion:
     """与 QuickCards.qml 相同的速度曲线。每次输入独立推进，同向可叠加。"""
-    step = 70
     duration = .084
 
-    def __init__(self, view):
+    def __init__(self, view, pitch):
+        self.step = pitch
         self.view = weakref.proxy(view)
         self.clear()
 
@@ -57,7 +57,7 @@ class CardMotion:
             event.ignore()
             return
         event.accept()
-        lead = 0. if self.pulses else min(.0118, 1.75 * self.period())
+        lead = 0. if self.pulses else min(.0112, 1.75 * self.period())
         first = math.copysign(min(self.step, abs(delta)), delta)
         self.pulses.append((first, lead))
         if first != delta:
@@ -146,6 +146,7 @@ class Surface(QtCore.QObject):
         self.serial = 0
         self.keys = {}
         self.pointer = None
+        self._first = -1
         self.root.setProperty("pitch", pitch)
         self.root.pulse.connect(view.tick_scroll)
         scene.installEventFilter(self)
@@ -203,6 +204,16 @@ class Surface(QtCore.QObject):
             trace_exc("qt_card_surface", "sync")
             self.failed()
 
+    def set_offset(self, offset):
+        """滚动中的轻量路径。同行移动只改合成偏移，跨行才补充纹理。"""
+        if self.view.surface is not self or not isValid(self.widget):
+            return
+        first = int(offset) // self.pitch
+        if first == self._first:
+            self.root.setProperty("offset", int(offset))
+            return
+        self.sync()
+
     def _sync(self):
         view = self.view
         vp = view.viewport()
@@ -214,6 +225,7 @@ class Surface(QtCore.QObject):
         dpr = vp.devicePixelRatioF()
         count = vp.height() // self.pitch + 2
         first = offset // self.pitch
+        self._first = first
         self.root.setProperty("background", QtGui.QColor(delegate.theme["bg"]))
         self.root.setProperty("slotsCount", count)
         self.root.setProperty("offset", offset)
