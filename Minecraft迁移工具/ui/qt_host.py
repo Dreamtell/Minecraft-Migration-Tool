@@ -362,11 +362,8 @@ def run_host(argv):
                             _th = dict(命令.get("theme") or {})
                             # 全局调色板也要重铺：QTabWidget/滚动条/右键菜单这些
                             # 不走窗口自己的 QSS，只跟着 app palette 走
-                            try:
-                                from ui.qt_big_view import ensure_app
-                                ensure_app(_th)
-                            except Exception:
-                                pass
+                            from ui.qt_palette import apply_palette
+                            apply_palette(app, _th)
                             view.set_theme(_th)
                             写结果({"action": "theme_ok", "kind": kind,
                                     "bg": (命令.get("theme") or {}).get("bg")})

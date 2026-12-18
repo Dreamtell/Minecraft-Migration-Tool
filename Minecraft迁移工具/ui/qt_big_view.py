@@ -4003,7 +4003,7 @@ class QtBigView(QtWidgets.QWidget):
         self.card_delegate.theme = self.theme
         self.card_delegate._pix.clear()
         self.table_model._status_cache = {}
-        ensure_app(self.theme)
+        # 全局调色板由主窗口或 qt_host 统一切换，子窗只重绘自身。
         self._apply_style()
         if getattr(self, "_native_styled", False):
             # 标题栏也跟着换深浅（DWM 对第一次的 dark 有粘性，所以每次都显式写一遍）
@@ -5132,27 +5132,10 @@ def ensure_app(theme: dict = None):
     except Exception:
         pass
     if theme:
-        try:
-            # 只有当前还不是 Fusion 才 setStyle。Qt 的 setStyle 会重新给**每一个存活的
-            # 控件**发 polish 事件（连带重建它们的 style 缓存），窗口越多越慢；这个函数
-            # 每次切主题都会走一遍，无条件 setStyle 就是「多开几个窗口后切主题卡一下」的原因。
-            # 配色真正生效的是下面的 setPalette（很便宜，而且不依赖 style），
-            # 本文件所有外观都是控件级 setStyleSheet/自绘，不靠 setStyle 的副作用。
-            if app.style().objectName().lower() != "fusion":
-                app.setStyle("Fusion")
-            pal = QtGui.QPalette()
-            pal.setColor(QtGui.QPalette.Window, QtGui.QColor(theme.get("bg", "#202020")))
-            pal.setColor(QtGui.QPalette.WindowText, QtGui.QColor(theme.get("fg", "#eeeeee")))
-            pal.setColor(QtGui.QPalette.Base, QtGui.QColor(theme.get("entry_bg", "#2a2a2a")))
-            pal.setColor(QtGui.QPalette.Text, QtGui.QColor(theme.get("fg", "#eeeeee")))
-            pal.setColor(QtGui.QPalette.Button, QtGui.QColor(theme.get("ttk_bg", "#333333")))
-            pal.setColor(QtGui.QPalette.ButtonText, QtGui.QColor(theme.get("fg", "#eeeeee")))
-            pal.setColor(QtGui.QPalette.Highlight, QtGui.QColor(theme.get("card_sel_bar",
-                                                                         "#2f7fd1")))
-            pal.setColor(QtGui.QPalette.HighlightedText, QtGui.QColor("#ffffff"))
-            app.setPalette(pal)
-        except Exception:
-            pass
+        from ui.qt_palette import apply_palette
+        if app.style().objectName().lower() != "fusion":
+            app.setStyle("Fusion")
+        apply_palette(app, theme)
     return app
 
 

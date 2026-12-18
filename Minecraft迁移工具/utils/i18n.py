@@ -2556,6 +2556,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "打开差异窗口失败: {0}": "Could not open the difference window: {0}",
     "差异窗口不可用: {0}": "Difference window unavailable: {0}",
     "保存配置失败: {0}": "Could not save settings: {0}",
+    "配置未能保存，当前更改可能在重启后丢失。": "Could not save settings. Your changes may be lost after restarting.",
     "{0}任务正在执行,现在关闭会中断操作。\n\n请等任务结束后再关闭窗口。": "The {0} task is running; closing now would interrupt it.\n\nClose the window after the task finishes.",
     "已添加 {0} 个模组到清单": "Added {0} mods to the list",
     "检测失败: {0}": "Detection failed: {0}",

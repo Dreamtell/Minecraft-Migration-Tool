@@ -583,7 +583,7 @@ class ThemeRevealTests(_Win):
                 pump(30)
 
     def test_switching_theme_keeps_the_quit_on_last_window_closed_policy(self):
-        """切主题时 ensure_app 会无条件关掉它（那是给独立进程写的），主界面必须原样恢复。"""
+        """主界面切换主题必须保持启动时选择的退出策略。"""
         app = QtWidgets.QApplication.instance()
         before = app.quitOnLastWindowClosed()
         try:
@@ -596,6 +596,148 @@ class ThemeRevealTests(_Win):
             self.assertTrue(app.quitOnLastWindowClosed())
         finally:
             app.setQuitOnLastWindowClosed(before)
+
+
+class ThemeSyncTests(_Win):
+    def setUp(self):
+        from unittest.mock import patch
+        self.probe = self.enterContext(patch.object(self.W, "_probe_network"))
+        super().setUp()
+
+    def test_open_big_view_does_not_reinitialize_the_application(self):
+        from ui.qt_main import fonts
+        w = self.w
+        self.addCleanup(APP.setQuitOnLastWindowClosed, APP.quitOnLastWindowClosed())
+        self.addCleanup(APP.setFont, APP.font())
+        self.addCleanup(APP.setDoubleClickInterval, APP.doubleClickInterval())
+        fonts.install(APP)
+        before = APP.font()
+        APP.setDoubleClickInterval(411)
+        w.mod_text.setPlainText("one.jar\ntwo.jar")
+        w._open_big_view("mod")
+        view = w._big_views["mod"]
+        try:
+            view.table.selectRow(1)
+            for quit_on_close, theme in ((True, DARK_THEME), (False, LIGHT_THEME)):
+                APP.setQuitOnLastWindowClosed(quit_on_close)
+                w._switch_theme(theme)
+                self.assertEqual(APP.quitOnLastWindowClosed(), quit_on_close)
+                self.assertEqual(APP.font().styleStrategy(), before.styleStrategy())
+                self.assertEqual(APP.font().hintingPreference(), before.hintingPreference())
+                self.assertEqual(APP.doubleClickInterval(), 411)
+                self.assertEqual(APP.palette().window().color(), QtGui.QColor(theme["bg"]))
+                self.assertEqual(view.theme["bg"], theme["bg"])
+                self.assertEqual(view.table.currentIndex().row(), 1)
+        finally:
+            view.close()
+
+    def test_log_roles_survive_switch_and_live_append(self):
+        w = self.w
+        w._clear_log()
+        w._switch_theme(DARK_THEME)
+        w.log("【复制阶段】demo", "INFO")
+        w.log("first\nsecond", "SUCCESS")
+        w.log("missing.jar", "ERROR")
+        w._open_big_log_view()
+        w.log("new-error", "ERROR")
+        for theme in (LIGHT_THEME, DARK_THEME):
+            w._switch_theme(theme)
+            for box in (w.log_text, w._log_big_text):
+                doc = box.document()
+                for text, key in (("demo", "log_phase_fg"), ("first", "log_success_fg"),
+                                  ("second", "log_success_fg"), ("missing.jar", "log_error_fg"),
+                                  ("new-error", "log_error_fg")):
+                    fmt = doc.find(text).charFormat()
+                    self.assertEqual(fmt.foreground().color(), QtGui.QColor(theme[key]))
+                    if key == "log_error_fg":
+                        self.assertEqual(fmt.background().color(), QtGui.QColor(theme["danger_bg"]))
+                self.assertEqual(doc.find("demo").charFormat().fontWeight(), QtGui.QFont.Bold)
+            self.assertEqual(w.log_text.document().find("missing.jar").block().userState(), 3)
+            self.assertIn(theme["muted_fg"], w._log_big_count.styleSheet())
+        w._log_big_view.close()
+
+    def test_switch_preserves_log_selection_and_scroll(self):
+        w = self.w
+        w._switch_theme(DARK_THEME)
+        w.log("\n".join("line-%03d" % n for n in range(180)), "INFO")
+        box = w.log_text
+        box.setTextCursor(box.document().find("line-060"))
+        pump(40)
+        before = box.verticalScrollBar().value()
+        self.assertGreater(before, 0)
+        w._toggle_theme()
+        pump(40)
+        self.assertEqual(box.textCursor().selectedText(), "line-060")
+        self.assertEqual(box.verticalScrollBar().value(), before)
+
+    def test_marks_and_status_repaint_without_rescanning(self):
+        from unittest.mock import patch
+        w = self.w
+        w._switch_theme(DARK_THEME)
+        w._on_net_result('{"test":42}')
+        w._world_color_key = "warn_fg"
+        for box in (w.mod_text, w.config_text, w.extra_text):
+            box.setPlainText("exists\nmissing\nduplicate")
+            w._set_check_marks(box, enumerate(("ok", "missing", "dup")))
+        with patch.object(w, "_update_world_status") as scan:
+            self.probe.reset_mock()
+            w._switch_theme(LIGHT_THEME)
+            scan.assert_not_called()
+            self.probe.assert_not_called()
+        self.assertIn(LIGHT_THEME["ok_fg"], w.net_label.styleSheet())
+        self.assertIn(LIGHT_THEME["warn_fg"], w.world_status.styleSheet())
+        for box in (w.mod_text, w.config_text, w.extra_text):
+            marks = box.extraSelections()
+            self.assertEqual([m.format.foreground().color().name() for m in marks],
+                             [LIGHT_THEME[k] for k in ("ok_fg", "fail_fg", "warn_fg")])
+            self.assertEqual(marks[1].format.background().color().alpha(), 40)
+            box.setPlainText("changed")
+            self.assertFalse(box.extraSelections())
+
+    def test_pack_warning_keeps_dialog_and_widgets(self):
+        from ui.qt_main.pack_warning import palette
+        bar = self.w.pack_warning_bar
+        bar.open_dialog()
+        dialog, link = bar._dialog, bar._copy_label
+        for theme in (DARK_THEME, LIGHT_THEME):
+            self.w._switch_theme(theme)
+            self.assertIs(bar._dialog, dialog)
+            self.assertTrue(dialog.isVisible())
+            self.assertIs(bar._copy_label, link)
+            self.assertIn(palette(theme is DARK_THEME)["main"], link.styleSheet())
+        dialog.close()
+
+    def test_animation_failure_and_resize_release_the_overlay(self):
+        from unittest.mock import patch
+        from ui.qt_frame_anim import FrameAnim
+        from utils import anim, fx
+        w = self.w
+        shot = w.grab()
+        held = anim._hr_holders
+        with patch.object(fx, "anim_scale", return_value=1.0):
+            with patch.object(FrameAnim, "start", side_effect=RuntimeError("test")) as start:
+                self.assertFalse(w._play_theme_reveal(shot))
+                start.assert_called_once()
+            self.assertEqual(anim._hr_holders, held)
+            self.assertFalse(any(c.isVisible() for c in w.children() if hasattr(c, "_reveal")))
+            self.assertTrue(w._play_theme_reveal(shot))
+            w.resize(w.width() + 10, w.height())
+            self.assertFalse(any(c.isVisible() for c in w.children() if hasattr(c, "_reveal")))
+            self.assertEqual(anim._hr_holders, held)
+
+    def test_failed_save_warns_in_both_paths_and_cancels_success(self):
+        from unittest.mock import patch
+        w = self.w
+        with patch("ui.qt_main.window.save_raw_config", return_value=False), \
+                patch.object(w, "toast") as toast:
+            w._log_saved_soon()
+            w._toggle_theme()
+            self.assertFalse(w._log_saved_timer.isActive())
+            self.assertEqual(toast.call_args.args[1], "error")
+            toast.reset_mock()
+            w._apply_settings({"theme": "light"}, silent=False)
+            self.assertEqual(toast.call_args.args[1], "error")
+            self.assertFalse(w._log_saved_timer.isActive())
 
 
 if __name__ == "__main__":

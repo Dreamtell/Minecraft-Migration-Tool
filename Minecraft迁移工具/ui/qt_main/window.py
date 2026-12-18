@@ -2,7 +2,6 @@
 """Qt主窗口顶层框架:布局组装、配置管理、主题切换(完整版:含三清单页+迁移执行)。"""
 import sys
 import os
-import math
 import threading
 import time
 from pathlib import Path
@@ -23,12 +22,14 @@ from utils.config import load_raw_config, save_raw_config, CONFIG_FILE
 from core import config_schema
 from utils.theme import LIGHT_THEME, DARK_THEME
 from ui.qt_main.pack_warning import palette as palette_warn
-from ui.qt_main import accent, look
+from ui.qt_main import accent, look, theme_transition
+from ui.qt_main.theme_transition import _LiveThemeCover  # 保留现有探针的导入路径
 from ui.qt_main import fonts
 from ui.qt_main.grad_button import GradientButton, HoloGradientButton, RadarGradientButton, tk
 from ui.qt_main.rounded_edit import RoundedLineEdit
 from ui.qt_big_view import SmoothTextEdit
 from ui.qt_frame_anim import FrameAnim
+from ui.qt_palette import apply_palette
 from ui.qt_main.switch_row import SwitchRow
 from ui.qt_main.settings_widgets import SegmentedControl, _c, _mix, _fg_on
 from ui.qt_main.main_tabs import MainTabs, _Bar as _TabBarTypes
@@ -57,12 +58,6 @@ def _btn_row_gap():
     也是 int(round(...)) 落地的）。
     """
     return int(round(tk(10)))
-
-
-# 主题圆形揭示的羽化宽度(像素):固定值,不随半径缩放(见 _play_theme_reveal)。
-_REVEAL_FEATHER = 8.0
-_REVEAL_MAX_MS = 420
-
 
 
 class ListEdit(_SmoothWheel, QtWidgets.QTextEdit):
@@ -500,67 +495,6 @@ class _完成卡片(_precheck_mod._Card):
                 break
 
 
-class _LiveThemeCover(QtWidgets.QWidget):
-    """换肤时复用透明控件层，让解码线程送来的帧能直接显示在控件下方。"""
-
-    def __init__(self, window, background, foreground):
-        super().__init__(window)
-        self.background = background
-        self.front = foreground
-        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
-        self.setAttribute(QtCore.Qt.WA_OpaquePaintEvent)
-        self.setGeometry(window.rect())
-        background.destroyed.connect(self.deleteLater)
-        if background._video_layer is None:
-            self.show()
-            self.raise_()
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        layer = self.background._video_layer
-        if layer is not None:
-            layer.set_foreground_veil(True)
-
-    def hideEvent(self, event):
-        layer = self.background._video_layer
-        if layer is not None:
-            layer.set_foreground_veil(False)
-        super().hideEvent(event)
-
-    def present(self):
-        # 全窗 QSS 会同步重设大量控件。只取已经解码好的帧，不嵌套事件循环。
-        if self.background._video_layer is None and self.background.take_pending_frame():
-            self.repaint()
-
-    def paintEvent(self, event):
-        st = getattr(self, "_reveal", None)
-        if st and st["r"] > st["drawn_radius"]:
-            # 圆只扩大，Source 将旧控件连同透明度一起替换，避免双层残影。
-            ip = QtGui.QPainter(self.front)
-            ip.setRenderHint(QtGui.QPainter.Antialiasing)
-            ip.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
-            circle = QtGui.QPainterPath()
-            circle.addEllipse(QtCore.QPointF(st["cx"], st["cy"]), st["r"], st["r"])
-            ip.setClipPath(circle)
-            ip.drawPixmap(0, 0, st["new"])
-            ip.end()
-            st["drawn_radius"] = st["r"]
-        p = QtGui.QPainter(self)
-        if self.background._video_layer is not None:
-            # 直接替换 backing store 中的前景（含 alpha），视频仍由底层 GL 合成。
-            # 保留 WA_OpaquePaintEvent 避免把被快照覆盖的控件全部重画。
-            p.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
-            p.drawPixmap(0, 0, self.front)
-            p.end()
-            return
-        offset = self.background.mapTo(self.window(), QtCore.QPoint())
-        p.translate(offset)
-        self.background.draw_media(p, event.rect().translated(-offset))
-        p.translate(-offset)
-        p.drawPixmap(0, 0, self.front)
-        p.end()
-
-
 class QtMainWindow(QtWidgets.QMainWindow):
     """Qt版主界面(第一阶段:主流程骨架)。
 
@@ -679,6 +613,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        # 快照尺寸已失效，立即露出按新尺寸排版的实时界面。
+        theme_transition.cancel(self)
         if hasattr(self, "log_text"):
             self._resize_log_area()
             self._update_log_hint()
@@ -688,10 +624,20 @@ class QtMainWindow(QtWidgets.QMainWindow):
 
     def _apply_theme(self):
         """应用主题:全局样式表(look.build_qss)+ 标题栏深浅色。"""
+        app = QtWidgets.QApplication.instance()
+        # 这里只同步更新已有控件，不创建窗口。暂停仅监听 Show 的全局动效过滤器，
+        # 避免整棵控件树的 PaletteChange / StyleChange 都回调 Python。
+        motion = getattr(app, "_interaction_motion", None)
+        if motion is not None:
+            app.removeEventFilter(motion)
         try:
+            apply_palette(app, self.theme)
             self.setStyleSheet(look.build_qss(self.theme))
         except Exception as e:
             print(f"[Qt主窗口] 应用主题失败: {e}")
+        finally:
+            if motion is not None:
+                app.installEventFilter(motion)
         if self.isVisible():
             self._style_titlebar()
         for sec in self.findChildren(look.SectionFrame):
@@ -743,38 +689,18 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self.config["theme"] = new_name
         self._switch_theme(accent.palette(LIGHT_THEME if is_dark else DARK_THEME,
                                          self.config.get("theme_accent")), reveal=True)
-        try:
-            save_raw_config({"theme": new_name})
-        except Exception:
-            pass
+        if not self._persist_config({"theme": new_name}):
+            return
         self.log(trp("主题已切换为: {0}", new_name), "INFO")
         self.toast(tr("🌙 已切换到深色主题") if new_name == "dark" else tr("☀️ 已切换到浅色主题"),
                    "ok", key="theme")
 
     def _switch_theme(self, theme, reveal=False):
         """顶栏和设置页共用换肤流程。动态背景在同步换肤期间也能显示最新帧。"""
-        old_shot = None
-        cover = None
-        try:
-            from ui.qt_main.backdrop import Backdrop
-            bg = self.findChild(Backdrop)
-            # 连续点击或途中关闭特效也要先撤掉旧浮层，避免抓到上一帧。
-            for child in self.children():
-                if getattr(child, "_reveal", None) is not None:
-                    child.hide()
-                    child.deleteLater()
-            if fx.anim_scale() > 0:
-                if bg is not None and bg.isVisible() and bg.is_animated() and (
-                        reveal or bg._video_layer is None):
-                    old_shot = bg.grab_foreground()
-                    if not old_shot.isNull():
-                        cover = _LiveThemeCover(self, bg, old_shot)
-                elif reveal:
-                    old_shot = self.grab()
-        except Exception:
-            old_shot = None
+        old_shot, cover = theme_transition.capture(self, reveal)
+        previous = self.theme
         self.theme = theme
-        # 应用级过滤器只处理鼠标按下，批量换肤时无需为每次样式变动回调 Python。
+        # 批量套用 QSS 时暂停应用级过滤器，避免为每个控件的样式变化回调 Python。
         suspend_filter = self._app_filter_on
         animating = False
         if suspend_filter:
@@ -785,7 +711,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
             self._apply_theme()
             if cover:
                 cover.present()
-            self._after_theme_change(cover)
+            self._after_theme_change(previous, cover)
             if cover:
                 cover.present()
                 cover.hide()
@@ -795,209 +721,10 @@ class QtMainWindow(QtWidgets.QMainWindow):
             if suspend_filter:
                 self._attach_app_event_filter()
             if cover and not animating:
-                cover.hide()
-                cover.deleteLater()
+                theme_transition.dispose(cover)
 
     def _play_theme_reveal(self, shot, cover=None):
-        """主题切换的圆形揭示，从鼠标位置扩散。
-
-        不用 setMask：窗口遮罩只有 0/1 两档，圆边会是硬锯齿，和这套自绘控件的圆角
-        观感打架。这里把旧画面画进一个浮层，每帧挖掉圆内的旧像素，边缘带抗锯齿过渡。
-
-        性能（以前掉帧的三处，都已按实测改掉）：
-          · 底图只转一次 ARGB32 副本（旧实现每帧 new 一张整窗 QImage）；
-          · 浮层是**不透明**的：洞里画的是切主题后立刻截的新画面，所以 Qt 不必
-            每帧把底下几十个自绘控件重画一遍（实测那占了大头：每帧 20+ 个控件、
-            800 万像素）；
-          · 圆只会变大，所以每帧只重做一小圈：按本次 paint 的区域恢复底图 + 重新
-            挖洞，再只把这圈贴上去（开销与窗口面积无关，实测单帧绘制 4~5ms → 1ms）；
-          · 节拍沿用 FrameAnim（按刷新率排帧，不是 QVariantAnimation 的 16ms），
-            再加 anim.hold() 让 Windows 别用 15.6ms 的粗粒度把节拍压回 ~40 帧。
-        """
-        try:
-            scale = float(fx.anim_scale())
-        except Exception:
-            scale = 1.0
-        if shot is None or shot.isNull() or scale <= 0.0:
-            return
-        try:
-            origin = self.mapFromGlobal(QtGui.QCursor.pos())
-            # 末帧半径 = 到最远角的距离 + 羽化宽度(不再像以前那样留 20% 余量)。
-            # 以前羽化带是半径的 10%,半径越大带越宽,只能多跑一截才能把最远角
-            # 擦干净;现在羽化固定 8px,半径走满时内径正好 = far,最远角落在
-            # 渐变实心区里(alpha=1),一定擦得掉。少掉的余量还让圆在动画期间
-            # 一直在动 —— 以前跑到 85% 进度整窗就没变化了,后面 15% 白等。
-            far = ((max(origin.x(), self.width() - origin.x()) ** 2
-                    + max(origin.y(), self.height() - origin.y()) ** 2) ** 0.5)
-            feather = _REVEAL_FEATHER
-            radius_max = far + feather
-            # ⚠ grab() 得到的位图通常**没有 alpha 通道**，直接 DestinationOut
-            # 擦出来是黑色；必须先转成 ARGB32_Premultiplied 再挖洞。
-            if cover is None:
-                base = shot.toImage().convertToFormat(QtGui.QImage.Format_ARGB32_Premultiplied)
-                if base.isNull():
-                    return
-                work = base.copy()
-            # 上一次揭示还没走完又切了主题：先把旧浮层撤掉。否则下面 grab() 会把
-            # 旧的「半揭示」画面一起截成新画面，新动画收尾时会从那张旧图跳一下。
-            for _old in self.findChildren(QtWidgets.QWidget):
-                if getattr(_old, "_reveal", None) is not None:
-                    try:
-                        _old.hide()
-                        _old.deleteLater()
-                    except RuntimeError:
-                        pass
-            # 新画面也截一张：浮层随即声明为「不透明」，自己负责把洞里的新界面
-            # 画出来。否则 Qt 认为浮层是半透明的，每帧都要把它底下那几十个
-            # 自绘控件重画一遍 —— 实测那才是掉帧的大头（每帧 20+ 个控件、
-            # 800 万像素），按环重绘只能省掉浮层自己那点活。
-            try:
-                new_shot = cover.background.grab_foreground() if cover else self.grab()
-            except Exception:
-                new_shot = None
-            if cover:
-                if new_shot is None or new_shot.isNull():
-                    return
-                overlay = cover
-                overlay._reveal = {"new": new_shot, "cx": origin.x(), "cy": origin.y(),
-                                   "r": 0.0, "drawn_radius": 0.0}
-            else:
-                overlay = QtWidgets.QWidget(self)
-                overlay.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
-                if new_shot is not None:
-                    overlay.setAttribute(QtCore.Qt.WA_OpaquePaintEvent, True)
-                else:
-                    overlay.setAttribute(QtCore.Qt.WA_NoSystemBackground, True)
-                overlay.setGeometry(self.rect())
-                overlay._reveal = {
-                    "base": base, "work": work, "new": new_shot,
-                    "cx": float(origin.x()), "cy": float(origin.y()), "r": 0.0,
-                    # 圆心/半径是逻辑像素，只有位图源矩形需要换算设备像素。
-                    "dpr": float(base.devicePixelRatio() or 1.0),
-                }
-
-            def paint(_e, ov=overlay):
-                st = getattr(ov, "_reveal", None)
-                if not st:
-                    return
-                p = QtGui.QPainter(ov)
-                r = st["r"]
-                # 刷新区 = 本次 paint 的区域（step() 给的是当前圆的整个包围盒）。
-                # ⚠ 一定要**整块重画**，不能只画"环"：早期版本按半径只刷新一圈，
-                # 条带近似覆盖不到的窄缝就永远停在旧主题上（表现为满屏横条）。
-                # 每次刷新区都从底图重新恢复 + 重新挖洞，是幂等的。
-                rect = _e.rect().intersected(ov.rect())
-                if rect.isEmpty():
-                    p.end()
-                    return
-                # ⚠ 坐标系有两套，别混：
-                #   · 任何 QPainter（画在控件上，或画在带 DPR 的 QImage 上）的坐标都是
-                #     **逻辑**像素 —— 画笔自己会乘 DPR。paint 的事件 rect、圆心、半径
-                #     都是逻辑的，直接给 work 的画笔用，不能再乘 DPR（乘了就是
-                #     双重缩放：圆外的旧画面被放大 DPR 倍）。
-                #   · 只有 drawImage/drawPixmap 的**源矩形**按位图自身的设备像素解释、
-                #     不认 DPR。直接拿逻辑 rect 当源矩形，只会取到整图左上的 1/DPR 再
-                #     拉满：切主题的一瞬间画面像"布局突然变大"。
-                # 所以只有源矩形（dev）换算成设备像素，其余一律保持逻辑像素。
-                dpr = st.get("dpr", 1.0) or 1.0
-                dev = QtCore.QRectF(rect.x() * dpr, rect.y() * dpr,
-                                    rect.width() * dpr, rect.height() * dpr)
-                logical = QtCore.QRectF(rect)
-                ip = QtGui.QPainter(st["work"])
-                ip.setRenderHint(QtGui.QPainter.Antialiasing, True)
-                ip.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
-                ip.drawImage(logical, st["base"], dev)     # 恢复底图（只这一块）
-                ip.setCompositionMode(QtGui.QPainter.CompositionMode_DestinationOut)
-                r_log = max(1.0, r)
-                grad = QtGui.QRadialGradient(QtCore.QPointF(st["cx"], st["cy"]), r_log)
-                # 羽化宽度固定(不随半径变宽):半径越小羽化越窄,末帧 r 走满时
-                # 整块画面的 alpha 都归零,不会在最远角留旧主题的淡影。
-                fill = min(_REVEAL_FEATHER, max(0.5, r_log * 0.5))
-                solid = max(0.0, 1.0 - fill / max(1.0, r_log))
-                grad.setColorAt(0.0, QtGui.QColor(0, 0, 0, 255))
-                grad.setColorAt(solid, QtGui.QColor(0, 0, 0, 255))
-                grad.setColorAt(1.0, QtGui.QColor(0, 0, 0, 0))
-                ip.setPen(QtCore.Qt.NoPen)
-                ip.setBrush(QtGui.QBrush(grad))
-                ip.drawEllipse(QtCore.QPointF(st["cx"], st["cy"]), r_log, r_log)
-                ip.end()
-                # 不透明浮层要先把洞里的新界面铺上（只在本区域，成本随刷新面积）；
-                # 万一没截到新画面就退回半透明浮层，直接叠在实时界面上。
-                if st.get("new") is not None:
-                    # PySide 的 drawPixmap 不做 QRect/QRectF 混搭重载，目标和源统一用 QRectF。
-                    # new 的 DPR 单独取：理论上和 base 同源，但测试里可能是自造位图。
-                    nd = float(st["new"].devicePixelRatio() or 1.0)
-                    dev_new = QtCore.QRectF(rect.x() * nd, rect.y() * nd,
-                                            rect.width() * nd, rect.height() * nd)
-                    p.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
-                    p.drawPixmap(QtCore.QRectF(rect), st["new"], dev_new)
-                    p.setCompositionMode(QtGui.QPainter.CompositionMode_SourceOver)
-                p.drawImage(QtCore.QRectF(rect), st["work"], dev)
-                p.end()
-
-            if cover is None:
-                overlay.paintEvent = paint
-            overlay.show()
-            overlay.raise_()
-            if cover:
-                cover.present()
-
-            anim = FrameAnim(overlay)
-            anim.setStartValue(0.0)
-            anim.setEndValue(1.0)
-            anim.setDuration(max(1, min(_REVEAL_MAX_MS, round(300 * scale))))
-            anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
-
-            def step(value):
-                try:
-                    st = overlay._reveal
-                    new_r = max(1.0, radius_max * float(value))
-                    st["r"] = new_r
-                    if cover and cover.background._video_layer is None:
-                        overlay.update()
-                        return
-                    # 圆只变大，所以「本帧圆形包围盒」就覆盖了所有需要更新的像素：
-                    # 盒内整块重画（见 paint），盒外沿用上一帧的结果必然正确。
-                    half = int(math.ceil(new_r)) + 2
-                    rect = QtCore.QRect(int(st["cx"]) - half, int(st["cy"]) - half,
-                                        half * 2, half * 2)
-                    overlay.update(rect)
-                except RuntimeError:
-                    pass
-
-            # 揭示期间把 Windows 定时器精度提到 1ms：FrameAnim 已经按刷新率排帧，
-            # 但系统默认 15.6ms 粒度会把 7ms 的节拍压回 ~40 帧（Tk 的 FrameLoop
-            # 也是靠 anim.hold() 吃满刷新率）。走完/浮层先没了都要还回去。
-            holder = {"held": False, "released": False}
-
-            def _hold():
-                if holder["held"]:
-                    return
-                holder["held"] = True
-                try:
-                    from utils import anim as _anim
-                    _anim.hold()
-                except Exception:
-                    pass
-
-            def _release(*_a):
-                if not holder["held"] or holder["released"]:
-                    return
-                holder["released"] = True
-                try:
-                    from utils import anim as _anim
-                    _anim.release()
-                except Exception:
-                    pass
-
-            overlay.destroyed.connect(_release)
-            anim.valueChanged.connect(step)
-            anim.finished.connect(lambda: (overlay.hide(), overlay.deleteLater(), _release()))
-            _hold()
-            anim.start()
-            return True
-        except Exception:
-            return False
+        return theme_transition.play(self, shot, cover)
 
     def _repaint_list_labels(self):
         """清单页顶上的灰色说明 / 红色警告是手动上的色(不走全局 QSS),切主题要重新上色。"""
@@ -1013,104 +740,42 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 lab.setStyleSheet(f"color: {fail};")
         self._repaint_check_legend()
 
-    def _after_theme_change(self, cover=None):
-        """换主题后:刷新那些按状态手动上色、不走全局 QSS 的控件(都是幂等的)。"""
-        # 全局调色板先重铺：对话框/放大查看/原生控件只跟着 app palette 走，
-        # 只重设本窗 QSS 的话它们还停在旧主题（"切了主题详情窗还是深色"）
-        # ⚠ ensure_app 是给「放大查看 / 大视图独立进程」写的：那里 Tk 主进程还在，
-        # 所以它无条件 app.setQuitOnLastWindowClosed(False)。主界面复用它会把这个
-        # 设置一起改掉 —— 切一次主题后关窗就退不出程序了。调用前后原样恢复。
+    def _sync_theme_target(self, target):
+        update = getattr(target, "set_theme", None)
+        if not callable(update):
+            return
         try:
-            from ui.qt_big_view import ensure_app
-            app = QtWidgets.QApplication.instance()
-            keep_quit = app.quitOnLastWindowClosed() if app is not None else True
-            try:
-                ensure_app(self.theme)
-            finally:
-                if app is not None:
-                    app.setQuitOnLastWindowClosed(keep_quit)
-        except Exception:
-            pass
-        if cover:
-            cover.present()
-        for _v in list((getattr(self, "_big_views", {}) or {}).values()):
-            _fn = getattr(_v, "set_theme", None)
-            if callable(_fn):
-                try:
-                    _fn(self.theme)
-                except Exception:
-                    pass
-        diff_view = getattr(self, "_diff_view", None)
-        _fn = getattr(diff_view, "set_theme", None)
-        if callable(_fn):
-            try:
-                _fn(self.theme)
-            except Exception:
-                pass
-        # 设置窗还开着时也要跟着换：它的配色是构造时冻结的（页签条 / 分区卡 /
-        # 开关 / 滑杆 /「界面按钮」树都缓存了颜色），只换全局 QSS 它不会跟。
-        dlg = getattr(self, "_settings_dlg", None)
-        if dlg is not None:
-            try:
+            update(self.theme)
+        except Exception as exc:
+            # 子窗关闭时 C++ 对象可能已销毁，不能中断其余窗口的更新。
+            print(f"[Qt] {type(target).__name__}: {exc}", file=sys.stderr)
+
+    def _after_theme_change(self, previous, cover=None):
+        """换主题后:刷新那些按状态手动上色、不走全局 QSS 的控件(都是幂等的)。"""
+        # 非模态窗口由主窗统一派发，同一轮只更新一次全局调色板。
+        for view in list(getattr(self, "_big_views", {}).values()):
+            self._sync_theme_target(view)
+        for name in ("_diff_view", "_settings_dlg", "_crash_win", "_chunk_win",
+                     "_net_chart", "_msg_dock", "_toast_host"):
+            target = getattr(self, name, None)
+            if target is not None:
                 if cover:
                     cover.present()
-                dlg.set_theme(self.theme)
-                if cover:
-                    cover.present()
-            except RuntimeError:            # 底层 C++ 对象已经销毁
-                self._settings_dlg = None
-            except Exception:
-                pass
-        # 崩溃诊断窗还开着时也一样：卡片配色是构造时按主题算的，只换全局 QSS 不跟
-        crash = getattr(self, "_crash_win", None)
-        if crash is not None:
-            try:
-                crash.set_theme(self.theme)
-            except RuntimeError:
-                self._crash_win = None
-            except Exception:
-                pass
-        # 区块管理窗同理：配色与按钮描边都是构造时算的
-        chunk = getattr(self, "_chunk_win", None)
-        if chunk is not None:
-            try:
-                chunk.set_theme(self.theme)
-            except RuntimeError:
-                self._chunk_win = None
-            except Exception:
-                pass
-        # 源/目标路径卡里那行小链接的颜色也是构造时算的
-        for link_attr in ("crash_link", "target_crash_link"):
-            cl = getattr(self, link_attr, None)
-            if cl is not None:
-                try:
-                    cl.set_theme(self.theme)
-                except Exception:
-                    pass
-        if hasattr(self, "tabs"):
-            self.tabs.set_theme(self.theme)
-        for hint in getattr(self, "_empty_hints", ()):
+                self._sync_theme_target(target)
+        for name in ("crash_link", "target_crash_link", "tabs", "log_overview",
+                     "_log_big_overview", "bottom_bar", "edit_switch", "dry_run_check",
+                     "overwrite_check"):
+            self._sync_theme_target(getattr(self, name, None))
+        for hint in self._empty_hints:
             hint.set_theme(self.theme)
-        overview = getattr(self, "log_overview", None)
-        if overview is not None:
-            overview.set_theme(self.theme)
-        big_overview = getattr(self, "_log_big_overview", None)
-        if big_overview is not None:
-            big_overview.set_theme(self.theme)
-        big_jump = getattr(self, "log_big_jump", None)
-        if big_jump is not None:
-            big_jump.set_theme(self.theme)
-        if getattr(self, "bottom_bar", None) is not None:
-            self.bottom_bar.set_theme(self.theme)
-            # 底栏那几颗自绘按钮的圆角底色跟着底栏走(不是主题 bg)
-            _pin = getattr(self.bottom_bar, "pin_btn", None)
-            if hasattr(_pin, "set_corner_bg"):
-                _pin.set_corner_bg(self.theme.get("bottom_bg", self.theme.get("bg")))
-        for _sw in (getattr(self, "edit_switch", None), getattr(self, "dry_run_check", None),
-                    getattr(self, "overwrite_check", None)):
-            if _sw is not None:
-                _sw.set_theme(self.theme)
-        for fn in (self._update_world_status, self._refresh_msg_badge,
+        # 两个回到底部按钮均为 GradientButton，已在 _apply_theme 中更新。
+        pin = getattr(self.bottom_bar, "pin_btn", None)
+        if hasattr(pin, "set_corner_bg"):
+            pin.set_corner_bg(self.theme.get("bottom_bg", self.theme.get("bg")))
+        self._refresh_log_colors(previous)
+        if any(previous.get(key) != self.theme.get(key) for key in ("ok_fg", "fail_fg", "warn_fg")):
+            self._refresh_check_colors()
+        for fn in (self._repaint_world_status, self._refresh_msg_badge,
                    self._repaint_path_status, self._repaint_list_labels,
                    self._repaint_conflict_row):
             try:
@@ -1120,24 +785,15 @@ class QtMainWindow(QtWidgets.QMainWindow):
         if hasattr(self, "theme_btn"):
             self.theme_btn.setText(self._theme_btn_label())
             self.theme_btn.set_icon("sun" if look.is_dark(self.theme) else "moon")
-        dock = getattr(self, "_msg_dock", None)
-        if dock is not None:
-            dock.set_theme(self.theme)
         if hasattr(self, "start_btn") and hasattr(self.start_btn, "set_dark"):
             self.start_btn.set_dark(look.is_dark(self.theme))
-        host = getattr(self, "_toast_host", None)
-        if host is not None:
-            host.set_theme(self.theme)
         bar = getattr(self, "pack_warning_bar", None)
         if bar is not None:
             bar.set_dark(look.is_dark(self.theme))
             self._layout_pack_warning()
-        chart = getattr(self, "_net_chart", None)
-        if chart is not None:
-            chart.set_theme(self.theme)
-        # 网络灯的颜色也是手动设的:重新探一次就会按新主题上色
-        if hasattr(self, "net_label") and not getattr(self, "_net_probe_running", False):
-            self._probe_network()
+        # 只重绘上一次探测的状态。真实探测由原有定时器调度。
+        key = getattr(self, "_net_color_key", "muted_fg")
+        self.net_label.setStyleSheet(f"color: {self.theme.get(key, '#888')};")
 
     def _open_settings(self):
         """打开设置窗。设置窗是「改完即生效」（同 Tk），这里不再需要取返回值。
@@ -1357,8 +1013,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self.config["language"] = new_lang
 
         # 6) 持久化(save_config 以 self.config 为底重建回写)
-        self.save_config()
-        if not silent:
+        if self.save_config() and not silent:
             self.toast(tr("⚙️ 设置已保存"), "ok", key="settings")
 
     def _build_ui(self):
@@ -2263,19 +1918,21 @@ class QtMainWindow(QtWidgets.QMainWindow):
             src = self.source_path
             world = self.world_name
             if not src or not world:
+                self._world_color_key = None
                 self.world_status.setText("")
                 return
             saves = Path(src) / "saves" / world
-            if saves.is_dir():
-                self.world_status.setText(tr("✅ 存档存在"))
-                self.world_status.setStyleSheet(
-                    f"color: {self.theme.get('ok_fg', '#2e7d32')};")
-            else:
-                self.world_status.setText(tr("⚠️ 源中无此存档"))
-                self.world_status.setStyleSheet(
-                    f"color: {self.theme.get('warn_fg', '#e65100')};")
+            exists = saves.is_dir()
+            self._world_color_key = "ok_fg" if exists else "warn_fg"
+            self.world_status.setText(tr("✅ 存档存在") if exists else tr("⚠️ 源中无此存档"))
+            self._repaint_world_status()
         except Exception:
             pass
+
+    def _repaint_world_status(self):
+        key = getattr(self, "_world_color_key", None)
+        if key:
+            self.world_status.setStyleSheet(f"color: {self.theme[key]};")
 
     def _browse_source(self):
         """浏览源路径。"""
@@ -2883,6 +2540,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         else:
             text, key = tr("● 网络未连接"), "fail_fg"
         self.net_label.setText(text)
+        self._net_color_key = key
         self.net_label.setStyleSheet(f"color: {self.theme.get(key, '#888')};")
         self.net_label.setToolTip("\n".join(
             "%s:%s" % (k, ("%d ms" % v) if v else tr("不通")) for k, v in res.items()))
@@ -2959,6 +2617,51 @@ class QtMainWindow(QtWidgets.QMainWindow):
         box.setExtraSelections([])
         self._refresh_badges()
 
+    _MARK_ROLE = QtGui.QTextFormat.UserProperty + 1
+
+    def _mark_formats(self):
+        formats = {}
+        for state, color in self._check_mark_colors().items():
+            fmt = QtGui.QTextCharFormat()
+            fmt.setProperty(self._MARK_ROLE, state)
+            fmt.setForeground(QtGui.QColor(color))
+            if state != "ok":
+                bg = QtGui.QColor(color)
+                bg.setAlpha(40)
+                fmt.setBackground(bg)
+            formats[state] = fmt
+        return formats
+
+    def _refresh_check_colors(self):
+        formats = self._mark_formats()
+        for box in (self.mod_text, self.config_text, self.extra_text):
+            if not box.property("_check_marks_hooked"):
+                continue
+            selections = box.extraSelections()
+            for sel in selections:
+                state = sel.format.property(self._MARK_ROLE)
+                if state in formats:
+                    sel.format = formats[state]
+            box.setExtraSelections(selections)
+
+    def _set_check_marks(self, box, rows):
+        formats = self._mark_formats()
+        sels = []
+        doc = box.document()
+        for line_no, state in rows:
+            block = doc.findBlockByNumber(line_no)
+            if block.isValid():
+                sel = QtWidgets.QTextEdit.ExtraSelection()
+                cur = QtGui.QTextCursor(block)
+                cur.select(QtGui.QTextCursor.LineUnderCursor)
+                sel.cursor = cur
+                sel.format = formats[state]
+                sels.append(sel)
+        box.setExtraSelections(sels)
+        if not box.property("_check_marks_hooked"):
+            box.textChanged.connect(self._clear_check_marks)
+            box.setProperty("_check_marks_hooked", True)
+
     def _check_list(self, kind):
         """检查清单条目在源实例里是否存在:逐行上色(存在=绿,缺失=红,重复=黄)。"""
         from core.list_check import check
@@ -2980,29 +2683,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
             self.toast(trp("⚠️ 当前{0}清单为空", label), "warn")
             return
 
-        colors = self._check_mark_colors()
-        sels = []
-        doc = box.document()
-        for line_no, st in r["rows"].items():
-            blk = doc.findBlockByNumber(line_no)
-            if not blk.isValid():
-                continue
-            sel = QtWidgets.QTextEdit.ExtraSelection()
-            cur = QtGui.QTextCursor(blk)
-            cur.select(QtGui.QTextCursor.LineUnderCursor)
-            sel.cursor = cur
-            sel.format.setForeground(QtGui.QColor(colors[st]))
-            if st != "ok":
-                bg = QtGui.QColor(colors[st])
-                bg.setAlpha(40)
-                sel.format.setBackground(bg)
-            sels.append(sel)
-        box.setExtraSelections(sels)
-        # 文本一改,颜色就和内容对不上了:下次编辑时清掉。
-        # 用标志记"连没连过":对没连过的槽 disconnect,PySide6 会打 RuntimeWarning
-        if not box.property("_check_marks_hooked"):
-            box.textChanged.connect(self._clear_check_marks)
-            box.setProperty("_check_marks_hooked", True)
+        self._set_check_marks(box, r["rows"].items())
 
         self.log(trp("🔎 {0}清单检查:存在 {1} · 缺失 {2} · 重复 {3}",
                      label, r["ok"], r["missing"], r["dup"]),
@@ -4298,6 +3979,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
             v = QtWidgets.QVBoxLayout(win)
             toolbar = QtWidgets.QHBoxLayout()
             self._log_big_count = QtWidgets.QLabel("")
+            self._log_big_count.setProperty("_role", "list_hint")
             self._log_big_count.setStyleSheet(
                 f"color: {self.theme.get('muted_fg', '#888')};")
             toolbar.addWidget(self._log_big_count)
@@ -4345,7 +4027,10 @@ class QtMainWindow(QtWidgets.QMainWindow):
         box = getattr(self, "_log_big_text", None)
         if box is None:
             return
-        box.setHtml(self.log_text.document().toHtml())
+        self._flush_log_fades()
+        # HTML 往返会丢弃配色角色，直接复制富文本片段。
+        box.clear()
+        box.textCursor().insertFragment(QtGui.QTextDocumentFragment(self.log_text.document()))
         box.moveCursor(QtGui.QTextCursor.End)
         box.ensureCursorVisible()
         # 整份重建后视口就在底部:未读归零、浮动按钮收起
@@ -4407,7 +4092,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
             self._log_big_count_anim = None
         anim.deleteLater()
 
-    def _append_big_log(self, message, color):
+    def _append_big_log(self, message, fmt):
         """放大窗口开着时,把新的一行跟着追加进去(实时跟随)。"""
         win = getattr(self, "_log_big_view", None)
         box = getattr(self, "_log_big_text", None)
@@ -4422,8 +4107,6 @@ class QtMainWindow(QtWidgets.QMainWindow):
             self._log_big_unread = int(getattr(self, "_log_big_unread", 0) or 0) + 1
         cur = QtGui.QTextCursor(box.document())
         cur.movePosition(QtGui.QTextCursor.End)
-        fmt = QtGui.QTextCharFormat()
-        fmt.setForeground(QtGui.QColor(color))
         cur.insertText(message + "\n", fmt)
         # 同上:上限到了就批量裁,别让 Qt 逐行裁(迁移时这里是同一个瓶颈)
         trimmed_px = self._trim_log_head(box)
@@ -4640,29 +4323,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
             rows, names = missing_mod_rows(src, self.mod_text.toPlainText())
         except Exception:
             return []
-        box = self.mod_text
-        if not rows:
-            return names
-        doc = box.document()
-        sels = []
-        red = QtGui.QColor(self.theme.get("fail_fg", "#c62828"))
-        bg = QtGui.QColor(red)
-        bg.setAlpha(40)
-        for line_no in rows:
-            blk = doc.findBlockByNumber(line_no)
-            if not blk.isValid():
-                continue
-            sel = QtWidgets.QTextEdit.ExtraSelection()
-            cur = QtGui.QTextCursor(blk)
-            cur.select(QtGui.QTextCursor.LineUnderCursor)
-            sel.cursor = cur
-            sel.format.setForeground(red)
-            sel.format.setBackground(bg)
-            sels.append(sel)
-        box.setExtraSelections(sels)
-        if not box.property("_check_marks_hooked"):
-            box.textChanged.connect(self._clear_check_marks)
-            box.setProperty("_check_marks_hooked", True)
+        if rows:
+            self._set_check_marks(self.mod_text, ((line, "missing") for line in rows))
         return names
 
     @QtCore.Slot()
@@ -5154,6 +4816,53 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self._log_following, self._log_unread = True, 0
         self._refresh_log_jump()
 
+    # 颜色角色跟随文字，换肤无需重跑分类，也不覆盖块级别、链接、粗体或选区。
+    _LOG_ROLE = QtGui.QTextFormat.UserProperty + 2
+    _LOG_KEYS = {"INFO": "log_info_fg", "WARNING": "log_warning_fg",
+                 "ERROR": "log_error_fg", "PLAIN": "log_error_fg",
+                 "OK": "log_success_fg", "SUCCESS": "log_success_fg",
+                 "SIMULATE": "log_simulate_fg"}
+
+    def _refresh_log_colors(self, previous):
+        if previous.get("log_bg") == self.theme.get("log_bg"):
+            return  # 仅更换强调色
+        self._flush_log_fades()
+        formats = {}
+        for box in (self.log_text, getattr(self, "_log_big_text", None)):
+            if box is None or (box is not self.log_text and not box.isVisible()):
+                continue  # 放大窗重开时会从主日志复制
+            doc = box.document()
+            cur = QtGui.QTextCursor(doc)
+            # 每行由一次 insertText 写入。缓存格式索引，连续同色的整段只合并一次。
+            roles = {i: fmt.property(self._LOG_ROLE) for i, fmt in enumerate(doc.allFormats())}
+            block = doc.begin()
+            cur.beginEditBlock()
+            try:
+                while block.isValid():
+                    if block.length() <= 1:
+                        block = block.next()
+                        continue
+                    role = roles.get(block.begin().fragment().charFormatIndex())
+                    if not role or role not in self.theme:
+                        block = block.next()
+                        continue
+                    if role not in formats:
+                        fmt = QtGui.QTextCharFormat()
+                        fmt.setForeground(QtGui.QColor(self.theme[role]))
+                        if role == "log_error_fg":
+                            fmt.setBackground(QtGui.QColor(self.theme["danger_bg"]))
+                        formats[role] = fmt
+                    cur.setPosition(block.position())
+                    block = block.next()
+                    while (block.isValid() and block.length() > 1
+                           and roles.get(block.begin().fragment().charFormatIndex()) == role):
+                        block = block.next()
+                    end = block.position() if block.isValid() else doc.characterCount()
+                    cur.setPosition(end - 1, QtGui.QTextCursor.KeepAnchor)
+                    cur.mergeCharFormat(formats[role])
+            finally:
+                cur.endEditBlock()
+
     @QtCore.Slot(str, str)
     def log(self, message, level="INFO"):
         """写日志到执行日志区(支持级别配色)。
@@ -5174,16 +4883,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 pass
             self._refresh_log_status()
 
-        color_map = {
-            "INFO": self.theme.get("log_info_fg", "#808080"),
-            "WARNING": self.theme.get("log_warning_fg", "#e65100"),
-            "ERROR": self.theme.get("log_error_fg", "#c62828"),
-            "PLAIN": self.theme.get("log_error_fg", "#c62828"),
-            "OK": self.theme.get("log_success_fg", "#2e7d32"),
-            "SUCCESS": self.theme.get("log_success_fg", "#2e7d32"),
-            "SIMULATE": self.theme.get("log_simulate_fg", "#1565c0"),
-        }
-        color = color_map.get(level, self.theme.get("fg", "#000"))
+        role = self._LOG_KEYS.get(level, "fg")
 
         # INFO 行再按内容叠一个子类颜色（阶段/统计/提示/操作/通过），与 Tk 共用
         # ui/log_kinds.py 的同一张表：级别不变，红底、定位错误、总览条照旧只认级别。
@@ -5195,9 +4895,10 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 kind = _lk.classify(str(message))
                 if kind is not None:
                     kind_bold = bool(_lk.LINE_KINDS[kind][3])
-                    color = _lk.kind_color(self.theme, kind) or color
+                    role = _lk.LINE_KINDS[kind][1]
             except Exception:
                 kind = None
+        color = self.theme.get(role, self.theme.get("fg", "#000"))
 
         bar = self.log_text.verticalScrollBar()
         follow_tail = bar.value() >= bar.maximum() - 4
@@ -5206,11 +4907,13 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self._log_following = follow_tail
         if not follow_tail:
             self._log_unread = int(getattr(self, "_log_unread", 0)) + 1
-        cursor = self.log_text.textCursor()
+        # 使用独立的写入光标。换肤反馈和延迟保存日志都不应取消用户正在复制的选区。
+        cursor = QtGui.QTextCursor(self.log_text.document())
         cursor.movePosition(QtGui.QTextCursor.End)
 
         # 插入带颜色的文本;块级别记进 userState,双击定位时据此只认错误/警告行
         fmt = QtGui.QTextCharFormat()
+        fmt.setProperty(self._LOG_ROLE, role)
         fmt.setForeground(QtGui.QColor(color))
         if kind_bold:
             fmt.setFontWeight(QtGui.QFont.Bold)
@@ -5243,13 +4946,14 @@ class QtMainWindow(QtWidgets.QMainWindow):
         # 这两句会触发滚动条的 valueChanged:程序自己挪的时候别让「跟尾」被误判
         self._log_scroll_guard = True
         try:
-            self.log_text.setTextCursor(cursor)
+            if not self.log_text.textCursor().hasSelection():
+                self.log_text.setTextCursor(cursor)
             bar.setValue(bar.maximum() if follow_tail else max(0, old_scroll - trimmed_px))
         finally:
             self._log_scroll_guard = False
         self._refresh_log_jump()
         self._fade_log_block(blk, color)
-        self._append_big_log(str(message), color)
+        self._append_big_log(str(message), fmt)
 
     def _trim_log_head(self, box):
         """超出行数上限时,一次从开头裁掉一批,返回裁掉的高度(像素)。
@@ -5311,10 +5015,27 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 "sfx_hover": str(self.config.get("sfx_hover") or ""),
                 "sfx_press": str(self.config.get("sfx_press") or ""),
             }
-            save_raw_config(config_schema.qt_write_plan(self.config, rendered))
+            if not self._persist_config(config_schema.qt_write_plan(self.config, rendered)):
+                return False
             self._log_saved_soon()
+            return True
         except Exception as e:
             self.log(trp("保存配置失败: {0}", str(e)), "ERROR")
+            return False
+
+    def _persist_config(self, values):
+        try:
+            if save_raw_config(values):
+                return True
+        except Exception as exc:
+            print(f"[Qt] save_raw_config: {exc}", file=sys.stderr)
+        timer = getattr(self, "_log_saved_timer", None)
+        if timer is not None:
+            timer.stop()
+        message = tr("配置未能保存，当前更改可能在重启后丢失。")
+        self.log(message, "ERROR")
+        self.toast(message, "error", key="settings_save_failed")
+        return False
 
     def _log_saved_soon(self):
         """「配置已保存」这句推迟一拍(~220ms)再写进日志区。
