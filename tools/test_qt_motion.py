@@ -40,7 +40,9 @@ class Feedback(unittest.TestCase):
         layer = button._interaction_accent
         self.assertTrue(layer.isVisible())
         self.assertTrue(layer.testAttribute(C.Qt.WA_TransparentForMouseEvents))
-        edit.setFocus()
+        self.assertEqual(layer.mode, "press")
+        self.assertLess(layer.height(), button.height())
+        edit.setFocus(C.Qt.TabFocusReason)
         QTest.keyClicks(edit, "Motion")
         pump(30)
         self.assertTrue(edit._interaction_accent.isVisible())
@@ -63,13 +65,15 @@ class Feedback(unittest.TestCase):
                          pos=view.visualItemRect(view.item(1)).center())
         bar.setValue(100)
         self.assertEqual(view.currentRow(), 1)
-        for widget in [view.viewport(), tabs, bar]:
-            self.assertTrue(widget._interaction_accent.isVisible())
+        self.assertEqual(tabs.currentIndex(), 1)
+        for widget in (view.viewport(), tabs, self.win):
+            self.assertIsNone(getattr(widget, "_interaction_accent", None))
+        self.assertTrue(bar._interaction_accent.isVisible())
         bar.setValue(0)
         self.assertFalse(bar._interaction_accent.isVisible())
         self.win.hide()
         self.win.show()
-        self.assertFalse(view.viewport()._interaction_accent.isVisible())
+        self.assertIsNone(getattr(view.viewport(), "_interaction_accent", None))
 
     def test_off_and_existing_effects(self):
         from ui.qt_main.chunk_motion import MotionButton
@@ -151,15 +155,13 @@ class Feedback(unittest.TestCase):
         view.setCurrentItem(view.topLevelItem(0))
         QTest.keyClick(view, C.Qt.Key_Down)
         self.assertEqual(view.currentIndex().row(), 1)
-        layer = view.viewport()._interaction_accent
-        self.assertTrue(layer.isVisible())
+        self.assertIsNone(getattr(view.viewport(), "_interaction_accent", None))
         view.verticalScrollBar().setValue(10)
-        self.assertFalse(layer.isVisible())
         QTest.keyClick(view, C.Qt.Key_End)
-        self.assertTrue(layer.isVisible())
+        self.assertEqual(view.currentIndex().row(), 49)
         self.win.hide()
         self.win.show()
-        self.assertFalse(layer.isVisible())
+        self.assertIsNone(getattr(view.viewport(), "_interaction_accent", None))
 
     def test_menu_combo_and_slider(self):
         combo, slider = W.QComboBox(), W.QSlider(C.Qt.Horizontal)
@@ -168,16 +170,46 @@ class Feedback(unittest.TestCase):
         combo.activated.emit(1)
         slider.sliderReleased.emit()
         for widget in (combo, slider):
-            self.assertEqual(widget._interaction_accent.mode, "edge")
+            self.assertIsNone(getattr(widget, "_interaction_accent", None))
         menu = W.QMenu(self.win)
         first = menu.addAction("a")
         last = menu.addAction("b")
         menu.popup(self.win.pos())
         menu.setActiveAction(first)
         menu.setActiveAction(last)
-        self.assertTrue(menu._interaction_accent.isVisible())
+        self.assertIs(menu.activeAction(), last)
+        self.assertIsNone(getattr(menu, "_interaction_accent", None))
         menu.hide()
-        self.assertFalse(menu._interaction_accent.isVisible())
+
+    def test_pointer_hover_and_composite_controls_do_not_add_overlays(self):
+        from ui.qt_button_icons import IconButton
+        from PySide6.QtGui import QEnterEvent
+        button = W.QPushButton("OK")
+        edit = W.QLineEdit()
+        check = W.QCheckBox("remember")
+        tool = W.QToolButton()
+        styled = W.QPushButton("styled")
+        styled.setStyleSheet("border-radius: 8px")
+        label = W.QLabel("link")
+        label.setCursor(C.Qt.PointingHandCursor)
+        custom = IconButton("custom")
+        self.show(button, edit, check, tool, styled, label, custom)
+        pos = C.QPointF(button.rect().center())
+        APP.sendEvent(button, QEnterEvent(pos, pos, pos))
+        self.assertIsNone(getattr(button, "_interaction_accent", None))
+        QTest.mouseClick(edit, C.Qt.LeftButton)
+        self.assertIsNone(getattr(edit, "_interaction_accent", None))
+        for widget in (check, tool, styled, label, custom):
+            QTest.mouseClick(widget, C.Qt.LeftButton)
+            self.assertFalse(getattr(widget, "_interaction_attached", False))
+            self.assertIsNone(getattr(widget, "_interaction_accent", None))
+        button.setFocus()
+        QTest.keyClick(button, C.Qt.Key_Space)
+        self.assertEqual(button._interaction_accent.mode, "press")
+        edit.setFocus(C.Qt.BacktabFocusReason)
+        self.assertEqual(edit._interaction_accent.mode, "focus")
+        button.setFocus()
+        self.assertFalse(edit._interaction_accent.isVisible())
 
     def test_main_and_settings(self):
         from ui.qt_main.window import QtMainWindow
@@ -192,7 +224,14 @@ class Feedback(unittest.TestCase):
             dlg = SettingsDialog(main, {"theme": "dark"})
             dlg.show()
             pump(30)
-            self.assertTrue(dlg.close_btn._interaction_attached)
+            self.assertFalse(getattr(dlg.close_btn, "_interaction_attached", False))
+            self.assertFalse(getattr(dlg.search, "_interaction_attached", False))
+            main.toggle_message_center()
+            dock = main._msg_dock
+            dock._slide_anim.setCurrentTime(dock._slide_anim.duration())
+            for widget in (dock.list, dock.search, dock.header_close, dock.clear_btn, dock.all_tab):
+                self.assertFalse(getattr(widget, "_interaction_attached", False))
+            dock.hide()
             self.assertFalse(getattr(dlg._tabs.tabBar(), "_interaction_attached", False))
             dlg._tabs.setCurrentIndex(1)
             pump(40)
@@ -202,7 +241,7 @@ class Feedback(unittest.TestCase):
             for window in (HistoryDialog(main), CrashWindow(main)):
                 window.show()
                 pump(30)
-                self.assertEqual(window._interaction_accent.mode, "edge")
+                self.assertIsNone(getattr(window, "_interaction_accent", None))
                 window.grab()
                 window.hide()
         finally:
@@ -267,12 +306,12 @@ class Feedback(unittest.TestCase):
             try:
                 view.show()
                 pump(40)
-                self.assertEqual(view._interaction_accent.mode, "edge")
+                self.assertIsNone(getattr(view, "_interaction_accent", None))
                 self.assertTrue(view.cards.property("customRowHighlight"))
                 self.assertFalse(getattr(view.cards, "_interaction_attached", False))
                 view.stack.setCurrentWidget(view.table)
                 pump(20)
-                self.assertTrue(view.table._interaction_attached)
+                self.assertFalse(getattr(view.table, "_interaction_attached", False))
                 view.grab()
             finally:
                 view.close()
