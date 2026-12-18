@@ -33,10 +33,10 @@ Rectangle {
         verticalAlignment: Text.AlignVCenter
     }
 
-    // 单格速度在 18ms 内升到峰值，匀速后对称收尾。相邻输入相隔 70ms 时
+    // 单格速度在 14ms 内升到峰值，匀速后对称收尾。相邻输入相隔 70ms 时
     // 前一格的减速和后一格的加速正好互补，保持原来的连滚速度。
     function wheelProgress(seconds) {
-        const ramp = 0.018
+        const ramp = 0.014
         const stride = 0.070
         if (seconds < ramp) return seconds * seconds / (2 * ramp * stride)
         if (seconds < stride) return (seconds - ramp / 2) / stride

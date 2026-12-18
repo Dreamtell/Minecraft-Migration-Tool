@@ -22,7 +22,7 @@ from ui.qt_mod_style import cards_qss, fallback_icon
 from utils.theme import DARK_THEME, LIGHT_THEME
 
 
-WHEEL_STEP = 60  # 逻辑像素，两个实验窗口用同一距离。
+WHEEL_STEP = 70  # 逻辑像素，两个实验窗口用同一距离。
 
 
 def demo():
