@@ -1,0 +1,195 @@
+"""Qt 执行日志：折叠、原文、分页和迁移进度。"""
+import unittest
+from unittest import mock
+
+import test_qt_update_fixes as base
+from PySide6 import QtCore, QtGui
+from PySide6.QtTest import QTest
+from utils import i18n
+
+
+def setUpModule():
+    base.setUpModule()
+
+
+class SmartLogTests(base._WinBase):
+    def setUp(self):
+        super().setUp()
+        self.w._migration_running = True
+        self.w._clear_log()
+        self.box = self.w.log_text
+        self.doc = self.box.document()
+
+    def copies(self, start, stop):
+        for n in range(start, stop):
+            self.w.log(f"✅ 已复制: file-{n}.jar", "SUCCESS")
+
+    def click(self, row, link=None):
+        cursor = QtGui.QTextCursor(self.doc.findBlockByNumber(row))
+        point = self.box.cursorRect(cursor).center()
+        point.setX(point.x() + 6)
+        if link:
+            for x in range(self.box.viewport().width()):
+                point.setX(x)
+                if self.box.anchorAt(point) == link:
+                    break
+            else:
+                self.fail(f"Missing {link} link")
+        QTest.mouseClick(self.box.viewport(), QtCore.Qt.LeftButton, pos=point)
+
+    def test_threshold_live_update_and_navigation(self):
+        self.w.log("warning", "WARNING")
+        self.copies(0, 2)
+        self.assertIn("file-0.jar", self.box.toPlainText())
+        self.copies(2, 105)
+        base.pump(150)
+        self.assertEqual(self.doc.blockCount(), 3)
+        self.assertIn("105 个", self.box.toPlainText())
+        with mock.patch("ui.qt_main.smart_log.fx.anim_scale", return_value=1.0):
+            self.click(1)
+            self.assertTrue(self.w._smart_log.transition.isVisible())
+        self.assertEqual(self.doc.blockCount(), 103)
+        self.click(1, "next")
+        self.assertIn("file-100.jar", self.box.toPlainText())
+        self.copies(105, 110)
+        base.pump(150)
+        self.assertIn("file-109.jar", self.box.toPlainText())
+        self.assertEqual(self.doc.blockCount(), 13)
+        self.click(1, "prev")
+        self.assertIn("file-0.jar", self.box.toPlainText())
+        self.click(1)
+        self.assertEqual(self.doc.blockCount(), 3)
+        self.assertEqual(self.doc.begin().userState(), 2)
+
+    def test_long_run_preserves_warning_error_and_raw_pages(self):
+        self.w.log("early", "WARNING")
+        self.copies(0, 6500)
+        self.w.log("late", "ERROR")
+        self.assertEqual(self.doc.blockCount(), 4)
+        self.assertEqual(self.doc.begin().text(), "early")
+        self.assertEqual(self.doc.lastBlock().previous().userState(), 3)
+        self.click(1)
+        self.w._open_big_log_view()
+        big = self.w._log_big_text
+        tail = big.toPlainText()
+        self.assertEqual(big.document().lastBlock().previous().userState(), 3)
+        self.w._big_prev.click()
+        head = big.toPlainText()
+        self.w.log("later")
+        self.assertEqual(big.toPlainText(), head)
+        self.w._big_next.click()
+        self.assertTrue(big.toPlainText().endswith("later\n"))
+        self.w._session_log.flush()
+        disk = self.w._session_log.path.read_text(encoding="utf-8")
+        self.assertTrue(disk.endswith(head + tail + "later\n"))
+        self.assertEqual((head + tail).count("✅ 已复制: "), 6500)
+        self.w._log_big_view.close()
+        self.w._open_big_log_view()
+        self.assertNotIn("▶", big.toPlainText())
+        self.assertTrue(big.toPlainText().endswith("late\nlater\n"))
+
+    def test_exact_templates_and_level_boundaries(self):
+        for level in ("INFO", "ERROR", "WARNING"):
+            for n in range(3):
+                self.w.log(f"✅ 已复制: {n}", level)
+        for n in range(3):
+            self.w.log(f"other: {n}", "SUCCESS")
+        self.assertEqual(self.doc.blockCount(), 13)
+        for n in range(3):
+            self.w.log(f"⏭️ 目标已存在，按设置跳过: {n}", "INFO")
+        with mock.patch.object(i18n, "_激活", True):
+            for n in range(3):
+                self.w.log(i18n.trp("[模拟] 将复制: {0}", n), "SIMULATE")
+            self.assertIn("Would copy 3", self.box.toPlainText())
+        self.assertIn("已跳过 3 个", self.box.toPlainText())
+        self.assertEqual(self.doc.blockCount(), 15)
+
+    def test_theme_and_new_group_after_warning(self):
+        self.copies(0, 5)
+        self.w.log("boundary", "WARNING")
+        self.copies(5, 8)
+        self.click(0)
+        self.w.theme = base.LIGHT_THEME
+        self.w._refresh_log_colors(base.DARK_THEME)
+        self.click(0)
+        self.click(2)
+        self.assertEqual(self.doc.blockCount(), 7)
+        self.assertEqual(self.doc.findBlockByNumber(1).userState(), 2)
+        detail = self.doc.findBlockByNumber(3)
+        self.assertEqual(detail.text(), "✅ 已复制: file-5.jar")
+        color = detail.begin().fragment().charFormat().foreground().color()
+        self.assertEqual(color, QtGui.QColor(base.LIGHT_THEME["log_success_fg"]))
+
+    def test_clear_stops_pending_render_and_resets_page(self):
+        self.copies(0, 20)
+        self.click(0)
+        self.copies(20, 40)
+        self.w._clear_log()
+        self.copies(50, 52)
+        base.pump(150)
+        self.assertEqual(self.doc.blockCount(), 3)
+        self.assertEqual(self.w._smart_log.total, 2)
+        self.assertNotIn("file-0.jar", self.box.toPlainText())
+
+    def test_open_at_bottom_reveals_details_and_keeps_warning_locatable(self):
+        for n in range(30):
+            self.w.log(str(n))
+        self.w.log("early-warning", "WARNING")
+        self.copies(0, 30)
+        base.pump(120)
+        self.click(31)
+        third = QtGui.QTextCursor(self.doc.findBlockByNumber(34))
+        self.assertLess(self.box.cursorRect(third).top(), self.box.viewport().height())
+        self.assertEqual(self.doc.findBlockByNumber(30).userState(), 2)
+        self.w.log("late-error", "ERROR")
+        self.assertGreater(self.w._log_unread, 0)
+        self.click(31)
+        self.assertEqual(self.doc.findBlockByNumber(32).userState(), 3)
+        with (
+            mock.patch.object(self.w, "_find_entry_in", return_value=(0, 0)),
+            mock.patch.object(self.w, "_goto_list_line") as locate,
+        ):
+            self.w._locate_from_log_line(self.doc.findBlockByNumber(30))
+            self.w._locate_from_log_line(self.doc.findBlockByNumber(31))
+            self.w._locate_from_log_line(self.doc.findBlockByNumber(32))
+            self.assertEqual(locate.call_count, 2)
+
+    def test_trim_inside_folded_run_preserves_row_alignment(self):
+        for n in range(1023):
+            self.w.log(str(n))
+        self.copies(0, 4)
+        for n in range(5000):
+            self.w.log(f"row {n}")
+        self.assertEqual(self.doc.begin().text(), "row 0")
+        self.assertEqual(self.doc.blockCount(), len(self.w._smart_log.rows) + 1)
+        self.assertEqual(self.w._smart_log.total, 5000)
+        self.copies(0, 3)
+        self.assertIn("已复制 3 个", self.doc.lastBlock().previous().text())
+
+    def test_progress_speed_stale_sample_and_simulation(self):
+        progress = self.w._log_progress
+        with mock.patch("ui.qt_main.smart_log.time.monotonic", return_value=0) as clock:
+            progress.begin(4, 4 * 1048576, False)
+            clock.return_value = 0.5
+            progress.report(1, "a.jar", 1048576)
+            progress._refresh()
+            self.assertIn("2.0 MiB/s", progress.label.toolTip())
+            self.assertIn("剩约", progress.label.toolTip())
+            self.assertEqual(progress.bar.fraction(), 0.25)
+            clock.return_value = 4
+            progress._refresh()
+            self.assertNotIn("MiB/s", progress.label.toolTip())
+            progress.begin(2, 0, True)
+            clock.return_value = 5
+            progress.report(1, "b.jar", 1048576)
+            progress._refresh()
+            self.assertEqual(progress.bar.fraction(), 0.5)
+            self.assertNotIn("MiB/s", progress.label.toolTip())
+            self.assertIn("模拟运行", progress.label.toolTip())
+            progress.finish()
+            self.assertTrue(progress.isHidden())
+            self.assertFalse(progress.timer.isActive())
+
+
+if __name__ == "__main__":
+    unittest.main()

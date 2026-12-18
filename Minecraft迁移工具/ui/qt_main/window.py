@@ -1344,6 +1344,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self.log_text.setFont(fonts.log_font())      # Tk log_font():雅黑 UI 10pt
         # 硬上限比界面上保留的行数多一批:Qt 的自动裁剪是逐行的,见 _trim_log_head()
         self.log_text.document().setMaximumBlockCount(_LOG_KEEP + _LOG_TRIM_BATCH)
+        from ui.qt_main.smart_log import LogProgress, SmartLog
+        self._smart_log = SmartLog(self.log_text, self._refresh_log_jump, self._flush_log_fades)
         log_row = QtWidgets.QWidget()
         log_row_layout = QtWidgets.QHBoxLayout(log_row)
         log_row_layout.setContentsMargins(0, 0, 0, 0)
@@ -1375,7 +1377,9 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self.log_status_label.setStyleSheet(f"color: {self.theme.get('fail_fg', '#c62828')};")
         self.log_status_label.setVisible(False)
         foot.addWidget(self.log_status_label, 1)
-        foot.addStretch(1)
+        self._log_progress = LogProgress(self.theme)
+        foot.addWidget(self._log_progress, 2)
+        foot.addStretch(0)
         self.log_full_btn = GradientButton(tr("打开完整日志"), kind="log",
                                            theme=self.theme, height=28)
         self.log_full_btn.setCursor(QtCore.Qt.PointingHandCursor)
@@ -3738,6 +3742,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         # 进度条按字节算(同 Tk:_poll_progress 用 0.85 * 已复制字节 / 总字节);
         # 计划里没有大小信息时退回文件数比例
         self._mig_total_size = max(0.0, float(total_size or 0))
+        self._log_progress.begin(total_files, self._mig_total_size, self._mig_dry_run)
         self._flip_prog_now(None if params["dry_run"] else 0.0)
         try:
             self.start_btn.flip_to_back(self._start_back_text())
@@ -3774,6 +3779,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         """
         if self._progress_dialog:
             self._progress_dialog.update_progress(index, filename, size, step)
+        self._log_progress.report(index, filename, size)
         total_bytes = float(getattr(self, "_mig_total_size", 0) or 0)
         total_files = float(getattr(self, "_mig_total_files", 0) or 0)
         try:
@@ -3790,6 +3796,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
     @QtCore.Slot(bool, str)
     def _on_migration_finished(self, success, error_message):
         """迁移跑完(不论成功/失败/取消)。"""
+        self._log_progress.finish()
+        self._smart_log.flush()
         self._migration_running = False
         self._refresh_busy_state()
         # 迁移期间不淡入(见 _fade_log_block),但刚结束时队列里可能还剩几个;
@@ -3986,6 +3994,12 @@ class QtMainWindow(QtWidgets.QMainWindow):
             self._log_big_count.setStyleSheet(
                 f"color: {self.theme.get('muted_fg', '#888')};")
             toolbar.addWidget(self._log_big_count)
+            self._big_prev = GradientButton(tr("上一页"), kind="neutral", theme=self.theme)
+            self._big_next = GradientButton(tr("下一页"), kind="neutral", theme=self.theme)
+            self._big_prev.clicked.connect(lambda: self._page_big_log(-1))
+            self._big_next.clicked.connect(lambda: self._page_big_log(1))
+            toolbar.addWidget(self._big_prev)
+            toolbar.addWidget(self._big_next)
             toolbar.addStretch()
             refresh_btn = GradientButton(tr("🔄 刷新"), kind="theme", theme=self.theme)
             refresh_btn.clicked.connect(self._refresh_big_log)
@@ -3996,7 +4010,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
             v.addLayout(toolbar)
             self._log_big_text = SmoothTextEdit()
             self._log_big_text.setReadOnly(True)
-            # 与主日志同一个上限:长迁移每文件一行,不封顶等于把整轮日志留在内存里。
+            # 单页保留与主日志相同的块数上限，较早的原文可向前翻页。
             # 同样多留一批给 _trim_log_head() 批量裁(它会跟着一起裁)
             self._log_big_text.document().setMaximumBlockCount(_LOG_KEEP + _LOG_TRIM_BATCH)
             # 右侧总览列(同 Tk 放大日志窗的缩略图列):编辑器 + 缩略图并排
@@ -4025,31 +4039,75 @@ class QtMainWindow(QtWidgets.QMainWindow):
         # 立刻钉底部等于钉在 top,窗口一露出来就会浮出一颗没必要的「↓ 回到底部」。
         QtCore.QTimer.singleShot(0, self._scroll_big_log_to_bottom)
 
+    def _page_big_log(self, direction):
+        model = self._smart_log
+        last = model.discarded + model.total
+        if direction < 0:
+            end = (self._big_start if self._big_start is not None else
+                   last - self._log_big_text.document().blockCount() + 1)
+            start = max(model.discarded, end - (_LOG_KEEP - 1))
+        else:
+            start = max(model.discarded, self._big_end)
+            end = start + _LOG_KEEP - 1
+            if last - start < self._log_big_text.document().maximumBlockCount() - 1:
+                self._show_big_page(start, None)
+                return
+        self._show_big_page(start, end)
+
+    def _update_big_pages(self):
+        model = self._smart_log
+        count = self._log_big_text.document().blockCount() - 1
+        live = self._big_start is None
+        start = model.total - count if live else self._big_start - model.discarded
+        self._big_prev.setVisible(start > 0)
+        self._big_next.setVisible(not live)
+        if start > 0 or not live:
+            self._log_big_count.setText(trp("第 {0}–{1} 行，共 {2} 行",
+                                            start + 1, start + count, model.total))
+
     def _refresh_big_log(self):
-        """把主日志区整份(连同配色)拷进放大窗口,滚到底。"""
+        self._show_big_page(None, None)
+
+    def _show_big_page(self, start, end):
+        """从已脱敏的原始记录重建一页，避免复制摘要和已展开的重复行。"""
         box = getattr(self, "_log_big_text", None)
         if box is None:
             return
-        self._flush_log_fades()
-        # HTML 往返会丢弃配色角色，直接复制富文本片段。
+        model = self._smart_log
+        self._big_start = start if end is not None else None
+        self._big_end = end
+        if end is None:
+            end = model.discarded + model.total
+        if start is None:
+            start = max(model.discarded, end - (_LOG_KEEP - 1))
         box.clear()
-        box.textCursor().insertFragment(QtGui.QTextDocumentFragment(self.log_text.document()))
-        box.moveCursor(QtGui.QTextCursor.End)
-        box.ensureCursorVisible()
-        # 整份重建后视口就在底部:未读归零、浮动按钮收起
-        self._scroll_big_log_to_bottom()
-        # setHtml 会重建所有块：总览标记按新文档重排一次
-        ov = getattr(self, "_log_big_overview", None)
-        if ov is not None:
-            ov.schedule_rebuild()
-        self._update_big_log_count()
+        cursor = box.textCursor()
+        cursor.beginEditBlock()
+        formats = {}
+        for line, level in model.originals(start - model.discarded, end - model.discarded):
+            # INFO 的颜色取决于内容，其它级别整页共享格式。
+            if level == "INFO":
+                fmt = self._log_format(line, level)
+            else:
+                if level not in formats:
+                    formats[level] = self._log_format(line, level)
+                fmt = formats[level]
+            cursor.insertText(line + "\n", fmt)
+            cursor.block().previous().setUserState(self._LOG_LEVEL_CODES.get(level, 0))
+        cursor.endEditBlock()
+        if self._big_start is None:
+            self._scroll_big_log_to_bottom()
+        else:
+            box.verticalScrollBar().setValue(0)
+        self._update_big_log_count(immediate=start > model.discarded or self._big_start is not None)
+        self._update_big_pages()
 
     def _update_big_log_count(self, immediate=False):
         lbl = getattr(self, "_log_big_count", None)
         if lbl is None:
             return
         # 末尾总有一个空块(每行都带换行),不算。
-        target = max(0, self.log_text.document().blockCount() - 1)
+        target = max(0, self._log_big_text.document().blockCount() - 1)
         current = getattr(self, "_log_big_count_display", None)
         old_anim = getattr(self, "_log_big_count_anim", None)
         if old_anim is not None:
@@ -4095,11 +4153,17 @@ class QtMainWindow(QtWidgets.QMainWindow):
             self._log_big_count_anim = None
         anim.deleteLater()
 
-    def _append_big_log(self, message, fmt):
+    def _append_big_log(self, message, fmt, level):
         """放大窗口开着时,把新的一行跟着追加进去(实时跟随)。"""
         win = getattr(self, "_log_big_view", None)
         box = getattr(self, "_log_big_text", None)
         if win is None or box is None or not win.isVisible():
+            return
+        if self._big_start is not None:
+            if self._big_start < self._smart_log.discarded:
+                self._refresh_big_log()
+            else:
+                self._update_big_pages()
             return
         bar = box.verticalScrollBar()
         at_bottom = self._editor_at_bottom(box, 4)
@@ -4111,6 +4175,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         cur = QtGui.QTextCursor(box.document())
         cur.movePosition(QtGui.QTextCursor.End)
         cur.insertText(message + "\n", fmt)
+        cur.block().previous().setUserState(self._LOG_LEVEL_CODES.get(level, 0))
         # 同上:上限到了就批量裁,别让 Qt 逐行裁(迁移时这里是同一个瓶颈)
         trimmed_px = self._trim_log_head(box)
         # 程序自己挪滚动条会触发 valueChanged:挡住那次重判,按钮别闪
@@ -4124,6 +4189,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
             self._log_big_scroll_guard = False
         self._refresh_big_log_jump()
         self._update_big_log_count(immediate=True)
+        self._update_big_pages()
 
     # ---------------- 放大查看(进程内直接用 QtBigView) ----------------
     def _open_big_view(self, which):
@@ -4563,12 +4629,15 @@ class QtMainWindow(QtWidgets.QMainWindow):
         # 万一后面 clear() 出岔子,留下的就是一行看不见的半透明日志
         self._flush_log_fades()
         self.log_text.clear()
+        self._smart_log.clear()
         # 清空后视口必然在底部:未读归零、浮动按钮收起
         self._log_following, self._log_unread = True, 0
         self._refresh_log_jump()
         big = getattr(self, "_log_big_text", None)
         if big is not None:
             big.clear()
+            self._big_start = None
+            self._update_big_pages()
             lbl = getattr(self, "_log_big_count", None)
             if lbl is not None:
                 lbl.setText(trp("共 {0} 行", 0))
@@ -4866,6 +4935,34 @@ class QtMainWindow(QtWidgets.QMainWindow):
             finally:
                 cur.endEditBlock()
 
+    def _log_format(self, message, level):
+        role = self._LOG_KEYS.get(level, "fg")
+
+        # INFO 行再按内容叠一个子类颜色（阶段/统计/提示/操作/通过），与 Tk 共用
+        # ui/log_kinds.py 的同一张表：级别不变，红底、定位错误、总览条照旧只认级别。
+        kind = None
+        kind_bold = False
+        if level == "INFO":
+            try:
+                from ui import log_kinds as _lk
+                kind = _lk.classify(str(message))
+                if kind is not None:
+                    kind_bold = bool(_lk.LINE_KINDS[kind][3])
+                    role = _lk.LINE_KINDS[kind][1]
+            except Exception:
+                kind = None
+        color = self.theme.get(role, self.theme.get("fg", "#000"))
+
+        fmt = QtGui.QTextCharFormat()
+        fmt.setProperty(self._LOG_ROLE, role)
+        fmt.setForeground(QtGui.QColor(color))
+        if kind_bold:
+            fmt.setFontWeight(QtGui.QFont.Bold)
+        if level in ("ERROR", "PLAIN"):
+            # 同 Tk：ERROR 整行铺淡红底（theme["danger_bg"]）
+            fmt.setBackground(QtGui.QColor(self.theme.get("danger_bg", "#ffc7c7")))
+        return fmt
+
     @QtCore.Slot(str, str)
     def log(self, message, level="INFO"):
         """写日志到执行日志区(支持级别配色)。
@@ -4886,23 +4983,20 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 pass
             self._refresh_log_status()
 
-        role = self._LOG_KEYS.get(level, "fg")
-
-        # INFO 行再按内容叠一个子类颜色（阶段/统计/提示/操作/通过），与 Tk 共用
-        # ui/log_kinds.py 的同一张表：级别不变，红底、定位错误、总览条照旧只认级别。
-        kind = None
-        kind_bold = False
-        if level == "INFO":
-            try:
-                from ui import log_kinds as _lk
-                kind = _lk.classify(str(message))
-                if kind is not None:
-                    kind_bold = bool(_lk.LINE_KINDS[kind][3])
-                    role = _lk.LINE_KINDS[kind][1]
-            except Exception:
-                kind = None
-        color = self.theme.get(role, self.theme.get("fg", "#000"))
-
+        folded = self._smart_log.append(message, level)
+        if folded:
+            if not self._log_following:
+                self._log_unread += 1
+            if getattr(self, "_log_big_view", None) and self._log_big_view.isVisible():
+                self._append_big_log(message, self._log_format(message, level), level)
+            return
+        # QTextCursor 也会把 Unicode 段落分隔符当成新块，先给这批行留足空间。
+        extra = message.count("\u2029")
+        if extra:
+            doc = self.log_text.document()
+            doc.setMaximumBlockCount(doc.maximumBlockCount() + extra)
+        fmt = self._log_format(message, level)
+        color = fmt.foreground().color().name()
         bar = self.log_text.verticalScrollBar()
         follow_tail = bar.value() >= bar.maximum() - 4
         old_scroll = bar.value()
@@ -4915,14 +5009,6 @@ class QtMainWindow(QtWidgets.QMainWindow):
         cursor.movePosition(QtGui.QTextCursor.End)
 
         # 插入带颜色的文本;块级别记进 userState,双击定位时据此只认错误/警告行
-        fmt = QtGui.QTextCharFormat()
-        fmt.setProperty(self._LOG_ROLE, role)
-        fmt.setForeground(QtGui.QColor(color))
-        if kind_bold:
-            fmt.setFontWeight(QtGui.QFont.Bold)
-        if level in ("ERROR", "PLAIN"):
-            # 同 Tk：ERROR 整行铺淡红底（theme["danger_bg"]）
-            fmt.setBackground(QtGui.QColor(self.theme.get("danger_bg", "#ffc7c7")))
         cursor.insertText(str(message) + "\n", fmt)
         blk = None
         try:
@@ -4956,7 +5042,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
             self._log_scroll_guard = False
         self._refresh_log_jump()
         self._fade_log_block(blk, color)
-        self._append_big_log(str(message), fmt)
+        self._append_big_log(str(message), fmt, level)
 
     def _trim_log_head(self, box):
         """超出行数上限时,一次从开头裁掉一批,返回裁掉的高度(像素)。
@@ -4974,9 +5060,16 @@ class QtMainWindow(QtWidgets.QMainWindow):
         doc = box.document()
         # 攒够一批才动手:文档先长到硬上限,再一次性删回 _LOG_KEEP。
         # 分批太小就等于退化成逐行裁,正是要避免的那种。
-        if doc.blockCount() < _LOG_KEEP + _LOG_TRIM_BATCH:
+        limit = _LOG_KEEP + _LOG_TRIM_BATCH
+        if box is self.log_text:
+            limit += self._smart_log.detail_count
+        if doc.blockCount() < limit:
+            if doc.maximumBlockCount() != limit:
+                doc.setMaximumBlockCount(limit)
             return 0
-        n = min(_LOG_TRIM_BATCH, doc.blockCount() - _LOG_KEEP)
+        n = doc.blockCount() - limit + _LOG_TRIM_BATCH
+        if box is self.log_text:
+            n = self._smart_log.trim(n)
         try:
             line_h = float(doc.firstBlock().blockFormat().lineHeight())
         except Exception:
@@ -4987,6 +5080,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
             cur.movePosition(QtGui.QTextCursor.NextBlock,
                              QtGui.QTextCursor.KeepAnchor, n)
             cur.removeSelectedText()
+            if box is self.log_text:
+                doc.setMaximumBlockCount(self._smart_log.limit + self._smart_log.detail_count)
         except Exception:
             return 0
         return int(round(max(0.0, line_h) * n))
