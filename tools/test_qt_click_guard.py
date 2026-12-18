@@ -165,8 +165,7 @@ class MainWindowGuardTests(unittest.TestCase):
             self.w._toggle_theme()
         overlay = next(c for c in self.w.children() if getattr(c, "_reveal", None))
         duration = overlay.findChild(FrameAnim).duration()
-        self.assertGreater(duration, 0)
-        self.assertLessEqual(duration, 320)
+        self.assertEqual(duration, 420)
         self.assertGreater(self.w.theme_btn._click_guard_ms, duration)
         self.assertLessEqual(self.w.theme_btn._click_guard_ms, 500)
 

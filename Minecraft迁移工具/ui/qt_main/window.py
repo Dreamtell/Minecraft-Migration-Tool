@@ -61,7 +61,7 @@ def _btn_row_gap():
 
 # 主题圆形揭示的羽化宽度(像素):固定值,不随半径缩放(见 _play_theme_reveal)。
 _REVEAL_FEATHER = 8.0
-_REVEAL_MAX_MS = 320
+_REVEAL_MAX_MS = 420
 
 
 
@@ -945,7 +945,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
             anim = FrameAnim(overlay)
             anim.setStartValue(0.0)
             anim.setEndValue(1.0)
-            anim.setDuration(max(1, min(_REVEAL_MAX_MS, round(240 * scale))))
+            anim.setDuration(max(1, min(_REVEAL_MAX_MS, round(300 * scale))))
             anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
 
             def step(value):
@@ -1401,8 +1401,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
                                         theme=self.theme, height=34,
                                         font_pt=15.0, bold=False, icon_only=True,
                                         icon=("sun" if look.is_dark(self.theme) else "moon"),
-                                        # 从点击计时，给换肤和两张快照留出准备时间。
-                                        click_guard_ms=_REVEAL_MAX_MS + 160)
+                                        # 防连点独立计时，放慢扩散时仍保持原有响应速度。
+                                        click_guard_ms=480)
         self.theme_btn.setToolTip(tr("切换浅色 / 深色主题"))
         self.theme_btn.clicked.connect(self._toggle_theme)
         topbar.addWidget(self.theme_btn)
