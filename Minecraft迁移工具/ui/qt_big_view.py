@@ -72,6 +72,7 @@ from utils import anim                                              # noqa: E402
 ROLE_ITEM = QtCore.Qt.UserRole + 1     # 让委托直接拿到 Entry 对象
 # 高度固定才开得齐 uniformItemSizes（不等高的话滚动范围要逐行问 sizeHint）。
 CARD_H = 78
+CARD_GLIDE_S = 0.160  # 卡片每格半张，默认档在 60 Hz 下约 10 帧走完
 CARD_MARGIN = 5
 ICON_PX = 48
 RADIUS = 12
@@ -1571,13 +1572,15 @@ class SmoothTable(_SolidListView, QtWidgets.QTableView):
 
 
 class SmoothCards(_SolidListView, QtWidgets.QListView):
+    WHEEL_DURATION_S = CARD_GLIDE_S
+
     def __init__(self, parent=None):
         super().__init__(parent)
         # 卡片自身已有选中描边和勾标，跳过通用列表的左侧竖线。
         self.setProperty("customRowHighlight", True)
 
     def wheel_px(self) -> float:
-        return float(CARD_H)      # 一格滚一张卡（Tk 版卡片列表也是这么定的）
+        return CARD_H / 2
 
 
 class SmoothTextEdit(_SmoothWheel, QtWidgets.QTextEdit):

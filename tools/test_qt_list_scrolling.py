@@ -81,6 +81,42 @@ class ListScrollingTests(unittest.TestCase):
         APP.processEvents()
         return view
 
+    def test_card_wheel_half_row_and_frame_steps(self):
+        from ui.qt_big_view import SmoothCards, CARD_H
+        from ui.qt_main import history
+
+        for cls, height in ((SmoothCards, CARD_H),
+                            (history.ArchiveListWidget, history.CARD_H + history.CARD_GAP)):
+            view = cls()
+            self.addCleanup(view.deleteLater)
+            self.addCleanup(view.hide)
+            view.resize(360, 180)
+            rows = [str(i) for i in range(100)]
+            if cls is SmoothCards:
+                view.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
+                view.setModel(QtCore.QStringListModel(rows, view))
+            else:
+                view.addItems(rows)
+            view.show()
+            APP.processEvents()
+            bar = view.verticalScrollBar()
+            for hz in (60, 120, 144, 240):
+                with self.subTest(view=cls.__name__, hz=hz):
+                    bar.setValue(0)
+                    wheel(view)
+                    start = view._sw_last
+                    values = [0]
+                    for frame in range(1, hz // 4 + 1):
+                        view.tick_scroll(start + frame / hz)
+                        values.append(bar.value())
+                    steps = [b - a for a, b in zip(values, values[1:])]
+                    self.assertGreaterEqual(min(steps), 0)
+                    self.assertLessEqual(max(steps), 1 + height * 0.75 / (.160 * hz))
+                    self.assertEqual(bar.value(), height / 2)
+                    self.assertFalse(view._sw_busy())
+                    wheel(view, angle=0, pixels=7)
+                    self.assertEqual(bar.value(), height / 2 - 7)
+
     def test_continuous_wheel_keeps_moving_between_notches(self):
         view = self.make_list()
         bar = view.verticalScrollBar()

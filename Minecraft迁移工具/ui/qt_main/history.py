@@ -24,7 +24,7 @@ from utils import history_store  # noqa: E402
 from ui.qt_frame_anim import FrameAnim  # noqa: E402
 from ui.qt_button_icons import IconButton  # noqa: E402
 from ui.qt_main.dialog_style import apply_button_styles, set_button_kind, theme_for  # noqa: E402
-from ui.qt_main.smooth import _SmoothWheel  # noqa: E402
+from ui.qt_big_view import CARD_GLIDE_S, _SmoothWheel  # noqa: E402
 
 # 回滚类别的中文标签(键见 core.migrator._RESTORE_PARTS)
 _PART_LABELS = {
@@ -330,9 +330,10 @@ class ArchiveListWidget(_SmoothWheel, QtWidgets.QListWidget):
         # Tk 版是逐像素平滑滚动;按行跳在 92px 的卡片上看得出"跳格"
         self.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
 
+    WHEEL_DURATION_S = CARD_GLIDE_S
+
     def wheel_px(self) -> float:
-        # 一格 = 一张卡(92px)+ 卡缝(8px),与 delegate 的 sizeHint 同源
-        return float(CARD_H + CARD_GAP)
+        return (CARD_H + CARD_GAP) / 2
 
     def _sync_hover(self, pos):
         row = self.indexAt(pos).row() if pos.x() >= 0 else -1
