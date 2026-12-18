@@ -2698,6 +2698,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         msg = str(text or "").strip()
         if not msg:
             return
+        level = {"warning": "warn", "err": "error"}.get(level, level)
         store = getattr(self, "_msg_store", None)
         if store is not None:
             try:
@@ -2706,8 +2707,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 pass
             dock = getattr(self, "_msg_dock", None)
             if dock is not None and dock.isVisible():
+                dock.refresh(keep_position=True)
                 store.标记已读()
-                dock.refresh()
             self._refresh_msg_badge()
         if not bool(self.config.get("toast_on", True)):
             return
@@ -2719,7 +2720,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
             except Exception:
                 host = self._toast_host = False
         if host:
-            host.show(msg, {"warning": "warn", "err": "error"}.get(level, level), ms=ms, key=key)
+            host.show(msg, level, ms=ms, key=key)
         # 吐司建不出来就只留在消息中心:Tk 没有状态栏,Qt 也不再造一条(底栏是自己的 BottomBar)
 
     def _refresh_msg_badge(self):
@@ -2728,6 +2729,9 @@ class QtMainWindow(QtWidgets.QMainWindow):
             return
         store = getattr(self, "_msg_store", None)
         n = int(getattr(store, "未读", 0) or 0)
+        if n > 1:
+            from ui.qt_main.messages import _分组
+            n = sum(row["未读"] for row in _分组(store.全部()))
         bell.setText(("🔔 %d" % n) if n else "🔔")
         color = self.theme.get("warn_fg", "#ffa000") if n else self.theme.get("muted_fg", "#888")
         bell.setStyleSheet(f"color: {color}; border: none; padding: 0 6px;")

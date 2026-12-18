@@ -20,11 +20,13 @@ from PySide6 import QtWidgets, QtCore, QtGui  # noqa: E402
 
 from utils.i18n import tr, trp  # noqa: E402
 from ui.qt_main.smooth import SmoothList  # noqa: E402
+from ui.qt_main.toast import draw_level_icon
 from ui.qt_main import fonts, look  # noqa: E402
-from ui.qt_main.grad_button import GradientButton, tk  # noqa: E402
+from ui.qt_main.grad_button import tk  # noqa: E402
+from utils import fx
 from utils.dpi import px as _dpi_px  # noqa: E402
 from ui.qt_frame_anim import FrameAnim  # noqa: E402
-from ui.qt_button_icons import IconToolButton  # noqa: E402
+from ui.qt_button_icons import IconToolButton, draw as draw_icon  # noqa: E402
 from utils.message_store import 外观, 级别名  # noqa: E402
 
 # 设计尺寸全部照抄 Tk ui/message_center.py（Tk 里是物理像素）：
@@ -35,12 +37,11 @@ _高上限 = 560
 _圆角 = 12               # Qt 自己画抗锯齿圆角；Tk 在 Win11 上交给 DWM，约 8px
 _卡半径 = 10
 _内边 = 11
-_图标列 = 17
 _卡间距 = 6
-_正文行上限 = 4          # 正文最多几行，再长就省略（Tk 卡片也不会无限长）
+_正文行上限 = 3          # 点击长消息可展开全文
 _滑入ms = 170            # 同 Tk 抽屉
 
-_MSG_TITLE_PT = 11       # 级别名（未读加粗）
+_MSG_TITLE_PT = 10
 _MSG_BODY_PT = 10        # 正文
 _MSG_META_PT = 8         # 时间 / 上次运行 / ×N
 
@@ -83,7 +84,7 @@ def _分组(items):
                 same = (not top.get("key")
                         and top.get("text") == x.get("text")
                         and top.get("level") == x.get("level"))
-        if same:
+        if same and bool(top.get("旧")) == bool(x.get("旧")):
             groups[-1].append(x)
         else:
             groups.append([x])
@@ -92,6 +93,8 @@ def _分组(items):
         x = group[-1]                       # 用最后一条的时间与文案
         level = x.get("level") if x.get("level") in 外观 else "info"
         rows.append({
+            # 全部() 返回浅拷贝，同一时刻的不同消息也能在刷新时独立定位。
+            "identity": (id(x), x.get("t")),
             "level": level,
             "text": str(x.get("text") or ""),
             "t": float(x.get("t") or 0),
@@ -103,30 +106,17 @@ def _分组(items):
 
 
 class _MessageDelegate(QtWidgets.QStyledItemDelegate):
-    """把一条消息画成一张圆角卡片（Tk 抽屉里的卡片是 PIL 圆角底图 + 原生文字）。
-
-    排版（用户逐张截图点过）：
-      · 标题行：级别图标（级别色）+ 级别名 11pt（未读加粗）+「(上次运行)」8pt，
-        时间 8pt **右对齐**，×N 是级别色实心小胶囊；
-      · 正文 10pt，自动折行，最多 _正文行上限 行，放不下就省略；
-      · 未读卡片左侧一条级别色竖条。
-    """
+    """等级徽标、时间、重复次数与可展开的正文。"""
 
     def __init__(self, view, dock):
         super().__init__(view)
         self.dock = dock
-        self.f_title = fonts.role_font(_MSG_TITLE_PT)
         self.f_title_bold = fonts.role_font(_MSG_TITLE_PT, True)
         self.f_body = fonts.role_font(_MSG_BODY_PT)
         self.f_meta = fonts.role_font(_MSG_META_PT)
-        self.f_chip = fonts.role_font(_MSG_META_PT, True)
-        self.f_icon = fonts.role_font(_MSG_BODY_PT, True)
         # 预建字体度量：240Hz 平滑滚动每帧都会 paint 所有可见卡片，别在 paint 里反复建 QFontMetrics
-        self._fm_title = QtGui.QFontMetrics(self.f_title)
         self._fm_title_bold = QtGui.QFontMetrics(self.f_title_bold)
-        self._fm_body = QtGui.QFontMetrics(self.f_body)
         self._fm_meta = QtGui.QFontMetrics(self.f_meta)
-        self._fm_chip = QtGui.QFontMetrics(self.f_chip)
         self._wrap_cache = {}
 
     def clear_cache(self):
@@ -147,56 +137,44 @@ class _MessageDelegate(QtWidgets.QStyledItemDelegate):
         return max(60, int(width) - 4)       # 卡片左右各留 2px
 
     # ------------------------------------------------------------ 排版量高
-    def _measure_lines(self, text, width):
-        """QTextLayout 量行数（WrapAtWordBoundaryOrAnywhere，长单词也不会溢出）。"""
-        layout = QtGui.QTextLayout(text, self.f_body)
+    def _body(self, index, width):
+        """量高与绘制共用排版结果，滚动时不重复拆行。"""
+        row = self._row(index)
+        expanded = self.dock._expanded == row["identity"]
+        key = (row["text"], int(width), expanded)
+        if key in self._wrap_cache:
+            return self._wrap_cache[key]
+        text = row["text"].replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\u2028")
         opt = QtGui.QTextOption()
         opt.setWrapMode(QtGui.QTextOption.WrapAtWordBoundaryOrAnywhere)
+        layout = QtGui.QTextLayout(text, self.f_body)
         layout.setTextOption(opt)
+        layout.setCacheEnabled(True)
         layout.beginLayout()
-        count = 0
+        y = 0
+        clipped = False
         while True:
             line = layout.createLine()
             if not line.isValid():
                 break
-            line.setLineWidth(max(1, int(width)))
-            count += 1
+            line.setLineWidth(max(1, width))
+            if not expanded and layout.lineCount() > _正文行上限:
+                clipped = True
+                break
+            line.setPosition(QtCore.QPointF(0, y))
+            y += line.height()
         layout.endLayout()
-        return count
-
-    def _body(self, index, width):
-        """返回 (显示文本, 行数, 行高)。超长时按能装下的最长前缀 + 省略号结尾。"""
-        key = (index.row(), int(width))
-        cached = self._wrap_cache.get(key)
-        if cached is not None:
-            return cached
-        row = self._row(index) or {}
-        text = (str(row.get("text") or "")
-                .replace("\r", " ").replace("\n", "  "))
-        line_h = max(1, self._fm_body.lineSpacing())
-        max_lines = _正文行上限
-        lines = self._measure_lines(text, width)
-        if lines > max_lines:
-            lo, hi = 0, len(text)
-            while lo < hi:                   # 二分：最长的能装进 max_lines 行的前缀
-                mid = (lo + hi + 1) // 2
-                trial = text[:mid].rstrip() + "…"
-                if self._measure_lines(trial, width) <= max_lines:
-                    lo = mid
-                else:
-                    hi = mid - 1
-            text = text[:lo].rstrip() + "…"
-            lines = self._measure_lines(text, width)
-        result = (text, max(1, min(max_lines, lines)), line_h)
+        result = layout, int(y), clipped
+        if len(self._wrap_cache) >= 512:
+            self._wrap_cache.clear()
         self._wrap_cache[key] = result
         return result
 
     def _metrics(self, index, width):
         pad = _u(_内边)
-        title_h = max(self._fm_title.height(), _u(16))
-        _text, lines, line_h = self._body(index, width - 2 * pad - _u(_图标列))
-        body_h = lines * line_h
-        return pad, title_h, body_h
+        title_h = max(self._fm_title_bold.height(), _u(18))
+        _, height, clipped = self._body(index, width - 2 * pad)
+        return pad, title_h, height + (_u(14) if clipped else 0)
 
     def _card_height(self, index, width):
         pad, title_h, body_h = self._metrics(index, width)
@@ -218,7 +196,7 @@ class _MessageDelegate(QtWidgets.QStyledItemDelegate):
         view = self._view()
         colors = view.colors()
         level = row.get("level") if row.get("level") in 外观 else "info"
-        icon, level_color = 外观[level]
+        level_color = 外观[level][1]
         old = bool(row.get("旧"))
         width = self._width(option)
 
@@ -236,102 +214,57 @@ class _MessageDelegate(QtWidgets.QStyledItemDelegate):
         bg_key = "row_press" if pressed else ("row_hover" if hovered else "row_bg")
         path = QtGui.QPainterPath()
         path.addRoundedRect(card, radius, radius)
-        painter.fillPath(path, QtGui.QColor(colors[bg_key]))
-
-        pad, title_h, _body_h = self._metrics(index, width)
+        painter.setBrush(QtGui.QColor(colors[bg_key]))
+        painter.setPen(QtGui.QPen(QtGui.QColor(colors["accent"] if hovered else colors["edge"]), 1))
+        painter.drawPath(path)
+        pad, title_h, _ = self._metrics(index, width)
         top = card.top() + pad
-
-        if row.get("未读"):                  # 未读：左边一条级别色竖条
-            bar = QtCore.QRectF(card.left() + 1.5, card.top() + _u(7),
-                                3, max(6.0, card.height() - _u(14)))
-            bar_path = QtGui.QPainterPath()
-            bar_path.addRoundedRect(bar, 1.5, 1.5)
-            painter.fillPath(bar_path, QtGui.QColor(level_color))
-
-        icon_color = _mix(level_color, colors["row_bg"], 0.45) if old else QtGui.QColor(level_color)
-        text_color = QtGui.QColor(colors["muted"] if old else colors["fg"])
-        painter.setFont(self.f_icon)
-        painter.setPen(icon_color)
-        painter.drawText(QtCore.QRectF(card.left() + pad, top, _u(_图标列), title_h),
-                         QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, icon)
-
-        # 时间：8pt，右对齐（同用户要求；Tk 的卡片把它放在正文下面的那行）
-        when = ""
+        x, right = card.left() + pad, card.right() - pad
+        center = top + title_h / 2
+        # 等级图标和未读圆点分开，已读后仍可辨认错误和警告。
+        badge = QtCore.QRectF(x, top, title_h, title_h)
+        painter.setPen(QtCore.Qt.NoPen)
+        painter.setBrush(_mix(colors[bg_key], level_color, .18))
+        painter.drawEllipse(badge)
+        draw_level_icon(painter, level, _mix(level_color, colors["fg"], .22),
+                        badge.center().x(), center, title_h * .22, 1.8)
+        x += title_h + _u(7)
+        if row["未读"]:
+            painter.setBrush(QtGui.QColor(level_color))
+            painter.setPen(QtCore.Qt.NoPen)
+            painter.drawEllipse(QtCore.QPointF(right - 4, center), 3.5, 3.5)
+            right -= _u(14)
         try:
-            when = time.strftime("%H:%M", time.localtime(float(row.get("t") or 0)))
-        except Exception:
-            pass
-        meta_fm = self._fm_meta
-        right = card.right() - pad
-        time_w = meta_fm.horizontalAdvance(when)
+            when = time.strftime("%H:%M", time.localtime(row["t"]))
+        except (ValueError, OverflowError, OSError):
+            when = ""
+        if old:
+            when = tr("(上次运行)") + "  " + when
+        when = self._fm_meta.elidedText(when, QtCore.Qt.ElideLeft, int((right - x) * .58))
+        time_w = self._fm_meta.horizontalAdvance(when) + 2
         painter.setFont(self.f_meta)
         painter.setPen(QtGui.QColor(colors["muted"]))
-        painter.drawText(QtCore.QRectF(right - time_w - 2, top, time_w + 2, title_h),
+        painter.drawText(QtCore.QRectF(right - time_w, top, time_w, title_h),
                          QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter, when)
+        avail = max(1, int(right - time_w - x - 5))
+        title = tr(级别名[level])
+        if row["n"] > 1:
+            title += "  ×%d" % row["n"]
+        painter.setFont(self.f_title_bold)
+        painter.setPen(QtGui.QColor(colors["fg"]))
+        painter.drawText(QtCore.QRectF(x, top, avail, title_h), QtCore.Qt.AlignVCenter,
+                         self._fm_title_bold.elidedText(title, QtCore.Qt.ElideRight, avail))
 
-        # 标题行：图标列右边是级别名（未读加粗）+ 上次运行 + ×N
-        x = card.left() + pad + _u(_图标列)
-        avail = max(20.0, right - time_w - _u(10) - x)
-        unread = bool(row.get("未读"))
-        title_font = self.f_title_bold if unread else self.f_title
-        title_fm = self._fm_title_bold if unread else self._fm_title
-        name = tr(级别名.get(level, ""))
-        name = title_fm.elidedText(name, QtCore.Qt.ElideRight, int(avail))
-        painter.setFont(title_font)
-        painter.setPen(text_color)
-        painter.drawText(QtCore.QRectF(x, top, avail, title_h),
-                         QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, name)
-        x += title_fm.horizontalAdvance(name)
-
-        if old:
-            tag = tr("(上次运行)")
-            painter.setFont(self.f_meta)
-            painter.setPen(QtGui.QColor(colors["muted"]))
-            painter.drawText(QtCore.QRectF(x + _u(6), top, meta_fm.horizontalAdvance(tag) + 4,
-                                           title_h),
-                             QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, tag)
-            x += _u(6) + meta_fm.horizontalAdvance(tag)
-
-        count = int(row.get("n") or 1)
-        if count > 1:
-            chip_text = "×%d" % count
-            chip_fm = self._fm_chip
-            chip_w = chip_fm.horizontalAdvance(chip_text) + _u(12)
-            chip_h = _u(16)
-            chip_x = x + _u(8)
-            if chip_x + chip_w <= right - time_w - _u(4):
-                chip = QtCore.QRectF(chip_x, top + (title_h - chip_h) / 2.0,
-                                     chip_w, chip_h)
-                chip_path = QtGui.QPainterPath()
-                chip_path.addRoundedRect(chip, chip_h / 2.0, chip_h / 2.0)
-                painter.fillPath(chip_path, QtGui.QColor(level_color))
-                # 同 Tk：黄/绿底配深字，其余配白字
-                chip_fg = "#1b1b1b" if level in ("warn", "ok") else "#ffffff"
-                painter.setFont(self.f_chip)
-                painter.setPen(QtGui.QColor(chip_fg))
-                painter.drawText(chip, QtCore.Qt.AlignCenter, chip_text)
-
-        # 正文：10pt 自动折行
-        body_text, _lines, _line_h = self._body(index, width - 2 * pad - _u(_图标列))
-        opt = QtGui.QTextOption()
-        opt.setWrapMode(QtGui.QTextOption.WrapAtWordBoundaryOrAnywhere)
-        layout = QtGui.QTextLayout(body_text, self.f_body)
-        layout.setTextOption(opt)
-        layout.beginLayout()
-        y = 0.0
-        while True:
-            line = layout.createLine()
-            if not line.isValid():
-                break
-            line.setLineWidth(max(1, width - 2 * pad - _u(_图标列)))
-            # QTextLayout 不会自己给行排 y；不设 position 所有行会叠在 0 处
-            line.setPosition(QtCore.QPointF(0, y))
-            y += line.height()
-        layout.endLayout()
-        painter.setPen(text_color)
-        layout.draw(painter, QtCore.QPointF(
-            card.left() + pad + _u(_图标列),
-            top + title_h + _u(4)))
+        layout, height, clipped = self._body(index, width - 2 * pad)
+        pos = QtCore.QPointF(card.left() + pad, top + title_h + _u(4))
+        painter.setPen(QtGui.QColor(colors["muted"] if old else colors["fg"]))
+        # 第五行仅用于判断省略，不能随 layout 一起画到第一行。
+        for i in range(_正文行上限 if clipped else layout.lineCount()):
+            layout.lineAt(i).draw(painter, pos)
+        if clipped:
+            painter.setPen(QtGui.QColor(colors["accent"]))
+            painter.drawText(QtCore.QRectF(pos.x(), pos.y() + height, width - 2 * pad, _u(14)),
+                             QtCore.Qt.AlignCenter, "···")
         painter.restore()
 
 
@@ -375,6 +308,8 @@ class MessageDock(QtWidgets.QDockWidget):
         self._outside = False
         self._bell = None
         self._rows = []
+        self._expanded = None
+        self._recent = set()
         self._hover = -1
         self._press = -1
         self._slide = 0.0
@@ -401,20 +336,45 @@ class MessageDock(QtWidgets.QDockWidget):
         h.setContentsMargins(_u(14), _u(12), _u(14), _u(8))
         h.setSpacing(_u(10))
         self.title_label = QtWidgets.QLabel(tr("消息中心"), header)
-        self.title_label.setFont(fonts.role_font(_MSG_TITLE_PT, True))
+        self.title_label.setFont(fonts.role_font(13, True))
         h.addWidget(self.title_label)
-        h.addStretch(1)
         self.badge_label = QtWidgets.QLabel("", header)
         self.badge_label.setFont(fonts.role_font(_MSG_META_PT))
         h.addWidget(self.badge_label)
+        h.addStretch(1)
         self.header_close = IconToolButton(header)
-        self.header_close.setText("✕")
-        self.header_close.setFont(fonts.role_font(_MSG_TITLE_PT))
+        self.header_close.setText("×")
+        self.header_close.setAccessibleName(tr("关闭"))
+        self.header_close.setFont(fonts.role_font(14))
+        self.header_close.setFixedSize(_u(26), _u(26))
         self.header_close.setAutoRaise(True)
         self.header_close.setCursor(QtCore.Qt.PointingHandCursor)
         self.header_close.clicked.connect(self.close)
         h.addWidget(self.header_close)
         root.addWidget(header)
+
+        tools = QtWidgets.QVBoxLayout()
+        tools.setContentsMargins(_u(14), 0, _u(14), _u(8))
+        tools.setSpacing(_u(8))
+        self.search = QtWidgets.QLineEdit()
+        self.search.setPlaceholderText(tr("搜索消息"))
+        self.search.setClearButtonEnabled(True)
+        self.search.setMinimumHeight(_u(32))
+        tools.addWidget(self.search)
+        tabs = QtWidgets.QHBoxLayout()
+        tabs.setSpacing(_u(6))
+        self.all_tab, self.issues_tab = QtWidgets.QToolButton(), QtWidgets.QToolButton()
+        self.filters = QtWidgets.QButtonGroup(self)
+        for tab in (self.all_tab, self.issues_tab):
+            self.filters.addButton(tab)
+            tab.setCheckable(True)
+            tab.setCursor(QtCore.Qt.PointingHandCursor)
+            tab.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+            tab.setMinimumHeight(_u(28))
+            tabs.addWidget(tab)
+        self.all_tab.setChecked(True)
+        tools.addLayout(tabs)
+        root.addLayout(tools)
 
         # ---- 中部：空态 / 消息卡片列表 ----
         self.stack = QtWidgets.QStackedWidget(self._content)
@@ -423,8 +383,7 @@ class MessageDock(QtWidgets.QDockWidget):
         ev.setContentsMargins(_u(20), _u(20), _u(20), _u(20))
         ev.setSpacing(_u(8))
         ev.addStretch(1)
-        self.empty_icon = QtWidgets.QLabel("🔔", self.empty_page)
-        self.empty_icon.setFont(fonts.role_font(20))
+        self.empty_icon = QtWidgets.QLabel(self.empty_page)
         self.empty_icon.setAlignment(QtCore.Qt.AlignHCenter)
         ev.addWidget(self.empty_icon)
         self.empty_title = QtWidgets.QLabel(tr("还没有消息"), self.empty_page)
@@ -452,7 +411,7 @@ class MessageDock(QtWidgets.QDockWidget):
         self.list.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
         self.list.setUniformItemSizes(False)
         self.list.setSpacing(0)
-        self.list.setFocusPolicy(QtCore.Qt.NoFocus)      # Tk 的 Canvas 列表 takefocus=0
+        self.list.setFocusPolicy(QtCore.Qt.StrongFocus)
         self.list.setMouseTracking(True)
         self.list.viewport().setMouseTracking(True)
         # 全局 QSS 给 QListWidget 画了白底圆角框；卡片自己画底，这里只留透明 + 滚动条
@@ -464,35 +423,46 @@ class MessageDock(QtWidgets.QDockWidget):
         self.delegate = _MessageDelegate(self.list, self)
         self.list.setItemDelegate(self.delegate)
         self.list.viewport().installEventFilter(self)
+        self.list.itemClicked.connect(self._toggle_body)
+        QtGui.QShortcut(QtGui.QKeySequence("Return"), self.list,
+                        activated=lambda: self._toggle_body(self.list.currentItem()),
+                        context=QtCore.Qt.WidgetShortcut)
+        self.list.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self._copy_at)
+        self.search.textChanged.connect(self._filter_changed)
+        self.issues_tab.toggled.connect(self._filter_changed)
+        for key, slot in (("Ctrl+F", self.search.setFocus), ("Escape", self._escape)):
+            QtGui.QShortcut(QtGui.QKeySequence(key), self, activated=slot)
+        QtGui.QShortcut(QtGui.QKeySequence.Copy, self.list, activated=self._copy_current,
+                        context=QtCore.Qt.WidgetShortcut)
         lv.addWidget(self.list, 1)
         self.stack.addWidget(list_holder)
         self.list_holder = list_holder
         root.addWidget(self.stack, 1)
 
-        # ---- 底栏：灰字脚注 + 清空（幽灵）+ ✕ 关闭（实心渐变，同 Tk） ----
+        # 底栏保留操作提示和清空入口，关闭统一放在标题栏。
         footer = QtWidgets.QWidget(self._content)
         f = QtWidgets.QHBoxLayout(footer)
         f.setContentsMargins(_u(14), _u(6), _u(14), _u(10))
         f.setSpacing(_u(8))
-        self.footnote_label = QtWidgets.QLabel(tr("灰字为上次运行留下"), footer)
+        self.footnote_label = QtWidgets.QLabel(tr("点击展开长消息，右键复制全文"), footer)
+        self.footnote_label.setWordWrap(True)
         self.footnote_label.setFont(fonts.role_font(_MSG_META_PT))
-        f.addWidget(self.footnote_label)
-        f.addStretch(1)
+        f.addWidget(self.footnote_label, 1)
         self.clear_btn = QtWidgets.QToolButton(footer)
         self.clear_btn.setText(tr("清空"))
         self.clear_btn.setFont(fonts.role_font(9))
         self.clear_btn.setAutoRaise(True)
         self.clear_btn.setCursor(QtCore.Qt.PointingHandCursor)
-        self.clear_btn.clicked.connect(self._clear)
+        self.clear_btn.setToolTip(tr("清空所有消息，包括未显示的记录"))
+        self.clear_btn.clicked.connect(self._confirm_clear)
+        self._confirm_timer = QtCore.QTimer(self)
+        self._confirm_timer.setSingleShot(True)
+        self._confirm_timer.timeout.connect(self._reset_clear)
+        self._copy_timer = QtCore.QTimer(self)
+        self._copy_timer.setSingleShot(True)
+        self._copy_timer.timeout.connect(self._reset_hint)
         f.addWidget(self.clear_btn)
-        self.close_btn = GradientButton(tr("✕ 关闭"), kind="neutral", theme=self.theme,
-                                        height=24, font_pt=9.0)
-        # Tk 的 ✕ 关闭 是 width=px(58)/height=px(24)；GradientButton 自量宽会按 15 磅
-        # 缓存吃成 100+，这里改成显式尺寸，底栏按钮才和 Tk 一样小巧
-        self.close_btn.setFixedWidth(_u(58))
-        self.close_btn.setFixedHeight(_u(24))
-        self.close_btn.clicked.connect(self.close)
-        f.addWidget(self.close_btn)
         root.addWidget(footer)
 
         self._slide_anim = FrameAnim(self)
@@ -508,7 +478,6 @@ class MessageDock(QtWidgets.QDockWidget):
                 parent.installEventFilter(self)
         except Exception:
             pass
-        self.visibilityChanged.connect(self._on_visible)
         self.refresh()
         self.set_close_on_outside_click(close_on_outside_click)
 
@@ -521,14 +490,18 @@ class MessageDock(QtWidgets.QDockWidget):
         card_bg = theme.get("card_bg") or ("#262626" if dark else "#ffffff")
         row_bg = theme.get("row_bg") or ("#2f2f2f" if dark else "#f5f5f5")
         border = theme.get("border") or ("#3c3c3c" if dark else "#d8d8d8")
+        accent = theme.get("accent_ink") or ("#84c4ff" if dark else "#1565c0")
         return {
+            "accent": accent,
+            "edge": _mix(row_bg, fg, .10).name(),
+            "tint": _mix(card_bg, accent, .15).name(),
             "fg": fg,
             "muted": muted,
             "card_bg": card_bg,
             "row_bg": row_bg,
             "border": border,
-            "row_hover": _mix(row_bg, fg, 0.06).name(),
-            "row_press": _mix(row_bg, fg, 0.10).name(),
+            "row_hover": _mix(row_bg, accent, 0.09).name(),
+            "row_press": _mix(row_bg, accent, 0.16).name(),
         }
 
     def card_bg(self):
@@ -536,26 +509,40 @@ class MessageDock(QtWidgets.QDockWidget):
 
     @staticmethod
     def _paint_label(label, color):
-        pal = label.palette()
-        pal.setColor(QtGui.QPalette.WindowText, QtGui.QColor(color))
-        label.setPalette(pal)
+        label.setStyleSheet("background:transparent;border:none;color:%s;" % color)
 
     def _apply_theme(self):
         colors = self.colors()
         fg, muted = colors["fg"], colors["muted"]
         for label in (self.title_label, self.empty_title):
             self._paint_label(label, fg)
-        for label in (self.badge_label, self.footnote_label, self.empty_hint,
-                      self.empty_icon):
+        for label in (self.footnote_label, self.empty_hint):
             self._paint_label(label, muted)
+        size = _u(36)
+        dpr = self.devicePixelRatioF()
+        icon = QtGui.QPixmap(round(size * dpr), round(size * dpr))
+        icon.setDevicePixelRatio(dpr)
+        icon.fill(QtCore.Qt.transparent)
+        with QtGui.QPainter(icon) as painter:
+            draw_icon(self.empty_icon, painter, "🔔", QtCore.QRectF(0, 0, size, size),
+                      colors["accent"], schedule=False, hovered=False)
+        self.empty_icon.setPixmap(icon)
         self.header_close.setStyleSheet(
             "QToolButton{color:%s;background:transparent;border:none;padding:0 2px;}"
             "QToolButton:hover{color:%s;}" % (muted, fg))
         self.clear_btn.setStyleSheet(
             "QToolButton{color:%s;background:transparent;border:none;padding:2px 6px;}"
             "QToolButton:hover{color:%s;}" % (muted, fg))
-        self.close_btn.set_theme(self.theme)
-        self.close_btn.set_corner_bg(colors["card_bg"])
+        self.badge_label.setStyleSheet(
+            "background:%(tint)s;color:%(accent)s;border-radius:9px;padding:2px 8px;" % colors)
+        self.search.setStyleSheet(
+            "QLineEdit{background:%(row_bg)s;color:%(fg)s;border:1px solid %(edge)s;"
+            "border-radius:8px;padding:0 9px;}QLineEdit:focus{border-color:%(accent)s;}" % colors)
+        for tab in (self.all_tab, self.issues_tab):
+            tab.setStyleSheet(
+                "QToolButton{background:%(row_bg)s;color:%(muted)s;border:none;border-radius:7px;}"
+                "QToolButton:hover{background:%(row_hover)s;color:%(fg)s;}"
+                "QToolButton:checked{background:%(tint)s;color:%(accent)s;font-weight:bold;}" % colors)
         pal = self.list.palette()
         pal.setColor(QtGui.QPalette.Base, QtGui.QColor(colors["card_bg"]))
         pal.setColor(QtGui.QPalette.Window, QtGui.QColor(colors["card_bg"]))
@@ -567,7 +554,7 @@ class MessageDock(QtWidgets.QDockWidget):
     def set_theme(self, theme):
         self.theme = dict(theme or {})
         self._apply_theme()
-        self.refresh()
+        self.refresh(keep_position=True)
 
     # ------------------------------------------------------------ 抽屉几何
     def _overlay_parent(self):
@@ -607,6 +594,9 @@ class MessageDock(QtWidgets.QDockWidget):
 
     def _slide_in(self):
         self._slide_anim.stop()
+        if fx.anim_scale() <= 0:
+            self._apply_slide(0)
+            return
         self._slide = 1.0
         self.layout_content()
         self._slide_anim.start()
@@ -629,9 +619,14 @@ class MessageDock(QtWidgets.QDockWidget):
             finally:
                 self._becoming_overlay = False
         self.place_overlay()
+        self._read_messages()
         self._slide_in()
 
     def hideEvent(self, event):
+        self._reset_clear()
+        self._copy_timer.stop()
+        self._reset_hint()
+        self._recent.clear()
         self._slide_anim.stop()
         self._slide = 0.0
         self.layout_content()
@@ -726,30 +721,125 @@ class MessageDock(QtWidgets.QDockWidget):
         self.list.viewport().update()
 
     # ------------------------------------------------------------ 数据/重画
-    def refresh(self):
-        items = self.store.全部() if self.store is not None else []
-        self._rows = _分组(items)
-        self._hover = -1
-        self._press = -1
+    def _filter_changed(self):
+        self._expanded = None
+        self._reset_clear()
+        self.refresh()
+
+    def _escape(self):
+        if self._confirm_timer.isActive():
+            self._reset_clear()
+        elif self.search.text():
+            self.search.clear()
+        else:
+            self.hide()
+
+    def _toggle_body(self, item):
+        if item is None:
+            return
+        index = self.list.indexFromItem(item)
+        if not index.isValid():
+            return
+        row = self._rows[index.row()]
+        width = self.delegate._width() - 2 * _u(_内边)
+        if self._expanded == row["identity"]:
+            self._expanded = None
+        elif self.delegate._body(index, width)[2]:
+            self._expanded = row["identity"]
+        else:
+            return
+        self.list.doItemsLayout()
+        self.list.scrollToItem(item, QtWidgets.QAbstractItemView.PositionAtTop)
+        self.list.viewport().update()
+
+    def _copy_at(self, pos):
+        item = self.list.itemAt(pos)
+        if item is not None:
+            self.list.setCurrentItem(item)
+            self._copy_current()
+
+    def _copy_current(self):
+        row = self.list.currentRow()
+        if 0 <= row < len(self._rows):
+            QtWidgets.QApplication.clipboard().setText(self._rows[row]["text"])
+            self.footnote_label.setText(tr("已复制消息"))
+            self._copy_timer.start(1500)
+
+    def _reset_hint(self):
+        self.footnote_label.setText(tr("点击展开长消息，右键复制全文"))
+
+    def _confirm_clear(self):
+        if self._confirm_timer.isActive():
+            self._reset_clear()
+            self._clear()
+        else:
+            self.clear_btn.setText(tr("确认清空全部"))
+            self._confirm_timer.start(3000)
+
+    def _reset_clear(self):
+        self._confirm_timer.stop()
+        self.clear_btn.setText(tr("清空"))
+
+    def refresh(self, keep_position=False):
+        bar = self.list.verticalScrollBar()
+        pos = bar.value()
+        follow = not keep_position or pos >= bar.maximum() - 2
+        anchor = self.list.indexAt(QtCore.QPoint(4, 0)).row()
+        if not follow and 0 <= anchor < len(self._rows):
+            stamp = self._rows[anchor]["identity"]
+            offset = self.list.visualItemRect(self.list.item(anchor)).top()
+        else:
+            stamp = None
+        rows = _分组(self.store.全部()) if self.store is not None else []
+        self._recent.intersection_update(row["identity"] for row in rows)
+        for row in rows:
+            if row["未读"]:
+                self._recent.add(row["identity"])
+            row["未读"] = row["identity"] in self._recent
+        query = self.search.text().strip().casefold()
+        matches = [r for r in rows if query in r["text"].casefold()]
+        issues = [r for r in matches if r["level"] in ("warn", "error")]
+        self.all_tab.setText(tr("全部消息") + "  " + str(len(matches)))
+        self.issues_tab.setText(tr("警告与错误") + "  " + str(len(issues)))
+        self._rows = issues if self.issues_tab.isChecked() else matches
+        self._hover = self._press = -1
         self.list.clear()
-        self.delegate.clear_cache()
-        for _row in self._rows:
-            self.list.addItem(QtWidgets.QListWidgetItem(""))
+        for row in self._rows:
+            item = QtWidgets.QListWidgetItem()
+            item.setData(QtCore.Qt.AccessibleTextRole, row["text"])
+            self.list.addItem(item)
         if self._rows:
             self.stack.setCurrentWidget(self.list_holder)
             self.list.doItemsLayout()
-            self.list.scrollToBottom()
-            # 布局还没算完时 scrollToBottom 到不了底；排到下一轮事件再补一次
-            QtCore.QTimer.singleShot(0, self.list.scrollToBottom)
+            if follow:
+                self.list.scrollToBottom()
+            else:
+                # 超过容量后最老的消息会被移除，尽量让阅读中的卡片停在原处。
+                if stamp is not None:
+                    for i, row in enumerate(self._rows):
+                        if row["identity"] == stamp:
+                            pos = bar.value() + self.list.visualItemRect(self.list.item(i)).top() - offset
+                            break
+                bar.setValue(pos)
         else:
+            self.empty_title.setText(tr("没有匹配的消息") if rows else tr("还没有消息"))
+            self.empty_hint.setText(tr("试试其他关键词或切换到全部消息") if rows else
+                                    tr("操作提示会记在这里，吐司消失后也能回看"))
             self.stack.setCurrentWidget(self.empty_page)
-        self.badge_label.setText(trp("{0} 条", len(self._rows)) if self._rows else "")
+        self.badge_label.setText(trp("{0} 条", len(rows)) if rows else "")
+        self.badge_label.setVisible(bool(rows))
+        self.clear_btn.setEnabled(bool(rows))
         self.list.viewport().update()
 
-    def _on_visible(self, visible):
-        if visible and self.store is not None:
-            self.store.标记已读()
+    def _read_messages(self):
+        if self.store is not None:
+            # 重开时恢复全部消息，防止上次的筛选条件遮住新消息。
+            with QtCore.QSignalBlocker(self.search), QtCore.QSignalBlocker(self.issues_tab):
+                self.search.clear()
+                self.all_tab.setChecked(True)
+            self._expanded = None
             self.refresh()
+            self.store.标记已读()
             p = self._overlay_parent()
             if hasattr(p, "_refresh_msg_badge"):
                 p._refresh_msg_badge()
@@ -758,6 +848,8 @@ class MessageDock(QtWidgets.QDockWidget):
         if self.store is None:
             return
         self.store.clear()
+        self.search.clear()
+        self.all_tab.setChecked(True)
         self.refresh()
         p = self._overlay_parent()
         if hasattr(p, "_refresh_msg_badge"):

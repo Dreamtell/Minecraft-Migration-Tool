@@ -1548,6 +1548,15 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "You can change this later in Settings → 🎨 Appearance & startup",
     "消息中心":
         "Message center",
+    "搜索消息": "Search messages",
+    "全部消息": "All messages",
+    "警告与错误": "Warnings / errors",
+    "没有匹配的消息": "No matching messages",
+    "试试其他关键词或切换到全部消息": "Try another search or show all messages",
+    "点击展开长消息，右键复制全文": "Click to expand, right-click to copy",
+    "已复制消息": "Message copied",
+    "确认清空全部": "Confirm clear all",
+    "清空所有消息，包括未显示的记录": "Clear all messages, including hidden ones",
     "还没有消息":
         "No messages yet",
     "操作提示会记在这里，吐司消失后也能回看":

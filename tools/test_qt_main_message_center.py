@@ -130,14 +130,15 @@ class MessageDockTests(unittest.TestCase):
         self.assertAlmostEqual(dock.width(), _W, delta=2)
 
     # ---------------------------------------------------------------- 文案
-    def test_header_and_footer_texts_match_tk(self):
+    def test_drawer_actions(self):
         dock = self.open_dock()
         self.assertEqual(dock.title_label.text(), "消息中心")
         self.assertEqual(dock.badge_label.text(), "")
         self.assertEqual(dock.clear_btn.text(), "清空")
-        self.assertEqual(dock.header_close.text(), "✕")
-        self.assertEqual(dock.close_btn.text(), "✕ 关闭")
-        self.assertEqual(dock.footnote_label.text(), "灰字为上次运行留下")
+        self.assertEqual(dock.header_close.text(), "×")
+        self.assertEqual(dock.search.placeholderText(), "搜索消息")
+        self.assertTrue(dock.all_tab.isChecked())
+        self.assertFalse(dock.clear_btn.isEnabled())
 
     def test_empty_state_matches_tk(self):
         dock = self.open_dock()
@@ -225,13 +226,114 @@ class MessageDockTests(unittest.TestCase):
     # ---------------------------------------------------------------- 关闭
     def test_close_button_hides_the_drawer(self):
         dock = self.open_dock()
-        dock.close_btn.click()
+        dock.header_close.click()
         pump(30)
         self.assertFalse(dock.isVisible())
         self.w.toggle_message_center()
         pump(30)
         self.assertTrue(dock.isVisible())
         self.assertTrue(dock.isFloating())
+
+
+    def test_whole_toast_click_keeps_archive_and_other_cards(self):
+        from PySide6.QtTest import QTest
+        self.w.toast("普通", "info")
+        self.w.toast("警告", "err")
+        host = self.w._toast_host
+        a, b = host._items[-2:]
+        QTest.mouseClick(b, QtCore.Qt.RightButton)
+        self.assertEqual(host.count(), 2)
+        QTest.mouseClick(b, QtCore.Qt.LeftButton)
+        self.assertTrue(b.leaving)
+        self.assertFalse(a.leaving)
+        self.assertEqual(host.count(), 1)
+        self.assertEqual(self.w._msg_store.全部()[-1]["level"], "error")
+        self.assertEqual(len(self.open_dock()._rows), 2)
+
+    def test_no_effects_keeps_timeout_and_sticky_dismissal(self):
+        from PySide6.QtTest import QTest
+        from unittest.mock import patch
+        with patch("ui.qt_main.toast.fx.anim_scale", return_value=0):
+            self.w.toast("短提示", ms=40)
+            self.w.toast("错误", "error")
+            host = self.w._toast_host
+            host._items[0].hover = False
+            pump(180)
+            self.assertEqual(host.count(), 1)
+            self.assertTrue(host._items[0].sticky)
+            QTest.mouseClick(host._items[0], QtCore.Qt.LeftButton)
+            self.assertEqual(host.count(), 0)
+
+    def test_search_issues_and_clear_confirmation(self):
+        for level in ("info", "warning", "err", "ok"):
+            self.w.toast("Fabric " + level, level)
+        dock = self.open_dock()
+        dock.issues_tab.click()
+        self.assertEqual([r["level"] for r in dock._rows], ["warn", "error"])
+        dock.search.setText("FABRIC err")
+        self.assertEqual(len(dock._rows), 1)
+        dock.clear_btn.click()
+        self.assertEqual(len(self.w._msg_store.全部()), 4)
+        dock.search.setText("no match")
+        self.assertFalse(dock._confirm_timer.isActive())
+        self.assertIs(dock.stack.currentWidget(), dock.empty_page)
+        dock.clear_btn.click()
+        dock.clear_btn.click()
+        self.assertFalse(self.w._msg_store.全部())
+        self.assertTrue(dock.all_tab.isChecked())
+        self.assertFalse(dock.search.text())
+
+    def test_long_message_expands_and_copies_original(self):
+        from unittest.mock import patch
+        from PySide6.QtTest import QTest
+        text = "长路径\n" + "test/mod.jar " * 55 + "末尾"
+        self.w._msg_store.add(text)
+        dock = self.open_dock()
+        item = dock.list.item(0)
+        rect = dock.list.visualItemRect(item)
+        QTest.mouseClick(dock.list.viewport(), QtCore.Qt.LeftButton, pos=rect.center())
+        pump(30)
+        self.assertGreater(dock.list.visualItemRect(item).height(), rect.height())
+        with patch.object(QtWidgets.QApplication, "clipboard") as clip:
+            dock._copy_at(QtCore.QPoint(15, 15))
+            clip.return_value.setText.assert_called_once_with(text)
+        dock._toggle_body(item)
+        self.assertEqual(dock.list.visualItemRect(item).height(), rect.height())
+
+    def test_same_timestamp_at_capacity_preserves_visible_message(self):
+        store = self.w._msg_store
+        for i in range(store.上限):
+            store.add(str(i))
+            store.items[-1]["t"] = 123.0
+        dock = self.open_dock()
+        dock.list.verticalScrollBar().setValue(260)
+        def top():
+            index = dock.list.indexAt(QtCore.QPoint(5, 1))
+            return dock._rows[index.row()]["text"], dock.list.visualRect(index).top()
+        before = top()
+        self.w.toast("新消息")
+        pump(50)
+        self.assertEqual(top(), before)
+
+    def test_new_messages_preserve_reading_position_and_grouped_badge(self):
+        self.w.config["toast_on"] = False
+        self.w.toast("重复")
+        self.w.toast("重复")
+        self.assertTrue(self.w.msg_bell.text().endswith("1"))
+        for i in range(30):
+            self.w.toast(str(i))
+        dock = self.open_dock()
+        self.assertEqual(self.w._msg_store.未读, 0)
+        bar = dock.list.verticalScrollBar()
+        bar.setValue(95)
+        self.w.toast("新消息")
+        pump(50)
+        self.assertEqual(bar.value(), 95)
+        self.assertEqual(self.w._msg_store.未读, 0)
+        bar.setValue(bar.maximum())
+        self.w.toast("更新")
+        pump(40)
+        self.assertEqual(bar.value(), bar.maximum())
 
 
 if __name__ == "__main__":
