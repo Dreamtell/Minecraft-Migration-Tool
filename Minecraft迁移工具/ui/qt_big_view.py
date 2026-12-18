@@ -72,7 +72,7 @@ from utils import anim                                              # noqa: E402
 ROLE_ITEM = QtCore.Qt.UserRole + 1     # 让委托直接拿到 Entry 对象
 # 高度固定才开得齐 uniformItemSizes（不等高的话滚动范围要逐行问 sizeHint）。
 CARD_H = 78
-CARD_GLIDE_S = 0.135  # 卡片每格半张，默认档在 60 Hz 下约 8 帧走完
+CARD_GLIDE_S = 0.120  # 每格三分之二张，兼顾连续翻阅和单帧位移
 CARD_MARGIN = 5
 ICON_PX = 48
 RADIUS = 12
@@ -1580,7 +1580,7 @@ class SmoothCards(_SolidListView, QtWidgets.QListView):
         self.setProperty("customRowHighlight", True)
 
     def wheel_px(self) -> float:
-        return CARD_H / 2
+        return CARD_H * 2 / 3
 
 
 class SmoothTextEdit(_SmoothWheel, QtWidgets.QTextEdit):

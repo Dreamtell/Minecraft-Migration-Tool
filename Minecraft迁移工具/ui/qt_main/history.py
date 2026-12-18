@@ -333,7 +333,7 @@ class ArchiveListWidget(_SmoothWheel, QtWidgets.QListWidget):
     WHEEL_DURATION_S = CARD_GLIDE_S
 
     def wheel_px(self) -> float:
-        return (CARD_H + CARD_GAP) / 2
+        return (CARD_H + CARD_GAP) * 2 / 3
 
     def _sync_hover(self, pos):
         row = self.indexAt(pos).row() if pos.x() >= 0 else -1

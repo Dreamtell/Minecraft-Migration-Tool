@@ -81,7 +81,7 @@ class ListScrollingTests(unittest.TestCase):
         APP.processEvents()
         return view
 
-    def test_card_wheel_half_row_and_frame_steps(self):
+    def test_card_wheel_distance_and_frame_steps(self):
         from ui.qt_big_view import SmoothCards, CARD_H
         from ui.qt_main import history
 
@@ -111,12 +111,20 @@ class ListScrollingTests(unittest.TestCase):
                         values.append(bar.value())
                     steps = [b - a for a, b in zip(values, values[1:])]
                     self.assertGreaterEqual(min(steps), 0)
-                    self.assertLessEqual(max(steps), 1 + height * 0.75 / (.135 * hz))
-                    self.assertEqual(values[round(.150 * hz)], height / 2)
-                    self.assertEqual(bar.value(), height / 2)
+                    self.assertLessEqual(max(steps), 1 + height / (.120 * hz))
+                    distance = round(height * 2 / 3)
+                    self.assertEqual(values[round(.125 * hz)], distance)
+                    self.assertEqual(bar.value(), distance)
                     self.assertFalse(view._sw_busy())
                     wheel(view, angle=0, pixels=7)
-                    self.assertEqual(bar.value(), height / 2 - 7)
+                    self.assertEqual(bar.value(), distance - 7)
+                    bar.setValue(0)
+                    for _ in range(3):
+                        wheel(view)
+                    start = view._sw_last
+                    for frame in range(1, hz // 4 + 1):
+                        view.tick_scroll(start + frame / hz)
+                    self.assertEqual(bar.value(), height * 2)
 
     def test_continuous_wheel_keeps_moving_between_notches(self):
         view = self.make_list()
