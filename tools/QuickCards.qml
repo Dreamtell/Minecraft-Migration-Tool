@@ -32,6 +32,17 @@ Rectangle {
         verticalAlignment: Text.AlignVCenter
     }
 
+    // 单格速度在 28ms 内升到峰值，匀速后对称收尾。相邻输入相隔 70ms 时
+    // 前一格的减速和后一格的加速正好互补，保持原来的连滚速度。
+    function wheelProgress(seconds) {
+        const ramp = 0.028
+        const stride = 0.070
+        if (seconds < ramp) return seconds * seconds / (2 * ramp * stride)
+        if (seconds < stride) return (seconds - ramp / 2) / stride
+        const left = Math.max(0, stride + ramp - seconds)
+        return 1 - left * left / (2 * ramp * stride)
+    }
+
     function openCard(data, index) {
         detailIndex = index
         list.stopWheel()
@@ -175,12 +186,10 @@ Rectangle {
                     for (let i = list.pulses.length - 1; i >= 0; --i) {
                         const pulse = list.pulses[i]
                         pulse.age += elapsed
-                        const t = Math.min(1, pulse.age / 0.14)
-                        // 余弦速度窗在半周期错开时互补，连滚期间减少周期性的快慢变化。
-                        const progress = t - Math.sin(2 * Math.PI * t) / (2 * Math.PI)
+                        const progress = root.wheelProgress(pulse.age)
                         delta += (progress - pulse.progress) * pulse.distance
                         pulse.progress = progress
-                        if (t >= 1) list.pulses.splice(i, 1)
+                        if (progress >= 1) list.pulses.splice(i, 1)
                     }
                     list.advance(delta)
                     if (!list.pulses.length) running = false

@@ -32,6 +32,22 @@ class QuickTests(unittest.TestCase):
     def offset(self):
         return self.root.property("offset")
 
+    def test_wheel_response(self):
+        # 按动画时间检查起步和收尾，避免把测试机的调度抖动当成回归。
+        def position(ms):
+            return self.root.wheelProgress(ms / 1000) * 52
+
+        self.assertEqual(position(0), 0)
+        self.assertGreater(position(14), 2)
+        self.assertAlmostEqual(position(49), 26)
+        self.assertAlmostEqual(position(98), 52)
+        self.assertAlmostEqual(position(160), 52)
+        for ms in range(28):
+            step = position(ms + 1) - position(ms)
+            tail = position(ms + 71) - position(ms + 70)
+            self.assertGreaterEqual(min(step, tail), 0)
+            self.assertAlmostEqual(step + tail, 52 / 70)
+
     def test_wheel(self):
         proto.wheel(self.view)
         proto.wait(320)
