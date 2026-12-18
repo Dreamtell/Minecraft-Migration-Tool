@@ -223,7 +223,7 @@ class SettingsNavigationTests(_Base):
 
 
 class ButtonsPageTreeTests(_Base):
-    """「界面按钮」表对齐 Tk 的 Treeview：整行直角选中、列宽、分组淡彩底、隐藏行红字。"""
+    """设置按钮列表的分组、开关、组内排序与键盘操作。"""
 
     def _dialog(self, theme="dark", **cfg):
         from utils import theme as thememod
@@ -231,18 +231,38 @@ class ButtonsPageTreeTests(_Base):
                                else thememod.LIGHT_THEME)
         return self.dialog(theme=theme, **cfg)
 
-    def test_tree_uses_own_qss_instead_of_the_global_rounded_blue_item(self):
-        d = self._dialog("dark")
-        t = d.btn_tree
-        self.assertEqual(t.objectName(), "settingsBtnTree")
-        qss = t.styleSheet()
-        self.assertIn("#settingsBtnTree::item:selected", qss)
-        self.assertIn("border-radius: 0px", qss)              # 不要圆角色块
-        self.assertIn(d._theme["ttk_select_bg"], qss)         # 选中色跟主题走
-        self.assertIn(d._theme["ttk_select_fg"], qss)         # 文字色也取自主题
-        self.assertNotIn(d._theme["card_sel_bar"], qss)       # 不再用全局那支亮蓝
-        self.assertEqual(t.selectionBehavior(),
-                         QtWidgets.QAbstractItemView.SelectRows)   # 整行选中
+    def test_switch_and_arrows_act_on_clicked_row_without_rebuilding(self):
+        from PySide6 import QtTest
+        d = self._dialog()
+        d.show()
+        d._tabs.setCurrentIndex(3)
+        pump(200)
+        tree = d.btn_tree
+        tree.topLevelItem(0).setExpanded(False)
+        group = tree.topLevelItem(2)
+        item = group.child(1)
+        pump(40)
+
+        def click(action):
+            pos = tree._actions(item)[action].center()
+            QtTest.QTest.mouseClick(tree.viewport(), QtCore.Qt.LeftButton, pos=pos)
+            pump(20)
+
+        click(0)
+        self.assertEqual(d.values()["buttons_hidden"], ["add_mods"])
+        self.assertEqual(group.text(1), "5 / 6")
+        click(-1)
+        self.assertIs(group.child(0), item)
+        self.assertEqual(d.values()["button_order"]["mods"][0], "add_mods")
+        click(-1)
+        self.assertIs(group.child(0), item)
+        click(1)
+        self.assertIs(group.child(1), item)
+        self.assertIs(tree.currentItem(), item)
+        self.assertFalse(tree.topLevelItem(0).isExpanded())
+        click(0)
+        self.assertEqual(d.values()["buttons_hidden"], [])
+        self.assertEqual(group.text(1), "6 / 6")
 
     def test_first_column_stretches_and_status_column_is_fixed(self):
         d = self._dialog()
@@ -251,25 +271,50 @@ class ButtonsPageTreeTests(_Base):
         self.assertEqual(h.sectionResizeMode(1), QtWidgets.QHeaderView.Fixed)
         self.assertEqual(h.sectionSize(1), 90)                # 同 Tk 的 width=90
 
-    def test_group_rows_are_tinted_spanned_and_bold(self):
-        d = self._dialog("dark")
-        t = d.btn_tree
-        top = t.topLevelItem(0)
-        self.assertTrue(top.font(0).bold())
-        bg = top.data(0, QtCore.Qt.UserRole + 2)
-        self.assertTrue(bg and bg.startswith("#"))
-        self.assertNotEqual(bg, d._theme["ttk_bg"])           # 混出了组色，不是底色
-        self.assertTrue(t.isFirstColumnSpanned(0, QtCore.QModelIndex()))
-
-    def test_hidden_rows_use_fail_fg(self):
+    def test_group_fold_and_theme_change_keep_counts(self):
         d = self._dialog("dark", buttons_hidden=["add_mods"])
         t = d.btn_tree
-        kids = [t.topLevelItem(i).child(j)
-                for i in range(t.topLevelItemCount())
-                for j in range(t.topLevelItem(i).childCount())]
-        hid = next(k for k in kids if k.data(0, QtCore.Qt.UserRole)
-                   and k.data(0, QtCore.Qt.UserRole)[1] == "add_mods")
-        self.assertEqual(hid.foreground(0).color().name(), d._theme["fail_fg"])
+        top = t.topLevelItem(2)
+        self.assertTrue(t.isHeaderHidden())
+        self.assertTrue(t.isFirstColumnSpanned(2, QtCore.QModelIndex()))
+        self.assertEqual(top.text(1), "5 / 6")
+        old = t.fg.name()
+        d.btn_fold.click()
+        d.set_theme("light")
+        self.assertNotEqual(old, t.fg.name())
+        self.assertFalse(top.isExpanded())
+        self.assertEqual(top.text(1), "5 / 6")
+        d.btn_fold.click()
+        self.assertTrue(top.isExpanded())
+
+    def test_keyboard_respects_locked_button_and_group_boundaries(self):
+        from PySide6 import QtTest
+        d = self._dialog()
+        tree = d.btn_tree
+        top = tree.topLevelItem(5)
+        item = top.child(1)
+        tree.setCurrentItem(item)
+        QtTest.QTest.keyClick(tree, QtCore.Qt.Key_Space)
+        self.assertNotIn("start", d.values()["buttons_hidden"])
+        QtTest.QTest.keyClick(tree, QtCore.Qt.Key_Down, QtCore.Qt.AltModifier)
+        self.assertIs(top.child(1), item)
+        QtTest.QTest.keyClick(tree, QtCore.Qt.Key_Up, QtCore.Qt.AltModifier)
+        self.assertIs(top.child(0), item)
+        tree.setCurrentItem(top.child(1))
+        QtTest.QTest.keyClick(tree, QtCore.Qt.Key_Space)
+        self.assertEqual(d.values()["buttons_hidden"], ["history"])
+
+    def test_reorder_and_reset_preserve_other_backend_keys(self):
+        d = self._dialog(buttons_hidden=["tk_only", "add_mods"],
+                         button_order={"path": ["browse_source", "tk_only", "copy_target"],
+                                       "log_left": ["other"]})
+        d.btn_tree.setCurrentItem(d.btn_tree.topLevelItem(0).child(1))
+        d._move_btn(-1)
+        self.assertEqual(d.values()["button_order"]["path"], ["copy_target", "tk_only", "browse_source"])
+        d._reset_btns()
+        self.assertEqual(d.values()["buttons_hidden"], ["tk_only"])
+        self.assertEqual(d.values()["button_order"]["path"], ["browse_source", "tk_only", "copy_target"])
+        self.assertEqual(d.values()["button_order"]["log_left"], ["other"])
 
     def test_reset_defaults_restores_order_and_hidden(self):
         """「恢复默认」以前 NameError（DEFAULT_ORDER 只是构建方法的局部名字）。"""
@@ -314,6 +359,23 @@ class ApplySettingsTests(unittest.TestCase):
         self.w._close_session_log()
         self.w.deleteLater()
         pump(30)
+
+    def test_button_changes_reach_live_window_and_reopened_settings(self):
+        from ui.qt_main.settings import SettingsDialog
+        d = SettingsDialog(self.w, self.w.config)
+        d.btn_tree.setCurrentItem(d.btn_tree.topLevelItem(0).child(1))
+        d._toggle_btn_visible()
+        d._move_btn(-1)
+        self.assertTrue(self.w._btn_widgets["copy_target"].isHidden())
+        self.assertIs(self.w._src_btns_layout.itemAt(0).widget(), self.w._btn_widgets["copy_target"])
+        saved = _cfg.load_raw_config()
+        self.assertIn("copy_target", saved["buttons_hidden"])
+        self.assertEqual(saved["button_order"]["path"][0], "copy_target")
+        reopened = SettingsDialog(self.w, saved)
+        self.assertEqual(reopened.btn_tree.topLevelItem(0).text(1), "1 / 2")
+        reopened._reset_btns()
+        self.assertFalse(self.w._btn_widgets["copy_target"].isHidden())
+        self.assertEqual(_cfg.load_raw_config()["buttons_hidden"], [])
 
     def test_online_tags_applied_persisted_and_announced(self):
         self.w.config["online_tags"] = False

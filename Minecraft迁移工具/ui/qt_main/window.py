@@ -1012,6 +1012,15 @@ class QtMainWindow(QtWidgets.QMainWindow):
             self.log(tr("语言已更改,重启后完全生效"), "INFO")
         self.config["language"] = new_lang
 
+        # 设置页传的是完整快照。只有按钮布局变动时才重排，避免无关设置触发布局抖动。
+        changed = False
+        for key, empty in (("buttons_hidden", []), ("button_order", {})):
+            if key in vals and vals[key] != self.config.get(key, empty):
+                self.config[key] = vals[key]
+                changed = True
+        if changed:
+            self._apply_button_prefs()
+
         # 6) 持久化(save_config 以 self.config 为底重建回写)
         if self.save_config() and not silent:
             self.toast(tr("⚙️ 设置已保存"), "ok", key="settings")
@@ -1644,12 +1653,12 @@ class QtMainWindow(QtWidgets.QMainWindow):
         info = self._btn_rows.get(group)
         if not info:
             return
-        from ui.qt_main.buttons import order_for
+        from ui.qt_main.buttons import LOCKED, order_for
         row = info["layout"]
         # 先全部摘下来(不删控件),再按配置顺序放回
         while row.count():
             row.takeAt(0)
-        hidden = set(self.config.get("buttons_hidden", []) or [])
+        hidden = set(self.config.get("buttons_hidden", []) or []) - LOCKED
         saved = self.config.get("button_order", {}) or {}
         ordered = [k for k in order_for(group, saved) if k in info["keys"]]
         ordered += [k for k in info["keys"] if k not in ordered]   # 登记表里没有的兜底
