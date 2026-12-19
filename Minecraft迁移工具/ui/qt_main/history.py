@@ -21,7 +21,7 @@ from PySide6 import QtGui, QtWidgets, QtCore  # noqa: E402
 from ui.qt_win import fit_window
 from utils.i18n import tr, trp  # noqa: E402
 from utils import fx, history_store  # noqa: E402
-from ui.qt_frame_anim import FrameAnim  # noqa: E402
+from ui.qt_frame_anim import FrameAnim, TransitionInput, draw_slide  # noqa: E402
 from ui.qt_button_icons import IconButton  # noqa: E402
 from ui.qt_main.dialog_style import apply_button_styles, set_button_kind, theme_for  # noqa: E402
 from ui.qt_big_view import SmoothTextEdit, _SmoothWheel  # noqa: E402
@@ -418,7 +418,7 @@ class _SlideSnapshot(QtWidgets.QWidget):
     def set_dx(self, dx):
         previous = self._dx
         self._dx = float(dx)
-        if round(previous) != round(dx):
+        if previous != self._dx:
             self.update()
 
     def paintEvent(self, _e):
@@ -426,7 +426,7 @@ class _SlideSnapshot(QtWidgets.QWidget):
         # 整块先铺对话框底色遮住底下静止的 _child，再在偏移 _dx 处画快照（滑出的空白边就是底色）
         p.fillRect(self.rect(), self._bg)
         if self._pix is not None and not self._pix.isNull():
-            p.drawPixmap(int(round(getattr(self, "_dx", 0.0))), 0, self._pix)
+            draw_slide(p, self._pix, QtCore.QPointF(self._dx, 0.))
         p.end()
 
 
@@ -671,7 +671,8 @@ class _SlideHost(QtWidgets.QWidget):
         self._sliding = False
         self._on_done_cb = None
         self._snap = _SlideSnapshot(self)
-        self._anim = FrameAnim(self)
+        self._input = TransitionInput(self._snap, self._finish_slide)
+        self._anim = FrameAnim(self, smooth_long_frames=True)
         self._anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
         self._anim.valueChanged.connect(self._on_anim)
         self._anim.finished.connect(self._finish_slide)
@@ -758,6 +759,7 @@ class _SlideHost(QtWidgets.QWidget):
         self._anim.start()
 
     def _finish_slide(self, run_cb=True):
+        self._anim.stop()
         was_sliding = self._sliding
         cb = self._on_done_cb
         self._on_done_cb = None

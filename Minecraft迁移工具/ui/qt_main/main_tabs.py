@@ -20,7 +20,7 @@ import time
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from ui.qt_frame_anim import FrameAnim, FrameTimer, draw_slide
+from ui.qt_frame_anim import FrameAnim, FrameTimer, TransitionInput, draw_slide
 from ui import qt_button_icons as icons
 from ui.qt_main import backdrop
 
@@ -194,7 +194,14 @@ class _Bar(QtWidgets.QWidget):
     # ---- 事件 ----
     def resizeEvent(self, e):
         super().resizeEvent(e)
+        self._anim.stop()
         self.snap_selection()
+
+    def hideEvent(self, e):
+        self._cancel_press()
+        self._anim.stop()
+        self.snap_selection()
+        super().hideEvent(e)
 
     def mouseMoveEvent(self, e):
         x = int(e.position().x())
@@ -485,6 +492,7 @@ class _Pages(QtWidgets.QWidget):
         self._dy = 0
         self._sliding = False
         self._slide = _SnapSlide(self)
+        self._input = TransitionInput(self._slide, self._interrupt)
         self._activate_timer = QtCore.QTimer(self)
         self._activate_timer.setSingleShot(True)
         self._activate_timer.timeout.connect(self._end_slide)
@@ -501,6 +509,16 @@ class _Pages(QtWidgets.QWidget):
             # 不等第一次点 config 才排版、栅格化图例；从托盘恢复时不重复预热。
             self._first_show = False
             self.prewarm()
+
+    def _interrupt(self):
+        self._anim.stop()
+        self._dy = 0
+        self._end_slide()
+
+    def hideEvent(self, event):
+        self._prewarm_timer.stop()
+        self._interrupt()
+        super().hideEvent(event)
 
     def add(self, page):
         page.setParent(self)
@@ -693,6 +711,7 @@ class _Pages(QtWidgets.QWidget):
             return
         self._sliding = False
         self._slide.hide()
+        self._slide.set_pixmap(None)
         self._place()
         if show_page and self._cur_page is not None:
             self._cur_page.show()
@@ -833,8 +852,9 @@ class MainTabs(QtWidgets.QWidget):
             return
         old = self._cur
         self._cur = idx
-        self.pages.show_page(idx, animate=animate and old >= 0)
-        self.bar.slide_to(idx, animate=animate and old >= 0)
+        animate = animate and old >= 0 and self.isVisible()
+        self.pages.show_page(idx, animate=animate)
+        self.bar.slide_to(idx, animate=animate)
         self.currentChanged.emit(idx)
 
     def _on_bar_click(self, idx):

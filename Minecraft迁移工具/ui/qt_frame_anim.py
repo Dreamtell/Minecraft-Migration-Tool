@@ -68,6 +68,35 @@ def draw_slide(painter, pixmap, offset):
     painter.restore()
 
 
+class TransitionInput(QtCore.QObject):
+    """只在快照可见时，在 Qt 命中控件之前交还输入。事件仍由 Qt 原样分发。"""
+
+    def __init__(self, overlay, finish):
+        super().__init__(overlay)
+        self._finish = finish
+        self._handle = None
+        overlay.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        kind = event.type()
+        if obj is self.parent():
+            if kind == QtCore.QEvent.Show:
+                self._handle = obj.window().windowHandle()
+                if self._handle is not None:
+                    self._handle.installEventFilter(self)
+            elif kind == QtCore.QEvent.Hide:
+                if self._handle is not None and isValid(self._handle):
+                    self._handle.removeEventFilter(self)
+                self._handle = None
+        elif kind in (QtCore.QEvent.Wheel, QtCore.QEvent.MouseButtonPress):
+            overlay = self.parent()
+            if overlay.rect().contains(overlay.mapFromGlobal(event.globalPosition().toPoint())):
+                self._finish()
+        elif kind in (QtCore.QEvent.KeyPress, QtCore.QEvent.TouchBegin):
+            self._finish()
+        return False
+
+
 class FrameTimer(DisplayClock):
     """自绘进度使用的时钟。跨屏或系统变频时切换周期，不重置动画进度。"""
 

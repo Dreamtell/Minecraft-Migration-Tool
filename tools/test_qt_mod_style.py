@@ -58,12 +58,15 @@ class ModStyleTests(unittest.TestCase):
         for index in (1, 0, 1):
             tabs.setCurrentIndex(index)
             app.processEvents()
+        self.assertIs(p.entrance.target, p)
         p._on_results([dict(title=str(i)) for i in range(12)], "", "")
         for row in (1, 0, 2, -1):
             p._card_hover(row)
             app.processEvents()
-        self.assertIsNotNone(p.graphicsEffect())
+        self.assertIsNone(p.graphicsEffect())
+        self.assertIsNone(p.entrance.target)
         QTest.qWait(460)
+        self.assertIsNone(p.entrance.snapshot)
         self.assertIsNone(p.graphicsEffect())
         self.assertIsNone(tabs.widget(0).graphicsEffect())
         self.assertEqual(p.card_delegate._intro_t, 1)
@@ -87,6 +90,25 @@ class ModStyleTests(unittest.TestCase):
         QTest.qWait(360)
         self.assertEqual(bar.indicator_rect().left(), left.left())
         self.assertEqual(bar.tabRect(1), right)
+
+    def test_new_results_in_same_frame_restart_intro_and_reset_actions(self):
+        p = self.panel
+        self.dialog.tabs.setCurrentIndex(1)
+        self.assertEqual(p.stack.count(), 2)
+        with patch.object(view.QtCore.QThreadPool, "globalInstance"):
+            p._on_results([dict(title="A", project_id="a")], "", "")
+            p._on_card_click(p.card_model.index(0, 0))
+            self.assertTrue(p.btn_detail.isEnabled())
+            p._on_results([dict(title="B", project_id="b")], "", "")
+            self.assertEqual(p.card_delegate._intro_t, 0.)
+            self.assertFalse(p._current())
+            self.assertFalse(p.btn_detail.isEnabled())
+            idx = p.card_model.index(0, 0)
+            p._on_card_click(idx)
+            self.assertEqual(p._current()["project_id"], "b")
+            p._on_card_click(idx)
+            self.assertFalse(p._current())
+            self.assertFalse(p.btn_dl.isEnabled())
 
     def test_hover_moves_card_and_text_together(self):
         class TextPainter(view.QtGui.QPainter):
@@ -176,6 +198,27 @@ class ModStyleTests(unittest.TestCase):
         app.sendEvent(button, view.QtCore.QEvent(view.QtCore.QEvent.Leave))
         self.assertAlmostEqual(button._t, height, delta=.03)
 
+    def test_initial_lazy_search_tab_includes_controls_in_first_frame(self):
+        win = view.QtBigView(["demo.jar"], True, "", "mods", DARK_THEME, online_tags=False)
+        self.addCleanup(win.close)
+        win.show()
+        app.processEvents()
+        win._open_detail(0)
+        win.pages.finish()
+        host = win.pages.detail
+        self.assertFalse(hasattr(host, "_search_panel"))
+        with patch.object(view.OnlineSearchDialog, "_auto_searched", True, create=True):
+            host.tabs.setCurrentIndex(1)
+        p = host._search_panel
+        self.assertTrue(p.isVisible())
+        self.assertEqual(p.geometry(), host._search_tab.rect())
+        self.assertIs(host.entrance.target, host._search_tab)
+        self.assertIsNone(p.graphicsEffect())
+        shot = host.entrance.snapshot.toImage()
+        pos = p.btn.mapTo(host._search_tab, view.QtCore.QPoint(15, p.btn.height() // 2))
+        pos = pos * shot.devicePixelRatio()
+        self.assertNotEqual(shot.pixelColor(pos), view.QtGui.QColor(DARK_THEME["bg"]))
+
     def test_project_inline_roundtrip(self):
         win = view.QtBigView([f"{i}.jar" for i in range(25)], True, "", "mods",
                              DARK_THEME, online_tags=False)
@@ -202,23 +245,103 @@ class ModStyleTests(unittest.TestCase):
             bar.setValue(bar.maximum() // 2)
             pos = bar.value()
             self.assertGreater(pos, 0)
+            results_rect = p.geometry()
             p.cards.doubleClicked.emit(p.card_model.index(15, 0))
             self.assertIs(p._project.window(), win)
+            self.assertIs(p.entrance.target, tabs)
+            self.assertGreater(p.entrance.offset.x(), 0)
             self.assertFalse(host.tabs.tabBar().isVisible())
             self.assertFalse(host.close_btn.isVisible())
             QTest.keyClick(p._project.body, view.QtCore.Qt.Key_Escape)
             app.processEvents()
             self.assertIsNone(p._project)
+            self.assertIs(p.entrance.target, tabs)
+            self.assertLess(p.entrance.offset.x(), 0)
+            self.assertTrue(p.entrance.isVisible())
             self.assertTrue(host.tabs.tabBar().isVisible())
             self.assertTrue(host.close_btn.isVisible())
             self.assertEqual((bar.value(), p._sel_row, p.entry.text()), (pos, 15, "plaques"))
+            bar.setValue(bar.maximum())
+            bottom = bar.value()
             p.btn_detail.click()
+            self.assertGreater(p.height(), results_rect.height())
             self.assertEqual(p._project.filters, ("1.20.1", "fabric"))
             p._project.back_button.click()
+            self.assertEqual(p.geometry(), results_rect)
+            self.assertEqual(bar.value(), bottom)
+            self.assertIs(p.entrance.target, tabs)
+            self.assertLess(p.entrance.offset.x(), 0)
+            p.entrance.anim.setCurrentTime(0)
+            first = p.entrance.grab().toImage()
+            p.entrance.anim.setCurrentTime(85)
+            self.assertNotEqual(first, p.entrance.grab().toImage())
             QTest.keyClick(p.cards, view.QtCore.Qt.Key_Escape)
             pages.reveal.anim.setCurrentTime(pages.reveal.anim.duration())
             self.assertIsNone(pages.detail)
             self.assertEqual(win.cards.verticalScrollBar().value(), 320)
+
+    def test_project_return_in_standalone_search_allows_scroll_and_interruption(self):
+        p = view.OnlineSearchDialog("test", "demo", "", "", LIGHT_THEME)
+        self.addCleanup(p.close)
+        p._auto_searched = True
+        p.show()
+        c = view.QtCore
+        with patch.object(c.QThreadPool, "globalInstance"):
+            p._on_results([dict(title=str(i), project_id=str(i)) for i in range(32)], "", "")
+            app.processEvents()
+            idx = p.card_model.index(2, 0)
+            p._on_card_click(idx)
+            self.assertTrue(p._card_sel_anims)
+            p._open_detail(idx)
+            self.assertFalse(p._card_sel_anims)
+            self.assertEqual(p.card_store.at(2).sel_t, 1.)
+            self.assertIs(p.entrance.target, p._project)
+            self.assertEqual(p.card_delegate._intro_t, 1.)
+            p._project.back_button.click()
+            self.assertIs(p.entrance.target, p.results_page)
+            self.assertTrue(p.entrance.testAttribute(c.Qt.WA_TransparentForMouseEvents))
+            point = c.QPointF(50, 40)
+            app.sendEvent(p.cards.viewport(), view.QtGui.QWheelEvent(
+                point, point, c.QPoint(0, -11), c.QPoint(), c.Qt.NoButton,
+                c.Qt.NoModifier, c.Qt.NoScrollPhase, False))
+            self.assertEqual(p.cards.verticalScrollBar().value(), 11)
+            self.assertIsNone(p.entrance.snapshot)
+            p.btn_detail.click()
+            p.set_theme(DARK_THEME)
+            self.assertIsNone(p.entrance.target)
+            fx.set_level("off")
+            p._project.back_button.click()
+            self.assertIsNone(p.entrance.target)
+            self.assertTrue(p.cards.isVisible())
+            self.assertEqual(p.cards.verticalScrollBar().value(), 11)
+
+    def test_switch_tabs_during_selection_and_search(self):
+        p, tabs = self.panel, self.dialog.tabs
+        tabs.setCurrentIndex(1)
+        with patch.object(view.QtCore.QThreadPool, "globalInstance"):
+            p._on_results([dict(title="Alpha"), dict(title="Beta")], "", "")
+            p._on_card_click(p.card_model.index(1, 0))
+            p._card_hover(1)
+            tabs.setCurrentIndex(0)
+            self.assertFalse(p._card_sel_anims)
+            self.assertEqual(p.card_store.at(1).sel_t, 1.)
+            self.assertEqual(p.card_delegate._intro_t, 1.)
+            self.assertEqual(p.card_delegate.hover_row, -1)
+            p._on_results([dict(title="Gamma")], "", "")
+            self.assertEqual(p.card_delegate._intro_t, 1.)
+            tabs.setCurrentIndex(1)
+            p.entry.setText("Gamma")
+            p.search()
+            self.assertTrue(p.search_bar.shown())
+            self.assertIs(p.search_bar._flow._timer, p.placeholder.icon._scan._timer)
+            tabs.setCurrentIndex(0)
+            self.assertFalse(p.search_bar.shown())
+            tabs.setCurrentIndex(1)
+            self.assertTrue(p.search_bar.shown())
+            p._on_results([], "", "")
+            self.assertFalse(p.search_bar.shown())
+            self.dialog.hide()
+            self.assertIsNone(p.entrance.snapshot)
 
     def test_project_html_article_and_log(self):
         from ui import qt_project as project

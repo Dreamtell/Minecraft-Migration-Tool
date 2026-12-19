@@ -207,6 +207,50 @@ class QtScrollTests(unittest.TestCase):
                     self.assertFalse(self.view._sw_timer.isActive())
                     self.assertEqual(anim._hr_holders, self.holds)
 
+    def test_small_reverse_brakes_a_burst_without_restarting_the_clock(self):
+        v = self.view
+        for sign in (-1, 1):
+            v._sw_cancel()
+            v.verticalScrollBar().setValue(500)
+            v.wheelEvent(self.event(angle=-sign * 600))
+            v.tick_scroll(v._sw_last + .022)
+            before, last = v._sw_cur, v._sw_last
+            v.wheelEvent(self.event(angle=sign * 120))
+            self.assertEqual(v._sw_last, last)
+            self.assertEqual(v._sw_velocity, 0)
+            self.assertAlmostEqual(v._sw_target, before - sign * v.wheel_px())
+            v.tick_scroll(last + .016)
+            self.assertLess((v._sw_cur - before) * sign, 0)
+            v.wheelEvent(self.event(pixels=sign * 9))
+            self.assertFalse(v._sw_busy())
+            self.assertFalse(v._sw_timer.isActive())
+
+    def test_shrinking_range_clips_the_target_and_velocity(self):
+        v = self.view
+        bar = v.verticalScrollBar()
+        v.wheelEvent(self.event(angle=-1200))
+        v.tick_scroll(v._sw_last + .022)
+        limit = bar.value() + 15
+        bar.setMaximum(limit)
+        for _ in range(12):
+            v.tick_scroll(v._sw_last + .01)
+            self.assertLessEqual(v._sw_cur, limit)
+        self.assertEqual(v._sw_target, limit)
+        self.assertFalse(v._sw_busy())
+        v.wheelEvent(self.event(angle=120))
+        self.assertLess(v._sw_target, limit)
+
+    def test_stalled_text_frame_does_not_catch_up_all_at_once(self):
+        v = self.view
+        with mock.patch.object(anim, "refresh_hz", return_value=144):
+            v.wheelEvent(self.event(angle=-120))
+            v.tick_scroll(v._sw_last + .022)
+            before = v._sw_cur
+            with mock.patch("ui.qt_big_view.time.perf_counter", return_value=v._sw_last + .04):
+                v.tick_scroll()
+            self.assertGreater(v._sw_cur, before)
+            self.assertLess(v._sw_cur - before, v.wheel_px() * .13)
+
     def test_reverse_wheel_reaches_signed_total(self):
         self.view.wheelEvent(self.event(angle=-1200))
         self.view.tick_scroll(self.view._sw_last + .032)

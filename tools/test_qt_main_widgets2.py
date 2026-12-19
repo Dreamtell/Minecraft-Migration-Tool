@@ -544,6 +544,35 @@ class MainTabsTests(unittest.TestCase):
         self.assertFalse(t.pages._sliding)
         self.assertTrue(seen, "动画结束后页要真正显示出来")
 
+    def test_first_wheel_during_slide_reaches_target_page_once(self):
+        from PySide6.QtTest import QTest
+        from ui.qt_main.smooth import SmoothLogText
+        t = self.make(labels=("List",))
+        editor = SmoothLogText()
+        editor.setPlainText("entry\n" * 180)
+        t.addTab(editor, "Log")
+        t.setCurrentIndex(1)
+        self.assertTrue(t.pages._sliding)
+        pos = t.pages.mapTo(t, t.pages.rect().center())
+        QTest.wheelEvent(t.windowHandle(), pos, QtCore.QPoint(0, -120))
+        self.assertTrue(editor.isVisible())
+        self.assertFalse(t.pages._sliding)
+        self.assertIsNone(t.pages._slide._pix)
+        self.assertFalse(t.pages._activate_timer.isActive())
+        self.assertTrue(editor._sw_busy())
+        for _ in range(15):
+            editor.tick_scroll(editor._sw_last + .016)
+        self.assertEqual(editor.verticalScrollBar().value(), editor.wheel_px())
+        t.setCurrentIndex(0)
+        t.hide()
+        self.assertIsNone(t.pages._slide._pix)
+        self.assertEqual(t.pages._anim.state(), QtCore.QAbstractAnimation.Stopped)
+        self.assertEqual(t.bar._anim.state(), QtCore.QAbstractAnimation.Stopped)
+        t.setCurrentIndex(1)
+        t.show()
+        self.assertTrue(editor.isVisible())
+        self.assertFalse(t.pages._sliding)
+
     def test_switching_again_mid_slide_drops_the_old_snapshot(self):
         """连点两个药丸:旧快照必须收起,不能和新页叠在一起。"""
         t = self.make()

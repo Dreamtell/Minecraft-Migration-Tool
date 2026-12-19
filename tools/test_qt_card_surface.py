@@ -160,6 +160,87 @@ class ProductionCards(unittest.TestCase):
             self.assertFalse(cards._sw_busy())
 
     @unittest.skipUnless(GPU, "需要桌面渲染")
+    def test_intro_and_subpixel_offsets_reuse_card_textures(self):
+        view, delegate = self.view, self.win.card_delegate
+        s = view.surface
+        delegate.settle()
+        s.sync()
+        self.assertIs(s.keys[0][2], delegate._row_tiles[0][1])
+        if s.scene.rendererInterface().graphicsApi().name == "Direct3D11":
+            self.assertGreaterEqual(s.scene.requestedFormat().alphaBufferSize(), 8)
+        before = s.serial
+        for progress in (.07, .21, .62, 1.):
+            delegate._intro_frame(progress)
+            s.sync()
+            self.assertAlmostEqual(s.root.property("intro"), progress)
+            self.assertEqual(s.serial, before)
+        with patch("ui.qt_card_surface.anim.refresh_hz", return_value=144):
+            wheel(view)
+        self.assertAlmostEqual(s.root.property("offset"), view.motion.position)
+        self.assertNotEqual(s.root.property("offset"), self.bar.value())
+        view._sw_cancel()
+        self.assertEqual(s.root.property("offset"), self.bar.value())
+        self.assertFalse(s.root.property("moving"))
+
+    @unittest.skipUnless(GPU, "需要桌面渲染")
+    def test_inline_search_geometry_interrupted_return_and_surface_ownership(self):
+        win = self.win
+        with patch.object(OnlineSearchDialog, "_auto_searched", True, create=True), \
+                patch.object(C.QThreadPool, "globalInstance"):
+            win.btn_online.click()
+            p = win.pages.detail._search_panel
+            self.assertFalse(win.pages.detail.mask().isEmpty())
+            p._on_results([dict(title=str(i), project_id=str(i)) for i in range(40)], "", "")
+            self.assertTrue(win.pages.reveal.isVisible())
+            self.assertTrue(p.cards.surface.suspended)
+            self.assertFalse(p.cards.surface.widget.isVisible())
+            win.pages.reveal.anim.setCurrentTime(win.pages.reveal.anim.duration())
+            self.assertTrue(win.pages.detail.mask().isEmpty())
+            wait(180)
+            view, surface = p.cards, p.cards.surface
+            self.assertIsNotNone(surface)
+            self.assertFalse(view.testAttribute(C.Qt.WA_NativeWindow))
+            self.assertTrue(surface.scene.isExposed())
+            self.assertFalse(win.cards.surface.scene.isExposed())
+            bar = view.verticalScrollBar()
+            bar.setValue(bar.maximum())
+            pos = bar.value()
+            idx = view.indexAt(C.QPoint(80, 60))
+            p._open_detail(idx)
+            p._project.back_button.click()
+            self.assertTrue(surface.suspended)
+            self.assertFalse(surface.widget.isVisible())
+            self.assertEqual(bar.value(), pos)
+            pt = C.QPointF(40, 80)
+            APP.sendEvent(view.viewport(), G.QWheelEvent(pt, pt, C.QPoint(), C.QPoint(0, 120),
+                          C.Qt.NoButton, C.Qt.NoModifier, C.Qt.NoScrollPhase, False))
+            wait(300)
+            self.assertEqual(bar.value(), pos - 78)
+            self.assertIsNone(p.entrance.snapshot)
+            self.assertTrue(surface.scene.isExposed())
+            self.assertFalse(surface.suspended)
+            win.resize(win.width() + 15, win.height() + 22)
+            wait(100)
+            self.assertEqual(surface.scene.size(), view.viewport().size())
+            self.assertEqual(surface.scene.mapToGlobal(C.QPoint()), view.viewport().mapToGlobal(C.QPoint()))
+            p._open_detail(idx)
+            p._project.back_button.click()
+            # 从原生窗口分发首个像素事件。直接发给 viewport 会绕过 Qt 的命中过程。
+            vp = view.viewport()
+            point = vp.mapTo(win, vp.rect().center())
+            start = bar.value()
+            self.assertIsNotNone(p.entrance.snapshot)
+            QTest.wheelEvent(win.windowHandle(), point, C.QPoint(), C.QPoint(0, 11))
+            self.assertIsNone(p.entrance.snapshot)
+            self.assertEqual(bar.value(), start - 11)
+            p._open_detail(idx)
+            p._project.back_button.click()
+            win.pages.back()
+            wait(360)
+            self.assertTrue(win.cards.surface.scene.isExposed())
+            self.assertFalse(win.cards.surface.suspended)
+
+    @unittest.skipUnless(GPU, "需要桌面渲染")
     def test_offset_reuses_rows_until_boundary(self):
         s = self.view.surface
         with patch.object(s, "sync", wraps=s.sync) as sync:

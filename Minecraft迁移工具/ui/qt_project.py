@@ -10,7 +10,7 @@ from shiboken6 import isValid
 
 from core import mod_search as api
 from ui.qt_frame_anim import FrameAnim, draw_slide, translate_slide
-from ui.qt_mod_style import ModTabBar, SingleLineLabel, fallback_icon, draw_icon
+from ui.qt_mod_style import ModTabs, SingleLineLabel, fallback_icon, draw_icon
 from ui.qt_project_media import AnimatedImage, ImageCache, decode_image, discard_movie, play_visible
 from ui.qt_project_art import Landscape, PageEntrance, ReleaseDelegate
 from ui.qt_project_versions import (VersionFilters, VersionTable, channel_name, download_link,
@@ -670,6 +670,7 @@ class _Changelog(W.QWidget):
     def fill(self, rows):
         self.rail.setVisible(len(rows) > 1)
         self.history._sw_cancel()
+        self.history.itemDelegate().tiles.clear()
         with C.QSignalBlocker(self.history):
             self.history.clear()
             for row in rows[:api.PROJECT_PAGE]:
@@ -730,6 +731,7 @@ class ProjectPage(W.QWidget):
         self.inline_cache = ImageCache()
         self.pages = {}
         self._page_positions = {}
+        self._page_direction = 0
         self._log_dirty = False
         self.gallery = []
         self.photos = ImageCache()
@@ -782,9 +784,7 @@ class ProjectPage(W.QWidget):
         stats.addStretch()
         self._stats(hit)
         layout.addWidget(self.landscape)
-        self.tabs = W.QTabWidget()
-        self.tabs.setDocumentMode(True)
-        self.tabs.setTabBar(ModTabBar())
+        self.tabs = ModTabs()
         self.version_filters = VersionFilters(filters)
         self.tabs.setCornerWidget(self.version_filters)
         self.version_filters.changed.connect(self._filter_versions)
@@ -864,12 +864,14 @@ class ProjectPage(W.QWidget):
 
     def set_theme(self, th):
         self.entrance.finish()
+        self._page_direction = 0
         self.photo._settle()
         bg, fg, surface, muted = th["bg"], th["fg"], th["entry_bg"], th["muted_fg"]
         self.background = bg
         self.versions.set_theme(th)
         self.version_filters.set_theme(th)
         self.changes.history.theme = th
+        self.changes.history.itemDelegate().tiles.clear()
         self.changes.history.viewport().update()
         selected, active = th["card_sel_bg"], th["card_sel_fg"]
         edge = _mix(surface, fg, .11)
@@ -973,6 +975,7 @@ class ProjectPage(W.QWidget):
         if self.closed:
             return
         self.pending.discard(key)
+        direction = 0
         if key == "project":
             self.project = data
             if data is None:
@@ -1012,14 +1015,18 @@ class ProjectPage(W.QWidget):
             self.pages[key[1]] = data
             if self.page != key[1]:
                 return
+            direction, self._page_direction = self._page_direction, 0
             self._fill_versions(data or [])
         self._render()
+        if direction and data:
+            self._page_entrance(direction)
 
     def _filter_versions(self):
         # 项目内的筛选不改上层搜索条件。切换后旧响应不能覆盖同页码的新结果。
         self.entrance.finish()
         self.pages.clear()
         self._page_positions.clear()
+        self._page_direction = 0
         self.page = self.version_row = 0
         self._fill_versions([])
         self._render()
@@ -1069,6 +1076,7 @@ class ProjectPage(W.QWidget):
     def _tab_changed(self, tab):
         direction = 1 if tab > self._last_tab else -1
         self._last_tab = tab
+        self._page_direction = 0
         self.entrance.finish()
         self._photo_direction = 0
         self._render()
@@ -1081,6 +1089,7 @@ class ProjectPage(W.QWidget):
 
     def hideEvent(self, event):
         self.entrance.finish()
+        self._page_direction = 0
         super().hideEvent(event)
 
     def _show_log(self, row):
@@ -1108,6 +1117,7 @@ class ProjectPage(W.QWidget):
 
     def _move(self, offset):
         self.entrance.finish()
+        self._page_direction = 0
         if self.tabs.currentIndex() == 3:
             if not 0 <= self.photo_index + offset < len(self.gallery):
                 return
@@ -1121,6 +1131,9 @@ class ProjectPage(W.QWidget):
             if listing and self.versions.rowCount():
                 self._page_positions[self.page] = (self.version_row, bar.value())
             self.page += offset
+            if self.page not in self.pages:
+                # 尚未缓存时，等这一页真正到达才播放。切走、改条件、乱序回包都不抢画面。
+                self._page_direction = offset
             # 列表翻页记住上次读到的位置。日志跨页则顺着版本顺序读。
             if listing:
                 self.version_row, top = self._page_positions.get(self.page, (0, 0))
@@ -1130,6 +1143,9 @@ class ProjectPage(W.QWidget):
             if listing and top:
                 bar.setValue(top)
         self._render()
+        self._page_entrance(offset)
+
+    def _page_entrance(self, offset):
         if self.tabs.currentIndex() == 2 and self._selected():
             self.entrance.play(self.changes.card, offset, self.background, vertical=True)
         elif self.tabs.currentIndex() == 1 and self.versions.rowCount():

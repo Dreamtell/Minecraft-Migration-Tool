@@ -3,8 +3,9 @@ from functools import lru_cache
 from random import Random
 
 from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
+from shiboken6 import isValid
 
-from ui.qt_frame_anim import FrameAnim, draw_slide
+from ui.qt_frame_anim import FrameAnim, TransitionInput, draw_slide
 from utils import fx
 
 Qt = C.Qt
@@ -147,9 +148,11 @@ class PageEntrance(W.QWidget):
         super().__init__(tabs)
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.setAttribute(Qt.WA_OpaquePaintEvent)
-        self.hide()
         self.target = None
+        self.hide()
         self.snapshot = None
+        self._surface = None
+        self._input = TransitionInput(self, self.finish)
         self.anim = FrameAnim(self, smooth_long_frames=True)
         self.anim.setStartValue(0.)
         self.anim.setEndValue(1.)
@@ -159,14 +162,27 @@ class PageEntrance(W.QWidget):
 
     def finish(self):
         self.anim.stop()
-        self.hide()
         self.snapshot = self.target = None
+        surface, self._surface = self._surface, None
+        self.hide()
+        if surface is not None and isValid(surface) and surface.view.surface is surface:
+            surface.resume()
 
-    def play(self, target, direction, background, *, vertical=False):
+    def hideEvent(self, event):
+        if self.target is not None:
+            self.finish()
+        super().hideEvent(event)
+
+    def play(self, target, direction, background, *, vertical=False, surface=None):
         self.finish()
-        duration = fx.ms(165 if vertical else 210, floor=0)
+        duration = min(260, fx.ms(165 if vertical else (210 if direction > 0 else 180), floor=0))
         if not duration or not target.isVisible() or target.size().isEmpty():
             return
+        # Qt Quick 原生子窗不会出现在 QWidget.grab() 中，并且会盖在过渡层之上。
+        # 只恢复自己接管的表面，外层列表可能也在执行收回动画。
+        if surface is not None and surface.widget.isVisible():
+            self._surface = surface
+            surface.suspend()
         self.target = target
         self.background = G.QColor(background)
         self.offset = (C.QPointF(0, min(16, target.height() // 20)) if vertical
@@ -182,13 +198,22 @@ class PageEntrance(W.QWidget):
         if self.target is not None:
             origin = self.target.mapTo(self.parentWidget(), C.QPoint())
             self.setGeometry(C.QRect(origin, self.target.size()))
-            self.snapshot = self.target.grab()
+            # QTabWidget 的空白区域本来透出宿主背景。直接 grab 会混进系统底色，
+            # 在页签上方留下一个随动画结束而消失的深色矩形。
+            scale = self.target.devicePixelRatioF()
+            self.snapshot = G.QPixmap(self.target.size() * scale)
+            self.snapshot.setDevicePixelRatio(scale)
+            self.snapshot.fill(self.background)
+            self.target.render(self.snapshot, C.QPoint(), G.QRegion(), W.QWidget.DrawChildren)
             # 首次排版若恰好赶在第一拍之前，不让抓图耗时吃掉开头的位移。
             # 已经动起来的页面只换快照，后续资源到达不重启动画。
             if self.anim.state() == C.QAbstractAnimation.Running and self.progress == 0.:
                 self.anim.setCurrentTime(0)
 
     def _step(self, value):
+        if not fx.anim_scale():
+            self.finish()
+            return
         self.progress = value
         self.update()
 
@@ -204,17 +229,36 @@ class PageEntrance(W.QWidget):
 class ReleaseDelegate(W.QStyledItemDelegate):
     """用时间线串起同页的版本，各行共用一个委托。"""
 
+    def __init__(self, view):
+        super().__init__(view)
+        self.tiles = {}
+
     def sizeHint(self, option, index):
         return C.QSize(150, max(56, option.fontMetrics.height() * 2 + 18))
 
     def paint(self, painter, option, index):
         th = self.parent().theme
-        rect = option.rect
         selected = bool(option.state & W.QStyle.State_Selected)
         hovered = bool(option.state & W.QStyle.State_MouseOver)
+        # 分数缩放时 Qt 常需重画整栏。每个版本只保留一张当前状态的图。
+        scale = painter.device().devicePixelRatioF()
+        row = index.row()
+        key = option.rect.size(), scale, option.font.key(), selected, hovered
+        cached = self.tiles.get(row)
+        if cached is None or cached[0] != key:
+            tile = G.QPixmap(option.rect.size() * scale)
+            tile.setDevicePixelRatio(scale)
+            tile.fill(G.QColor(th["entry_bg"]))
+            with G.QPainter(tile) as p:
+                self._draw(p, option, index, th, selected, hovered)
+            self.tiles[row] = key, tile
+        else:
+            tile = cached[1]
+        painter.drawPixmap(option.rect.topLeft(), tile)
+
+    def _draw(self, painter, option, index, th, selected, hovered):
+        rect = C.QRect(C.QPoint(), option.rect.size())
         accent = G.QColor(th["card_sel_bar"])
-        painter.save()
-        painter.setClipRect(rect)
         painter.setRenderHint(G.QPainter.Antialiasing)
         painter.setPen(Qt.NoPen)
         if selected or hovered:
@@ -253,4 +297,3 @@ class ReleaseDelegate(W.QStyledItemDelegate):
                 box.setRight(box.right() - space - 5)
             text = painter.fontMetrics().elidedText(label, Qt.ElideRight, box.width())
             painter.drawText(box, Qt.AlignVCenter | Qt.AlignLeft, text)
-        painter.restore()

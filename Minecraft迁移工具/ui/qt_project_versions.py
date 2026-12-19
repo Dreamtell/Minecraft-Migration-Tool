@@ -4,7 +4,7 @@ from html import escape
 from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 
 from core import mod_search as api
-from ui.qt_big_view import _SolidListView, _combo_qss
+from ui.qt_big_view import FilterList, _SolidListView, _combo_qss
 from ui.qt_mod_style import FilterCombo
 from utils.i18n import tr
 from utils.netmeter import format_bytes
@@ -45,12 +45,6 @@ def _tint(color, alpha):
     return result
 
 
-class _VersionChoice(FilterCombo):
-    def wheelEvent(self, event):
-        # 滚轮经过筛选栏时不应意外更换版本并发起网络请求。
-        event.ignore()
-
-
 class VersionFilters(W.QWidget):
     changed = C.Signal()
 
@@ -59,14 +53,14 @@ class VersionFilters(W.QWidget):
         layout = W.QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(7)
-        self.game = _VersionChoice()
-        self.loader = _VersionChoice()
+        self.game = FilterCombo()
+        self.loader = FilterCombo()
         for combo, title, label in ((self.game, "Minecraft", tr("不限版本")),
                                     (self.loader, tr("加载器"), tr("不限加载器"))):
             combo.setAccessibleName(title)
             combo.setToolTip(title)
             combo.setCursor(Qt.PointingHandCursor)
-            combo.setView(W.QListView())
+            combo.setView(FilterList())
             combo.setMaxVisibleItems(12)
             combo.setFixedHeight(30)
             combo.setFixedWidth(max(124, combo.fontMetrics().horizontalAdvance(label) + 44))

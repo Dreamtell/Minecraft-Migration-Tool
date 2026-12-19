@@ -419,6 +419,74 @@ class ProjectTests(unittest.TestCase):
             samples.append(out.pixelColor(16, 14).red())
         self.assertTrue(all(a > b for a, b in zip(samples, samples[1:])), samples)
 
+    def test_async_page_motion_only_for_current_destination(self):
+        d = self.d
+        d.tabs.setCurrentIndex(1)
+        d._received(("versions", 0, d.filters), versions(11))
+        d.next.click()
+        self.assertIsNone(d.entrance.target)
+        d._received(("versions", 1, ("other", "")), versions(4))
+        self.assertIsNone(d.entrance.target)
+        d._received(("versions", 1, d.filters), versions(11))
+        self.assertIs(d.entrance.target, d.versions)
+        self.assertGreater(d.entrance.offset.x(), 0)
+        d.next.click()
+        d.previous.click()
+        self.assertLess(d.entrance.offset.x(), 0)
+        current = d.entrance.snapshot
+        d._received(("versions", 2, d.filters), versions(3))
+        self.assertIs(d.entrance.snapshot, current)
+        d.tabs.setCurrentIndex(0)
+        QTest.keyClick(d.tabs, C.Qt.Key_Tab, C.Qt.ControlModifier)
+        self.assertEqual(d.tabs.currentIndex(), 1)
+        self.assertIsNone(d.entrance.target)
+
+    def test_filter_popup_keeps_selection_while_scrolling(self):
+        d = self.d
+        d._received("project", dict(game_versions=[f"1.20.{i}" for i in range(100)]))
+        d.tabs.setCurrentIndex(1)
+        combo = d.version_filters.game
+        selected = combo.currentIndex()
+        combo.showPopup()
+        self.addCleanup(combo.hidePopup)
+        app.processEvents()
+        view = combo.view()
+        bar = view.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 100)
+        bar.setValue(0)
+        pt = C.QPointF(20, 20)
+        def roll(widget):
+            app.sendEvent(widget, G.QWheelEvent(pt, pt, C.QPoint(), C.QPoint(0, -120),
+                          C.Qt.NoButton, C.Qt.NoModifier, C.Qt.NoScrollPhase, False))
+        roll(view.viewport())
+        view.tick_scroll(view._sw_last + .016)
+        self.assertLess(0, bar.value())
+        self.assertLess(bar.value(), view.wheel_px())
+        combo.hidePopup()
+        self.assertFalse(view._sw_busy())
+        roll(combo)
+        self.assertEqual(combo.currentIndex(), selected)
+
+    def test_timeline_reuses_rows_and_restores_opaque_scroll_after_style_polish(self):
+        d = self.d
+        d.tabs.setCurrentIndex(2)
+        d._received(("versions", 0, d.filters), versions(10))
+        app.processEvents()
+        history = d.changes.history
+        history.grab()
+        tiles = history.itemDelegate().tiles
+        first = tiles[0][1]
+        history.viewport().setAutoFillBackground(False)
+        history.verticalScrollBar().setValue(7)
+        history.grab()
+        self.assertTrue(history.viewport().autoFillBackground())
+        self.assertIs(tiles[0][1], first)
+        d.set_theme(LIGHT_THEME)
+        history.grab()
+        self.assertIsNot(tiles[0][1], first)
+        d.changes.fill([])
+        self.assertFalse(tiles)
+
     def test_timeline_selection_and_page_boundaries(self):
         d = self.d
         d.tabs.setCurrentIndex(1)
@@ -438,6 +506,8 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(d.page, 1)
         self.assertTrue(d.changes.placeholder.isVisible())
         d._received(("versions", 1, d.filters), versions(1))
+        self.assertIs(d.entrance.target, d.changes.card)
+        self.assertGreater(d.entrance.offset.y(), 0)
         self.assertTrue(d.changes.rail.isHidden())
         self.assertFalse(d.next.isEnabled())
         d.previous.click()

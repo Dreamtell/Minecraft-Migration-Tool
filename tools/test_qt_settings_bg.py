@@ -139,6 +139,22 @@ class SettingsBgTests(unittest.TestCase):
             self.assertFalse(slide.isVisible())
             self.assertTrue(d._bg_timer.isActive())
 
+    def test_pixel_wheel_dismisses_slide_before_background_tick(self):
+        from PySide6.QtTest import QTest
+        from unittest.mock import patch
+        d = self.d
+        d.show()
+        pump(60)
+        with patch("utils.fx.anim_scale", return_value=1.0):
+            d._tabs.setCurrentIndex(1)
+            slide = d._page_slide
+            self.assertTrue(slide.isVisible())
+            pos = slide.mapTo(d, QtCore.QPoint(10, 35))
+            QTest.wheelEvent(d.windowHandle(), pos, QtCore.QPoint(), QtCore.QPoint(0, -9))
+            self.assertFalse(slide.isVisible())
+            self.assertIsNone(slide.pix)
+            self.assertEqual(slide.anim.state(), QtCore.QAbstractAnimation.Stopped)
+
     def test_off_level_never_starts(self):
         self.d._live({"fx_level": "off"})
         self.d.show()

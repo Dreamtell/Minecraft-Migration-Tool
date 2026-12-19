@@ -31,7 +31,7 @@ from ui.qt_main.dialog_style import apply_button_styles, set_button_kind, set_mu
 from ui.qt_main.grad_button import GradientButton, tk as _tk  # noqa: E402
 from ui.qt_main.smooth import SmoothScrollArea, SmoothTree  # noqa: E402
 from ui.qt_main.settings_bg import SettingsBg  # noqa: E402
-from ui.qt_frame_anim import FrameAnim, _frame_ms, draw_slide  # noqa: E402
+from ui.qt_frame_anim import FrameAnim, TransitionInput, _frame_ms, draw_slide  # noqa: E402
 from ui.qt_button_icons import IconButton  # noqa: E402
 from ui.qt_main.switch_row import SwitchRow  # noqa: E402
 from ui.qt_main.settings_widgets import (  # noqa: E402
@@ -493,7 +493,8 @@ class _PageSlide(QtWidgets.QWidget):
         self.hide()
         self.pix = None
         self.offset = 0.0
-        self.anim = FrameAnim(self)
+        self._input = TransitionInput(self, self.cancel)
+        self.anim = FrameAnim(self, smooth_long_frames=True)
         self.anim.setDuration(_PAGE_SLIDE_MS)
         self.anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
         self.anim.setStartValue(float(_PAGE_SLIDE_DY))

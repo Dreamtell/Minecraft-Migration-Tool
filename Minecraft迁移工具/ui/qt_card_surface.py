@@ -47,7 +47,12 @@ class CardMotion:
     def advance(self, delta):
         bar = self.view.verticalScrollBar()
         self.position = max(0., min(bar.maximum(), self.position + delta))
-        bar.setValue(round(self.position))
+        value = round(self.position)
+        if value != bar.value():
+            bar.setValue(value)
+        elif self.view.surface is not None and not self.view.surface.widget.isHidden():
+            # 高刷屏减速末尾，相邻帧可能落在同一个整数，Qt 不再发滚动信号。
+            self.view.surface.set_offset(value)
         if self.position in (0, bar.maximum()):
             self.view._sw_cancel()
         elif not self.pulses:
@@ -122,6 +127,12 @@ def attach(view, pitch):
                 return pixmap
 
         scene = QtQuick.QQuickView()
+        if QtQuick.QQuickWindow.graphicsApi() == QtQuick.QSGRendererInterface.Direct3D11:
+            # 带 alpha 的 D3D11 子窗可由 DirectComposition 合成。普通 HWND 交换链
+            # 嵌入 QWidget 后在部分高刷屏上会隔帧提交。只改这个子窗，底色仍不透明。
+            fmt = scene.format()
+            fmt.setAlphaBufferSize(8)
+            scene.setFormat(fmt)
         scene.setFlag(QtCore.Qt.WindowDoesNotAcceptFocus)
         scene.setResizeMode(QtQuick.QQuickView.SizeRootObjectToView)
         images = Images()
@@ -129,7 +140,9 @@ def attach(view, pitch):
         scene.setSource(QtCore.QUrl.fromLocalFile(str(Path(__file__).with_name("CardSurface.qml"))))
         if not scene.rootObject():
             raise RuntimeError(str(scene.errors()))
-        widget = QtWidgets.QWidget.createWindowContainer(scene, view.viewport())
+        # 放在同一页栈里，作为列表的兄弟控件。直接挂在 QAbstractScrollArea
+        # 下面会让 Qt 为整条祖先链及沿途的兄弟控件创建原生窗口。
+        widget = QtWidgets.QWidget.createWindowContainer(scene, view.parentWidget())
         widget.setFocusPolicy(QtCore.Qt.NoFocus)
         return Surface(view, widget, scene, images, pitch)
     except Exception:
@@ -152,14 +165,15 @@ class Surface(QtCore.QObject):
         self.serial = 0
         self.keys = {}
         self.pointer = None
+        self.suspended = False
         self._first = -1
         self.root.setProperty("pitch", pitch)
         self.root.pulse.connect(view.tick_scroll)
         scene.installEventFilter(self)
         scene.sceneGraphError.connect(self.failed, QtCore.Qt.QueuedConnection)
+        view.installEventFilter(self)
         view.viewport().installEventFilter(self)
-        widget.setGeometry(view.viewport().rect())
-        widget.show()
+        widget.hide()
         scene.setColor(QtGui.QColor(view.itemDelegate().theme["bg"]))
 
     def failed(self, *_):
@@ -167,6 +181,7 @@ class Surface(QtCore.QObject):
             self.view._sw_cancel()
             self.scene.removeEventFilter(self)
             self.widget.hide()
+            self.view.removeEventFilter(self)
             self.view.viewport().removeEventFilter(self)
             self.view.surface = None
             self.view.viewport().update()
@@ -189,16 +204,31 @@ class Surface(QtCore.QObject):
                 if t == QtCore.QEvent.MouseMove:
                     self.scene.setCursor(self.view.cursor())
                 return True
-        elif t == QtCore.QEvent.Resize:
-            self.widget.setGeometry(obj.rect())
+        elif t in (QtCore.QEvent.Move, QtCore.QEvent.Resize):
+            self._place()
+        elif t == QtCore.QEvent.Hide:
+            self.widget.hide()
+        elif t == QtCore.QEvent.Show and obj is self.view.viewport() and not self.suspended:
+            self._place()
+            self.widget.show()
         return False
+
+    def _place(self):
+        vp = self.view.viewport()
+        origin = vp.mapTo(self.widget.parentWidget(), QtCore.QPoint())
+        self.widget.setGeometry(QtCore.QRect(origin, vp.size()))
 
     def suspend(self):
         # QWidget.grab 不含原生子窗口；快照和收回动画期间改由原委托绘制。
         self.view._sw_cancel()
+        self.suspended = True
         self.widget.hide()
 
     def resume(self):
+        self.suspended = False
+        if not self.view.viewport().isVisible():
+            return
+        self._place()
         self.sync()
         if self.view.surface is self:
             self.widget.show()
@@ -216,9 +246,15 @@ class Surface(QtCore.QObject):
             return
         first = int(offset) // self.pitch
         if first == self._first:
-            self.root.setProperty("offset", int(offset))
+            self.root.setProperty("offset", self._display_offset(offset))
             return
         self.sync()
+
+    def _display_offset(self, offset):
+        motion = self.view.motion
+        if motion.pulses and round(motion.position) == offset:
+            return motion.position
+        return offset
 
     def _sync(self):
         view = self.view
@@ -234,7 +270,8 @@ class Surface(QtCore.QObject):
         self._first = first
         self.root.setProperty("background", QtGui.QColor(delegate.theme["bg"]))
         self.root.setProperty("slotsCount", count)
-        self.root.setProperty("offset", offset)
+        self.root.setProperty("offset", self._display_offset(offset))
+        self.root.setProperty("intro", delegate._intro_t)
         alive = {}
         for row in range(first, min(first + count, model.rowCount())):
             item = delegate.store.at(row)
@@ -243,17 +280,12 @@ class Surface(QtCore.QObject):
             key = (vp.width(), dpr, delegate.theme, item, item.sel_t, item.pop_t,
                    item.failed, item.title, item.subtitle, item.name, item.version, item.desc,
                    item.status, tuple(item.tags or ()), item.icon_path, getattr(item, 'type', None),
-                   lift, delegate._intro_t, action)
+                   lift, action)
             cached = self.keys.get(row)
             if cached is None or cached[0] != key or action:
                 option = QtWidgets.QStyleOptionViewItem()
                 option.rect = QtCore.QRect(0, row * self.pitch - offset, vp.width(), self.pitch)
-                tile = QtGui.QPixmap(option.rect.size() * dpr)
-                tile.setDevicePixelRatio(dpr)
-                tile.fill(QtCore.Qt.transparent)
-                with QtGui.QPainter(tile) as painter:
-                    painter.translate(-option.rect.topLeft())
-                    delegate.paint(painter, option, model.index(row, 0))
+                tile = delegate.row_tile(option, item, row, dpr, lift, item.sel_t, item.pop_t)
                 self.serial += 1
                 cached = key, str(self.serial), tile
             alive[row] = cached

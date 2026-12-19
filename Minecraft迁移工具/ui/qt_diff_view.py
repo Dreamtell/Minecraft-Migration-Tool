@@ -495,7 +495,6 @@ class QtDiffView(QtWidgets.QWidget):
         self.cards.setMouseTracking(True)
         self.card_delegate = CardDelegate(self.store, th, self.cards)
         self.cards.setItemDelegate(self.card_delegate)
-        self.cards.enable_card_surface()
         self.cards.clicked.connect(self._on_card_click)
         self.cards.doubleClicked.connect(self._on_card_double)
         self.cards.viewport().setMouseTracking(True)
@@ -505,6 +504,7 @@ class QtDiffView(QtWidgets.QWidget):
         self.stack = QtWidgets.QStackedWidget()
         self.stack.addWidget(self.table)
         self.stack.addWidget(self.cards)
+        self.cards.enable_card_surface()
         # 列表 + 右侧总览条（VSCode minimap 那种：整份差异压成一条竖缩略图）
         列表行 = QtWidgets.QHBoxLayout()
         列表行.setContentsMargins(0, 0, 0, 0)

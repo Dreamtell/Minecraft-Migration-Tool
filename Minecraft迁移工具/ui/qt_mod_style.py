@@ -89,6 +89,10 @@ class SingleLineLabel(QtWidgets.QLabel):
 class FilterCombo(QtWidgets.QComboBox):
     """圆角下拉区覆盖原生边框时，补回方向指示。"""
 
+    def wheelEvent(self, event):
+        # 路过收起的筛选器时不要误改版本并触发网络请求。
+        event.ignore()
+
     def paintEvent(self, event):
         super().paintEvent(event)
         p = QtGui.QPainter(self)
@@ -204,7 +208,7 @@ class ModBanner(QtWidgets.QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self._anim.stop()
-        duration = fx.ms(440, floor=0)
+        duration = min(280, fx.ms(260, floor=0))
         if duration:
             self._anim.setDuration(duration)
             self._anim.setStartValue(0.0)
@@ -213,9 +217,13 @@ class ModBanner(QtWidgets.QWidget):
         else:
             self._step(1.0)
 
+    def hideEvent(self, event):
+        self._anim.stop()
+        super().hideEvent(event)
+
     def _step(self, progress):
         self._rise = progress
-        self.update()
+        self.update(self.width() - 194, 4, 56, 90)
 
     def _mountains(self):
         pm = QtGui.QPixmap(self.size())
@@ -260,11 +268,11 @@ class ModBanner(QtWidgets.QWidget):
         for x, y in ((46, 15), (116, 32), (206, 12), (258, 34), (320, 14), (401, 24)):
             p.fillRect(self.width() - x, y, 3 if self.dark else 42,
                        3 if self.dark else 5, QtGui.QColor(255, 255, 255, 164))
-        x, y = self.width() - 181, 17 + round(34 * (1 - self._rise))
+        x, y = self.width() - 181, 17 + 34 * (1 - self._rise)
         for pad in (6, 12):
-            p.fillRect(x - pad, y - pad, 30 + pad * 2, 30 + pad * 2,
+            p.fillRect(QtCore.QRectF(x - pad, y - pad, 30 + pad * 2, 30 + pad * 2),
                        QtGui.QColor(255, 244, 192, 30))
-        p.fillRect(x, y, 30, 30, QtGui.QColor("#ffefbf"))
+        p.fillRect(QtCore.QRectF(x, y, 30, 30), QtGui.QColor("#ffefbf"))
         p.drawPixmap(0, 0, self._landscape)
         shade = QtGui.QLinearGradient(0, 0, self.width(), 0)
         shade.setColorAt(0, QtGui.QColor("#192643" if self.dark else "#10536a"))
@@ -357,37 +365,17 @@ class ModTabBar(QtWidgets.QTabBar):
 
 
 class ModTabs(QtWidgets.QTabWidget):
-    """滑动页签选中块并淡入内容，完成或中断就释放离屏绘制层。"""
+    """页签与指示条共用键盘切换标记，内容过渡交给排版完成后的宿主。"""
 
     def __init__(self):
         super().__init__()
         self.setDocumentMode(True)
         self.setTabBar(ModTabBar())
-        self._fade = FrameAnim(self)
-        self._fade.setEasingCurve(QtCore.QEasingCurve.OutCubic)
-        self._fade.valueChanged.connect(self._opacity)
-        self._fade.finished.connect(self._clear)
-        self._page = None
-        self.currentChanged.connect(self._transition)
 
-    def _clear(self):
-        self._fade.stop()
-        if self._page is not None:
-            self._page.setGraphicsEffect(None)
-            self._page = None
-
-    def _opacity(self, value):
-        if self._page is not None:
-            self._page.graphicsEffect().setOpacity(value)
-
-    def _transition(self, index):
-        self._clear()
-        duration = fx.ms(190, floor=0)
-        if index < 0 or not self.isVisible() or not duration or self.tabBar().keyboard_select:
-            return
-        self._page = self.widget(index)
-        self._page.setGraphicsEffect(QtWidgets.QGraphicsOpacityEffect(self._page))
-        self._fade.setDuration(duration)
-        self._fade.setStartValue(.35)
-        self._fade.setEndValue(1.0)
-        self._fade.start()
+    def keyPressEvent(self, event):
+        bar = self.tabBar()
+        bar.keyboard_select = True
+        try:
+            super().keyPressEvent(event)
+        finally:
+            bar.keyboard_select = False

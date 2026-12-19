@@ -661,6 +661,25 @@ class HistoryDialogScrollResetTests(_WinBase):
         self.assertEqual(d.log_view.toPlainText().splitlines(), ["other"])
         self.assertFalse(d._log_timer.isActive())
 
+    def test_touchpad_takes_over_history_slide_and_resumes_log_once(self):
+        from PySide6.QtTest import QTest
+        lines = [["INFO", f"line-{i}"] for i in range(480)]
+        history_store.save_record(rec(id="a", epoch=1, log_lines=lines))
+        history_store.save_record(rec(id="b", epoch=2))
+        d = self._shown_dialog()
+        d.list_widget.setCurrentRow(1)
+        self.assertTrue(d.right_host._sliding)
+        viewport = d.log_view.viewport()
+        pos = viewport.mapTo(d, viewport.rect().center())
+        QTest.wheelEvent(d.windowHandle(), pos, QtCore.QPoint(), QtCore.QPoint(0, -11))
+        self.assertEqual(d.log_view.verticalScrollBar().value(), 11)
+        self.assertFalse(d.right_host._sliding)
+        self.assertIsNone(d.right_host._snap._pix)
+        self.assertEqual(d.right_host._anim.state(), QtCore.QAbstractAnimation.Stopped)
+        pump(320)
+        self.assertEqual(d.log_view.toPlainText().splitlines(), [line[1] for line in lines])
+        self.assertEqual(d.log_view.verticalScrollBar().value(), 11)
+
     def test_resume_after_hiding_during_slide_preserves_full_log_and_scroll(self):
         lines = [["INFO", f"line-{i}"] for i in range(2000)]
         history_store.save_record(rec(id="a", epoch=1, log_lines=lines))
