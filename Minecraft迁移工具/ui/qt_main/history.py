@@ -781,7 +781,7 @@ class HistoryDialog(QtWidgets.QDialog):
 
     def __init__(self, window):
         super().__init__(window)
-        self.window = window
+        self._main_window = window
         self.records = []
         self._rb_thread = None
         self._rb_worker = None
@@ -1112,7 +1112,7 @@ class HistoryDialog(QtWidgets.QDialog):
 
     # ---------- 日志(按级别上色) ----------
     def _theme(self):
-        return getattr(self.window, "theme", None) or {}
+        return getattr(self._main_window, "theme", None) or {}
 
     def _level_colors(self):
         t = self._theme()
@@ -1396,7 +1396,7 @@ class HistoryDialog(QtWidgets.QDialog):
         rec = self._current()
         if rec is None or self._rb_thread is not None:
             return
-        if self.window._apply_record(rec, source=tr("历史里选中的那份档案")):
+        if self._main_window._apply_record(rec, source=tr("历史里选中的那份档案")):
             self.accept()
 
     def _record_backup_dir(self, rec):
@@ -1453,7 +1453,7 @@ class HistoryDialog(QtWidgets.QDialog):
             return
 
         # 这份备份里实际有哪些类别 → 让用户勾(按记住的 rollback_parts 预勾)
-        parts = pick_rollback_parts(self, self.window, backup_dir)
+        parts = pick_rollback_parts(self, self._main_window, backup_dir)
         if not parts:
             return
 
@@ -1536,12 +1536,12 @@ class HistoryDialog(QtWidgets.QDialog):
 
     def _start_rollback_worker(self, tgt, backup_dir, record_id, parts, preview=None):
         """起后台 QThread 跑 do_restore;日志经信号回灌主窗口日志区。"""
-        self.window.log("=" * 40, "INFO")
-        self.window.log(tr("🔄 开始回滚..."), "INFO")
+        self._main_window.log("=" * 40, "INFO")
+        self._main_window.log(tr("🔄 开始回滚..."), "INFO")
         self._rb_worker = RollbackWorker(tgt, backup_dir, record_id, parts, preview)
         self._rb_thread = QtCore.QThread()
         self._rb_worker.moveToThread(self._rb_thread)
-        self._rb_worker.log_signal.connect(self.window.log)
+        self._rb_worker.log_signal.connect(self._main_window.log)
         self._rb_worker.finished_signal.connect(self._on_rollback_done)
         self._rb_thread.started.connect(self._rb_worker.run)
         self._set_buttons_for(self._current())  # busy → 全灰
@@ -1551,7 +1551,7 @@ class HistoryDialog(QtWidgets.QDialog):
 
     def _refresh_main_busy(self):
         """回滚开始 / 结束时让主窗口按最新忙态重新锁定 / 解锁(主窗口的 busy_task_name 会问回滚)。"""
-        fn = getattr(self.window, "_refresh_busy_state", None)
+        fn = getattr(self._main_window, "_refresh_busy_state", None)
         if callable(fn):
             try:
                 fn()
@@ -1577,17 +1577,17 @@ class HistoryDialog(QtWidgets.QDialog):
             except Exception:
                 marked = False
             if not marked:
-                self.window.log(tr("文件已还原，但未能更新回滚记录。"), "WARNING")
-            self.window.log(tr("✅ 回滚完成"), "SUCCESS")
-            if hasattr(self.window, "toast"):
-                self.window.toast(tr("⏪ 回滚完成"), "ok")
+                self._main_window.log(tr("文件已还原，但未能更新回滚记录。"), "WARNING")
+            self._main_window.log(tr("✅ 回滚完成"), "SUCCESS")
+            if hasattr(self._main_window, "toast"):
+                self._main_window.toast(tr("⏪ 回滚完成"), "ok")
             QtWidgets.QMessageBox.information(
                 self, tr("回滚完成"), tr("已还原到这次迁移之前。") if marked
                 else tr("文件已还原，但未能更新回滚记录。"))
         else:
-            self.window.log(tr("❌ 回滚失败,目标实例可能处于不完整状态"), "ERROR")
-            if hasattr(self.window, "toast"):
-                self.window.toast(tr("❌ 回滚失败,请查看日志"), "error")
+            self._main_window.log(tr("❌ 回滚失败,目标实例可能处于不完整状态"), "ERROR")
+            if hasattr(self._main_window, "toast"):
+                self._main_window.toast(tr("❌ 回滚失败,请查看日志"), "error")
             QtWidgets.QMessageBox.critical(
                 self, tr("回滚失败"), tr("回滚未成功,请查看主界面日志。"))
         self._refresh(keep_row=self.list_widget.currentRow())

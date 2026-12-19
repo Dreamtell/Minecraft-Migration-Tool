@@ -220,6 +220,21 @@ class _WinBase(unittest.TestCase):
 
 
 class HistoryDialogViewTests(_WinBase):
+    def test_dialog_margin_click_preserves_main_list_focus_handler(self):
+        from PySide6.QtTest import QTest
+
+        self.w.edit_enabled = True
+        self.w.blank_exit_edit = True
+        d = self.dialog()
+        d.show()
+        pump(30)
+        margin = QtCore.QPoint(5, 5)
+        self.assertIsNone(d.childAt(margin))
+        with mock.patch.object(self.w, "_blur_list_texts") as blur:
+            QTest.mouseClick(d, QtCore.Qt.LeftButton, pos=margin)
+            blur.assert_not_called()
+        self.assertIs(d.window(), d)
+
     def test_history_uses_classic_theme_colors(self):
         history_store.save_record(rec())
         for _ in range(2):
