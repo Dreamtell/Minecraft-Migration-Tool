@@ -178,7 +178,7 @@ def run(icon_path=None):
     server.show_requested.connect(win.show_from_tray)
 
     # 凑够闪屏最短时长,再收闪屏、显示主窗口
-    boot_splash.finish(splash, splash_t0)
+    boot_splash.finish(splash, splash_t0, window=win)
     win.show()
     win.raise_()
     win.activateWindow()

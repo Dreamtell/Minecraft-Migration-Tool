@@ -544,6 +544,16 @@ class _Pages(QtWidgets.QWidget):
                 pg.setGeometry(0, 0, w, h)
 
     # ---- 快照预热 ----
+    def prewarm_before_show(self):
+        """闪屏期间主窗已经离屏绘制过当前页，补齐隐藏页。"""
+        if not self._first_show or self.size().isEmpty():
+            return
+        self._fit_all()
+        for page in self._pages:
+            if page is not self._cur_page and self._snapshot(page) is None:
+                return
+        self._first_show = False
+
     def prewarm(self, delay_ms=180):
         """空闲时按顺序拍一遍隐藏页(位图直接丢掉)，当前页已经随窗口绘制过。
 
@@ -561,8 +571,9 @@ class _Pages(QtWidgets.QWidget):
         if not self.isVisible() or self._prewarm_idx >= len(self._pages):
             self._prewarm_timer.stop()
             return
-        if self._sliding:
-            # 正在滑动:别在这时候拍(拍出来也是这一瞬间的样子),更不该挤进这几帧里。
+        clock = getattr(self.window(), "_frame_anim_clock", None)
+        if self._sliding or (clock is not None and clock.isActive()):
+            # 关掉闪屏时仍分批预热，避开同窗的悬停、按下和切页动画。
             # delay_ms 可以是 0，改为隔 200ms 重试，避免空转。
             self._prewarm_timer.stop()
             self._prewarm_timer.start(200)

@@ -97,6 +97,35 @@ class FrameAnimTests(unittest.TestCase):
         self.assertTrue(0.15 <= elapsed <= 1.2, "总时长应仍在 190ms 量级,实际 %.3fs" % elapsed)
         self.assertAlmostEqual(values[-1], 1.0, places=3)
 
+    def test_cold_paint_does_not_skip_start_or_delay_normal_frames(self):
+        from unittest.mock import patch
+        from ui.qt_frame_anim import FrameAnim
+        window = QtWidgets.QWidget()
+        anim = FrameAnim(window)
+        self.addCleanup(anim.stop)
+        anim.setDuration(200)
+        anim.setStartValue(0.)
+        anim.setEndValue(1.)
+        with patch("utils.anim.refresh_hz", return_value=144), \
+                patch("ui.qt_frame_anim.time.perf_counter") as now:
+            now.return_value = 1.
+            anim.start()
+            now.return_value = 1.075
+            anim._step()
+            self.assertAlmostEqual(anim.currentValue(), .08, delta=.006)
+            now.return_value = 1.082
+            anim._step()
+            self.assertAlmostEqual(anim.currentValue(), .115, delta=.006)
+            anim.setCurrentTime(80)
+            now.return_value += .05
+            anim._step()
+            self.assertAlmostEqual(anim.currentValue(), .65, delta=.006)
+            anim.start()
+            now.return_value += .4
+            anim._step()
+            self.assertEqual(anim.state(), QtCore.QAbstractAnimation.Stopped)
+            self.assertEqual(anim.currentValue(), 1.)
+
     def test_shared_clock_tracks_screen_without_restarting_animation(self):
         from unittest.mock import patch
         from ui.qt_frame_anim import FrameAnim, active_count

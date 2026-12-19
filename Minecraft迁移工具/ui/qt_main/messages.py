@@ -279,27 +279,6 @@ class _FilterTab(QtWidgets.QToolButton):
         super().leaveEvent(event)
 
 
-class _SlideAnim(FrameAnim):
-    """只对抽屉缓冲偶发长帧，避免主线程恢复后瞬移。"""
-
-    def start(self, _delete_policy=None):
-        self._deferred_ms = 0
-        super().start(_delete_policy)
-
-    def _step(self):
-        # 正常帧沿用真实时间。长帧最多多走约两个刷新周期；低帧率机器
-        # 整段最多延长 90ms，防止持续过载时抽屉一直收不回去。
-        elapsed = int((time.perf_counter() - self._t0) * 1000)
-        limit = max(16, 2 * self._timer.interval())
-        excess = elapsed - self._calc.currentTime() - limit
-        if excess > 0 and self._deferred_ms < 90:
-            delay = min(excess, 90 - self._deferred_ms)
-            self._deferred_ms += delay
-            self._t0 += delay / 1000.0
-            elapsed -= delay
-        self._advance(min(elapsed, self.duration()))
-
-
 class _SlideCache(QtWidgets.QGraphicsEffect):
     """只在滑动时复用整板透明快照，真实子控件仍照常接受输入。"""
 
@@ -526,7 +505,7 @@ class MessageDock(QtWidgets.QDockWidget):
         f.addWidget(self.clear_btn)
         root.addWidget(footer)
 
-        self._slide_anim = _SlideAnim(self)
+        self._slide_anim = FrameAnim(self, smooth_long_frames=True)
         self._slide_anim.valueChanged.connect(self._apply_slide)
         self._slide_anim.finished.connect(self._finish_slide)
 

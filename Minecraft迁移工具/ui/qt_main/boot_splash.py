@@ -38,7 +38,7 @@ def start():
         return None, t0
 
 
-def finish(handle, t0, min_sec=SPLASH_MIN_SEC):
+def finish(handle, t0, min_sec=SPLASH_MIN_SEC, *, window=None):
     """补足最短显示时长，然后让闪屏播收起动画。没有句柄时什么都不做。
 
     只发 close、不等子进程退出：收起动画在子进程里播，主窗口紧接着就显示
@@ -46,8 +46,18 @@ def finish(handle, t0, min_sec=SPLASH_MIN_SEC):
     """
     if handle is None:
         return
+    deadline = t0 + min_sec
+    # 只借用闪屏本来就要等的时间。隐藏绘制让 Qt 先完成字体栅格化、
+    # 布局和按钮缓存，不显示主窗，也不提前派发输入和后台任务。
+    if window is not None and deadline - time.perf_counter() >= 0.12:
+        try:
+            window.grab()
+            if deadline - time.perf_counter() >= 0.04:
+                window.tabs.pages.prewarm_before_show()
+        except (AttributeError, MemoryError, RuntimeError):
+            pass  # 离屏绘制不可用时由首次显示正常排版。
     try:
-        remain = min_sec - (time.perf_counter() - t0)
+        remain = deadline - time.perf_counter()
         if remain > 0:
             time.sleep(remain)
     except Exception:

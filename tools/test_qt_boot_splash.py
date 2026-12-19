@@ -100,6 +100,19 @@ class BootSplashTests(unittest.TestCase):
         self.assertGreaterEqual(elapsed, 0.25)
         self.assertEqual(fake.closed, 1)
 
+    def test_warmup_uses_only_remaining_splash_time(self):
+        win = mock.Mock()
+        with mock.patch.object(time, "perf_counter", side_effect=[1., 1.08, 1.1]), \
+                mock.patch.object(time, "sleep") as sleep:
+            self.bs.finish(FakeHandle(), 1., min_sec=.25, window=win)
+            win.grab.assert_called_once_with()
+            win.tabs.pages.prewarm_before_show.assert_called_once_with()
+            self.assertAlmostEqual(sleep.call_args.args[0], .15)
+        win.reset_mock()
+        self.bs.finish(None, time.perf_counter(), window=win)
+        self.bs.finish(FakeHandle(), time.perf_counter() - 2, window=win)
+        win.grab.assert_not_called()
+
     def test_finish_已经超时不额外等待(self):
         fake = FakeHandle()
         spent = self.bs.SPLASH_MIN_SEC + 10

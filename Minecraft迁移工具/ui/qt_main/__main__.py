@@ -49,7 +49,7 @@ def main():
     win = QtMainWindow()
     from ui.qt_main import backdrop as _backdrop
     _backdrop.install(win)
-    boot_splash.finish(splash, splash_t0)
+    boot_splash.finish(splash, splash_t0, window=win)
     win.show()
     return app.exec()
 

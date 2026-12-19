@@ -134,9 +134,10 @@ class FrameAnim(QtCore.QObject):
     valueChanged = QtCore.Signal(object)
     finished = QtCore.Signal()
 
-    def __init__(self, widget):
+    def __init__(self, widget, *, smooth_long_frames=False):
         super().__init__(widget if isinstance(widget, QtCore.QObject) else None)
         self._w = widget
+        self._smooth_long_frames = smooth_long_frames
         self._calc = QtCore.QVariantAnimation(self)     # 只借它算插值，从不 start()
         self._calc.valueChanged.connect(lambda v: self.valueChanged.emit(v))
         self._timer = None
@@ -194,13 +195,24 @@ class FrameAnim(QtCore.QObject):
         if clock is None or not isValid(clock):
             clock = owner._frame_anim_clock = _FrameClock(owner)
         self._timer = clock
-        self._t0 = time.perf_counter()
         self._prec.acquire(clock, self._step)
-        self._step()                 # 第一帧立刻出，不留一帧的空窗
+        self._deferred_ms = 0
+        self._t0 = time.perf_counter()
 
     # ---- 内部 ----
     def _step(self):
         elapsed = int((time.perf_counter() - self._t0) * 1000)
+        # 窗口首次布局、字体栅格化可能挡住开头几帧。起步时只推进约两个
+        # 刷新周期，避免 OutBack 等曲线第一帧就越过回弹峰值。抽屉全程保护。
+        current = self._calc.currentTime()
+        if (current < 32 or self._smooth_long_frames) and self._deferred_ms < 90:
+            limit = max(16, 2 * self._timer.interval())
+            excess = elapsed - current - limit
+            if excess > 0:
+                delay = min(excess, 90 - self._deferred_ms)
+                self._deferred_ms += delay
+                self._t0 += delay / 1000.0
+                elapsed -= delay
         self._advance(min(elapsed, self.duration()))
 
     def _advance(self, ms):

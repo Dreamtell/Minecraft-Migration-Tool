@@ -336,7 +336,28 @@ class SmallListPageTests(unittest.TestCase):
         for st, chip in self.w._check_legend.items():
             self.assertIn(QtGui.QColor(self.w._check_mark_colors()[st]).name(), chip.styleSheet())
 
+    def test_splash_prewarm_skips_duplicate_after_show(self):
+        from ui.qt_main.main_tabs import MainTabs
+        tabs = MainTabs(self.w.theme)
+        self.addCleanup(tabs.deleteLater)
+        self.addCleanup(tabs.hide)
+        tabs.addTab(QtWidgets.QWidget(), "mods")
+        config = QtWidgets.QWidget()
+        tabs.addTab(config, "config")
+        tabs.resize(500, 280)
+        tabs.grab()
+        pages = tabs.pages
+        with mock.patch.object(pages, "_snapshot", wraps=pages._snapshot) as snapshot:
+            pages.prewarm_before_show()
+            self.assertFalse(tabs.isVisible())
+            tabs.show()
+            snapshot.assert_called_once_with(config)
+            self.assertFalse(pages._prewarm_timer.isActive())
+            self.assertTrue(config.isHidden())
+            self.assertEqual(tabs.currentIndex(), 0)
+
     def test_first_show_prewarms_hidden_pages_once_without_switching(self):
+        from ui.qt_frame_anim import FrameAnim
         from ui.qt_main.main_tabs import MainTabs
         tabs = MainTabs(self.w.theme)
         self.addCleanup(tabs.deleteLater)
@@ -350,6 +371,14 @@ class SmallListPageTests(unittest.TestCase):
             tabs.show()
             self.assertTrue(pages._prewarm_timer.isActive())
             snapshot.assert_not_called()
+            hover = FrameAnim(tabs)
+            hover.setStartValue(0.)
+            hover.setEndValue(1.)
+            hover.start()
+            pages._prewarm_step()
+            self.assertEqual(pages._prewarm_idx, 0)
+            self.assertTrue(pages._prewarm_timer.isActive())
+            hover.stop()
             for _ in range(tabs.count()):
                 pages._prewarm_step()
             snapshot.assert_called_once_with(config)
