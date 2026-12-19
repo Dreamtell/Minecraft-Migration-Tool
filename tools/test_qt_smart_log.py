@@ -61,6 +61,43 @@ class SmartLogTests(base._WinBase):
         self.assertEqual(self.doc.blockCount(), 3)
         self.assertEqual(self.doc.begin().userState(), 2)
 
+    def test_badge_click_and_reverse_keep_detail_alignment(self):
+        self.copies(0, 4)
+        self.w.log("next", "WARNING")
+        transition = self.w._smart_log.transition
+        viewport = self.box.viewport()
+        for opening in (True, False, True, False):
+            block = self.doc.begin()
+            rect = self.box.cursorRect(QtGui.QTextCursor(block))
+            self.assertGreaterEqual(rect.x(), 20)
+            point = QtCore.QPoint(rect.x() - 14, rect.center().y())
+            if transition.isVisible():
+                transition.anim.setCurrentTime(transition.anim.duration() // 3)
+                previous = transition.fraction
+            else:
+                previous = 0.0
+            QTest.mouseClick(viewport, QtCore.Qt.LeftButton, pos=point)
+            self.assertAlmostEqual(transition.anim.startValue(), previous)
+            self.assertTrue(transition.isVisible())
+            self.assertEqual(transition.opening, opening)
+            self.assertGreater(transition.distance, 0)
+            self.assertEqual(self.doc.begin().next().blockFormat().leftMargin(), 0)
+            self.assertEqual(self.doc.lastBlock().previous().userState(), 2)
+        base.pump(230)
+        self.assertTrue(transition.isHidden())
+        self.assertEqual(self.doc.blockCount(), 3)
+
+    def test_effects_off_skips_fold_capture(self):
+        self.copies(0, 4)
+        transition = self.w._smart_log.transition
+        with mock.patch("ui.qt_main.smart_log.fx.anim_scale", return_value=0), \
+                mock.patch.object(transition, "capture") as capture:
+            self.click(0)
+            self.assertEqual(self.doc.blockCount(), 6)
+            self.click(0)
+            self.assertEqual(self.doc.blockCount(), 2)
+            capture.assert_not_called()
+
     def test_long_run_preserves_warning_error_and_raw_pages(self):
         self.w.log("early", "WARNING")
         self.copies(0, 6500)

@@ -31,12 +31,42 @@ class _Run:
         recent = self.lines[-1][len(self.prefix):]
         title = trp(_TEMPLATES[self.level][1], len(self.lines))
         if self.page < 0:
-            return trp("▶ {0}  ·  最近 {1}", title, recent)
-        return "▼ " + title
+            return trp("{0}  ·  最近 {1}", title, recent)
+        return title
+
+
+_GUTTER = 23
+
+
+def _draw_toggle(painter, rect, fraction, dark):
+    """固定尺寸的矢量折叠标记，不依赖日志字体里三角字符的字形。"""
+    painter.save()
+    painter.setRenderHint(QtGui.QPainter.Antialiasing)
+    painter.translate(QtCore.QRectF(rect).center())
+    painter.setPen(QtCore.Qt.NoPen)
+    painter.setBrush(QtGui.QColor("#72bdff" if dark else "#176bc3"))
+    painter.drawRoundedRect(QtCore.QRectF(-8.5, -7.5, 17, 15), 4, 4)
+    painter.rotate(90 * fraction)
+    pen = QtGui.QPen(QtGui.QColor("#09233d" if dark else "#ffffff"), 2.1)
+    pen.setCapStyle(QtCore.Qt.RoundCap)
+    pen.setJoinStyle(QtCore.Qt.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(QtCore.Qt.NoBrush)
+    painter.drawPolyline(QtGui.QPolygonF([
+        QtCore.QPointF(-1.5, -3.5), QtCore.QPointF(2, 0), QtCore.QPointF(-1.5, 3.5)
+    ]))
+    painter.restore()
+
+
+def _toggle_rect(cursor_rect):
+    rect = QtCore.QRect(cursor_rect)
+    rect.translate(-_GUTTER, 0)
+    rect.setWidth(17)
+    return rect
 
 
 class _FoldTransition(QtWidgets.QWidget):
-    """点击时抓取变化区域，按展开方向揭示新行，避免新旧文字叠印。"""
+    """用展开和收起状态的视口拼出中间帧，明细下方的内容随边界平移。"""
 
     def __init__(self, viewport):
         super().__init__(viewport)
@@ -47,56 +77,92 @@ class _FoldTransition(QtWidgets.QWidget):
         self.anim.setEndValue(1.0)
         self.anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
         self.anim.valueChanged.connect(self._step)
-        self.anim.finished.connect(self.hide)
+        self.anim.finished.connect(self.cancel)
+        self.capturing = None
 
-    def capture(self, top, arrow, angle):
+    def cancel(self):
         self.anim.stop()
         self.hide()
+        self.expanded = self.closed = None
+
+    def capture(self, editor, block, count):
+        # 两张快照都不包含正在旋转的图标，也不截取悬浮的回到底部按钮。
+        self.capturing = block.blockNumber()
+        try:
+            viewport = editor.viewport()
+            ratio = viewport.devicePixelRatioF()
+            image = QtGui.QPixmap(viewport.size() * ratio)
+            image.setDevicePixelRatio(ratio)
+            image.fill(viewport.palette().base().color())
+            viewport.render(image, QtCore.QPoint(), QtGui.QRegion(),
+                            QtWidgets.QWidget.DrawWindowBackground)
+        finally:
+            self.capturing = None
+        cursor = QtGui.QTextCursor(block)
+        icon = _toggle_rect(editor.cursorRect(cursor))
+        first = block.next()
+        top = editor.cursorRect(QtGui.QTextCursor(first)).top()
+        if count:
+            # 文件路径可能换行，按真实排版测量展开高度。
+            following = editor.document().findBlockByNumber(first.blockNumber() + count)
+            end = editor.cursorRect(QtGui.QTextCursor(following)).top()
+            self.distance = max(0, min(end, viewport.height()) - top)
+        return image, icon, top
+
+    def play(self, before, after, index, opening, start):
         viewport = self.parentWidget()
-        scale = fx.anim_scale()
-        if not viewport.isVisible() or scale <= 0:
-            return
-        rect = viewport.rect()
-        rect.setTop(max(0, top))
-        if rect.isEmpty():
-            return
-        self.setGeometry(rect)
-        self.image = viewport.grab(rect)
-        self.arrow = arrow.translated(-rect.topLeft())
-        self.angle = angle
-        self.phase = 0.0
-        self.anim.setDuration(max(1, round(180 * scale)))
+        self.setGeometry(viewport.rect())
+        self.index = index
+        self.opening = opening
+        self.expanded, self.closed = (after, before) if opening else (before, after)
+        self.fraction = start
+        self.anim.setStartValue(start)
+        self.anim.setEndValue(float(opening))
+        remaining = abs(float(opening) - start)
+        duration = (180 if opening else 150) * max(0.35, remaining)
+        self.anim.setDuration(max(1, round(duration * fx.anim_scale())))
         self.show()
         self.raise_()
         self.anim.start()
 
-    def _step(self, phase):
-        self.phase = phase
+    def _step(self, fraction):
+        self.fraction = fraction
         self.update()
 
     def paintEvent(self, event):
+        fraction = self.fraction
+        expanded, open_icon, open_top = self.expanded
+        closed, closed_icon, closed_top = self.closed
+        # 锚点随主视口滚动，首尾都落在实际布局的位置。
+        shift = round((open_icon.y() - closed_icon.y()) * fraction)
+        icon = closed_icon.translated(0, shift)
+        head, head_icon, head_bottom = self.expanded if self.opening else self.closed
+        offset = icon.y() - head_icon.y()
+        top = head_bottom + offset
+        bottom = top + round(self.distance * fraction)
         painter = QtGui.QPainter(self)
-        height = round(self.height() * (1.0 - self.phase))
-        top = 0 if self.angle < 0 else self.height() - height
-        painter.save()
-        painter.setClipRect(0, top, self.width(), height)
-        painter.drawPixmap(0, 0, self.image)
-        painter.restore()
-        if self.angle:
-            # 单独旋转箭头，文字保持在原像素位置，避免整行随动画抖动。
-            # 用箭头左侧的空白列遮住新旧两个静态字形。
-            strip = QtCore.QRectF(self.arrow.x() - 1, self.arrow.y(), 1, self.arrow.height())
-            scale = self.image.devicePixelRatio()
-            source = QtCore.QRectF(strip.x() * scale, strip.y() * scale,
-                                   scale, strip.height() * scale)
-            painter.drawPixmap(QtCore.QRectF(self.arrow), self.image, source)
-            painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
-            center = QtCore.QRectF(self.arrow).center()
-            painter.translate(center)
-            painter.rotate(self.angle * self.phase)
-            painter.translate(-center)
-            painter.setClipRect(self.arrow)
-            painter.drawPixmap(0, 0, self.image)
+        background = self.parentWidget().palette().base().color()
+        painter.fillRect(self.rect(), background)
+        if offset > 0:
+            painter.setClipRect(0, 0, self.width(), offset)
+            painter.drawPixmap(0, shift, closed)
+        painter.setClipRect(0, max(0, offset), self.width(), max(0, top - max(0, offset)))
+        painter.drawPixmap(0, offset, head)
+        painter.setClipRect(0, top, self.width(), bottom - top)
+        painter.drawPixmap(0, top - open_top, expanded)
+        # 移动边缘柔化一行，避免硬切半个字。完全展开时恢复原始像素。
+        fade = min(18, bottom - top, round(100 * (1 - fraction)))
+        if fade > 0:
+            gradient = QtGui.QLinearGradient(0, bottom - fade, 0, bottom)
+            transparent = QtGui.QColor(background)
+            transparent.setAlpha(0)
+            gradient.setColorAt(0, transparent)
+            gradient.setColorAt(1, background)
+            painter.fillRect(0, bottom - fade, self.width(), fade, gradient)
+        painter.setClipRect(0, bottom, self.width(), max(0, self.height() - bottom))
+        painter.drawPixmap(0, bottom - closed_top, closed)
+        painter.setClipping(False)
+        _draw_toggle(painter, icon, fraction, background.lightness() < 128)
         painter.end()
 
 
@@ -114,14 +180,33 @@ class SmartLog(QtCore.QObject):
         self.timer.setInterval(65)
         self.timer.timeout.connect(self.flush)
         self.transition = _FoldTransition(editor.viewport())
+        editor.paint_toggles = self.paint_toggles
+        editor.verticalScrollBar().valueChanged.connect(self.transition.cancel)
         editor.viewport().setMouseTracking(True)
         editor.viewport().installEventFilter(self)
         self.clear()
 
+    def paint_toggles(self):
+        editor = self.editor
+        viewport = editor.viewport()
+        if not self.rows:
+            return
+        first = editor.cursorForPosition(QtCore.QPoint(0, 0)).blockNumber()
+        last = editor.cursorForPosition(viewport.rect().bottomLeft()).blockNumber()
+        dark = viewport.palette().base().color().lightness() < 128
+        painter = QtGui.QPainter(viewport)
+        for index in range(first, min(last + 1, len(self.rows))):
+            run = self.rows[index]
+            if run is None or len(run.lines) < 3 or index == self.transition.capturing:
+                continue
+            block = editor.document().findBlockByNumber(index)
+            rect = editor.cursorRect(QtGui.QTextCursor(block))
+            _draw_toggle(painter, _toggle_rect(rect), float(run.page >= 0), dark)
+        painter.end()
+
     def clear(self):
         self.timer.stop()
-        self.transition.anim.stop()
-        self.transition.hide()
+        self.transition.cancel()
         self.editor.document().setMaximumBlockCount(self.limit)
         self.rows = []
         self.tail = None
@@ -201,20 +286,20 @@ class SmartLog(QtCore.QObject):
         bar = editor.verticalScrollBar()
         old_scroll = bar.value()
         follow = not clicked and old_scroll >= bar.maximum() - 4
+        before = None
         if clicked:
-            rect = editor.cursorRect(cursor)
-            # 摘要贴近底部时，至少露出前三行，翻页不滚走标题。
-            if run.page >= 0:
+            # 快速反向时承接屏幕上的展开比例，避免从另一端重新播放。
+            progress = float(bool(old_count))
+            if self.transition.isVisible() and self.transition.index == index:
+                progress = self.transition.fraction
+            self.transition.cancel()
+            opening = run.page >= 0
+            if opening != bool(old_count) and editor.isVisible() and fx.anim_scale() > 0:
+                before = self.transition.capture(editor, block, old_count)
+            if opening:
+                rect = editor.cursorRect(cursor)
                 overflow = rect.bottom() + 3 * rect.height() - editor.viewport().height()
                 old_scroll += max(0, overflow)
-            moved = old_scroll != bar.value()
-            after_arrow = QtGui.QTextCursor(cursor)
-            after_arrow.movePosition(QtGui.QTextCursor.NextCharacter)
-            arrow = rect.united(editor.cursorRect(after_arrow))
-            angle = 0
-            if not moved and bool(old_count) != (run.page >= 0):
-                angle = -90 if old_count else 90
-            self.transition.capture(0 if moved else rect.top(), arrow, angle)
         fmt = block.begin().fragment().charFormat()
         state = block.userState()
         start = run.page * _PAGE
@@ -232,6 +317,10 @@ class SmartLog(QtCore.QObject):
         end = doc.findBlockByNumber(index + (old_count if replace else 0))
         cursor.setPosition(end.position() + end.length() - 1, QtGui.QTextCursor.KeepAnchor)
         cursor.insertText(run.caption(), fmt)
+        header = cursor.blockFormat()
+        if header.leftMargin() != _GUTTER:
+            header.setLeftMargin(_GUTTER)
+            cursor.setBlockFormat(header)
         if details and len(run.lines) > _PAGE:
             cursor.insertText(f"   {start + 1}–{start + len(details)} / {len(run.lines)}", fmt)
             for action, label, enabled in (
@@ -246,8 +335,9 @@ class SmartLog(QtCore.QObject):
                     cursor.insertText("   " + label, link)
         cursor.block().setUserState(state)
         if replace:
+            header.setLeftMargin(0)
             for line in details:
-                cursor.insertBlock(block.blockFormat(), fmt)
+                cursor.insertBlock(header, fmt)
                 cursor.insertText(line, fmt)
                 cursor.block().setUserState(state)
         cursor.endEditBlock()
@@ -255,12 +345,15 @@ class SmartLog(QtCore.QObject):
             doc.setMaximumBlockCount(cap)
         bar.setValue(bar.maximum() if follow else old_scroll)
         self.refresh()
+        if before is not None:
+            # 删除明细时 Qt 会合并段落，原来的 QTextBlock 已失效。
+            after = self.transition.capture(editor, doc.findBlockByNumber(index), len(details))
+            self.transition.play(before, after, index, opening, progress)
 
     def eventFilter(self, watched, event):
         kind = event.type()
-        # 展开时滚动条出现也会触发 Resize，视口会自行裁掉溢出的快照。
-        if kind == QtCore.QEvent.Wheel:
-            self.transition.hide()
+        if kind in (QtCore.QEvent.Wheel, QtCore.QEvent.PaletteChange):
+            self.transition.cancel()
         if kind not in (QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonPress,
                         QtCore.QEvent.MouseButtonRelease):
             return False

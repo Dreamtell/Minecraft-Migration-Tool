@@ -217,6 +217,12 @@ class LogEdit(_SmoothWheel, QtWidgets.QTextEdit):
     def __init__(self, on_double_click=None, parent=None):
         super().__init__(parent)
         self._on_dbl = on_double_click
+        self.paint_toggles = None
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.paint_toggles:
+            self.paint_toggles()
 
     def wheel_px(self) -> float:
         try:
