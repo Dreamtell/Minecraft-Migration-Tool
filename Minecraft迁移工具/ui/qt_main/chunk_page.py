@@ -41,7 +41,7 @@ from ui.qt_main.chunk_tools import ChunkTools  # noqa: E402
 from ui.qt_main.chunk_motion import MotionButton, MotionMenu, PulseLabel, ToolDialog  # noqa: E402
 from ui.qt_main.dialog_style import theme_for  # noqa: E402
 from ui.qt_main.folder_picker import pick_folders  # noqa: E402
-from ui.qt_main.smooth import SmoothScrollArea  # noqa: E402
+from ui.qt_main.smooth import SmoothLogText, SmoothScrollArea  # noqa: E402
 from ui.qt_win import fit_window  # noqa: E402
 from utils.i18n import tr, trp  # noqa: E402
 
@@ -2484,12 +2484,12 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         root.addWidget(self.progress_bar)
 
         # ---- 日志 ----
-        self.log_view = QtWidgets.QPlainTextEdit(self)
+        self.log_view = SmoothLogText(self)
         self.log_view.setObjectName("chunkLog")
         self.log_view.setReadOnly(True)
         self.log_view.setUndoRedoEnabled(False)
-        self.log_view.setLineWrapMode(QtWidgets.QPlainTextEdit.WidgetWidth)
-        self.log_view.setMaximumBlockCount(MAX_LOG_LINES)
+        self.log_view.setLineWrapMode(QtWidgets.QTextEdit.WidgetWidth)
+        self.log_view.document().setMaximumBlockCount(MAX_LOG_LINES)
         self.log_view.setMinimumHeight(68)
         self.log_view.setMaximumHeight(130)
         self.log_view.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Ignored)
@@ -2801,7 +2801,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
                 border-radius: 6px; padding: 4px 9px;
             }
             QScrollArea, QWidget#chunkInner { background: transparent; }
-            QComboBox, QSpinBox, QLineEdit, QPlainTextEdit#chunkLog {
+            QComboBox, QSpinBox, QLineEdit, QTextEdit#chunkLog {
                 background: %(field)s; color: %(fg)s; selection-background-color: #237e81;
                 border: 1px solid %(edge)s; border-radius: 6px; padding: 0 6px; min-height: 26px;
             }
@@ -2811,7 +2811,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             QCheckBox::indicator:unchecked { border: 1px solid %(muted)s; border-radius: 4px; }
             QCheckBox::indicator:unchecked:hover { border-color: %(accent)s; }
             QComboBox QAbstractItemView { background: %(field)s; color: %(fg)s; }
-            QPlainTextEdit#chunkLog { color: %(muted)s; padding: 6px; }
+            QTextEdit#chunkLog { color: %(muted)s; padding: 6px; }
             QLineEdit:disabled, QCheckBox:disabled, QSpinBox:disabled, QComboBox:disabled {
                 color: %(disabled)s;
             }
@@ -3295,7 +3295,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         text = str(message)
         if str(level).upper() != "INFO":
             text = "%s %s" % (str(level).upper(), text)
-        self.log_view.appendPlainText("[%s] %s" % (time.strftime("%H:%M:%S"), text))
+        self.log_view.append_plain_line("[%s] %s" % (time.strftime("%H:%M:%S"), text))
         host = self._host
         fn = getattr(host, "log", None)
         try:

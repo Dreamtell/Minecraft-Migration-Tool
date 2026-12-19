@@ -32,7 +32,7 @@ from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
 from ui.qt_frame_anim import FrameAnim  # noqa: E402
 from ui.qt_main.grad_button import GradientButton, tk  # noqa: E402
-from ui.qt_main.smooth import SmoothScrollArea  # noqa: E402
+from ui.qt_main.smooth import SmoothLogText, SmoothScrollArea  # noqa: E402
 from utils.dpi import px  # noqa: E402
 from utils.i18n import trp  # noqa: E402
 
@@ -592,11 +592,11 @@ def ask_migrate_confirm(parent, 主题, info):
                 脚注=("迁移前会自动备份目标实例的 mods / config / saves，出问题可一键回滚。",
                      "不想每次都问：设置 → 🚚 迁移与分类 → 关掉「正式迁移前再确认一次」。"))
     if impact and impact["text"]:
-        details = QtWidgets.QPlainTextEdit(dlg)
+        details = SmoothLogText(dlg)
         details.setReadOnly(True)
         details.setWordWrapMode(QtGui.QTextOption.WrapAtWordBoundaryOrAnywhere)
         details.setAccessibleName(trp("迁移明细"))
-        details.setStyleSheet("QPlainTextEdit {color:%s;background:%s;border:1px solid %s;"
+        details.setStyleSheet("QTextEdit {color:%s;background:%s;border:1px solid %s;"
                               "border-radius:6px;padding:5px;}" %
                               (调色["字"], 调色["条"], 调色["边"]))
         details.setPlainText(impact["text"])

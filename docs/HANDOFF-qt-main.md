@@ -380,33 +380,16 @@ PySide6 缺失时打印安装提示返回 1（`:32-34`）；正式入口则是**
 
 ## 10. 动画与帧
 
-- `utils/anim.py` 对外入口：`hold()`/`release()`/`holding()`（`:48,59,72`，引用计数，回零才 `timeEndPeriod(1)`）、
-  `refresh_hz(win)`（`:174`）、`frame_ms(win)`（`:200`）、`slow_ms()`（`:207`）、`is_slow(win)`（`:212`）、
-  `delay(win, slow)`（`:232`）、`FrameLoop(widget, step)`（`:245`）。常量 `FPS_CAP=240`（`:36`）、`FPS_SLOW=30`（`:37`）、
-  `_MS_MIN=4`（`:38`）、`_MS_MAX=33`（`:39`）。`FrameLoop` 是 Tk 专用（`widget.after:293`、`after_cancel:343`、`bind("<Destroy>"):330`）。
-- Qt 侧用 `ui/qt_frame_anim.py` 的 `FrameAnim(QObject)`（`:44`）：接口是 `QVariantAnimation` 子集（`:15-19`），
-  内部 `QVariantAnimation` 只算插值**从不 `start()`**（`:53`），节拍来自 `PreciseTimer`（`:55-57`）；
-  `start()` 里 `_frame_ms(self._w)` + 立刻出第一帧（`:95-98`）；`setCurrentTime` 不发 `finished`，所以自己 `emit`（`:108-109`）。
-- 已接入（`ui/qt_main/` 内共 17 处）：`grad_button.py:201,205,210`、`main_tabs.py:74,436`、`messages.py:491`、
-  `settings.py:273,712`、`settings_widgets.py:71`、`switch_row.py:57`、`window.py:828,4159,4786`（`:828` 是主题揭示）、
-  `crash_page.py:586`、`list_progress.py:95`、`precheck.py:379`、`preset_menu.py:569`。
-  例外：`flip_button.py:318-321` 与 `toast.py:378-382` 自己用 `QTimer`，但同样取 `anim.frame_ms`。
-- **帧粒度事实**（`utils/anim.py:4-20`）：实测 `after(16)` = 50.0fps / p90 30.45ms、`after(4)` = 64.3fps、
-  `timeBeginPeriod(1)` 之后 `after(4)` = 232.5fps；`anim.py:18-20` 警告「别在忙泵里量」。
-- Qt 侧差异（`ui/qt_frame_anim.py:4-8`）：`QVariantAnimation` 固定 16ms，240Hz 屏同长度动画只有 9/10/…/38 次
-  `valueChanged`，Tk 侧能跑到 230fps。所以 Qt 的动画**看起来比 Tk 少帧**是机制差异，不是丢帧 bug。
+- Qt 使用 `ui/qt_frame_anim.py` 的 `FrameAnim`。同窗补间共享一个时钟，用 `QVariantAnimation` 计算插值。最后一个动画结束或控件销毁时释放时钟和计时器精度。Tk 的 `FrameLoop` 使用 Tk 事件循环，两者不能在同一进程中创建窗口。
+- `ui/qt_scroll_clock.py` 的 `DisplayClock` 按所在窗口的屏幕刷新率排帧，`utils.anim.FPS_CAP=0` 表示跟随显示器。Windows 优先用高精度等待计时器，创建或调度失败时回退到 Qt 精确定时器。测量应使用真实事件循环，区分滚动条更新、绘制和 Qt Quick 的 `frameSwapped`。
+- 主界面、设置、历史详情、模组展开与项目切页的快照用 `TransitionInput`。仅在快照显示期间监听本窗口。收到快照区域内的滚轮和鼠标按下，或收到按键、触摸时，先显示真实控件，再由 Qt 正常分发同一个事件。不要另外补发一次滚轮。隐藏时清理定时器和快照。
+- 回归见 `tools/test_qt_main_widgets2.py`、`tools/test_qt_settings_bg.py`、`tools/test_qt_main_history_parity.py`。第一格滚轮须从窗口派发到目标控件才能覆盖切页时的命中问题。
 
-### 10.1 滚动缓动继承链（改之前先看顺序）
+### 10.1 滚动缓动继承链
 
-- `ui/qt_main/smooth.py` 只做「主界面几种控件的组合」：从 `ui.qt_big_view` 取 `SmoothTextEdit as _BigSmoothTextEdit`
-  与 `_SmoothWheel`（`:24-25`）。
-- 混入本体 `_SmoothWheel` 在 `ui/qt_big_view.py:1286`；`smooth.py` 里派生：`SmoothScrollArea(_SmoothWheel, QScrollArea)`
-  48px（`:28-32`）、`SmoothTree(_SmoothWheel, QTreeWidget)` 3×行高 + `ScrollPerPixel`（`:35-49`）、
-  `SmoothList(...QListWidget)` 60px（`:52-60`）、`SmoothLogText(_BigSmoothTextEdit)` 3×linespace 下限 12（`:63-74`）、
-  `StaticTextEdit` 直接 `wheelEvent` → `e.ignore()`（`:77-81`）。
-- `qt_big_view.py` 侧派生：`SmoothTable(QTableView):1483`、`SmoothCards(QListView):1491`、`SmoothTextEdit(QTextEdit):1496`；
-  参数 `WHEEL_EASE=0.44`（`:1306`）、`WHEEL_SNAP_PX=0.6`（`:1307`）、`GLIDE_SCALE`（`:1310`）、`set_speed()`（`:1314-1323`）、
-  `apply_config_speed()`（`:1326-1333`）、默认 `wheel_px()=48`（`:1335-1341`）。手感数值与 Tk 对照在 `smooth.py:8-13`。
+- `ui/qt_big_view.py` 的 `_SmoothWheel` 放在 Qt 基类前，表格和列表必须设 `ScrollPerPixel`。默认每格 48 逻辑像素，112 ms，读取 `scroll_speed` 档位。连续输入沿用速度，轻微反滚时消掉旧方向余量，缩短滚动范围时同步收回目标和速度。帧间隔抖动按屏幕周期平滑。触控板像素事件直接跟手，到边界才交给外层。
+- `ui/qt_main/smooth.py` 组合设置滚动区、文件夹树、消息列表、NBT 字段表及只读日志。迁移明细和区块操作日志使用 `SmoothLogText`，按三行高度滚动。区块日志用文本光标追加纯文本，只在底部跟尾，达到 2,000 行上限时用可见字符保持阅读位置。编辑字段表筛选前先终止惯性。
+- `_SolidListView` 只用于实色背景的视口，滚动时检查样式刷新是否关闭了背景填充。有视频或图片背景的主清单和执行日志继续使用透明视口。主卡片的独立滚动曲线见 §19。跨页、反向、触控板和滚动结束测试见 `tools/test_qt_scroll_regressions.py`、`tools/test_qt_list_scrolling.py` 和 `tools/test_qt_frames_and_scroll.py`。
 
 ---
 
@@ -815,17 +798,19 @@ Qt 主界面直接建窗时，应用双击间隔可能沿用系统值（本机 5
 - `qt_project_versions.py` 的版本表和更新日志共用游戏版本、加载器两个筛选器。初始条件来自搜索，项目内调整不回写。请求键为 `("versions", page, (mc, loader))`，换条件清分页和阅读位置，丢弃旧条件的迟到响应。列表每页十条，往返恢复选中行和滚动位置，日志按版本顺序跨页。
 - 版本表点「查看日志」、双击一行或按回车进入相应日志，正文只在打开时排版。底栏展示唯一主文件（只有一个文件或只有一个 primary），仅支持复制 Modrinth CDN 的 HTTPS 文件链接，不自动下载。行图只缓存当前页，换列宽、数据、主题或缩放后重绘。描述、版本表、时间线和日志沿用 `_SolidListView` 的实底滚动优化，样式变更后需保留视口背景填充。
 - 项目图片只自动加载 Modrinth CDN 的 `/data/` 路径和 `i.imgur.com` 的 HTTPS 图片直链，禁止跳转，仍限制下载大小和解码像素。正文保留徽标外层的链接和作者指定的显示尺寸。图床不可用时显示可点击链接，重试成功后原位恢复。
-- 项目页使用 `qt_project_art.py` 的日夜像素山谷和 PageEntrance。只在实底上绘制目标页快照，切页 210ms、日志换版本 165ms，快速切页、隐藏、改尺寸或换主题立即清掉过渡。项目页不要叠加宿主 ModTabs 的透明度效果。日志时间线与表格共用版本选中行，打开日志时才请求其中的图片。
+- 项目页使用 `qt_project_art.py` 的日夜像素山谷和 `PageEntrance`。标准档往前 210 ms，返回 180 ms，日志换版本 165 ms。目标完成布局后在主题底色上渲染一次，快速切换、输入、换主题、缩放和隐藏会释放快照。内嵌返回搜索时，等宿主页签和返回列表按钮恢复布局后一起过渡，滚动条按先前位置恢复。独立搜索窗口只覆盖内容页。特效关闭时直接切换。
+- 版本与日志翻页在当前请求完成后再播放过渡。切走、修改条件或迟到的旧响应不再触发动画。日志时间线只缓存当前页各行的当前状态，换数据或主题时清理。版本与加载器下拉列表按像素滚动，收起时滚轮经过不改变筛选。
 - `qt_frame_anim.draw_slide` 仍支持原来的纵向数值偏移，横向传 QPointF。切页和翻图共用 `translate_slide`，位移保留到物理像素内的小数。切页中滚动会立即收掉快照。图库用预乘透明层按比例混合两张图，连续折返从最后画出的帧接续，结束或隐藏后释放。回归见 `tools/test_qt_project.py`、`tools/test_qt_frames_and_scroll.py` 和 `tools/test_qt_mod_style.py`。
 - `qt_project_media.py` 在工作线程读首帧，GIF 和动态 WebP 将压缩数据交给界面线程的 QMovie。图文区只播放可见的动图。图库首次进入时加载当前和相邻图片，离开后停止预取。正文和日志共用一组缓存，图库独立，分别限制 12 项、64 MiB，随项目关闭释放。测试见 `tools/test_qt_project.py`。
 
-- 放大查看和差异扫描的模组卡片共用 `qt_big_view.DetailStack`。右键、双击和信息图标在原窗展开详情，返回按钮或 Esc 收回。保留列表实例、筛选、勾选和滚动位置，配置文件保留右键菜单。默认展开 210ms、收回 165ms，只快照离开的页面，目标页实时绘制，裁剪边缘从点击行中心展开。改尺寸或换主题即释放快照。内嵌详情按需创建联网页，独立详情仍可直接构造。差异行的 `path` 是备注，详情定位文件要用 `jar_of`。
-- 放大查看、差异扫描和联网搜索通过 `SmoothCards.enable_card_surface()` 接入 `ui/qt_card_surface.py` 和 `ui/CardSurface.qml`。每格一张卡片（78 逻辑像素），默认曲线 84ms，起步即走最多约 5 像素，连续输入只叠加剩余位移。同一行内滚动只更新合成偏移，跨行时补充纹理。保留速度档位和触控板像素输入。独立实验入口为 `tools/qt_quick_cards.py`。
-- QListView 管理模型、命中和滚动条，原委托绘制可见行纹理，QQuickView 按屏幕帧时钟合成。原生子窗需转发鼠标和滚轮，详情快照前隐藏子窗，返回过渡结束再恢复。缺少 Quick、离屏运行或设置 `MCTOOL_CARD_GPU=0` 时由 QWidget 绘制并使用原滚动时钟，步幅和曲线不变。打包要包含 QML 文件和 Qt Quick 模块。桌面验证可设 `MCTOOL_TEST_CARD_GPU=1` 运行 `python tools/test_qt_card_surface.py`，另见 `tools/test_qt_big_view_clicks.py` 和 `tools/test_qt_list_scrolling.py`。
+- 放大查看和差异扫描共用 `qt_big_view.DetailStack`。右键、双击和信息图标在原窗展开，返回按钮或 Esc 收回。保留列表实例、筛选、勾选和滚动位置。标准档展开 230 ms，收回 170 ms。只截取离开的页面，目标页实时绘制。展开时通过遮罩减少不可见区域重绘，中途返回前必须先清掉遮罩。差异行的 `path` 是备注，详情定位要用 `jar_of`。
+- `SmoothCards.enable_card_surface()` 在 `stack.addWidget(cards)` 之后调用。Qt Quick 子窗和列表共用父控件，按 viewport 的位置和大小对齐，避免把滚动区的祖先和其他控件升级为原生窗口。列表处理命中、滚动条和模型。原生子窗转发鼠标和滚轮，快照期间由原委托绘制，结束时只恢复当前过渡暂停的子窗。直达搜索时要兼顾结果比展开动画先到的情况。
+- `ui/qt_card_surface.py` 的 `CardMotion` 每格 78 逻辑像素，默认曲线 130 ms，连续输入叠加，反向立即清除余速。`ui/CardSurface.qml` 采用浮点偏移，停止时对齐滚动条，跨行时才补充新纹理。Direct3D 11 子窗申请 8 位 alpha 以便 Windows 使用 DirectComposition 合成，卡片背景仍不透明。保留垂直同步和系统选择的图形后端。
+- 缺 Qt Quick、离屏运行或 `MCTOOL_CARD_GPU=0` 时由 QWidget 绘制。打包仍需包含 QML 文件和 Qt Quick 模块。设置 `MCTOOL_TEST_CARD_GPU=1` 后运行 `python tools/test_qt_card_surface.py` 可验证桌面路径。另见 `tools/test_qt_big_view_clicks.py`。
 - Qt 模组差异窗口默认 1040×580，最小 900×480，`fit_window` 按鼠标所在屏幕的可用区域限制尺寸。搜索框随宽度伸缩，差异统计可换行。
-- 放大查看、差异扫描和联网搜索共用 `qt_big_view.CardDelegate`。行高 78 逻辑像素，悬停时底板和文字同步上移约 2 个逻辑像素，按物理像素对齐，图标单独放大回弹。快速折返时两行从当前进度接续。操作图标随卡片绘制，点击区域固定在原始 `action_rect()`。放大查看首屏和搜索结果错峰淡入，图标弹入，滚动即结束。
+- `qt_big_view.CardDelegate` 的静态行图在 QWidget 和 Qt Quick 间复用。放大查看首屏与搜索结果整行错峰上移淡入，每帧只改位置与透明度。滚动即结束，悬停时底板和文字同步上移，图标放大回弹，点击区域仍在 `action_rect()`。
 - Qt 和 Tk 设置页已移除特效强度选项，仍兼容历史配置。工具栏渐变按钮的扫光、按压回弹使用固定时长。`ModTabBar` 选中底色滑动跟随特效档位，键盘选页直接落位。页签静止时按 `tabRect` 定位，中途反向从当前矩形接续。Qt 主界面可直接构造放大查看、详情和搜索窗，各窗显式设置 `1.ico`。
-- `ui/qt_mod_style.py` 负责缺图占位、像素山景、标签页淡入和搜索空态。山景按宽度和深浅色缓存，切页结束或中断时释放透明度效果。动效读取 `utils.fx`，Tk 叫起的 `--qt-host` 在子进程启动时也要初始化档位。
+- `ui/qt_mod_style.py` 负责缺图占位、像素山景、页签指示条和搜索空态。搜索只创建卡片视图，排序和下载信息由 `SearchModel` 管理。首次切到联网搜索须先显示并排版新增的面板再截取画面。搜索进度和放大镜共用帧时钟，切走暂停。Tk 叫起的 `--qt-host` 仍需在子进程初始化 `utils.fx` 档位。
 - 搜索有结果时再次查询保留旧列表，空结果可放宽 MC 版本重试一次。来源计数按当前结果计算，图标、版本和下载链接按批次更新。回归见 `tools/test_qt_mod_style.py`，使用模拟响应。后续实机验收可用真实整合包和两个平台的在线数据检查长文本与图标。
 
 ## 20. 区块管理与存档写入（2026-12-16）

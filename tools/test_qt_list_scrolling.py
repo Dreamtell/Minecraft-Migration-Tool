@@ -57,6 +57,74 @@ class ListScrollingTests(unittest.TestCase):
         card = precheck._Card(None, precheck.配色(DARK_THEME), 'test', 条目=entries)
         self.check_popup(card, card.findChild(QtWidgets.QScrollArea))
 
+    def test_migration_details_are_plain_and_scroll_in_pixels(self):
+        text = '\n'.join(f'<b>file {i}</b>' for i in range(80))
+        impact = dict(text=text, summary='80', counts=dict(conflict=0))
+
+        def inspect(dlg):
+            details = dlg.findChild(QtWidgets.QTextEdit)
+            self.assertTrue(details.isReadOnly())
+            self.assertEqual(details.toPlainText(), text)
+            self.check_popup(dlg, details, details.wheel_px())
+
+        with mock.patch.object(precheck._Card, 'exec', inspect):
+            self.assertFalse(precheck.ask_migrate_confirm(None, DARK_THEME, dict(impact=impact)))
+
+    def test_chunk_fields_scroll_and_stop_on_filter(self):
+        from ui.qt_main import chunk_tools
+
+        def inspect(dlg):
+            table = dlg.findChild(QtWidgets.QTableWidget)
+            self.check_popup(dlg, table, table.wheel_px())
+            wheel(table)
+            self.assertTrue(table._sw_busy())
+            dlg.findChild(QtWidgets.QLineEdit).setText('field-30')
+            self.assertFalse(table._sw_busy())
+            self.assertFalse(table.isRowHidden(30))
+            self.assertTrue(table.isRowHidden(31))
+            self.assertTrue(table.item(30, 2).flags() & QtCore.Qt.ItemIsEditable)
+
+        fields = [((f'field-{i}',), 'String', 'value') for i in range(100)]
+        host = QtWidgets.QWidget()
+        self.addCleanup(host.deleteLater)
+        with mock.patch.object(chunk_tools.ToolDialog, 'exec', inspect):
+            self.assertIsNone(chunk_tools._edit_dialog(host, (0, 0), fields))
+
+    def test_chunk_log_follows_only_while_at_bottom(self):
+        from ui.qt_main import chunk_page
+
+        window = chunk_page.ChunkWindow(None, None, None)
+        log = window.log_view
+        self.assertEqual(log.document().maximumBlockCount(), chunk_page.MAX_LOG_LINES)
+        log.setPlainText('\n'.join(str(i) for i in range(45)))
+        self.check_popup(window, log, log.wheel_px())
+        bar = log.verticalScrollBar()
+        pos = bar.value()
+        log.selectAll()
+        selected = log.textCursor().selectedText()
+        bar.setValue(pos)
+        window._log('<b>plain</b>')
+        self.assertEqual(log.textCursor().selectedText(), selected)
+        self.assertEqual(bar.value(), pos)
+        self.assertTrue(log.toPlainText().endswith('<b>plain</b>'))
+        log.document().setMaximumBlockCount(log.document().blockCount())
+        bar.setValue(bar.maximum() // 2)
+        anchor = log.cursorForPosition(QtCore.QPoint())
+        y = log.cursorRect(anchor).top()
+        window._log('new at limit')
+        self.assertEqual(log.cursorRect(anchor).top(), y)
+        bar.setValue(bar.maximum())
+        window._log('follow')
+        self.assertEqual(bar.value(), bar.maximum())
+        wheel(log, angle=120)
+        window._log('stay')
+        log.tick_scroll(log._sw_last + .02)
+        self.assertLess(bar.value(), bar.maximum())
+        log.document().setMaximumBlockCount(3)
+        window._log('last')
+        self.assertEqual(log.document().blockCount(), 3)
+        self.assertTrue(log.toPlainText().endswith('last'))
+
     def test_preset_folders(self):
         menu = preset_menu.PresetMenu(None, DARK_THEME)
         menu.scroll.setFixedHeight(120)

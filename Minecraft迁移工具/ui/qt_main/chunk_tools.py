@@ -7,6 +7,7 @@ from PySide6 import QtCore, QtGui, QtWidgets as W
 
 from utils.i18n import tr, trp
 from .chunk_motion import PulseLabel, ToolDialog
+from .smooth import SmoothTableWidget
 
 # Default upper bounds in the native units stored by Minecraft.
 _METRICS = {
@@ -52,7 +53,7 @@ def _edit_dialog(parent, point, fields):
     search = W.QLineEdit()
     search.setPlaceholderText(tr("搜索 NBT 路径"))
     form.insertRow(1, search)
-    table = W.QTableWidget(len(fields), 3)
+    table = SmoothTableWidget(len(fields), 3)
     table.setHorizontalHeaderLabels([tr("路径"), tr("类型"), tr("值")])
     table.horizontalHeader().setStretchLastSection(True)
     table.setColumnWidth(0, 300)
@@ -78,6 +79,7 @@ def _edit_dialog(parent, point, fields):
         ok.setEnabled(bool(changes))
 
     def filter_rows(text):
+        table._sw_cancel()
         for row in range(len(fields)):
             table.setRowHidden(row, text.casefold() not in table.item(row, 0).text().casefold())
 

@@ -19,7 +19,7 @@ Tk 那边是**组合**：`SmoothScroller.for_xxx(widget)` 直接给控件绑 `<M
   · `QPlainTextEdit` **不能**套这个混入（它的滚动条单位是行，按像素算会变成一次滚几十行），
     要平滑就用 `QTextEdit` 系（`SmoothTextEdit`）。
 """
-from PySide6 import QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from ui.qt_big_view import SmoothTextEdit as _BigSmoothTextEdit
 from ui.qt_big_view import _SmoothWheel
@@ -49,6 +49,17 @@ class SmoothTree(_SmoothWheel, QtWidgets.QTreeWidget):
         return 3.0 * max(20.0, row)
 
 
+class SmoothTableWidget(_SmoothWheel, QtWidgets.QTableWidget):
+    """保留单元格编辑和键盘导航，滚轮按三行的像素高度移动。"""
+
+    def __init__(self, rows, columns, parent=None):
+        super().__init__(rows, columns, parent)
+        self.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
+
+    def wheel_px(self):
+        return 3 * self.verticalHeader().defaultSectionSize()
+
+
 class SmoothList(_SmoothWheel, QtWidgets.QListWidget):
     """消息中心那种普通列表（Tk 是一格 60px）。"""
 
@@ -72,6 +83,46 @@ class SmoothLogText(_BigSmoothTextEdit):
             return max(12.0, float(self.fontMetrics().lineSpacing())) * 3.0
         except Exception:
             return 42.0
+
+    def append_plain_line(self, text):
+        """追加纯文本。保留当前选区，用户上翻时不把视口拉回底部。"""
+        bar = self.verticalScrollBar()
+        top = bar.value()
+        follow = top == bar.maximum() and not self._sw_busy()
+        doc = self.document()
+        # 满额后新行会挤掉最早的段落。按首个可见字符定位，兼容自动换行。
+        limit = doc.maximumBlockCount()
+        anchor = None
+        if not follow and limit and doc.blockCount() + text.count("\n") >= limit:
+            anchor = self.cursorForPosition(QtCore.QPoint())
+            y = self.cursorRect(anchor).top()
+        cursor = QtGui.QTextCursor(doc)
+        cursor.movePosition(QtGui.QTextCursor.End)
+        selection = self.textCursor()
+        at_end = selection.hasSelection() and selection.selectionEnd() == cursor.position()
+        if at_end:
+            # 复制到最后一个字时，默认选区会跟着新增的日志一起增长。
+            selection.setPosition(selection.selectionStart())
+            selection.setPosition(cursor.position(), QtGui.QTextCursor.KeepAnchor)
+            selection.setKeepPositionOnInsert(True)
+        cursor.beginEditBlock()
+        if not doc.isEmpty():
+            cursor.insertBlock()
+        cursor.insertText(text)
+        cursor.endEditBlock()
+        if at_end:
+            selection.setKeepPositionOnInsert(False)
+            self.setTextCursor(selection)
+        if follow:
+            bar.setValue(bar.maximum())
+        elif anchor is not None:
+            shift = self.cursorRect(anchor).top() - y
+            bar.setValue(bar.value() + shift)
+            if self._sw_busy():
+                self._sw_cur += bar.value() - top
+                self._sw_target += bar.value() - top
+        elif at_end:
+            bar.setValue(top)
 
 
 class StaticTextEdit(QtWidgets.QTextEdit):
