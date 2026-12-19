@@ -310,11 +310,34 @@ def _title_font(base, pt=10.5):
 DISPLAY_MODES = ("both", "plain", "tech")
 
 
+class _ReportBody(QtWidgets.QLabel):
+    """报告正文在卡片创建后固定。滚动区反复试算宽度时复用富文本高度。"""
+
+    def __init__(self, parent):
+        self._heights = {}
+        super().__init__(parent)
+        self.setTextFormat(QtCore.Qt.RichText)
+        self.setWordWrap(True)
+        self.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+
+    def heightForWidth(self, width):
+        if width not in self._heights:
+            if len(self._heights) >= 16:
+                self._heights.clear()
+            self._heights[width] = super().heightForWidth(width)
+        return self._heights[width]
+
+    def changeEvent(self, event):
+        self._heights.clear()
+        super().changeEvent(event)
+
+
 class FindingCard(_CardBase):
     """一条命中结论：标题 + 大白话解读区 + 专业详情正文（RichText）+ 相关日志 + 动作按钮。"""
 
-    def __init__(self, item, theme=None, parent=None, display_mode="both"):
+    def __init__(self, item, theme=None, parent=None, display_mode="both", *, overview=False):
         super().__init__(theme, parent)
+        self.setProperty("overview", overview)
         self.priority = int(item.get("priority") or 0)
         self._display_mode = display_mode if display_mode in DISPLAY_MODES else "both"
         self._has_plain = bool(str(item.get("plain_message") or "").strip())
@@ -332,11 +355,8 @@ class FindingCard(_CardBase):
         else:
             self.plain_title_label.hide()
 
-        self.plain_body_label = QtWidgets.QLabel(self)
-        self.plain_body_label.setTextFormat(QtCore.Qt.RichText)
-        self.plain_body_label.setWordWrap(True)
+        self.plain_body_label = _ReportBody(self)
         self.plain_body_label.setText(rich_text(item.get("plain_message")))
-        self.plain_body_label.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
 
         self.plain_box = QtWidgets.QFrame(self)
         self.plain_box.setObjectName("crashPlainBox")
@@ -350,11 +370,8 @@ class FindingCard(_CardBase):
         self.tech_header_label = QtWidgets.QLabel(tr("专业详情"), self)
         self.tech_header_label.setFont(_title_font(self.tech_header_label.font(), 9.0))
 
-        self.body_label = QtWidgets.QLabel(self)
-        self.body_label.setTextFormat(QtCore.Qt.RichText)
-        self.body_label.setWordWrap(True)
+        self.body_label = _ReportBody(self)
         self.body_label.setText(rich_text(item.get("message")))
-        self.body_label.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
         self.logs_label = QtWidgets.QLabel(self)
         self.logs_label.setWordWrap(True)
         names = [str(n) for n in (item.get("logs") or []) if str(n or "").strip()]
@@ -402,9 +419,12 @@ class FindingCard(_CardBase):
         self._display_mode = mode
         show_plain = self._has_plain and mode in ("both", "plain")
         show_tech = (mode in ("both", "tech")) or (not self._has_plain)
-        self.plain_box.setVisible(show_plain)
-        self.tech_header_label.setVisible(show_plain and show_tech)
-        self.body_label.setVisible(show_tech)
+        # 构造时让可见子控件随卡片一起显示，避免样式生效前提前排版。
+        for widget, visible in ((self.plain_box, show_plain),
+                                (self.tech_header_label, show_plain and show_tech),
+                                (self.body_label, show_tech)):
+            if widget.isHidden() == visible:
+                widget.setVisible(visible)
 
     def set_theme(self, theme):
         super().set_theme(theme)
@@ -587,7 +607,7 @@ def _forget_thread(thread):
 # 窗口
 # ======================================================================
 class _ResultTransition(QtWidgets.QWidget):
-    """从上向下揭开真实报告，只缓存切换前可见的内容。"""
+    """切换时揭开内容；分析回包时等首屏排好，再逐卡入场。"""
 
     def __init__(self, scroll):
         super().__init__(scroll.parentWidget())
@@ -595,18 +615,21 @@ class _ResultTransition(QtWidgets.QWidget):
         self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
         self.hide()
         self.before = None
+        self.preparing = False
+        self.slices = []
         self.progress = 0.0
         self.anim = FrameAnim(self)
         self.anim.setStartValue(0.0)
         self.anim.setEndValue(1.0)
         self.anim.setEasingCurve(QtCore.QEasingCurve.InOutSine)
         self.anim.valueChanged.connect(self._step)
-        self.anim.finished.connect(self.cancel)
+        self.anim.finished.connect(self._finish)
         scroll.verticalScrollBar().sliderPressed.connect(self.cancel)
+        scroll.verticalScrollBar().actionTriggered.connect(self.cancel)
         scroll.installEventFilter(self)
         scroll.viewport().installEventFilter(self)
 
-    def begin(self, opening=False):
+    def begin(self, opening=False, preparing=False):
         scale = fx.anim_scale()
         if not self.scroll.isVisible() or scale <= 0:
             self.cancel()
@@ -615,21 +638,65 @@ class _ResultTransition(QtWidgets.QWidget):
         self.setGeometry(self.scroll.geometry())
         # 父窗口的局部快照包含未播完的过渡，连点时从当前画面接续。
         self.before = None if opening else self.parentWidget().grab(self.geometry())
+        self.preparing = preparing
+        self.departure = 0.0
+        self.slices.clear()
+        self.setAttribute(QtCore.Qt.WA_OpaquePaintEvent, preparing)
         self.progress = 0.0
         self.raise_()
         self.show()
         self.update()
-        self.anim.setDuration(round(240 * scale))
+        # 排版期间分析提示先向上退场，首屏就绪后从当前位置接续。
+        self.anim.setEasingCurve(QtCore.QEasingCurve.OutSine if preparing else QtCore.QEasingCurve.InOutSine)
+        self.anim.setDuration(round((160 if preparing else 240) * scale))
+        self.anim.start()
+
+    def reveal(self, cards):
+        if not self.preparing:
+            return
+        self.anim.stop()
+        self.preparing = False
+        viewport = self.scroll.viewport()
+        origin = viewport.mapTo(self.parentWidget(), QtCore.QPoint())
+        self.setGeometry(QtCore.QRect(origin, viewport.size()))
+        # 共用视口的像素原点。逐卡 grab 在非整数缩放下会让文字在落定时跳半个像素。
+        snapshot = viewport.grab()
+        dpr = snapshot.devicePixelRatioF()
+        for card in cards:
+            if card is None or not card.isVisible():
+                continue
+            top = card.mapTo(viewport, QtCore.QPoint()).y()
+            if top >= viewport.height():
+                break
+            bounds = QtCore.QRectF(0, top * dpr, snapshot.width(), card.height() * dpr)
+            rect = bounds.toAlignedRect().intersected(snapshot.rect())
+            if not rect.isEmpty():
+                self.slices.append((rect.y() / dpr, snapshot.copy(rect)))
+        if not self.slices or fx.anim_scale() <= 0:
+            self.cancel()
+            return
+        self.anim.setEasingCurve(QtCore.QEasingCurve.Linear)
+        self.anim.setDuration(round(410 * fx.anim_scale()))
         self.anim.start()
 
     def _step(self, value):
-        self.progress = value
+        if self.preparing:
+            self.departure = .6 * value
+        else:
+            self.progress = value
         self.update()
+
+    def _finish(self):
+        if not self.preparing:
+            self.cancel()
 
     def cancel(self):
         self.anim.stop()
         self.hide()
         self.before = None
+        self.preparing = False
+        self.slices.clear()
+        self.setAttribute(QtCore.Qt.WA_OpaquePaintEvent, False)
 
     def eventFilter(self, obj, event):
         kind = event.type()
@@ -640,6 +707,10 @@ class _ResultTransition(QtWidgets.QWidget):
         return False
 
     def paintEvent(self, event):
+        if self.preparing or self.slices:
+            with QtGui.QPainter(self) as painter:
+                self._paint_results(painter)
+            return
         # 旧内容轻轻上移，柔边遮罩在两段文字之间隔开一小段，避免叠字。
         band = min(64.0, self.height() * .22)
         edge = (self.height() + band) * self.progress
@@ -654,6 +725,24 @@ class _ResultTransition(QtWidgets.QWidget):
                 p.setClipRect(QtCore.QRectF(0, edge, self.width(), self.height()))
                 p.setOpacity(1 - self.progress)
                 draw_slide(p, self.before, -10 * self.progress)
+
+    def _paint_results(self, painter):
+        painter.fillRect(self.rect(), self.background)
+        t = self.progress
+        if self.before is not None and t < .24:
+            exit_progress = self.departure + (1 - self.departure) * t / .24
+            painter.setOpacity(1 - exit_progress)
+            draw_slide(painter, self.before, -16 * exit_progress)
+        for index, (top, image) in enumerate(self.slices):
+            # 上移约 32px，越过终点约 2px 后回落；文字与卡片共用一张快照。
+            delay = .12 + min(index * .105, .24)
+            progress = max(0., min(1., (t - delay) / .64))
+            if not progress:
+                continue
+            remaining = 1 - progress
+            offset = 32 * remaining ** 2 * (1 - 2.3 * progress)
+            painter.setOpacity(min(1., progress * 3))
+            draw_slide(painter, image, top + offset)
 
 
 class _ScanLine(QtWidgets.QWidget):
@@ -825,6 +914,11 @@ class CrashWindow(QtWidgets.QDialog):
         self.scroll.setWidget(self.inner)
         root.addWidget(self.scroll, 1)
         self._transition = _ResultTransition(self.scroll)
+        self._card_timer = QtCore.QTimer(self)
+        self._card_timer.setSingleShot(True)
+        self._card_timer.setTimerType(QtCore.Qt.PreciseTimer)
+        self._card_timer.setInterval(10)
+        self._card_timer.timeout.connect(self._append_result)
 
         # ---- 底部：打开实例日志文件夹 + 关闭（同设置窗的「✕ 关闭」，改完即生效） ----
         bar = QtWidgets.QHBoxLayout()
@@ -1016,16 +1110,16 @@ class CrashWindow(QtWidgets.QDialog):
         idx = DISPLAY_MODES.index(self.display_mode) if self.display_mode in DISPLAY_MODES else 0
         self.set_display_mode(DISPLAY_MODES[(idx + 1) % len(DISPLAY_MODES)])
 
-    def _clear_cards(self):
-        self._transition.begin()
+    def _clear_cards(self, preparing=False):
+        self._transition.begin(preparing=preparing)
         if self.overview_card is not None:
             self.cards_layout.removeWidget(self.overview_card)
-            self.overview_card.setParent(None)
+            self.overview_card.hide()
             self.overview_card.deleteLater()
             self.overview_card = None
         for card in self.cards:
             self.cards_layout.removeWidget(card)
-            card.setParent(None)
+            card.hide()
             card.deleteLater()
         self.cards = []
         self.cards_layout.setStretch(0, 1)
@@ -1039,7 +1133,10 @@ class CrashWindow(QtWidgets.QDialog):
         self._add_widget(InfoCard(title, body, self._theme, self.inner))
 
     def _add_card(self, item):
-        self._add_widget(FindingCard(item, self._theme, self.inner, display_mode=self.display_mode))
+        card = FindingCard(item, self._theme, self.inner, display_mode=self.display_mode)
+        self._add_widget(card)
+        # 立刻参与布局，让下一轮取快照时滚动条已经占好宽度。
+        card.show()
 
     def _set_overview_card(self, overview):
         if not isinstance(overview, dict) or not overview.get("message"):
@@ -1048,11 +1145,9 @@ class CrashWindow(QtWidgets.QDialog):
             {"title": overview.get("title") or tr("💡 大白话总览（先看这里）"),
              "message": overview.get("message") or "",
              "priority": 9999},
-            self._theme, self.inner, display_mode="tech",
+            self._theme, self.inner, display_mode="tech", overview=True,
         )
         # 插入到所有 FindingCard 之前，但单独挂在 self.overview_card 上不干扰 self.cards 顺序/数量
-        card.setProperty("overview", True)
-        card.set_theme(self._theme)
         self.cards_layout.insertWidget(0, card)
         self.overview_card = card
         self.overview_card.setVisible(self.display_mode in ("both", "plain"))
@@ -1338,15 +1433,13 @@ class CrashWindow(QtWidgets.QDialog):
     def _on_analysis_done(self, payload):
         if not self._busy:
             return                                  # 窗口早已收尾/重置
-        self._set_busy(False)
         data = payload if isinstance(payload, dict) else {}
         self._last_payload = data
         logs_n = int(data.get("logs") or 0)
-        items = list(data.get("findings") or [])
+        items = data.get("findings") or []
         self.skipped_count = int(data.get("skipped") or self.skipped_count)
-        self.copy_report_btn.setEnabled(bool(items))
-
-        self._clear_cards()
+        self._clear_cards(preparing=True)
+        self.scroll.verticalScrollBar().setValue(0)
         if logs_n <= 0 and not items:
             self._add_info(tr("📭 这个实例里没有日志"), tr(
                 "没找到 logs/latest.log、debug.log、crash-reports/crash-*.txt 或 hs_err_pid*.log。"
@@ -1358,11 +1451,24 @@ class CrashWindow(QtWidgets.QDialog):
                 s=self.skipped_count))
         if items and data.get("overview_plain"):
             self._set_overview_card(data["overview_plain"])
-        for item in items:
-            self._add_card(item)
-        self.status_label.setText(status_text(logs_n, len(items), self.skipped_count))
-        self._log(trp("崩溃诊断：{0}",
-                      status_text(logs_n, len(items), self.skipped_count)))
+        self._card_timer.start()
+
+    def _append_result(self):
+        # 每次只排一张，给 Qt 留出处理布局、输入和绘制的机会。
+        items = self._last_payload.get("findings") or []
+        complete = len(self.cards) >= len(items)
+        if self._transition.preparing and (complete or self.scroll.verticalScrollBar().maximum() > 0):
+            self._transition.reveal([self.overview_card, *self.cards])
+        if not complete:
+            self._add_card(items[len(self.cards)])
+            self._card_timer.start()
+            return
+        self._set_busy(False)
+        self.copy_report_btn.setEnabled(bool(items))
+        logs_n = int(self._last_payload.get("logs") or 0)
+        status = status_text(logs_n, len(items), self.skipped_count)
+        self.status_label.setText(status)
+        self._log(trp("崩溃诊断：{0}", status))
 
     def _copy_report(self):
         """把最近一次分析结果以纯文本形式复制到剪贴板。"""

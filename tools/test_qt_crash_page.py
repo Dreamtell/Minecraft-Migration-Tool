@@ -154,6 +154,36 @@ class CrashWindowTests(unittest.TestCase):
         self.assertTrue(w.clear_files_btn.isHidden())
         self.assertTrue(w.files_list.isHidden())
 
+    def test_结果分批排版后首屏逐卡入场(self):
+        from ui.qt_main import crash_page
+
+        w = self.win
+        w.show()
+        pump(50)
+        tmp, root = make_instance(OOM_TEXT, ALC_TEXT)
+        self.addCleanup(tmp.cleanup)
+        payload = crash_page.run_analysis_payload(str(root), "zh")
+        payload["findings"] *= 6
+        transition = w._transition
+        with mock.patch.object(crash_page.fx, "anim_scale", return_value=1.0):
+            w._set_busy(True)
+            w._on_analysis_done(payload)
+            self.assertTrue(w._busy)
+            self.assertTrue(transition.preparing)
+            self.assertTrue(pump_until(lambda: bool(transition.slices), 5))
+            self.assertLess(len(w.cards), len(payload["findings"]))
+            self.assertGreaterEqual(len(transition.slices), 2)
+            transition.anim.setCurrentTime(140)
+            moving = transition.grab().toImage()
+            transition.anim.setCurrentTime(360)
+            self.assertNotEqual(moving, transition.grab().toImage())
+            w.resize(720, 520)
+            self.assertTrue(pump_until(lambda: not w._busy, 5))
+            self.assertTrue(transition.isHidden())
+            self.assertFalse(transition.slices)
+            self.assertEqual([c.title_label.text() for c in w.cards],
+                             [item["title"] for item in payload["findings"]])
+
     def test_卡片数量与优先级顺序(self):
         tmp, root = make_instance(OOM_TEXT, ALC_TEXT)
         self.addCleanup(tmp.cleanup)
