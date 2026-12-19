@@ -694,6 +694,58 @@ class HistoryDialogScrollResetTests(_WinBase):
 
 
 class HistoryDialogZoomTests(_WinBase):
+    def test_zoom_survives_layout_and_reverses_from_visible_frame(self):
+        history_store.save_record(rec())
+        d = self.dialog()
+        d.show()
+        pump(200)
+        zoom = d._zoom_transition
+        with mock.patch("ui.qt_main.history.fx.anim_scale", return_value=1):
+            d.zoom_btn.click()
+            d.layout().activate()
+            self.assertTrue(zoom.isVisible())
+            self.assertEqual(zoom.geometry(), d.right_host.geometry())
+            zoom.anim.setCurrentTime(zoom.anim.duration() // 2)
+            progress = zoom.fraction
+            self.assertAlmostEqual(progress, .5)
+            middle = zoom.grab().toImage()
+            self.assertNotEqual(middle, zoom.normal.toImage())
+            self.assertNotEqual(middle, zoom.large.toImage())
+            d.zoom_btn.click()
+            self.assertAlmostEqual(zoom.anim.startValue(), progress)
+            zoom.anim.setCurrentTime(zoom.anim.duration())
+            self.assertFalse(zoom.isVisible())
+            self.assertIsNone(zoom.large)
+            self.assertTrue(d.list_widget.isVisible())
+        with mock.patch("ui.qt_main.history.fx.anim_scale", return_value=0), \
+                mock.patch.object(zoom, "capture") as capture:
+            d.zoom_btn.click()
+            capture.assert_not_called()
+            self.assertFalse(d.detail.isVisible())
+
+    def test_zoom_preserves_reading_position_and_stops_on_hide(self):
+        lines = [["INFO", f"{i} " + "example-path/" * 8] for i in range(450)]
+        history_store.save_record(rec(log_lines=lines))
+        d = self.dialog()
+        d.show()
+        pump(280)
+        view = d.log_view
+        bar = view.verticalScrollBar()
+        bar.setValue(bar.maximum() // 2)
+        anchor = view.cursorForPosition(QtCore.QPoint()).blockNumber()
+        d.zoom_btn.click()
+        pump(350)
+        self.assertEqual(view.cursorForPosition(QtCore.QPoint()).blockNumber(), anchor)
+        self.assertFalse(d._zoom_transition.isVisible())
+        bar.setValue(bar.maximum())
+        d.zoom_btn.click()
+        pump(350)
+        self.assertEqual(bar.value(), bar.maximum())
+        d.zoom_btn.click()
+        d.hide()
+        self.assertFalse(d._zoom_transition.reflow.isActive())
+        self.assertIsNone(d._zoom_transition.normal)
+
     def test_issue_filter_during_slide_and_restore(self):
         lines = [["INFO", str(i)] for i in range(400)] + [["WARNING", "warn"], ["ERROR", "error"]]
         history_store.save_record(rec(id="a", epoch=1, log_lines=lines))

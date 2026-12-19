@@ -20,7 +20,7 @@ from PySide6 import QtGui, QtWidgets, QtCore  # noqa: E402
 
 from ui.qt_win import fit_window
 from utils.i18n import tr, trp  # noqa: E402
-from utils import history_store  # noqa: E402
+from utils import fx, history_store  # noqa: E402
 from ui.qt_frame_anim import FrameAnim  # noqa: E402
 from ui.qt_button_icons import IconButton  # noqa: E402
 from ui.qt_main.dialog_style import apply_button_styles, set_button_kind, theme_for  # noqa: E402
@@ -430,11 +430,229 @@ class _SlideSnapshot(QtWidgets.QWidget):
         p.end()
 
 
+class _ZoomTransition(QtWidgets.QWidget):
+    """覆盖两栏，用首尾快照移动日志边界，避免逐帧重排长文档。"""
+
+    def __init__(self, dialog):
+        super().__init__(dialog)
+        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+        self.setAttribute(QtCore.Qt.WA_OpaquePaintEvent)
+        self.hide()
+        self.anim = FrameAnim(self)
+        self.anim.setEasingCurve(QtCore.QEasingCurve.InOutSine)
+        self.anim.valueChanged.connect(self._step)
+        self.anim.finished.connect(self._settle)
+        self.normal = self.large = None
+        self.fraction = 0.0
+        self.anchor = None
+        self.reflow = QtCore.QTimer(self)
+        self.reflow.timeout.connect(self._layout_batch)
+
+    def prepare(self):
+        """记住首行。先在顶部改宽，避免 Qt 同步排版到几千行后的滚动位置。"""
+        view = self.parentWidget().log_view
+        bar = view.verticalScrollBar()
+        self.reflow.stop()
+        if self.anchor is None and bar.value():
+            self.anchor = view.cursorForPosition(QtCore.QPoint(0, 0))
+            self.anchor_y = view.cursorRect(self.anchor).top()
+            self.at_bottom = bar.value() == bar.maximum()
+            # 先在原布局截取文本。改宽后再移动 QTextCursor 会强制排版到锚点。
+            doc = view.document()
+            count = self.height() // max(1, view.fontMetrics().height()) + 3
+            first = min(self.anchor.blockNumber(), max(0, doc.blockCount() - count))
+            self.preview_row = self.anchor.blockNumber() - first
+            cursor = QtGui.QTextCursor(doc.findBlockByNumber(first))
+            self.first_format = cursor.blockFormat()
+            end = doc.findBlockByNumber(first + count)
+            cursor.setPosition(end.position() if end.isValid() else doc.characterCount() - 1,
+                               QtGui.QTextCursor.KeepAnchor)
+            self.fragment = cursor.selection()
+        if self.anchor is not None:
+            bar.setValue(0)
+            self.next_block = 0
+
+    def _layout_batch(self):
+        doc = self.anchor.document()
+        moving = self.anim.state() == QtCore.QAbstractAnimation.Running
+        batch = 24 if moving else 96
+        self.next_block = min(self.next_block + batch, doc.blockCount() - 1)
+        doc.documentLayout().blockBoundingRect(doc.findBlockByNumber(self.next_block))
+        if self.next_block >= self.anchor.blockNumber() + 64 or self.next_block == doc.blockCount() - 1:
+            self.reflow.stop()
+            if not moving:
+                self.finish()
+
+    def _settle(self):
+        if not self.reflow.isActive():
+            self.finish()
+
+    def _restore_position(self):
+        self.reflow.stop()
+        if self.anchor is None:
+            return
+        view = self.parentWidget().log_view
+        bar = view.verticalScrollBar()
+        offset = view.cursorRect(self.anchor).top() - self.anchor_y
+        target = bar.value() + offset
+        # 分批布局的 documentSizeChanged 通知可能晚于当前帧。
+        if self.at_bottom or self.next_block == view.document().blockCount() - 1:
+            bottom = round(view.document().size().height()) - view.viewport().height()
+            target = bottom if self.at_bottom else min(target, bottom)
+        if bar.maximum() < target:
+            bar.setMaximum(target)
+        bar.setValue(target)
+        self.anchor = None
+        self.fragment = None
+
+    def _preview(self, shot, area):
+        """只排当前屏的富文本，余下的真实文档在过渡期间按批追到阅读位置。"""
+        view = self.parentWidget().log_view
+        offset = self.anchor.positionInBlock()
+        preview = QtGui.QTextDocument()
+        preview.setDefaultFont(view.document().defaultFont())
+        preview.setDefaultTextOption(view.document().defaultTextOption())
+        preview.setDocumentMargin(0)
+        preview.setTextWidth(area.width())
+        QtGui.QTextCursor(preview).insertFragment(self.fragment)
+        QtGui.QTextCursor(preview).setBlockFormat(self.first_format)
+        layout = preview.documentLayout()
+        block = preview.findBlockByNumber(self.preview_row)
+        y = layout.blockBoundingRect(block).top() - self.anchor_y
+        line = block.layout().lineForTextPosition(offset)
+        if line.isValid():
+            y += line.y()
+        bottom = max(0, round(preview.size().height()) - area.height())
+        y = bottom if self.at_bottom else min(round(y), bottom)
+        painter = QtGui.QPainter(shot)
+        painter.setClipRect(area)
+        painter.fillRect(area, QtGui.QColor(self.parentWidget().colors["log"]))
+        painter.translate(area.left(), area.top() - y)
+        preview.drawContents(painter)
+        painter.end()
+
+    def capture(self):
+        dialog = self.parentWidget()
+
+        def origin(widget):
+            return widget.mapTo(dialog, QtCore.QPoint()) - self.pos()
+
+        top = origin(dialog.log_view).y()
+        self.bar_gap = top - origin(dialog.zoom_btn).y() + 4
+        self.controls = self.width() - origin(dialog.issues_btn).x() + 6
+        self.margins = dialog.right_panel.layout().contentsMargins()
+        viewport = dialog.log_view.viewport()
+        area = QtCore.QRect(origin(viewport), viewport.size())
+        shot = dialog.grab(self.geometry())
+        if self.anchor is not None:
+            self._preview(shot, area)
+        if dialog._zoomed:
+            self.large = shot
+            self.large_area = area
+            self.large_top = top
+        else:
+            self.normal = shot
+            self.normal_area = area
+            self.normal_top = top
+            self.inset = dialog.right_host.x() - self.x()
+
+    def play(self, scale):
+        dialog = self.parentWidget()
+        start = self.fraction if self.isVisible() else float(not dialog._zoomed)
+        end = float(dialog._zoomed)
+        self.anim.stop()
+        self.anim.setDuration(round(210 * scale * abs(end - start)))
+        self.anim.setStartValue(start)
+        self.anim.setEndValue(end)
+        self.fraction = start
+        dialog.log_view.document().documentLayout().installEventFilter(self)
+        dialog.log_view.viewport().installEventFilter(self)
+        self.show()
+        self.raise_()
+        self.anim.start()
+        if self.anchor is not None:
+            self.reflow.start(0)
+
+    def _step(self, value):
+        self.fraction = value
+        self.update()
+
+    def eventFilter(self, watched, event):
+        if isinstance(watched, QtWidgets.QWidget):
+            if event.type() in (QtCore.QEvent.Wheel, QtCore.QEvent.MouseButtonPress):
+                self.finish()
+            return False
+        # QTextDocument 改宽后用重复定时器分批排版。首屏已截取，剩余批次等快照撤下后继续。
+        return event.type() == QtCore.QEvent.Timer and self.isVisible()
+
+    def finish(self, resume=True):
+        self.anim.stop()
+        if self.normal is not None:
+            self.parentWidget().log_view.document().documentLayout().removeEventFilter(self)
+            self.parentWidget().log_view.viewport().removeEventFilter(self)
+        self._restore_position()
+        self.hide()
+        self.normal = self.large = None
+        if resume:
+            self.parentWidget()._resume_log()
+
+    def paintEvent(self, event):
+        p = QtGui.QPainter(self)
+        t = self.fraction
+        x = round(self.inset * (1 - t))
+        y = round((self.normal_top - self.large_top) * (1 - t))
+        dialog = self.parentWidget()
+        colors = dialog.colors
+        width, height = self.width(), self.height()
+        top = self.large_top + y
+        bar = top - self.bar_gap
+        p.fillRect(self.rect(), QtGui.QColor(colors["bg"]))
+        p.setClipRect(0, 0, x, height)
+        p.drawPixmap(x - self.inset, 0, self.normal)
+        p.setClipRect(self.rect())
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        p.setBrush(QtGui.QColor(colors["panel"]))
+        p.setPen(QtGui.QColor(colors["edge"]))
+        radius = dialog.right_panel.RADIUS
+        p.drawRoundedRect(QtCore.QRectF(x + .5, .5, width - x - 1, height - 1), radius, radius)
+        # 概览与精简标题分阶段淡入淡出，工具栏始终贴在日志上方。
+        fade = abs(2 * t - 1)
+        source = self.normal if t < .5 else self.large
+        dx = x - self.inset if t < .5 else x
+        dy = top - (self.normal_top if t < .5 else self.large_top)
+        header_height = bar if t < .5 else self.large_top - self.bar_gap
+        p.setClipRect(x, 0, width - x, header_height)
+        p.setOpacity(fade)
+        p.drawPixmap(dx, 0, source)
+        p.setOpacity(1.0)
+        p.setClipRect(x, bar, width - self.controls - x, top - bar)
+        p.drawPixmap(x, y, self.large)
+        p.setClipRect(width - self.controls, bar, self.controls, top - bar)
+        p.drawPixmap(0, dy, source)
+        p.setClipRect(self.rect())
+        p.setBrush(QtGui.QColor(colors["log"]))
+        log = QtCore.QRect(x, top, width - x, height - top)
+        log.adjust(self.margins.left(), 0, -self.margins.right(), -self.margins.bottom())
+        p.drawRoundedRect(QtCore.QRectF(log).adjusted(.5, .5, -.5, -.5), 9, 9)
+        # 日志文字保持原字号和不透明度。按行替换重排前后的内容，避免两份文字重叠。
+        large = self.large_area.translated(x, y)
+        large.setRight(self.large_area.right())
+        large.setBottom(self.large_area.bottom())
+        normal = self.normal_area.translated(x - self.inset, top - self.normal_top)
+        boundary = normal.top() + round((1 - t) * normal.height())
+        normal.setBottom(boundary - 1)
+        large.setTop(boundary)
+        p.setClipRect(normal)
+        p.drawPixmap(x - self.inset, top - self.normal_top, self.normal)
+        p.setClipRect(large)
+        p.drawPixmap(x, y, self.large)
+        p.end()
+
+
 class _SlideHost(QtWidgets.QWidget):
     """右栏的裁剪容器:面板整块横移时超出的部分被裁掉(Tk 是把详情画在 Canvas 里)。
 
-    Tk 的「放大/还原」和「切档案」都只让详情内容滑一下(30px、OutCubic、160ms),
-    左栏宽度的收/放是瞬间切换的 —— 逐帧改宽度要重渲所有卡片,150ms 排不出几帧。
+    切档案时详情滑入，放大与还原则由覆盖两栏的 _ZoomTransition 处理。
     高刷屏优化：
       · 补间走 FrameAnim（按屏幕刷新率排帧，240Hz 约 4ms 一帧；原来 QPropertyAnimation 固定 16ms 只有 9 帧）；
       · 滑动期间先给 right_panel 拍一张位图快照并只挪快照，真正的 _child 保持在 (0, 0) 原位不动、
@@ -461,6 +679,7 @@ class _SlideHost(QtWidgets.QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if self._sliding:
+            self._anim.stop()
             self._finish_slide()
             return
         self._place()
@@ -511,11 +730,7 @@ class _SlideHost(QtWidgets.QWidget):
         self._anim.stop()
         self._finish_slide(run_cb=False)
         self._on_done_cb = on_done
-        try:
-            from utils import fx
-            scale = float(fx.anim_scale())
-        except Exception:
-            scale = 1.0
+        scale = fx.anim_scale()
         if scale <= 0.0:
             self._finish_slide(run_cb=True)
             return
@@ -625,8 +840,9 @@ class HistoryDialog(QtWidgets.QDialog):
         right = QtWidgets.QVBoxLayout(self.right_panel)
         right.setContentsMargins(18, 15, 18, 16)
         right.setSpacing(9)
-        # 右栏放进裁剪容器:放大/还原与切档案时整块滑入(同 Tk,见 _SlideHost)
+        # 切档案时仅右栏滑入。
         self.right_host = _SlideHost(self.right_panel, background=self.colors["bg"])
+        self._zoom_transition = _ZoomTransition(self)
         split.addWidget(self.right_host, 1)
         self.detail = SmoothTextEdit()
         self.detail.setReadOnly(True)
@@ -772,6 +988,8 @@ class HistoryDialog(QtWidgets.QDialog):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if hasattr(self, "detail"):
+            if self._zoom_transition.isVisible():
+                self._zoom_transition.finish()
             self._fit_overview()
 
     def _list_qss(self):
@@ -868,6 +1086,7 @@ class HistoryDialog(QtWidgets.QDialog):
     _LOG_BATCH = 96
 
     def _on_select(self, row):
+        self._zoom_transition.finish(resume=False)
         self._log_timer.stop()
         self.detail._sw_cancel()
         rec = self.records[row] if 0 <= row < len(self.records) else None
@@ -956,6 +1175,7 @@ class HistoryDialog(QtWidgets.QDialog):
         self._resume_log()
 
     def _filter_log(self, checked):
+        self._zoom_transition.finish(resume=False)
         self._log_timer.stop()
         self.right_host._anim.stop()
         self.right_host._finish_slide(run_cb=False)
@@ -1020,14 +1240,25 @@ class HistoryDialog(QtWidgets.QDialog):
             self.log_view.verticalScrollBar().setValue(0)
 
     def _toggle_zoom(self, _checked=False):
-        """放大 / 还原日志:放大时藏起左边的列表和上面的概览,让日志占满窗口(同 Tk,不另开窗口)。
-
-        布局瞬间切换,动感交给右栏整块滑一下(同 Tk 的 `_滑内容`:160ms OutCubic、30px)。
-        """
+        """一次切换布局，在两个稳定尺寸之间播放过渡。"""
         on = not self._zoomed
         self._log_timer.stop()
+        self.log_view._sw_cancel()
+        self.detail._sw_cancel()
         self.right_host._anim.stop()
         self.right_host._finish_slide(run_cb=False)
+        zoom = self._zoom_transition
+        scale = fx.anim_scale() if self.isVisible() else 0
+        reverse = zoom.isVisible()
+        if scale > 0 and not reverse:
+            self.layout().activate()
+            bounds = self.right_host.geometry()
+            if on:
+                bounds = bounds.united(self.list_widget.geometry())
+            zoom.setGeometry(bounds)
+            zoom.capture()
+        if scale > 0:
+            zoom.prepare()
         self._zoomed = on
         self.list_widget.setVisible(not on)
         self.detail.setVisible(not on)
@@ -1036,9 +1267,17 @@ class HistoryDialog(QtWidgets.QDialog):
             self.zoom_head.setText(self._head_html(rec) if rec else "")
         self.zoom_head.setVisible(bool(on))
         self.zoom_btn.setText(tr("⤡  还原") if on else tr("⤢  放大"))
-        self.right_host.slide_in(+1 if on else -1, on_done=self._resume_log)
+        self.layout().activate()
+        self.right_panel.layout().activate()
+        if scale > 0:
+            if not reverse:
+                zoom.capture()
+            zoom.play(scale)
+        else:
+            zoom.finish()
 
     def hideEvent(self, event):
+        self._zoom_transition.finish(resume=False)
         self._log_timer.stop()
         self.right_host._anim.stop()
         self.right_host._finish_slide(run_cb=False)
