@@ -128,13 +128,15 @@ def _esc(text):
 def _jar_loader_tags(jar_path):
     """检查单个 jar 内含哪些加载器元数据，返回 (is_valid_zip, tags_set)。"""
     try:
-        if jar_path.stat().st_size == 0:
-            return False, set()
         with zipfile.ZipFile(jar_path, "r") as zf:
-            names = set(zf.namelist())
+            return True, loader_tags(zf)
     except (OSError, zipfile.BadZipFile):
         return False, set()
 
+
+def loader_tags(zf):
+    """从已打开的 JAR 识别加载器，复用 ZIP 中央目录。"""
+    names = zf.NameToInfo
     tags = set()
     if "fabric.mod.json" in names:
         tags.add("Fabric")
@@ -147,13 +149,12 @@ def _jar_loader_tags(jar_path):
     # 某些早期 Forge 1.20.4+/NeoForge 兼用 META-INF/mods.toml，读取 loader 声明区分
     if "META-INF/mods.toml" in names and "NeoForge" not in tags:
         try:
-            with zipfile.ZipFile(jar_path, "r") as zf:
-                toml_txt = zf.read("META-INF/mods.toml").decode("utf-8", errors="replace")
+            toml_txt = zf.read("META-INF/mods.toml").decode("utf-8", errors="replace")
             if re.search(r'modId\s*=\s*["\']neoforge["\']', toml_txt, re.IGNORECASE):
                 tags.add("NeoForge")
         except Exception:
             pass
-    return True, tags
+    return tags
 
 
 def _parse_java_major(java_version):
@@ -260,8 +261,9 @@ def scan_instance_health(ctx, language="zh"):
         for m in mods
     )
     if mods_dir is not None and mods_dir.is_dir():
+        jar_health = getattr(ctx, "jar_health", {})
         for jar in sorted(mods_dir.glob("*.jar")):
-            valid, tags = _jar_loader_tags(jar)
+            valid, tags = jar_health.get(jar) or _jar_loader_tags(jar)
             if not valid:
                 corrupted.append(jar.name)
                 continue

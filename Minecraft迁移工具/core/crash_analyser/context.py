@@ -35,7 +35,7 @@ _FORGE_FML_RE = re.compile(r"--fml\.forgeVersion[,\s]+([\w.\-+]+)")
 _FML_MC_RE = re.compile(r"--fml\.mcVersion[,\s]+([\w.\-+]+)")
 _VANILLA_VERSION_RE = re.compile(r"^-- Version: (\S+)", re.MULTILINE)
 _MC_VERSION_RE = re.compile(r"Minecraft Version:\s*(\S+)")
-_MEMORY_ARGS_RE = re.compile(r"(?:^|\s)(-Xm[sx]\S+)")
+_MEMORY_ARGS_RE = re.compile(r"-Xm[sx]\S+")
 _JAVA_VERSION_RE = re.compile(r"Java [Vv]ersion:\s*([\w.\-+]+)")
 _HS_ERR_JAVA_RE = re.compile(r"#\s*JRE version:.*?\(([\d._+\-]+)\)")
 _RENDERER_RE = re.compile(
@@ -61,6 +61,7 @@ class RuntimeContext:
     os_name: str = field(default_factory=lambda: platform.system())
     renderer: str = None
     source: str = "discovered"    # "discovered" | "context.json"
+    jar_health: dict = field(default_factory=dict, repr=False)  # 本轮已读取的 JAR 路径 → (有效性, 加载器集合)
 
     @property
     def mods_folder(self):
@@ -175,7 +176,11 @@ def from_logs(logs, instance_dir=None, mods=None):
             primary_text = body
         if not ctx.loader or not ctx.minecraft_version:
             _apply_header(ctx, body)
-        for arg in _MEMORY_ARGS_RE.findall(body):
+        # 让正则先按固定前缀定位候选，只在命中处检查参数左边界。
+        for match in _MEMORY_ARGS_RE.finditer(body):
+            if match.start() and not body[match.start() - 1].isspace():
+                continue
+            arg = match.group()
             if arg not in jvm_args_acc:
                 jvm_args_acc.append(arg)
         if not ctx.java_version:

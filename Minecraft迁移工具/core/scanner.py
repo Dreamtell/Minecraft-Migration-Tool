@@ -12,8 +12,7 @@ from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 
-# 界面语言：备注/来源这类拼出来才显示的文案走 trp 模板
-from utils.i18n import trp
+# 仅在生成界面文案时导入 i18n，避免元数据扫描子进程加载 tkinter。
 
 # 模组图标缓存目录（和日志文件一样放用户目录，不动用户实例里的东西）
 ICON_CACHE_DIR = Path.home() / ".minecraft_migrate_icons"
@@ -258,7 +257,7 @@ def _read_forge_metadata(zf):
     return {}, {}, ""
 
 
-def get_mod_metadata(jar_path):
+def get_mod_metadata(jar_path, *, _archive=None):
     """
     从 jar 中读取 modid、version、mod_type
     返回: (modid, version, mod_type)
@@ -271,8 +270,8 @@ def get_mod_metadata(jar_path):
         return any(x in v for x in ('${', '$', '{', '}'))
 
     try:
-        with zipfile.ZipFile(jar_path, 'r') as zf:
-            has_fabric = 'fabric.mod.json' in zf.namelist()
+        with (nullcontext(_archive) if _archive is not None else zipfile.ZipFile(jar_path)) as zf:
+            has_fabric = 'fabric.mod.json' in zf.NameToInfo
             if has_fabric:
                 try:
                     with zf.open('fabric.mod.json') as f:
@@ -471,6 +470,8 @@ def scan_mod_differences(src_path, tgt_path, progress_queue=None, total=0):
     每个元素: (display_name, status, real_name, size_kb, note, modid, version, mod_type, file_path)
     status: "新增" / "更新" / "降级" / "目标独有"
     """
+    from utils.i18n import trp
+
     src_path = Path(src_path)
     tgt_path = Path(tgt_path)
 
@@ -781,6 +782,8 @@ def _mc_exact(value):
 
 def _env_from_version_json(root):
     """第 1 层：versions/*/version.json（最权威，里面直接写着版本和库）。"""
+    from utils.i18n import trp
+
     候选 = []
     vdir = root / "versions"
     if vdir.is_dir():
@@ -823,6 +826,8 @@ def _env_from_jars(root):
     只能判加载器；MC 版本顺带看 fabric.mod.json 的 depends.minecraft，
     但那通常是 ">=1.20.1" 这种范围，认不出就不认。
     """
+    from utils.i18n import trp
+
     mods = root / "mods"
     if not mods.is_dir():
         return "", "", ""
@@ -877,6 +882,8 @@ def _env_from_filenames(root):
     取"出现次数最多的那个"：模组自己的版本号各不相同，MC 版本会反复出现，投票能把它顶上来。
     只有一个候选、它又只出现一次、旁边还有别的候选 —— 那就不猜。
     """
+    from utils.i18n import trp
+
     mods = root / "mods"
     if not mods.is_dir():
         return "", ""
@@ -918,6 +925,8 @@ def detect_instance_env(root):
     **整合包自己的版本号（5.11.9 这种）不能被当成 MC 版本** —— 目录名里很常见，
     认错了拿去过滤就是"一条都搜不到"。所以版本号的形状卡得很死（见 _MC_VERSION_RE）。
     """
+    from utils.i18n import trp
+
     if not root:
         return {"mc": "", "loader": "", "src": ""}
     try:

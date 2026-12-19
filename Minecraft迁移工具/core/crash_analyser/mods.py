@@ -18,11 +18,12 @@
 import zipfile
 from pathlib import Path
 
+from .mod_health import loader_tags
 from .modlist import Mod, parse_modlist_file
 
 
-def load_mods(instance_dir):
-    """返回该实例的 Mod 列表；顺序 = modlist.txt 的顺序，其余按 jar 名排序。"""
+def load_mods(instance_dir, *, jar_health=None):
+    """先按 modlist.txt 再按 jar 名收集模组，可同时填充本次诊断的健康检查数据。"""
     instance_dir = Path(instance_dir)
     mods = {}
 
@@ -43,26 +44,35 @@ def load_mods(instance_dir):
                 mod = Mod(jar_name=jar.name)
                 mods[jar.name] = mod
 
-            if mod.mod_id is None or mod.version is None:
-                metadata = _read_metadata(jar)
-                if metadata:
-                    mod.mod_id = mod.mod_id or metadata[0]
-                    mod.version = mod.version or metadata[1]
-
-            if not mod.mixin_configs:
-                mod.mixin_configs = _mixin_configs_from_jar(jar)
+            needs_metadata = mod.mod_id is None or mod.version is None
+            if not needs_metadata and mod.mixin_configs and jar_health is None:
+                continue
+            try:
+                with zipfile.ZipFile(jar) as archive:
+                    if needs_metadata:
+                        metadata = _read_metadata(jar, archive)
+                        if metadata:
+                            mod.mod_id = mod.mod_id or metadata[0]
+                            mod.version = mod.version or metadata[1]
+                    if not mod.mixin_configs:
+                        mod.mixin_configs = _mixin_configs_from_jar(archive)
+                    if jar_health is not None:
+                        jar_health[jar] = True, loader_tags(archive)
+            except (OSError, zipfile.BadZipFile):
+                if jar_health is not None:
+                    jar_health[jar] = False, set()
 
     return list(mods.values())
 
 
-def _read_metadata(jar_path):
+def _read_metadata(jar_path, archive):
     """复用 core/scanner.get_mod_metadata，返回 (modid, version) 或 None。"""
     try:
         from core.scanner import get_mod_metadata
     except Exception:
         return None
     try:
-        mod_id, version, _loader = get_mod_metadata(jar_path)
+        mod_id, version, _loader = get_mod_metadata(jar_path, _archive=archive)
     except Exception:
         return None
     mod_id = _clean(mod_id)
@@ -83,21 +93,17 @@ def _clean(value):
     return value
 
 
-def _mixin_configs_from_jar(jar_path):
+def _mixin_configs_from_jar(archive):
     """顶层 mixin 配置文件名（`xxx.mixins.json` / `mixins.xxx.json`）。
 
     这是 modlist.txt 缺失时的兜底：足够给 MixinApply 把配置映射回 jar，
     但不如运行时写出的 modlist.txt 精确（后者还含 jar-in-jar 的归属）。
     """
-    try:
-        with zipfile.ZipFile(jar_path) as jar:
-            names = [name for name in jar.namelist() if "/" not in name]
-    except (OSError, zipfile.BadZipFile):
-        return []
     result = []
-    for name in names:
+    for name in archive.NameToInfo:
+        if "/" in name:
+            continue
         lower = name.lower()
         if lower.endswith(".mixins.json") or (lower.startswith("mixins.") and lower.endswith(".json")):
-            if name not in result:
-                result.append(name)
+            result.append(name)
     return sorted(result)

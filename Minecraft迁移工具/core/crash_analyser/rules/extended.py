@@ -319,15 +319,16 @@ def _match_opengl_context(rule, log, ctx):
 # ---------------------------------------------------------------------------
 # 6. 显存不足（GL_OUT_OF_MEMORY）
 # ---------------------------------------------------------------------------
-_GL_OOM_RE = re.compile(
-    r"(GL_OUT_OF_MEMORY|OpenGL Error:\s*1285\b|glError:\s*1285\b|Out of memory \(1285\))",
+_GL_OOM_NAME_RE = re.compile(r"GL_OUT_OF_MEMORY", re.IGNORECASE)
+_GL_OOM_CODE_RE = re.compile(
+    r"(OpenGL Error:\s*1285\b|glError:\s*1285\b|Out of memory \(1285\))",
     re.IGNORECASE,
 )
 
 
 def _match_opengl_oom(rule, log, ctx):
-    m = _GL_OOM_RE.search(_text(log))
-    if not m:
+    text = _text(log)
+    if not _GL_OOM_NAME_RE.search(text) and ("1285" not in text or not _GL_OOM_CODE_RE.search(text)):
         return False
     if _zh():
         rule.message = (
@@ -494,8 +495,8 @@ def _match_json_corrupted(rule, log, ctx):
 # ---------------------------------------------------------------------------
 _WORLD_CORRUPT_PATTERNS = (
     re.compile(r"net\.minecraft\.nbt\.ReportedNbtException[^\r\n]*"),
-    re.compile(r"Failed to read chunk \[[^\]]+\]"),
-    re.compile(r"Chunk file at \[[^\]]+\] is in the wrong location"),
+    re.compile(r"Failed to read chunk \[[^\]\r\n]+\]"),
+    re.compile(r"Chunk file at \[[^\]\r\n]+\] is in the wrong location"),
     re.compile(r"Error loading saved data:\s*\S+"),
     re.compile(r"Failed to load level data or datapacks"),
     re.compile(r"java\.util\.zip\.ZipException: Not in GZIP format"),
@@ -504,6 +505,10 @@ _WORLD_CORRUPT_PATTERNS = (
 
 
 def _match_world_corrupted(rule, log, ctx):
+    # 先用原规则检查全文，命中后再逐行提取上下文，避免对每行逐条调用正则。
+    text = _text(log)
+    if not any(pat.search(text) for pat in _WORLD_CORRUPT_PATTERNS):
+        return False
     lines = _lines(log)
     hits = []
     for i, line in enumerate(lines):
@@ -710,6 +715,9 @@ _PACKET_ERR_PATTERNS = (
 
 
 def _match_packet_network_error(rule, log, ctx):
+    text = _text(log)
+    if not any(pat.search(text) for pat in _PACKET_ERR_RE_LIST):
+        return False
     lines = _lines(log)
     hits = []
     for line in lines:
@@ -766,6 +774,9 @@ _REGISTRY_MISMATCH_PATTERNS = (
 
 
 def _match_registry_mismatch(rule, log, ctx):
+    text = _text(log)
+    if not any(pattern in text for pattern in _REGISTRY_MISMATCH_PATTERNS):
+        return False
     lines = _lines(log)
     hits = [l.strip() for l in lines if any(p in l for p in _REGISTRY_MISMATCH_PATTERNS)][:5]
     if not hits:
@@ -852,6 +863,8 @@ def _match_binary_incompat(rule, log, ctx):
     exc_type = ""
     exc_detail = ""
     for i, line in enumerate(lines):
+        if "java.lang." not in line:
+            continue
         m = _BINARY_INCOMPAT_RE.search(line)
         if m:
             hit_idx = i
@@ -912,6 +925,9 @@ _DATAPACK_ERR_PATTERNS = (
 
 
 def _match_datapack_error(rule, log, ctx):
+    text = _text(log)
+    if not any(pattern in text for pattern in _DATAPACK_ERR_PATTERNS):
+        return False
     lines = _lines(log)
     hits = [l.strip() for l in lines if any(p in l for p in _DATAPACK_ERR_PATTERNS)][:6]
     if not hits:

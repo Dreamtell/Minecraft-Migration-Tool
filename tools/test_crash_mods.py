@@ -13,6 +13,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 PRODUCT = Path(__file__).resolve().parents[1] / 'Minecraft迁移工具'
 sys.path.insert(0, str(PRODUCT))
@@ -77,6 +78,31 @@ class LoadModsTests(unittest.TestCase):
         self.assertEqual(mods[0].mod_id, 'bar')
         self.assertEqual(mods[0].version, '2.0')
         self.assertEqual(mods[0].mixin_configs, ['bar.mixins.json'])
+
+    def test_analysis_opens_each_jar_once_and_refreshes_on_next_run(self):
+        from core.crash_analyser.runner import run_analysis_payload
+
+        forge = self.root / 'mods' / 'forge.jar'
+        broken = self.root / 'mods' / 'broken.jar'
+        make_jar(forge, {'META-INF/mods.toml': '[[mods]]\nmodId="example"\nversion="1.0"'})
+        broken.write_bytes(b'')
+        (self.root / 'logs').mkdir()
+        (self.root / 'logs' / 'latest.log').write_text(
+            'Loading Minecraft 1.20.1 with Fabric Loader 0.15.11\n', encoding='utf-8')
+
+        with mock.patch.object(zipfile, 'ZipFile', wraps=zipfile.ZipFile) as opened:
+            result = run_analysis_payload(self.root, 'zh')
+        self.assertCountEqual([call.args[0] for call in opened.call_args_list], [forge, broken])
+        reasons = {item['title'] for item in result['findings']}
+        self.assertIn('StaticWrongLoaderMods', reasons)
+        self.assertIn('StaticCorruptedModJar', reasons)
+
+        make_jar(broken, {'fabric.mod.json': '{"id":"fixed","version":"1"}'})
+        forge.unlink()
+        result = run_analysis_payload(self.root, 'zh')
+        reasons = {item['title'] for item in result['findings']}
+        self.assertNotIn('StaticWrongLoaderMods', reasons)
+        self.assertNotIn('StaticCorruptedModJar', reasons)
 
 
 class SnapshotTests(unittest.TestCase):

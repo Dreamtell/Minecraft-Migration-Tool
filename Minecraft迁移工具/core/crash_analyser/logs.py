@@ -48,6 +48,7 @@ class LogReader:
         self._log = log
         self._text = None
         self._lines = None
+        self._normalized = None
 
     def read_all(self):
         if self._text is None:
@@ -65,7 +66,9 @@ class LogReader:
     def get_all_lines_string(self):
         if self._lines is None:
             self._lines = self.read_all().splitlines()
-        return "\n".join(self._lines)
+        if self._normalized is None:
+            self._normalized = "\n".join(self._lines)
+        return self._normalized
 
     def get_all_lines_list(self):
         if self._lines is None:

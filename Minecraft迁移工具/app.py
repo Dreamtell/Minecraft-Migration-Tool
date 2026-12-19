@@ -13,6 +13,16 @@ import multiprocessing
 if __name__ == "__main__":
     multiprocessing.freeze_support()
 
+# ---- 崩溃诊断独立子进程入口 ----
+# 崩溃分析要解析几百个 mod JAR 与大量正则规则；跑在主进程 QThread 里会高频争抢
+# Python GIL，拖卡主界面 60fps 动态视频背景。放在独立进程里可彻底隔离 GIL。
+if "--crash-analyse" in sys.argv:
+    try:
+        from core.crash_analyser.runner import run_analysis_subprocess_cli
+    except Exception:
+        sys.exit(2)
+    sys.exit(run_analysis_subprocess_cli())
+
 # ⚠ 必须**在导入其它项目模块之前**就把临时目录定好：只要有任何一个模块在 import 期
 #   调用了 tempfile.mkdtemp()，Python 就会把"解析出来的临时目录"缓存下来，之后再改
 #   tempfile.tempdir 也救不回来（用户 m15432 的 tmpXXXX 目录就是这么掉进程序目录的）。
@@ -27,16 +37,6 @@ from tkinter import messagebox
 # 导入 utils.dpi 时就会声明 DPI 感知并算出 UI_SCALE，详见该模块顶部说明。
 from utils.dpi import UI_SCALE, window_geometry  # noqa: E402
 
-
-# ---- 崩溃诊断独立子进程入口 ----
-# 崩溃分析要解析几百个 mod JAR 与大量正则规则；跑在主进程 QThread 里会高频争抢
-# Python GIL，拖卡主界面 60fps 动态视频背景。放在独立进程里可彻底隔离 GIL。
-if "--crash-analyse" in sys.argv:
-    try:
-        from ui.qt_main.crash_page import run_analysis_subprocess_cli
-    except Exception:
-        sys.exit(2)
-    sys.exit(run_analysis_subprocess_cli())
 
 # ---- 独立进程闪屏的子进程入口 ----
 # 必须放在所有重活之前：子进程只负责画闪屏，绝不碰 Tk/单实例锁/托盘。
