@@ -67,6 +67,37 @@ class ForgeMetadataTests(unittest.TestCase):
         jar = self.jar('neo.jar', entry='META-INF/neoforge.mods.toml')
         self.assertEqual(scanner.get_mod_metadata(jar), ('better_tab', '2.1.4', 'NeoForge'))
 
+    def test_manifest_version_in_details_comparison_and_cached_scan(self):
+        for entry, loader in [('mods.toml', 'Forge'), ('neoforge.mods.toml', 'NeoForge')]:
+            for folder, version in [(self.src, '4.5.6'), (self.tgt, '4.5.7')]:
+                jar = self.jar('demo-1.20.1-' + version + '.jar',
+                               DEPENDENCY_FIRST.replace('2.1.4', '${file.jarVersion}'),
+                               folder, 'META-INF/' + entry)
+                with zipfile.ZipFile(jar, 'a') as z:
+                    z.writestr('META-INF/MANIFEST.MF',
+                               'Manifest-Version: 1.0\r\nimplementation-Version: 4.5.\r\n '
+                               + version[-1] + '\r\n\r\nName: resource\nImplementation-Version: 8')
+                self.assertEqual(scanner.get_mod_metadata(jar), ('better_tab', version, loader))
+                self.assertEqual(scanner.get_full_mod_metadata(jar)['version'], version)
+                st = jar.stat()
+                (folder / 'mods_meta_cache.json').write_text(json.dumps({jar.name: {
+                    'parser_version': 2, 'fingerprint': f'{st.st_mtime_ns}_{st.st_size}',
+                    'modid': 'better_tab', 'mod_type': loader, 'version': '1.20.1'}}))
+            for _ in range(2):
+                rows = scanner.scan_mod_differences(self.src, self.tgt)
+                self.assertEqual([(row[1], row[6]) for row in rows], [('降级', '4.5.6')])
+
+    def test_manifest_does_not_override_explicit_or_use_entry_version(self):
+        jar = self.jar('demo-3.0.jar')
+        with zipfile.ZipFile(jar, 'a') as z:
+            z.writestr('META-INF/MANIFEST.MF', 'Implementation-Version: 9.0\n')
+        self.assertEqual(scanner.get_mod_metadata(jar)[1], '2.1.4')
+        jar = self.jar('demo-3.0.jar', DEPENDENCY_FIRST.replace('2.1.4', '${file.jarVersion}'))
+        with zipfile.ZipFile(jar, 'a') as z:
+            z.writestr('META-INF/MANIFEST.MF',
+                       'Manifest-Version: 1.0\n\nName: foo\nImplementation-Version: 9.0')
+        self.assertEqual(scanner.get_mod_metadata(jar)[1], '3.0')
+
     def test_real_dependency_does_not_block_plan_or_remove_library(self):
         self.jar('better_tab.jar')
         library = '[[mods]]\nmodId="craft_config"\nversion="1.1.2"\n'

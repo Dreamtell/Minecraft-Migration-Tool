@@ -214,6 +214,27 @@ def get_mod_icon(jar_path, cache_dir=None, *, _archive=None):
         return None
 
 
+def _jar_version(zf):
+    """Read only main attributes. Per-entry versions belong to other resources."""
+    try:
+        with zf.open("META-INF/MANIFEST.MF") as stream:
+            raw = stream.read(128 * 1024)
+    except (KeyError, OSError, RuntimeError, zipfile.BadZipFile):
+        return None
+    # Continuations may even split a UTF-8 code point.
+    main = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n\n", 1)[0]
+    for line in main.replace(b"\n ", b"").split(b"\n"):
+        key, _, value = line.partition(b":")
+        if key.lower() == b"implementation-version":
+            try:
+                version = value.decode("utf-8").strip()
+            except UnicodeError:
+                return None
+            if version and len(version) <= 256 and not any(c in version for c in "\x00$}{"):
+                return version
+    return None
+
+
 def _read_forge_metadata(zf):
     """Read a declared mod table, never a dependency or a commented example."""
     for entry, loader in (("META-INF/mods.toml", "Forge"),
@@ -229,6 +250,10 @@ def _read_forge_metadata(zf):
         for mod in mods:
             if (isinstance(mod, dict) and isinstance(mod.get("modId"), str)
                     and mod["modId"].strip()):
+                if str(mod.get("version", "")).strip() == "${file.jarVersion}":
+                    resolved = _jar_version(zf)
+                    if resolved:
+                        mod["version"] = resolved
                 return mod, data, loader
     return {}, {}, ""
 
@@ -436,8 +461,8 @@ def _iter_parsed(paths, parse_batch):
         yield from parse_batch([path])
 
 
-# Old parser results may have mistaken a dependency ID for the mod's own ID.
-_METADATA_CACHE_VERSION = 2
+# v2 may have cached the Minecraft version instead of the manifest version.
+_METADATA_CACHE_VERSION = 3
 
 
 def scan_mod_differences(src_path, tgt_path, progress_queue=None, total=0):
