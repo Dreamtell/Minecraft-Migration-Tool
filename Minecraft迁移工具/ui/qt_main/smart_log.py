@@ -26,6 +26,7 @@ class _Run:
     prefix: str = ""
     page: int = -1
     shown: int = 0
+    displayed: int = 0
 
     def caption(self):
         recent = self.lines[-1][len(self.prefix):]
@@ -36,6 +37,126 @@ class _Run:
 
 
 _GUTTER = 23
+
+
+class _NumberMotion:
+    """只在视口里替换数字，复制、查找和排版始终使用真实标题。"""
+
+    def __init__(self, editor):
+        self.editor = editor
+        self.anim = FrameAnim(editor.viewport())
+        self.anim.valueChanged.connect(self._step)
+        self.anim.finished.connect(self.cancel)
+        self.cursor = None
+        self.run = None
+
+    def cancel(self):
+        if self.cursor is not None:
+            self.anim.stop()
+            self.cursor = self.run = None
+            self.editor.setExtraSelections([])
+
+    def start(self, block, run, previous, paging):
+        scale = fx.anim_scale()
+        if scale <= 0 or not self.editor.isVisible() or self.editor.extraSelections():
+            return
+        text = block.text()
+        if paging:
+            start = text.rfind(" ", 0, text.rfind(" / ")) + 1
+            end = len(text)
+            first = previous * _PAGE
+            last = min(first + _PAGE, len(run.lines))
+            self.old_range = f"{first + 1}–{last} / {len(run.lines)}"
+        else:
+            start = text.find(str(len(run.lines)))
+            end = start + len(str(len(run.lines)))
+        if start < 0 or end <= start:
+            return
+        # QTextCursor 使用 UTF-16 偏移，标题前缀可能带有 emoji。
+        cursor = QtGui.QTextCursor(block)
+        cursor.setPosition(block.position() + len(text[:start].encode("utf-16-le")) // 2)
+        left = self.editor.cursorRect(cursor)
+        cursor.setPosition(cursor.position() + end - start, QtGui.QTextCursor.KeepAnchor)
+        right = self.editor.cursorRect(cursor)
+        if left.y() != right.y() or not left.united(right).intersects(self.editor.viewport().rect()):
+            return
+        mask = QtWidgets.QTextEdit.ExtraSelection()
+        mask.cursor = cursor
+        mask.format.setForeground(QtGui.QColor(QtCore.Qt.transparent))
+        self.editor.setExtraSelections([mask])
+        self.cursor = cursor
+        self.run = run
+        self.paging = paging
+        self.previous = previous
+        self.target = run.page if paging else len(run.lines)
+        self.anim.setEasingCurve(QtCore.QEasingCurve.InOutSine if paging else QtCore.QEasingCurve.OutQuad)
+        self.anim.setDuration(round((165 if paging else 145) * scale))
+        self.anim.setStartValue(float(previous))
+        self.anim.setEndValue(float(self.target))
+        self.anim.start()
+
+    def _step(self, value):
+        if self.cursor is not None:
+            self.editor.viewport().update(self._rect())
+
+    def _rect(self):
+        cursor = QtGui.QTextCursor(self.cursor)
+        right = self.editor.cursorRect(cursor)
+        cursor.setPosition(cursor.selectionStart())
+        rect = self.editor.cursorRect(cursor).united(right)
+        rect.setRight(right.left() - 1)
+        if self.paging:
+            # 返回第一页时旧范围更长，保留它完整滑出的空间。
+            rect.setWidth(max(rect.width(), self.editor.fontMetrics().horizontalAdvance(self.old_range) + 2))
+        return rect
+
+    def paint(self, painter):
+        if self.cursor is None:
+            return
+        rect = self._rect()
+        fmt = self.cursor.charFormat()
+        value = self.anim.currentValue()
+        painter.save()
+        painter.setClipRect(rect)
+        painter.setFont(fmt.font().resolve(self.editor.font()))
+        painter.setPen(fmt.foreground().color())
+        # 沿用正文的基线，避免 emoji 改变行高后数字在动画结束时跳动。
+        block = self.cursor.block()
+        line = block.layout().lineForTextPosition(self.cursor.selectionStart() - block.position())
+        baseline = rect.top() - round(line.y()) + line.y() + line.ascent()
+        start = line.cursorToX(self.cursor.selectionStart() - block.position())[0]
+        left = rect.left() + start - round(start)
+        metrics = QtGui.QFontMetricsF(painter.font())
+        new = self.cursor.selectedText()
+        if self.paging:
+            old = self.old_range
+            direction = 1 if self.target > self.previous else -1
+            progress = abs(value - self.previous)
+        else:
+            old = str(int(value))
+            direction = 1
+            progress = value - int(value)
+            new = str(min(int(value) + 1, self.target))
+            # 快速追赶时仅更新整数，接近目标再滚动，避免每帧都出现半截数字。
+            if self.target - value > 3:
+                progress = 0.0
+            if len(old) == len(new):
+                common = 0
+                while common < len(old) and old[common] == new[common]:
+                    common += 1
+                if common:
+                    prefix = old[:common]
+                    old, new = old[common:], new[common:]
+                    painter.drawText(QtCore.QPointF(left, baseline), prefix)
+        distance = rect.height() * 0.78 * direction
+        for label, offset, opacity in ((old, -progress, 1 - progress), (new, 1 - progress, progress)):
+            if opacity > 0:
+                painter.setOpacity(opacity)
+                x = left
+                if not self.paging:
+                    x += metrics.horizontalAdvance(self.cursor.selectedText()) - metrics.horizontalAdvance(label)
+                painter.drawText(QtCore.QPointF(x, baseline + offset * distance), label)
+        painter.restore()
 
 
 class _PageButton(QtGui.QPyTextObject):
@@ -252,6 +373,7 @@ class SmartLog(QtCore.QObject):
         self.timer.setInterval(65)
         self.timer.timeout.connect(self.flush)
         self.transition = _FoldTransition(editor.viewport())
+        self.numbers = _NumberMotion(editor)
         self.buttons = _PageButton(editor)
         editor.verticalScrollBar().valueChanged.connect(self._scrolled)
         editor.paint_toggles = self.paint_toggles
@@ -279,10 +401,12 @@ class SmartLog(QtCore.QObject):
             block = editor.document().findBlockByNumber(index)
             rect = editor.cursorRect(QtGui.QTextCursor(block))
             _draw_toggle(painter, _toggle_rect(rect), float(run.page >= 0), dark)
+        self.numbers.paint(painter)
         painter.end()
 
     def clear(self):
         self.timer.stop()
+        self.numbers.cancel()
         self.transition.cancel()
         self.editor.document().setMaximumBlockCount(self.limit)
         self.rows = []
@@ -332,6 +456,7 @@ class SmartLog(QtCore.QObject):
             self._render(len(self.rows) - 1 - run.shown, run, run.shown)
 
     def trim(self, count):
+        self.numbers.cancel()
         # 不把明细或尚未合并的第二行单独留在文档头。
         while count < len(self.rows) and self.rows[count] is None:
             count += 1
@@ -359,6 +484,11 @@ class SmartLog(QtCore.QObject):
 
     def _render(self, index, run, old_count, clicked=False):
         editor = self.editor
+        previous = run.displayed
+        if self.numbers.run is run and not self.numbers.paging:
+            previous = self.numbers.anim.currentValue()
+        self.numbers.cancel()
+        run.displayed = len(run.lines)
         doc = editor.document()
         block = doc.findBlockByNumber(index)
         cursor = QtGui.QTextCursor(block)
@@ -430,6 +560,8 @@ class SmartLog(QtCore.QObject):
             doc.setMaximumBlockCount(cap)
         bar.setValue(bar.maximum() if follow else old_scroll)
         self.refresh()
+        if not clicked and previous and previous < run.displayed and not self.transition.active:
+            self.numbers.start(doc.findBlockByNumber(index), run, previous, False)
         if before is not None:
             # 删除明细时 Qt 会合并段落，原来的 QTextBlock 已失效。
             after = self.transition.capture(editor, doc.findBlockByNumber(index), len(details))
@@ -443,6 +575,7 @@ class SmartLog(QtCore.QObject):
             return True
         if kind in (QtCore.QEvent.Wheel, QtCore.QEvent.PaletteChange, QtCore.QEvent.Hide):
             self.transition.cancel()
+            self.numbers.cancel()
         if kind == QtCore.QEvent.Leave:
             self.buttons.set_hover(None)
         if kind not in (QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonPress,
@@ -476,8 +609,10 @@ class SmartLog(QtCore.QObject):
             down, self.buttons.down = self.buttons.down, None
             watched.update()
             if down == key and action in ("next", "prev"):
+                previous = run.page
                 run.page += 1 if action == "next" else -1
                 self._render(index, run, run.shown, clicked=True)
+                self.numbers.start(self.editor.document().findBlockByNumber(index), run, previous, True)
             return True
         pressed, self.pressed = self.pressed, None
         if not pressed or pressed[1] is not run or self.editor.textCursor().hasSelection():

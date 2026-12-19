@@ -88,6 +88,48 @@ class SmartLogTests(base._WinBase):
         self.click(0, "prev")
         self.assertIn("file-300.jar", self.doc.begin().next().text())
 
+    def test_count_animation_retargets_without_editing_log_frames(self):
+        self.copies(0, 99)
+        model = self.w._smart_log
+        model.flush()
+        motion = model.numbers
+        motion.anim.setCurrentTime(motion.anim.duration())
+        self.copies(99, 100)
+        model.flush()
+        self.assertEqual(motion.cursor.selectedText(), "100")
+        revision = self.doc.revision()
+        motion.anim.setCurrentTime(40)
+        current = motion.anim.currentValue()
+        self.assertTrue(99 < current < 100)
+        self.box.viewport().grab()
+        self.assertEqual(revision, self.doc.revision())
+        self.copies(100, 403)
+        model.flush()
+        self.assertAlmostEqual(motion.anim.startValue(), current)
+        self.assertIn("403 个", self.doc.begin().text())
+        self.click(0)
+        self.assertFalse(self.box.extraSelections())
+        self.click(0, "next")
+        self.assertEqual(motion.cursor.selectedText(), "101–200 / 403")
+        self.click(0, "prev")
+        self.assertEqual(motion.old_range, "101–200 / 403")
+        motion.anim.setCurrentTime(motion.anim.duration())
+        self.assertFalse(self.box.extraSelections())
+
+    def test_count_motion_respects_effects_and_clear(self):
+        model = self.w._smart_log
+        with mock.patch("ui.qt_main.smart_log.fx.anim_scale", return_value=0):
+            self.copies(0, 12)
+            model.flush()
+            self.assertIsNone(model.numbers.cursor)
+            self.assertIn("12 个", self.doc.begin().text())
+        self.copies(12, 14)
+        model.flush()
+        self.assertTrue(self.box.extraSelections())
+        self.w._clear_log()
+        self.assertFalse(self.box.extraSelections())
+        self.assertIsNone(model.numbers.cursor)
+
     def test_badge_click_and_reverse_keep_detail_alignment(self):
         self.copies(0, 4)
         self.w.log("next", "WARNING")
