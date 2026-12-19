@@ -176,6 +176,162 @@ class ModStyleTests(unittest.TestCase):
         app.sendEvent(button, view.QtCore.QEvent(view.QtCore.QEvent.Leave))
         self.assertAlmostEqual(button._t, height, delta=.03)
 
+    def test_project_dialog_lazy_tabs_navigation_and_retry(self):
+        p = self.panel
+        self.dialog.tabs.setCurrentIndex(1)
+        p.model.filters = ("1.20.1", "fabric")
+        hit = dict(title="Example", project_id="test", source="modrinth", description="Summary")
+        with patch.object(view.QtCore.QThreadPool, "globalInstance") as pool:
+            p._on_results([hit], "", "Example")
+            p.cards.doubleClicked.emit(p.card_model.index(0, 0))
+            d = p._project
+            self.addCleanup(d.close)
+            self.assertFalse(d.isModal())
+            self.assertEqual(d.pending, {"project"})
+            d._received("project", None)
+            self.assertFalse(d.retry.isHidden())
+            self.assertEqual(d.body.toPlainText(), "Summary")
+            d.retry.click()
+            self.assertEqual(d.pending, {"project"})
+            url = "https://cdn.modrinth.com/data/test/a.png"
+            d._received("project", dict(id="test", body=f"# Hello\n\n![pic]({url})",
+                                        gallery=[dict(url=url), dict(url=url + "2")]))
+            self.assertIn("Hello", d.body.toPlainText())
+            img = view.QtGui.QImage(1200, 300, view.QtGui.QImage.Format_RGB32)
+            img.fill(view.QtCore.Qt.green)
+            d._received(("body", url), img)
+            self.assertLess(next(d.body.pictures())[1].width(), 1200)
+            d.tabs.setCurrentIndex(1)
+            task = pool.return_value.start.call_args.args[0]
+            self.assertEqual(task.fetch.args, ("test", 0, "1.20.1", "fabric"))
+            rows = [dict(id=str(i), version_number=str(i), changelog=f"log-{i}") for i in range(11)]
+            d._received(("versions", 0), rows)
+            self.assertEqual(d.versions.rowCount(), 10)
+            d.versions.cellDoubleClicked.emit(9, 0)
+            self.assertIn("log-9", d.log.toPlainText())
+            d.next.click()
+            d._received(("versions", 1), rows[10:])
+            self.assertIn("log-10", d.log.toPlainText())
+            self.assertFalse(d.next.isEnabled())
+            d.previous.click()
+            self.assertIn("log-9", d.log.toPlainText())
+            d.tabs.setCurrentIndex(3)
+            d.next.click()
+            d._received(("photo", 0), img)
+            self.assertIsNone(d.photo.image)
+            d._received(("photo", 1), img)
+            self.assertIs(d.photo.image, img)
+            self.assertEqual(d.counter.text(), "2 / 2")
+            p.set_theme(DARK_THEME)
+            self.assertIn(DARK_THEME["bg"], d.styleSheet())
+            d.close()
+            self.assertIsNone(p._project)
+
+    def test_project_mixed_markdown_images_and_gallery_fallback(self):
+        from ui import qt_project as project
+        url = "https://cdn.modrinth.com/data/id/test.png"
+        body = project._Body()
+        self.addCleanup(body.deleteLater)
+        body.markdown(f'<center><img src="{url}"></center>\n\n![]({url}2)\n\n'
+                      '<h2>Heading</h2>\n\n<img src="file:///local.png">')
+        self.assertIn("Heading", body.toPlainText())
+        self.assertEqual([fmt.name() for _, fmt in body.pictures()], [url, url + "2"])
+        with patch.object(project, "_image", side_effect=[OSError(), "preview"]) as fetch:
+            self.assertEqual(project._gallery_image(dict(raw_url=url, url=url+"2")), "preview")
+            self.assertEqual(fetch.call_count, 2)
+
+    def test_project_retry_failed_images_only_and_close_during_download(self):
+        p = self.panel
+        self.dialog.tabs.setCurrentIndex(1)
+        urls = [f"https://cdn.modrinth.com/data/test/{n}.png" for n in range(8)]
+        with patch.object(view.QtCore.QThreadPool, "globalInstance"):
+            p._on_results([dict(title="Test", project_id="a")], "", "Test")
+            p._open_detail(p.card_model.index(0, 0))
+            d = p._project
+            d._received("project", dict(id="a", body="\n\n".join(f"![]({url})" for url in urls)))
+            self.assertEqual(len(d.pending), 2)
+            image = view.QtGui.QImage(8, 8, view.QtGui.QImage.Format_RGB32)
+            image.fill(view.QtCore.Qt.red)
+            for n, url in enumerate(urls):
+                self.assertIn(("body", url), d.pending)
+                d._received(("body", url), image if n else None)
+            self.assertFalse(d.retry.isHidden())
+            d.retry.click()
+            self.assertEqual(d.pending, {("body", urls[0])})
+            d.close()
+            d._received(("body", urls[0]), image)
+            self.assertNotIn(urls[0], d.body.images)
+
+    def test_project_links_follow_theme_and_show_metadata(self):
+        p = self.panel
+        self.dialog.tabs.setCurrentIndex(1)
+        with patch.object(view.QtCore.QThreadPool, "globalInstance"):
+            p._on_results([dict(title="Example", project_id="test", author="mezz")], "", "")
+            p._on_card_click(p.card_model.index(0, 0))
+            p.btn_detail.click()
+            d = p._project
+            self.addCleanup(d.close)
+            d._received("project", dict(id="test", updated="2026-10-03T10:20:00Z", license={"id": "MIT"},
+                                        body='<p>See <a href="https://modrinth.com">details</a></p>'))
+            self.assertIn("mezz", d.note.text())
+            self.assertIn("2026-10-03", d.note.text())
+            self.assertIn("MIT", d.note.text())
+            self.assertEqual(d.body.toPlainText(), "See details")
+            d.tabs.setCurrentIndex(2)
+            d._received(("versions", 0), [dict(id="abc", changelog="[link](https://modrinth.com)")])
+            for theme in (LIGHT_THEME, DARK_THEME, LIGHT_THEME):
+                p.set_theme(theme)
+                for doc in (d.body, d.log):
+                    link = next(f.charFormat() for f in doc._fragments() if f.charFormat().anchorHref())
+                    self.assertEqual(link.foreground().color().name(), theme["data_fg"])
+                    self.assertEqual(link.anchorHref(), "https://modrinth.com")
+            d.tabs.setCurrentIndex(3)
+            self.assertIn("暂未提供图库", d.note.text())
+            self.assertTrue(d.next.isHidden())
+            p.btn_detail.click()
+            self.assertIs(d, p._project)
+
+    def test_project_filters_in_flight_and_curseforge_route(self):
+        p = self.panel
+        self.dialog.tabs.setCurrentIndex(1)
+        p.entry.setText("test")
+        with patch.object(view.QtCore.QThreadPool, "globalInstance") as pool, \
+                patch.object(view.webbrowser, "open") as browse:
+            p.search()
+            initial = p.model.filters
+            p.cb_loader.setCurrentIndex(p.cb_loader.findData("forge"))
+            p.cb_loader.setCurrentIndex(p.cb_loader.findData("fabric"))
+            self.assertEqual(initial, p.model.filters)
+            p._on_results([dict(title="stale")], "", "")
+            self.assertTrue(p._searching)
+            self.assertEqual(pool.return_value.start.call_count, 2)
+            self.assertEqual(p.model.filters[1], "fabric")
+            p._on_results([dict(title="test", project_id="abc")], "", "")
+            p.cb_loader.setCurrentIndex(p.cb_loader.findData("forge"))
+            p._on_error("offline")
+            p.cards.doubleClicked.emit(p.card_model.index(0, 0))
+            self.assertEqual(p._project.filters[1], "fabric")
+            p._project.close()
+            cf = dict(title="cf", source="curseforge", project_id="123", project_url="https://example.org/cf")
+            p._on_results([cf], "", "")
+            p.cards.doubleClicked.emit(p.card_model.index(0, 0))
+            browse.assert_called_once_with(cf["project_url"])
+            self.assertFalse(p.btn_detail.isEnabled())
+            self.assertIsNone(p._project)
+
+    def test_project_urls_and_filter_paging(self):
+        from urllib.parse import urlsplit, parse_qs
+        from core import mod_search as api
+        for url in ("file:///local.png", "https://cdn.modrinth.com.example/data/a", None):
+            self.assertFalse(api.project_image_url(url))
+        with patch.object(api, "_json_get", return_value=[]) as get:
+            api.fetch_modrinth_versions("test", 2, "1.20.1", "fabric")
+            query = parse_qs(urlsplit(get.call_args.args[0]).query)
+            self.assertEqual(query, dict(limit=["11"], offset=["20"],
+                                         game_versions=['["1.20.1"]'], loaders=['["fabric"]']))
+            with self.assertRaises(ValueError):
+                api.fetch_modrinth_project("../bad")
+
     def test_search_lens_loops_and_restarts_on_repeat(self):
         p = self.panel
         self.dialog.tabs.setCurrentIndex(1)

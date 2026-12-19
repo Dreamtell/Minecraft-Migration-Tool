@@ -3362,7 +3362,7 @@ class SearchCardStore(QtCore.QObject):
 
 
 class OnlineSearchDialog(QtWidgets.QDialog):
-    """联网搜索窗口（非模态）：搜 Modrinth、最相似置顶、双击打开项目页。
+    """联网搜索窗口（非模态）：双击 Modrinth 结果查看详情，其他来源打开项目页。
 
     非模态是硬要求：本窗口的 Qt 事件由 Tk 的 after 泵推着跑，一旦 exec() 开嵌套事件循环，
     Tk 主界面会整块冻住（详情窗踩过这个坑，实测 549ms 里 Tk 心跳 0 次）。
@@ -3386,6 +3386,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         self._signals.error.connect(self._on_error)
         self._search_gen = 0
         self._searching = False
+        self._filter_pending = False
         self._signals.version.connect(self._on_version)
         # 图标任务是"每条结果各抓一次"，用单独的信号对象，别和搜索/版本混在一起
         self._icon_signals = _IconSignals(self)
@@ -3403,12 +3404,19 @@ class OnlineSearchDialog(QtWidgets.QDialog):
 
         # 搜索页的来源标记随结果更新；标题由窗口或标签页提供。
         self.sources = {}
+        self._project = None
+        self._result_filters = ("", "")
         sources = QtWidgets.QHBoxLayout()
         context = title
         if local_version and local_version != "?":
             context += "   ·   " + trp("本地版本 {0}", local_version)
         self.context_label = mod_style.SingleLineLabel(context)
         sources.addWidget(self.context_label, 1)
+        self.btn_detail = AnimButton.secondary(tr("项目详情"), th)
+        self.btn_detail.setFixedHeight(32)
+        self.btn_detail.setMinimumWidth(self.btn_detail.sizeHint().width() + 20)
+        self.btn_detail.clicked.connect(lambda: self._open_detail())
+        sources.addWidget(self.btn_detail)
         for source in ("Modrinth", "CurseForge"):
             label = QtWidgets.QLabel(source)
             self.sources[source] = label
@@ -3487,7 +3495,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
             self.table.setColumnWidth(i, w)
             hh.setSectionResizeMode(i, QtWidgets.QHeaderView.Interactive)
         hh.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
-        self.table.doubleClicked.connect(self._open_project_page)
+        self.table.doubleClicked.connect(self._open_detail)
         # 再点一次同一行 = 取消选中（用户要求：选中的高亮要能再点一下点掉）
         self.table.clicked.connect(self._on_row_clicked)
 
@@ -3506,7 +3514,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         self.cards.setItemDelegate(self.card_delegate)
         self.cards.enable_card_surface()
         self.cards.clicked.connect(self._on_card_click)
-        self.cards.doubleClicked.connect(lambda *_a: self._open_project_page())
+        self.cards.doubleClicked.connect(self._open_detail)
         self.cards.viewport().setMouseTracking(True)
         self.cards.viewport().installEventFilter(self)
         self._sel_row = -1                  # 卡片视图里选中的那一行（表格用 Qt 自己的选中）
@@ -3519,7 +3527,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
 
         self.placeholder = mod_style.SearchPlaceholder(th)
         self.placeholder.message.setText(
-            tr("回车或点「联网搜索」开始；最相似的会置顶并标 ★。双击一行打开项目主页。"))
+            tr("回车开始搜索。双击 Modrinth 结果查看详情，双击 CurseForge 结果打开主页。"))
         self.stack.addWidget(self.placeholder)
         self.stack.setCurrentWidget(self.placeholder)
 
@@ -3649,7 +3657,9 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         self.cards.viewport().update()
         _style_view_palette(self.table, th)
         self.table.horizontalHeader().setStyleSheet(_header_qss(th))
-        for button in (self.btn, self.btn_page, self.btn_dl, self.btn_copy,
+        if self._project is not None:
+            self._project.set_theme(th)
+        for button in (self.btn, self.btn_detail, self.btn_page, self.btn_dl, self.btn_copy,
                        self.btn_close, self.btn_net):
             button.theme = th
             button.update()
@@ -3676,8 +3686,10 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         """改了过滤条件就重搜 —— 候选池都不一样了，留着旧结果会误导。"""
         if not getattr(self, "model", None) or not getattr(self, "btn", None):
             return                          # 还在建窗口
-        mc, loader = self._filters()
-        self.model.filters = (mc, loader)
+        if self._searching:
+            # 不能把正在查询的旧结果标成新版本。连续修改只补搜最后一组。
+            self._filter_pending = self._filters() != self.model.filters
+            return
         self.search()
 
     # ---------------- 行悬停（表格 / 卡片） ----------------
@@ -3905,9 +3917,20 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         QtCore.QThreadPool.globalInstance().start(
             _SearchTask(q, 8, self._signals, self.modid, q, mc, loader))
 
-    def _on_results(self, results, modid, name):
+    def _finish_search(self):
         self._searching = False
         self._停止搜索动画()
+        if self._filter_pending:
+            self._filter_pending = False
+            if self.entry.text().strip():
+                self._widen_note = ""
+                self.search()
+                return True
+        return False
+
+    def _on_results(self, results, modid, name):
+        if self._finish_search():
+            return
         mc, loader = self.model.filters
         # 带着**版本**过滤一条都没搜到：先自动放宽版本再搜一次。
         # 探测出来的版本偶尔会错（整合包自己的版本号就可能长得像 MC 版本），
@@ -3923,6 +3946,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         备注 = self._widen_note
         self._widen_note = ""
         self._search_gen += 1  # 图标、版本和下载链接都只更新同批结果
+        self._result_filters = (mc, loader)
         self.model.set_results(results, modid, name)
         self._versions_done = 0
         self.card_delegate.hover_row = -1
@@ -3979,6 +4003,9 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         if it is None:
             return
         it.icon_path = path
+        if (self._project is not None and it._r.get("source", "modrinth") == "modrinth"
+                and it._r.get("project_id") == self._project.pid):
+            self._project.set_icon(path)
         try:
             idx = self.card_model.index(row, 0)
             self.card_model.dataChanged.emit(idx, idx)
@@ -3986,10 +4013,11 @@ class OnlineSearchDialog(QtWidgets.QDialog):
             pass
 
     def _on_error(self, msg):
-        self._searching = False
+        if self._finish_search():
+            return
         self._widen_note = ""
-        self._停止搜索动画()
         if self.model.rows:
+            self.model.filters = self._result_filters
             self.stack.setCurrentWidget(self.cards)
             self._update_row_buttons()
             self.status.setText("❌ %s" % msg)
@@ -4058,8 +4086,11 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         return self.model.item(max(0, min(row, len(self.model.rows) - 1)))
 
     def _update_row_buttons(self):
-        """底部三个操作按钮跟着"有没有选中行"亮/灰 —— 没选中就没有操作对象。"""
-        有 = not getattr(self, "_searching", False) and bool(self._current())
+        """保留来源原有的主页操作，详情仅供 Modrinth 结果使用。"""
+        hit = self._current()
+        有 = not getattr(self, "_searching", False) and bool(hit)
+        self.btn_detail.setEnabled(bool(有 and hit.get("project_id")
+                                       and hit.get("source", "modrinth") == "modrinth"))
         for 名 in ("btn_page", "btn_dl", "btn_copy"):
             钮 = getattr(self, 名, None)
             if 钮 is None:
@@ -4068,6 +4099,33 @@ class OnlineSearchDialog(QtWidgets.QDialog):
                 钮.setEnabled(有)
             except Exception:
                 pass
+
+    def _open_detail(self, index=None):
+        if self._searching:
+            return
+        if index is not None and index.isValid():
+            self._select_card(index.row())
+            self._update_row_buttons()
+        hit = self._current()
+        if not hit.get("project_id") or hit.get("source", "modrinth") != "modrinth":
+            return self._open_project_page()
+        from ui.qt_project import ProjectDialog
+        if self._project is not None:
+            if self._project.pid == hit["project_id"] and self._project.filters == self._result_filters:
+                if self._project.isMinimized():
+                    self._project.showNormal()
+                self._project.raise_()
+                self._project.activateWindow()
+                return
+            self._project.close()
+        item = self.card_store.at(self._sel_row)
+        self._project = ProjectDialog(hit, self._result_filters, item.icon_path, self.theme, self)
+        _set_window_icon(self._project)
+        self._project.finished.connect(self._project_closed)
+        self._project.show()
+
+    def _project_closed(self):
+        self._project = None
 
     def _open_project_page(self, *_a):
         r = self._current()

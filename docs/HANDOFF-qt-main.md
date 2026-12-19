@@ -810,6 +810,8 @@ Qt 主界面直接建窗时，应用双击间隔可能沿用系统值（本机 5
 
 ## 19. Qt 卡片、模组详情和联网搜索（2026-12-16）
 
+- 在联网搜索双击 Modrinth 卡片或点击「项目详情」打开非模态 `ui/qt_project.py`。描述和图库共用项目数据，版本及更新日志沿用当前 MC 和加载器筛选，每页十条。正文只自动拉取 Modrinth CDN 图片。CurseForge 双击仍打开主页。
+
 - 放大查看和差异扫描的模组卡片共用 `qt_big_view.DetailStack`。右键、双击和信息图标在原窗展开详情，返回按钮或 Esc 收回。保留列表实例、筛选、勾选和滚动位置，配置文件保留右键菜单。默认展开 210ms、收回 165ms，只快照离开的页面，目标页实时绘制，裁剪边缘从点击行中心展开。改尺寸或换主题即释放快照。内嵌详情按需创建联网页，独立详情仍可直接构造。差异行的 `path` 是备注，详情定位文件要用 `jar_of`。
 - 放大查看、差异扫描和联网搜索通过 `SmoothCards.enable_card_surface()` 接入 `ui/qt_card_surface.py` 和 `ui/CardSurface.qml`。每格一张卡片（78 逻辑像素），默认曲线 84ms，起步即走最多约 5 像素，连续输入只叠加剩余位移。同一行内滚动只更新合成偏移，跨行时补充纹理。保留速度档位和触控板像素输入。独立实验入口为 `tools/qt_quick_cards.py`。
 - QListView 管理模型、命中和滚动条，原委托绘制可见行纹理，QQuickView 按屏幕帧时钟合成。原生子窗需转发鼠标和滚轮，详情快照前隐藏子窗，返回过渡结束再恢复。缺少 Quick、离屏运行或设置 `MCTOOL_CARD_GPU=0` 时由 QWidget 绘制并使用原滚动时钟，步幅和曲线不变。打包要包含 QML 文件和 Qt Quick 模块。桌面验证可设 `MCTOOL_TEST_CARD_GPU=1` 运行 `python tools/test_qt_card_surface.py`，另见 `tools/test_qt_big_view_clicks.py` 和 `tools/test_qt_list_scrolling.py`。

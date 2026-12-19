@@ -182,14 +182,17 @@ def search_modrinth(query, limit=8, mc_version="", loader=""):
     for hit in data.get("hits", []):
         pid = hit.get("project_id")
         slug = hit.get("slug") or pid
+        kind = hit.get("project_type") or "mod"
         results.append({
             "title": hit.get("title", ""),
+            "project_type": kind,
+            "followers": hit.get("follows"),
             "slug": slug,
             "project_id": pid,
             "author": hit.get("author", ""),
             "description": (hit.get("description") or "")[:120],
             "downloads": hit.get("downloads", 0),
-            "project_url": "https://modrinth.com/mod/%s" % slug,
+            "project_url": "https://modrinth.com/%s/%s" % (kind, slug),
             # 卡片视图要拿它做标签 chip（列表视图不用，但顺手带上不额外花请求）
             "categories": list(hit.get("categories") or []),
             "latest_version": "",
@@ -202,6 +205,66 @@ def search_modrinth(query, limit=8, mc_version="", loader=""):
         })
 
     return results
+
+
+PROJECT_PAGE = 10
+
+
+def _project_url(project_id):
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", project_id):
+        raise ValueError("Invalid project ID")
+    return "https://api.modrinth.com/v2/project/" + project_id
+
+
+def fetch_modrinth_project(project_id):
+    project = _json_get(_project_url(project_id), timeout=10)
+    if not isinstance(project, dict) or not project.get("id"):
+        raise ValueError("Invalid project")
+    if any(not isinstance(item, dict) for item in project.get("gallery") or []):
+        raise ValueError("Invalid gallery")
+    return project
+
+
+def fetch_modrinth_versions(project_id, page, mc_version="", loader=""):
+    # 多取一条判断是否还有下一页，避免大项目一次返回数千个版本。
+    params = {"limit": PROJECT_PAGE + 1, "offset": page * PROJECT_PAGE}
+    if mc_version:
+        params["game_versions"] = json.dumps([mc_version])
+    if loader:
+        params["loaders"] = json.dumps([loader])
+    url = _project_url(project_id) + "/version?" + urllib.parse.urlencode(params)
+    rows = _json_get(url, timeout=10)
+    if not isinstance(rows, list) or not all(
+            isinstance(row, dict) and isinstance(row.get("id"), str) for row in rows):
+        raise ValueError("Invalid versions")
+    return rows
+
+
+def project_image_url(url):
+    return isinstance(url, str) and url.startswith("https://cdn.modrinth.com/data/")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def fetch_project_image(url):
+    """远端 Markdown 不得任意触发第三方请求或读取本地文件。"""
+    if not project_image_url(url):
+        raise ValueError("Invalid image location")
+    from utils import netmeter
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    limit = 6 * 1024 * 1024
+    netmeter.add_request()
+    netmeter.add_sent(len(url) + len(USER_AGENT))
+    with urllib.request.build_opener(_NoRedirect()).open(request, timeout=8) as response:
+        data = response.read(limit + 1)
+    netmeter.add_recv(len(data))
+    netmeter.add_event(len(url), len(data))
+    if len(data) > limit:
+        raise ValueError("Image too large")
+    return data
 
 
 def categories_cn(slugs):
