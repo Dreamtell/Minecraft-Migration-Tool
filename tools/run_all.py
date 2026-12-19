@@ -14,6 +14,9 @@
 用法（仓库根目录）：
     python tools/run_all.py              # 跑全部，默认 4 路并发
     python tools/run_all.py qt_main      # 只跑文件名里带 qt_main 的
+    python tools/run_all.py qt_mod_style search_icons  # 合并多个关键词，重复文件只跑一次
+    python tools/run_all.py qt --list    # 预览范围，不执行
+    python tools/run_all.py qt -v        # 显示每个文件的结果和耗时
     python tools/run_all.py -j 1         # 串行（顺序仍按历史耗时，与旧版的字母序不同）
     python tools/run_all.py mca -j2      # 参数顺序随意；-j4 / --jobs=8 也认
 退出码：全过 0，有失败 1，没匹配到文件 1，参数错误 2，Ctrl-C 中断 130。
@@ -33,6 +36,7 @@
     **绝不按镜像名杀进程**（`taskkill /IM python.exe` 会连测试进程一起杀掉）。
 """
 
+import argparse
 import json
 import os
 import re
@@ -42,7 +46,7 @@ import sys
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 根 = Path(__file__).resolve().parent.parent
@@ -87,59 +91,35 @@ _临时根 = None          # 本次运行的临时目录根（每进程一份子
 
 
 def 收集(关键字=None):
-    结果 = []
-    for p in sorted(测试目录.glob("test_*.py")):
-        if 关键字 and 关键字 not in p.name:
-            continue
-        结果.append(p)
-    return 结果
-
-
-class _要看帮助(Exception):
-    """`-h/--help` 不是错误，main 里单独打印用法并返回 0。"""
+    """关键词取并集，完整测试文件名精确匹配，任一项未命中都报错。"""
+    文件 = sorted(测试目录.glob("test_*.py"))
+    if not 关键字:
+        return 文件
+    if isinstance(关键字, str):
+        关键字 = [关键字]
+    命中 = set()
+    for 词 in 关键字:
+        if 词.startswith("test_") and 词.endswith(".py"):
+            匹配 = [p for p in 文件 if p.name == 词]
+        else:
+            匹配 = [p for p in 文件 if 词 and 词 in p.name]
+        if not 匹配:
+            raise ValueError(f"没找到匹配的测试文件：{词!r}")
+        命中.update(匹配)
+    return sorted(命中)
 
 
 def 解析参数(argv):
-    """解析 `[-j N] [文件名关键字]`，返回 (关键字, 并发数)。
-
-    `-j` / `--jobs` 后面跟值，`-jN`、`--jobs=N` 也认；位置随意（`mca -j2` 和
-    `-j2 mca` 等价）。`-j4` 明确按选项解析，不会被当成文件名过滤词。
-    """
-    关键字 = None
-    并发 = 默认并发
-    i = 1
-    while i < len(argv):
-        a = argv[i]
-        if a in ("-j", "--jobs"):
-            i += 1
-            if i >= len(argv):
-                raise ValueError(f"{a} 后面要跟一个数字")
-            try:
-                并发 = int(argv[i])
-            except ValueError:
-                raise ValueError(f"{a} 后面要一个 1..{最大并发} 的数字，收到 {argv[i]!r}")
-        elif a.startswith("--jobs="):
-            try:
-                并发 = int(a.split("=", 1)[1])
-            except ValueError:
-                raise ValueError(f"--jobs= 后面要一个 1..{最大并发} 的数字")
-        elif a.startswith("-j") and len(a) > 2:
-            try:
-                并发 = int(a[2:])
-            except ValueError:
-                raise ValueError(f"-j 后面要一个 1..{最大并发} 的数字，收到 {a[2:]!r}")
-        elif a in ("-h", "--help"):
-            raise _要看帮助()
-        elif a.startswith("-") and a != "-":
-            raise ValueError(f"不认识的选项：{a}")
-        elif 关键字 is None:
-            关键字 = a
-        else:
-            raise ValueError(f"只能给一个文件名过滤词（多出来的是：{a}）")
-        i += 1
-    if not (1 <= 并发 <= 最大并发):
-        raise ValueError(f"并发数要在 1..{最大并发} 之间，收到 {并发}")
-    return 关键字, 并发
+    parser = argparse.ArgumentParser(
+        prog="python tools/run_all.py", allow_abbrev=False,
+        description="不指定关键词跑全仓，qt 跑 Qt 全量。多个关键词合并去重。",
+        epilog="例：python tools/run_all.py qt_mod_style search_icons")
+    parser.add_argument("关键词", nargs="*", help="测试文件名或关键词")
+    parser.add_argument("-j", "--jobs", type=int, default=默认并发, metavar="N",
+                        choices=range(1, 最大并发 + 1), help="并发数，默认 4，串行排障用 1")
+    parser.add_argument("-v", "--verbose", action="store_true", help="显示每个文件的结果及耗时")
+    parser.add_argument("--list", action="store_true", help="仅预览匹配文件，不执行")
+    return parser.parse_intermixed_args(argv[1:])
 
 
 def 读历史():
@@ -292,34 +272,56 @@ def 杀掉本次子进程():
             pass
 
 
+def 完成顺序(待办, 起点):
+    """短测试不刷屏，长测试每 30 秒报告一次进度，即使子进程卡住也有反馈。"""
+    剩余 = set(待办)
+    下次 = 起点 + 30
+    while 剩余:
+        完成, 剩余 = wait(剩余, timeout=max(0, 下次 - time.monotonic()), return_when=FIRST_COMPLETED)
+        for fut in 完成:
+            yield fut
+        现在 = time.monotonic()
+        if 剩余 and 现在 >= 下次:
+            运行中 = sorted(待办[f].stem for f in 剩余 if f.running())
+            尾部 = " | " + ", ".join(运行中) if 运行中 else ""
+            print(f"已完成 {len(待办) - len(剩余)}/{len(待办)}，用时 {现在 - 起点:.0f}s{尾部}",
+                  flush=True)
+            下次 = 现在 + 30
+
+
 def main(argv):
     global _临时根
-    if "-h" in argv[1:] or "--help" in argv[1:]:
-        print("用法：python tools/run_all.py [-j N] [文件名关键字]")
-        return 0
     try:
-        关键字, 并发 = 解析参数(argv)
+        参数 = 解析参数(argv)
+    except SystemExit as e:
+        return e.code
+    并发 = 参数.jobs
+    try:
+        文件 = 收集(参数.关键词)
     except ValueError as e:
-        print(f"参数错误：{e}", flush=True)
-        return 2
-
-    文件 = 收集(关键字)
+        print(e, flush=True)
+        return 1
     if not 文件:
         print("没找到匹配的测试文件", flush=True)
         return 1
 
     历史 = 读历史()
     文件 = 按历史排序(文件, 历史)
+    if 参数.list:
+        print(*(p.name for p in 文件), sep="\n")
+        print(f"共 {len(文件)} 个测试文件，未执行")
+        return 0
+    _停止.clear()
     _临时根 = Path(tempfile.mkdtemp(prefix="mct-run-all-"))
-
     结果 = []
-    t0 = time.time()
-    print(f"共 {len(文件)} 个测试文件，最多 {并发} 个独立进程并行……\n", flush=True)
+    t0 = time.monotonic()
+    范围 = " + ".join(参数.关键词) or "全仓"
+    print(f"{范围} | {len(文件)} 个测试文件，最多 {min(并发, len(文件))} 路并行", flush=True)
     池 = ThreadPoolExecutor(max_workers=并发)
     try:
         try:
             待办 = {池.submit(跑一个, p): p for p in 文件}
-            for fut in as_completed(待办):
+            for fut in 完成顺序(待办, t0):
                 try:
                     r = fut.result()
                 except Exception as e:       # 运行器自身出错也算这个文件失败，别让整轮崩
@@ -327,10 +329,10 @@ def main(argv):
                     r = {"模块": p.stem, "通过": False, "耗时": 0.0,
                          "输出": f"运行器异常：{e!r}", "失败": [repr(e)], "用例": ""}
                 结果.append(r)
-                标记 = "PASS" if r["通过"] else "FAIL"
-                # 只有主线程打印，完成顺序即提交完成顺序（并行时可以乱）
-                print(f"  [{标记}] {r['模块']:<34} {r['用例']:>8}  {r['耗时']:.1f}s",
-                      flush=True)
+                if 参数.verbose or not r["通过"]:
+                    标记 = "PASS" if r["通过"] else "FAIL"
+                    print(f"  [{标记}] {r['模块']:<34} {r['用例']:>8}  {r['耗时']:.1f}s",
+                          flush=True)
                 if not r["通过"]:
                     for 行 in r["失败"][:6]:
                         print(f"         {行}", flush=True)
@@ -347,12 +349,15 @@ def main(argv):
         shutil.rmtree(_临时根, ignore_errors=True)
         _临时根 = None
 
-    总耗时 = time.time() - t0
+    总耗时 = time.monotonic() - t0
     写历史(结果, 历史)
-
     失败数 = sum(1 for r in 结果 if not r["通过"])
-    print(f"\n合计 {len(结果)} 个文件，{len(结果) - 失败数} 通过，{失败数} 失败，"
-          f"用时 {总耗时:.1f}s", flush=True)
+    计数 = [int(r["用例"]) for r in 结果 if r["用例"]]
+    说明 = f"，{sum(计数)} 项用例" if 计数 else ""
+    if 计数 and len(计数) < len(结果):
+        说明 += f"（另有 {len(结果) - len(计数)} 个文件未报告用例数）"
+    print(f"合计 {len(结果)} 个文件，{len(结果) - 失败数} 通过，{失败数} 失败"
+          f"{说明}，用时 {总耗时:.1f}s", flush=True)
 
     if 失败数:
         print("\n失败详情（只打印失败文件的最后 40 行）：", flush=True)
@@ -360,6 +365,8 @@ def main(argv):
             if not r["通过"]:
                 print(f"\n===== {r['模块']} =====", flush=True)
                 print("\n".join(r["输出"].splitlines()[-40:]), flush=True)
+        重跑 = " ".join(r["模块"] + ".py" for r in 结果 if not r["通过"])
+        print(f"只重跑失败文件：python tools/run_all.py {重跑} -j 1", flush=True)
         return 1
     return 0
 

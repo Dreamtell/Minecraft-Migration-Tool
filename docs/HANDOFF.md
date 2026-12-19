@@ -705,10 +705,13 @@ app.main()
   测出来的「每帧 1ms、很顺」是假象；真实长文案是 4 倍像素量，9.6ms/帧的合成开销就是这样
   漏掉的。压测至少用满宽度 + 栈满 4 条。
 
-Qt 侧测试套路不同（`tools/run_all.py` 分进程、`QT_QPA_PLATFORM=offscreen`、`MCTOOL_CONFIG`
-隔离、29 个 `tools/test_qt_*.py` 的分组分工），见 `docs/HANDOFF-qt-main.md` §12。
-全量测试**不要写死数字**，跑一次 `python tools/run_all.py` 自己数（2026-12-07 实测 62 个测试文件、
-1,310 个 `def test_`，全过；`tools/test_toast.py` 是冒烟脚本、不在 `def test_` 口径里）。
+日常小改按影响范围挑测试。例如联网搜索可用 `python tools/run_all.py qt_mod_style search_icons`，
+多个文件名关键词取并集并去重。加 `--list` 只预览，任一关键词未命中都报错。要精准重跑某个文件，
+传完整文件名（如 `test_qt_main_widgets.py`）。默认只报进度、汇总和失败详情，失败时附单独重跑命令，
+用 `-v` 查看逐文件耗时。未报告用例数的冒烟脚本按文件统计。
+
+Qt 全量用 `python tools/run_all.py qt`，全仓用 `python tools/run_all.py`，文件数以当次收集为准。
+同一版本已有足够验证时可复用，串行 `-j 1` 留给排障。Qt 分进程和配置隔离见 `docs/HANDOFF-qt-main.md` §12。
 
 ## 八、浮层与真透明（吐司踩过的四个坑）
 
