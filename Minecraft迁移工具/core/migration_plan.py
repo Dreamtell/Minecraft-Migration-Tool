@@ -173,15 +173,18 @@ def _plan_actions(plan, ids, loaders, check_cancel):
                   counts["add"], counts["replace"], counts["retire"], counts["keep"],
                   counts["conflict"])
     plan["impact"] = {"summary": summary, "counts": counts, "details": details}
-    # Keep potentially large text preparation on the planning thread, not the GUI.
-    lines = []
+    # Limit text layout on the GUI thread. Keep the full inventory for execution.
+    lines = [f"{label}    {error}" for _, label, error in plan["errors"]]
+    lines.extend(plan["warnings"])
+    lines.extend(r["message"] for r in plan["mod_resolutions"])
+    total = len(lines) + sum(len(items) for items in details.values())
     for key, heading in (("conflict", trp("冲突，未复制")), ("retire", trp("移走旧模组")),
                          ("replace", trp("覆盖文件")), ("keep", trp("保留目标文件")),
                          ("add", trp("新增文件"))):
-        lines.extend(f"{heading}    {label}" for label in details[key])
-    lines.extend(r["message"] for r in plan["mod_resolutions"])
-    lines.extend(plan["warnings"])
-    lines.extend(f"{label}    {error}" for _, label, error in plan["errors"])
+        if len(lines) < 500:
+            lines.extend(f"{heading}    {label}" for label in details[key][:500 - len(lines)])
+    if total > 500:
+        lines = lines[:500] + [trp("另有 {0} 项未显示", total - 500)]
     plan["impact"]["text"] = "\n".join(lines)
 
 

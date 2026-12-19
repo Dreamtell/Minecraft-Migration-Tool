@@ -584,7 +584,7 @@ def ask_migrate_confirm(parent, 主题, info):
     impact = info.get("impact")
     if impact:
         行们.append((trp("影响范围"), impact["summary"], bool(impact["counts"]["conflict"])))
-    dlg = _Card(parent, 调色, "⚠ " + trp("即将开始迁移（会覆盖目标整合包里的同名文件）"),
+    dlg = _Card(parent, 调色, trp("开始迁移前，请核对目标实例和文件变动"),
                 "", "", [], 行们,
                 [(trp("开始迁移"), True, True, _开始绿, 34, 150),
                  (trp("取消"), False, False, _取消灰, 34, 104)],
@@ -594,7 +594,7 @@ def ask_migrate_confirm(parent, 主题, info):
     if impact and impact["text"]:
         details = QtWidgets.QPlainTextEdit(dlg)
         details.setReadOnly(True)
-        details.setLineWrapMode(QtWidgets.QPlainTextEdit.NoWrap)
+        details.setWordWrapMode(QtGui.QTextOption.WrapAtWordBoundaryOrAnywhere)
         details.setAccessibleName(trp("迁移明细"))
         details.setStyleSheet("QPlainTextEdit {color:%s;background:%s;border:1px solid %s;"
                               "border-radius:6px;padding:5px;}" %

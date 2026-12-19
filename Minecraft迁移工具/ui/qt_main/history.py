@@ -43,12 +43,13 @@ class RollbackWorker(QtCore.QObject):
     log_signal = QtCore.Signal(str, str)        # (message, level)
     finished_signal = QtCore.Signal(bool, str)  # (success, record_id)
 
-    def __init__(self, tgt_path, backup_dir, record_id, parts):
+    def __init__(self, tgt_path, backup_dir, record_id, parts, preview=None):
         super().__init__()
         self.tgt_path = tgt_path
         self.backup_dir = backup_dir
         self.record_id = record_id or ""
         self.parts = parts
+        self.preview = preview
 
     def _log(self, message, level="INFO"):
         self.log_signal.emit(str(message), str(level))
@@ -59,7 +60,8 @@ class RollbackWorker(QtCore.QObject):
         success = False
         try:
             success = bool(do_restore(self.tgt_path, log_func=self._log,
-                                      backup_dir=self.backup_dir, parts=self.parts))
+                                      backup_dir=self.backup_dir, parts=self.parts,
+                                      preview=self.preview))
         except Exception as error:
             self._log(trp("❌ 回滚过程中出现异常:{0}", error), "ERROR")
         self.finished_signal.emit(bool(success), self.record_id)
@@ -97,8 +99,8 @@ class PartPickerDialog(QtWidgets.QDialog):
         buttons = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
         ok_button = buttons.button(QtWidgets.QDialogButtonBox.Ok)
-        ok_button.setText(tr("开始回滚"))
-        set_button_kind(ok_button, "danger")
+        ok_button.setText(tr("回滚影响预览"))
+        set_button_kind(ok_button, "primary")
         set_button_kind(buttons.button(QtWidgets.QDialogButtonBox.Cancel), "neutral")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
@@ -110,6 +112,8 @@ class PartPickerDialog(QtWidgets.QDialog):
         base = _PART_LABELS.get(key, key)
         if cnt == 0:
             return trp("{0} — 这份备份里没有", base)
+        if key == "saves":
+            return base + " — " + tr("按世界还原，保留其他新增存档")
         if cnt < 0:
             return trp("{0} — 迁移前为空(回滚将清除)", base)
         return trp("{0} — {1} 项", base, cnt)
@@ -1214,18 +1218,50 @@ class HistoryDialog(QtWidgets.QDialog):
         if not parts:
             return
 
-        if not self._confirm_rollback(rec, parts):
+        try:
+            preview = self._preview_rollback(rec, backup_dir, parts)
+        except Exception as error:
+            QtWidgets.QMessageBox.critical(self, tr("回滚失败"), str(error))
+            return
+        if preview is None or not self._confirm_rollback(dict(rec, _preview=preview), parts):
             return
 
         current = history_store.load_record(rec["id"])
         if (not current or current.get("target") != tgt
+                or current.get("world") != rec.get("world")
                 or current.get("epoch") != rec.get("epoch")
                 or self._record_backup_dir(current) != backup_dir):
             QtWidgets.QMessageBox.critical(self, tr("回滚失败"), tr("这条迁移记录没有可用的备份,回滚不了。"))
             self._refresh()
             return
         self._start_rollback_worker(tgt, str(backup_dir),
-                                    str(rec.get("id") or ""), parts)
+                                    str(rec.get("id") or ""), parts, preview)
+
+    def _preview_rollback(self, rec, backup_dir, parts):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from core.restore_plan import build_restore_plan
+
+        stop = Event()
+        dialog = QtWidgets.QProgressDialog(tr("正在核对备份和目标文件…"), tr("取消"), 0, 0, self)
+        dialog.setWindowTitle(tr("回滚影响预览"))
+        dialog.setMinimumDuration(0)
+        dialog.setAutoClose(False)
+        timer = QtCore.QTimer(dialog)
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            future = pool.submit(build_restore_plan, rec["target"], backup_dir, parts,
+                                 rec.get("world") or "", rec["id"], stop.is_set)
+            timer.timeout.connect(lambda: dialog.accept() if future.done() else None)
+            timer.start(40)
+            if dialog.exec() != QtWidgets.QDialog.Accepted or dialog.wasCanceled():
+                return None
+            return future.result()
+        finally:
+            stop.set()
+            timer.stop()
+            dialog.deleteLater()
+            pool.shutdown(wait=False, cancel_futures=True)
 
     def _confirm_rollback(self, rec, parts):
         """回滚是破坏性的:要把话说全(还原哪次、会覆盖什么、不可撤销)。文案同 Tk 版。"""
@@ -1241,6 +1277,14 @@ class HistoryDialog(QtWidgets.QDialog):
         box.setIcon(QtWidgets.QMessageBox.Warning)
         box.setWindowTitle(tr("↩ 回滚到迁移前"))
         box.setTextFormat(QtCore.Qt.PlainText)
+        preview = rec.get("_preview")
+        if preview:
+            body = "\n\n".join((head, tr("目标实例：") + str(rec["target"]),
+                               trp("本次还原：{0}", " / ".join(sorted(parts))),
+                               tr("所选范围将按下方预览还原。请先关闭游戏。"),
+                               preview["summary"],
+                               tr("此操作不可撤销。回滚过程看主界面的执行日志。")))
+            box.setDetailedText(preview["text"])
         box.setText(body)
         go = box.addButton(tr("回滚"), QtWidgets.QMessageBox.AcceptRole)
         cancel = box.addButton(tr("先不滚"), QtWidgets.QMessageBox.RejectRole)
@@ -1251,11 +1295,11 @@ class HistoryDialog(QtWidgets.QDialog):
         box.exec()
         return box.clickedButton() is go
 
-    def _start_rollback_worker(self, tgt, backup_dir, record_id, parts):
+    def _start_rollback_worker(self, tgt, backup_dir, record_id, parts, preview=None):
         """起后台 QThread 跑 do_restore;日志经信号回灌主窗口日志区。"""
         self.window.log("=" * 40, "INFO")
         self.window.log(tr("🔄 开始回滚..."), "INFO")
-        self._rb_worker = RollbackWorker(tgt, backup_dir, record_id, parts)
+        self._rb_worker = RollbackWorker(tgt, backup_dir, record_id, parts, preview)
         self._rb_thread = QtCore.QThread()
         self._rb_worker.moveToThread(self._rb_thread)
         self._rb_worker.log_signal.connect(self.window.log)

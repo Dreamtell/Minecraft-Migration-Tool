@@ -17,6 +17,7 @@ sys.path.insert(0, str(SOURCE))
 os.environ['MCTOOL_LANG'] = 'zh'
 from core import migrator as m, scanner, precheck
 from core.migration_plan import build_migration_plan, backup_size
+from core.restore_plan import build_restore_plan
 from utils import history_store
 from utils.file_io import check_writable, atomic_json
 from utils.jsonl_channel import JsonlReader
@@ -155,8 +156,93 @@ class MigrationTests(unittest.TestCase):
         backup = m.get_record_backup_path(self.tgt, 'normal')
         parts = {k for k, v in m.backup_parts_available(backup).items() if v}
         self.assertIn('saves', parts)
-        self.assertTrue(m.do_restore(self.tgt, backup_dir=backup, parts=parts))
+        preview = build_restore_plan(self.tgt, backup, parts, 'World', 'normal')
+        self.assertTrue(m.do_restore(self.tgt, backup_dir=backup, parts=parts, preview=preview))
+        saved, = self.tgt.glob('.migrate_backup_recovery-*')
+        self.assertEqual((saved / 'World/level.dat').read_bytes(), b'world')
+        self.assertTrue((saved / 'World/empty').is_dir())
+        saved.rename(self.root / 'recovered')
         self.assertEqual(before, self.snapshot())
+
+    def test_restore_archives_played_world_and_preserves_later_world(self):
+        self.put(self.tgt, 'saves/A/level.dat', b'before')
+        self.put(self.tgt, 'saves/C/level.dat', b'unchanged')
+        m.do_backup(self.tgt, record_id='world', extra_entries=['saves', 'saves/A'])
+        self.put(self.tgt, 'saves/A/level.dat', b'played')
+        self.put(self.tgt, 'saves/B/level.dat', b'new')
+        self.put(self.tgt, 'saves/C/level.dat', b'played another world')
+        backup = m.get_record_backup_path(self.tgt, 'world')
+        parts = {'saves', 'extras'}
+        plan = build_restore_plan(self.tgt, backup, parts, 'A', 'world')
+        self.assertEqual(plan['changes']['keep'], ['saves/B', 'saves/C'])
+        self.assertEqual(plan['changes']['archive'], ['saves/A'])
+        self.assertEqual(plan['changes']['replace'], ['saves/A/level.dat'])
+        self.assertFalse(plan['extras'])
+        self.assertTrue(m.do_restore(self.tgt, backup_dir=backup, parts=parts, preview=plan))
+        self.assertEqual((self.tgt / 'saves/A/level.dat').read_bytes(), b'before')
+        self.assertEqual((self.tgt / 'saves/B/level.dat').read_bytes(), b'new')
+        self.assertEqual((self.tgt / 'saves/C/level.dat').read_bytes(), b'played another world')
+        m.prune_legacy_backup(self.tgt)
+        saved, = self.tgt.glob('.migrate_backup_recovery-*/A/level.dat')
+        self.assertEqual(saved.read_bytes(), b'played')
+
+    def test_restore_brand_new_instance_does_not_delete_another_world(self):
+        m.do_backup(self.tgt, record_id='world', extra_entries=['saves/B'])
+        self.put(self.src, 'saves/A/level.dat', b'migrated')
+        self.assertTrue(self.migrate(world='A'))
+        self.put(self.tgt, 'saves/B/level.dat', b'later')
+        backup = m.get_record_backup_path(self.tgt, 'world')
+        for parts in [{'extras'}, {'saves', 'extras'}]:
+            plan = build_restore_plan(self.tgt, backup, parts, 'A', 'world')
+            self.assertTrue(m.do_restore(self.tgt, backup_dir=backup, parts=parts, preview=plan))
+            self.assertEqual((self.tgt / 'saves/B/level.dat').read_bytes(), b'later')
+        self.assertFalse((self.tgt / 'saves/A').exists())
+        saved, = self.tgt.glob('.migrate_backup_recovery-*/A/level.dat')
+        self.assertEqual(saved.read_bytes(), b'migrated')
+
+    def test_restore_copy_failure_puts_played_world_back(self):
+        self.put(self.tgt, 'saves/A/level.dat', b'before')
+        m.do_backup(self.tgt, record_id='world')
+        self.put(self.tgt, 'saves/A/level.dat', b'played')
+        backup = m.get_record_backup_path(self.tgt, 'world')
+        plan = build_restore_plan(self.tgt, backup, {'saves'}, 'A', 'world')
+        with mock.patch.object(m.shutil, 'copytree', side_effect=OSError('disk full')):
+            self.assertFalse(m.do_restore(self.tgt, backup_dir=backup, parts={'saves'}, preview=plan))
+        self.assertEqual((self.tgt / 'saves/A/level.dat').read_bytes(), b'played')
+        self.assertEqual((backup / 'saves/A/level.dat').read_bytes(), b'before')
+
+    def test_restore_rechecks_both_sides_before_first_write(self):
+        self.put(self.tgt, 'config/item', b'original')
+        self.put(self.tgt, 'options.txt', b'old')
+        m.do_backup(self.tgt, record_id='check')
+        backup = m.get_record_backup_path(self.tgt, 'check')
+        self.put(self.tgt, 'config/item', b'changed')
+        parts = {'config', 'files', 'saves'}
+        for path in [backup / '_files/options.txt', self.tgt / 'options.txt']:
+            plan = build_restore_plan(self.tgt, backup, parts)
+            stamp = path.stat()
+            path.write_bytes(b'new')
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            self.assertFalse(m.do_restore(self.tgt, backup_dir=backup, parts=parts, preview=plan))
+            self.assertEqual((self.tgt / 'config/item').read_bytes(), b'changed')
+        plan = build_restore_plan(self.tgt, backup, parts)
+        self.put(self.tgt, 'saves/New/level.dat')
+        self.assertFalse(m.do_restore(self.tgt, backup_dir=backup, parts=parts, preview=plan))
+        self.assertFalse(m.do_restore(self.tgt, backup_dir=backup, parts=[]))
+        self.assertEqual((self.tgt / 'config/item').read_bytes(), b'changed')
+
+    def test_restore_rejects_incomplete_and_supports_legacy_backups(self):
+        self.put(self.tgt, 'options.txt', b'old')
+        m.do_backup(self.tgt, record_id='check')
+        backup = m.get_record_backup_path(self.tgt, 'check')
+        (backup / '_files/options.txt').unlink()
+        with self.assertRaises(ValueError):
+            build_restore_plan(self.tgt, backup, {'files'})
+        (backup / 'manifest.json').unlink()
+        self.put(self.tgt, 'saves/A/level.dat', b'played')
+        plan = build_restore_plan(self.tgt, backup, {'saves'})
+        self.assertTrue(m.do_restore(self.tgt, backup_dir=backup, parts={'saves'}, preview=plan))
+        self.assertEqual((self.tgt / 'saves/A/level.dat').read_bytes(), b'played')
 
     def test_absent_and_empty_categories_are_available_for_restore(self):
         self.jar(self.tgt, 'mods/old.jar')
@@ -170,7 +256,8 @@ class MigrationTests(unittest.TestCase):
         self.assertTrue(parts['saves'])
         self.assertTrue(m.do_restore(self.tgt, backup_dir=backup, parts=set(parts)))
         self.assertEqual(list((self.tgt / 'config').iterdir()), [])
-        self.assertFalse((self.tgt / 'saves').exists())
+        # No migration record identifies this world, so the direct API must preserve it.
+        self.assertTrue((self.tgt / 'saves/World/new.txt').is_file())
 
     def test_failed_replacement_copy_keeps_old_mod(self):
         self.jar(self.src, 'mods/new.jar', version='2.0')

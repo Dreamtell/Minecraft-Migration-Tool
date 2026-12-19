@@ -705,14 +705,14 @@ def backup_parts_available(backup_root):
     return 出
 
 
-def do_restore(target_path, log_func=None, backup_dir=None, parts=None):
+def do_restore(target_path, log_func=None, backup_dir=None, parts=None, *, preview=None):
     """
     从备份恢复目标实例
     返回: 是否成功
 
     和旧版的三点区别：
     1. 目标根的 options.txt 这类文件也在恢复范围内（以前漏了，回滚后它还是源实例的版本）；
-    2. 迁移前不存在的目录/文件，回滚时会被清掉，否则全新实例回滚完仍是迁移产物的堆；
+    2. 普通目录还原到备份状态。存档按世界处理，缺少迁移记录时保留新增世界；
     3. 任何一项出错都返回 False，不再"什么都没恢复却报成功"。
 
     再加上：「其它文件」清单里的条目（用户自己加的那些）也一并还原/清理 ——
@@ -732,7 +732,7 @@ def do_restore(target_path, log_func=None, backup_dir=None, parts=None):
     else:
         选 = {str(x) for x in parts} & set(_RESTORE_PARTS)
         if not 选:
-            选 = set(_RESTORE_PARTS)      # 空集合当"没选"处理，免得点一下什么都没发生
+            return False
 
     target_path = Path(target_path)
     # backup_dir 给了就用它（历史窗口里"回滚到这一次"），否则用老的单份备份
@@ -742,7 +742,21 @@ def do_restore(target_path, log_func=None, backup_dir=None, parts=None):
             log_func(trp("❌ 恢复失败：备份目录不存在"), "ERROR")
         return False
 
-    manifest = read_manifest(backup_root)
+    from core.restore_plan import build_restore_plan, restore_worlds
+    try:
+        current = build_restore_plan(target_path, backup_root, 选,
+                                     (preview or {}).get("world", ""),
+                                     (preview or {}).get("record_id", ""))
+        if preview is not None and current != preview:
+            raise ValueError(trp("预览后文件已变化，请重新检查：{0}", target_path))
+        preview = current
+        if log_func:
+            log_func(preview["summary"], "INFO")
+    except Exception as error:
+        if log_func:
+            log_func(str(error), "ERROR")
+        return False
+    manifest = preview["flags"]
     if manifest is None and log_func:
         log_func(trp("⚠️ 这份备份没有清单（旧版本留下的）：只恢复已有内容，不会清理迁移新建的部分"),
                  "WARNING")
@@ -760,6 +774,11 @@ def do_restore(target_path, log_func=None, backup_dir=None, parts=None):
             continue
         backup_folder = backup_root / folder
         try:
+            if folder == "saves":
+                if folder in preview["states"]:
+                    restore_worlds(preview, log_func)
+                    restored.extend("saves/" + name for name, _, _ in preview["worlds"])
+                continue
             target_folder = _checked_path(target_path, folder)
             if target_folder.is_dir():
                 _validate_tree(target_folder)
@@ -825,7 +844,7 @@ def do_restore(target_path, log_func=None, backup_dir=None, parts=None):
     for rel, 原来有 in (sorted((manifest or {}).get("extras", {}).items())
                         if "extras" in 选 else []):
         rel = _norm_rel(rel)
-        if not rel:
+        if not rel or rel not in preview["extras"]:
             continue
         backup_item = extras_root / rel
         try:
@@ -866,6 +885,8 @@ def do_restore(target_path, log_func=None, backup_dir=None, parts=None):
         for rel in sorted((manifest or {}).get("created_parents", []),
                           key=lambda value: len(Path(value).parts), reverse=True):
             try:
+                if not any(Path(rel) in Path(item).parents for item in preview["extras"]):
+                    continue
                 parent = _checked_path(target_path, rel)
                 if parent.is_dir() and not any(parent.iterdir()):
                     parent.rmdir()
@@ -1071,7 +1092,8 @@ def run_migration(src_path, tgt_path, world_name, modlist, configlist, dry_run,
         for item in plan["files"] + plan["dirs"]:
             _checked_path(tgt_path, item["dst"].relative_to(plan["target"]))
         verify_plan(plan, check_cancel)
-        log(plan["impact"]["summary"], "INFO")
+        if plan.get("impact"):
+            log(plan["impact"]["summary"], "INFO")
         for category, label, error in plan["errors"]:
             failed(category, label, error)
         for warning in plan["warnings"]:
