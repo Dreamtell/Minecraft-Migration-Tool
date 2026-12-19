@@ -347,6 +347,19 @@ class SmartLogTests(base._WinBase):
         self.copies(0, 3)
         self.assertIn("已复制 3 个", self.doc.lastBlock().previous().text())
 
+    def test_progress_sweep_custom_accent_contrast(self):
+        from ui.qt_main.accent import _contrast
+        from ui.qt_main.smart_log import _sweep_color
+
+        for theme in (base.DARK_THEME, base.LIGHT_THEME):
+            bg, ink = theme["bg"], theme["fg"]
+            for accent in (bg, "#ffff00", "#000033", "#ff00ff", theme["card_sel_bar"]):
+                with self.subTest(bg=bg, accent=accent):
+                    color = _sweep_color(accent, bg, ink)
+                    self.assertGreaterEqual(_contrast(color, bg), 4.5)
+                    if _contrast(accent, bg) >= 4.5:
+                        self.assertEqual(color, accent)
+
     def test_progress_sweep_tracks_task_visibility_and_effects(self):
         progress = self.w._log_progress
         label = progress.label
