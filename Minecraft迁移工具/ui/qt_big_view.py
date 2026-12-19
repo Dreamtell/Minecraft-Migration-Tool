@@ -3785,9 +3785,10 @@ class OnlineSearchDialog(QtWidgets.QDialog):
     # ---------------- 搜索 ----------------
     def _开始搜索动画(self):
         self.status.setStyleSheet("color:%s;font-weight:bold;" % self.theme["fg"])
-        if not self.model.rows:
-            self.placeholder.message.setText(tr("正在搜索…"))
-            self.stack.setCurrentWidget(self.placeholder)
+        self.placeholder.message.setText(tr("正在搜索…"))
+        self.stack.setCurrentWidget(self.placeholder)
+        self.placeholder.icon.set_busy(True)
+        self._update_row_buttons()
         self.btn._soft_disable = True
         self.btn.setText(tr("⟳ 搜索中…"))
         self.btn.setEnabled(False)
@@ -3796,6 +3797,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
             self.search_bar.start()
 
     def _停止搜索动画(self):
+        self.placeholder.icon.set_busy(False)
         self.status.setStyleSheet("color:%s;" % self.theme["muted_fg"])
         self.btn.setEnabled(True)
         self.btn._soft_disable = False
@@ -3922,6 +3924,8 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         self._widen_note = ""
         self._停止搜索动画()
         if self.model.rows:
+            self.stack.setCurrentWidget(self.cards)
+            self._update_row_buttons()
             self.status.setText("❌ %s" % msg)
         else:
             self.status.clear()
@@ -3989,7 +3993,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
 
     def _update_row_buttons(self):
         """底部三个操作按钮跟着"有没有选中行"亮/灰 —— 没选中就没有操作对象。"""
-        有 = bool(self._current())
+        有 = not getattr(self, "_searching", False) and bool(self._current())
         for 名 in ("btn_page", "btn_dl", "btn_copy"):
             钮 = getattr(self, 名, None)
             if 钮 is None:

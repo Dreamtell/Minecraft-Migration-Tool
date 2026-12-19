@@ -176,6 +176,39 @@ class ModStyleTests(unittest.TestCase):
         app.sendEvent(button, view.QtCore.QEvent(view.QtCore.QEvent.Leave))
         self.assertAlmostEqual(button._t, height, delta=.03)
 
+    def test_search_lens_loops_and_restarts_on_repeat(self):
+        p = self.panel
+        self.dialog.tabs.setCurrentIndex(1)
+        lens = p.placeholder.icon
+        anim = lens._scan
+        state = view.QtCore.QAbstractAnimation
+        with patch.object(view.QtCore.QThreadPool, "globalInstance"):
+            for query in ("Alpha", "Beta"):
+                p.entry.setText(query)
+                p.btn.click()
+                self.assertTrue(lens.isVisible())
+                self.assertEqual(anim.state(), state.Running)
+                self.assertFalse(p.btn_page.isEnabled())
+                anim.setCurrentTime(0)
+                start = lens.grab().toImage()
+                anim.setCurrentTime(anim.duration() // 4)
+                self.assertNotEqual(start, lens.grab().toImage())
+                anim.setCurrentTime(anim.duration())
+                self.assertEqual(anim.state(), state.Running)
+                if query == "Alpha":
+                    p._on_results([dict(title=query)], "", query)
+                    p._on_card_click(p.card_model.index(0, 0))
+                else:
+                    self.dialog.tabs.setCurrentIndex(0)
+                    self.assertEqual(anim.state(), state.Stopped)
+                    self.dialog.tabs.setCurrentIndex(1)
+                    self.assertEqual(anim.state(), state.Running)
+                    p._on_error("offline")
+                self.assertEqual(anim.state(), state.Stopped)
+                self.assertIs(p.stack.currentWidget(), p.cards)
+                self.assertTrue(p.btn_page.isEnabled())
+                self.assertEqual(p._current()["title"], "Alpha")
+
     def test_off_and_repeated_search(self):
         fx.set_level("off")
         self.dialog.tabs.setCurrentIndex(1)
@@ -195,7 +228,8 @@ class ModStyleTests(unittest.TestCase):
             p.search()
             pool.return_value.start.assert_called_once()
             self.assertFalse(p.search_bar.shown())
-            self.assertIs(p.stack.currentWidget(), p.cards)
+            self.assertIs(p.stack.currentWidget(), p.placeholder)
+            self.assertEqual(p.placeholder.icon._scan.state(), view.QtCore.QAbstractAnimation.Stopped)
             p._on_results([], "", "Gamma")
         self.assertIs(p.stack.currentWidget(), p.placeholder)
         self.assertFalse(p.btn_page.isEnabled())

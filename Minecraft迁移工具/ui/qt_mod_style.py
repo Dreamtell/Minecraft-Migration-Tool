@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from html import escape
+from math import sin, tau
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -99,16 +100,73 @@ class FilterCombo(QtWidgets.QComboBox):
         p.end()
 
 
+class _SearchLens(QtWidgets.QWidget):
+    """沿横向八字轨迹探查，只有搜索提示可见时才订阅帧时钟。"""
+
+    def __init__(self):
+        super().__init__()
+        self.setFixedSize(128, 74)
+        self._busy = False
+        self._scan = FrameAnim(self)
+        self._scan.setDuration(1560)
+        self._scan.setStartValue(0.0)
+        self._scan.setEndValue(1.0)
+        self._scan.valueChanged.connect(self.update)
+        self._scan.finished.connect(self._sync)
+        # 合并相邻像素，亚像素平移时方块之间不会露出背景。
+        path = QtGui.QPainterPath()
+        for y, line in enumerate(("  ####", " #    #", "# #    #", "#      #",
+                                  "#      #", "#      #", " #    ##", "  #######",
+                                  "       ###", "        ##")):
+            for x, block in enumerate(line):
+                if block == "#":
+                    path.addRect(x * 6, y * 6, 6, 6)
+        self._lens = path.simplified()
+
+    def set_busy(self, busy):
+        self._busy = busy
+        self._sync()
+
+    def _sync(self):
+        if self._busy and self.isVisible() and fx.anim_scale():
+            self._scan.start()
+        else:
+            self._scan.stop()
+            self._scan.setCurrentTime(0)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync()
+
+    def hideEvent(self, event):
+        self._scan.stop()
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        angle = tau * self._scan.currentValue()
+        sweep = sin(angle)
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        p.translate(34 + 18 * sweep, 7 - 5 * sin(2 * angle))
+        p.fillPath(self._lens, self.color)
+        # 探到两端时，镜框旁闪一下十字星。
+        p.setOpacity(sweep ** 6)
+        x = 59 if sweep > 0 else -11
+        p.fillRect(x - 6, 8, 12, 4, self.color)
+        p.fillRect(x - 2, 4, 4, 4, self.color)
+        p.fillRect(x - 2, 12, 4, 4, self.color)
+        p.end()
+
+
 class SearchPlaceholder(QtWidgets.QWidget):
-    """首次搜索或没有结果时占用列表位置。已有结果时继续显示原列表。"""
+    """搜索期间和没有结果时占用列表位置。"""
 
     def __init__(self, theme):
         super().__init__()
         layout = QtWidgets.QVBoxLayout(self)
         layout.addStretch()
-        self.icon = QtWidgets.QLabel()
-        self.icon.setAlignment(Qt.AlignCenter)
-        layout.addWidget(self.icon)
+        self.icon = _SearchLens()
+        layout.addWidget(self.icon, 0, Qt.AlignCenter)
         self.message = QtWidgets.QLabel()
         self.message.setAlignment(Qt.AlignCenter)
         self.message.setTextFormat(Qt.PlainText)
@@ -119,18 +177,8 @@ class SearchPlaceholder(QtWidgets.QWidget):
 
     def set_theme(self, theme):
         self.message.setStyleSheet("color:%s; font-size:10pt;" % theme["muted_fg"])
-        pm = QtGui.QPixmap(86, 74)
-        pm.fill(Qt.transparent)
-        p = QtGui.QPainter(pm)
-        color = QtGui.QColor(theme["card_sel_bar"])
-        for y, line in enumerate(("  ####", " #    #", "# #    #", "#      #",
-                                  "#      #", "#      #", " #    ##", "  #######",
-                                  "       ###", "        ##")):
-            for x, block in enumerate(line):
-                if block != " ":
-                    p.fillRect(11 + x * 6, 4 + y * 6, 6, 6, color)
-        p.end()
-        self.icon.setPixmap(pm)
+        self.icon.color = QtGui.QColor(theme["card_sel_bar"])
+        self.icon.update()
 
 
 class ModBanner(QtWidgets.QWidget):
