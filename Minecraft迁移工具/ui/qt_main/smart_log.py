@@ -38,6 +38,76 @@ class _Run:
 _GUTTER = 23
 
 
+class _PageButton(QtGui.QPyTextObject):
+    """内联按钮随标题排版，换行时文字和箭头始终在一起。"""
+
+    def __init__(self, editor):
+        super().__init__(editor)
+        self.viewport = editor.viewport()
+        self.hover = self.down = None
+        self.slide = FrameAnim(self.viewport)
+        self.slide.setStartValue(0.0)
+        self.slide.setEndValue(1.0)
+        self.slide.setEasingCurve(QtCore.QEasingCurve.OutCubic)
+        self.slide.valueChanged.connect(self._step)
+        self.offset = 0.0
+        editor.document().documentLayout().registerHandler(QtGui.QTextFormat.UserObject, self)
+
+    def _step(self, value):
+        self.offset = value
+        self.viewport.update()
+
+    def set_hover(self, key):
+        if self.hover == key:
+            return
+        self.hover = key
+        self.slide.stop()
+        self.offset = 0.0
+        scale = fx.anim_scale()
+        if key and scale > 0:
+            self.slide.setDuration(max(1, round(115 * scale)))
+            self.slide.start()
+        self.viewport.update()
+
+    def intrinsicSize(self, doc, pos, fmt):
+        link = fmt.toCharFormat()
+        metrics = QtGui.QFontMetricsF(link.font())
+        return QtCore.QSizeF(metrics.horizontalAdvance(link.toolTip()) + 28,
+                             metrics.height() + 4)
+
+    def drawObject(self, painter, rect, doc, pos, fmt):
+        link = fmt.toCharFormat()
+        action = link.anchorHref()
+        previous = action.endswith("prev")
+        enabled = not action.startswith("disabled")
+        dark = self.viewport.palette().base().color().lightness() < 128
+        key = (doc.findBlock(pos).blockNumber(), action)
+        active = enabled and self.hover == key
+        fill = QtGui.QColor("#72bdff" if dark else "#176bc3")
+        ink = QtGui.QColor("#09233d" if dark else "#ffffff")
+        if not enabled:
+            fill = QtGui.QColor("#35475b" if dark else "#e6edf5")
+            ink = QtGui.QColor("#acbed2" if dark else "#66788c")
+        elif active:
+            fill = fill.darker(115) if self.down == key else fill.lighter(115)
+        painter.save()
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        painter.setPen(QtCore.Qt.NoPen)
+        painter.setBrush(fill)
+        painter.drawRoundedRect(rect.adjusted(0, 1, 0, -1), 6, 6)
+        painter.setPen(ink)
+        painter.setFont(link.font())
+        label = rect.adjusted(18, 0, -7, 0) if previous else rect.adjusted(7, 0, -18, 0)
+        painter.drawText(label, QtCore.Qt.AlignCenter, link.toolTip())
+        x = rect.left() + 10 if previous else rect.right() - 10
+        painter.translate(x, rect.center().y())
+        painter.scale(-1 if previous else 1, 1)
+        if active:
+            painter.translate(1.5 * self.offset, 0)
+        _draw_chevron(painter, ink, 1.8)
+        painter.restore()
+
+
 def _draw_toggle(painter, rect, fraction, dark):
     """固定尺寸的矢量折叠标记，不依赖日志字体里三角字符的字形。"""
     painter.save()
@@ -47,7 +117,12 @@ def _draw_toggle(painter, rect, fraction, dark):
     painter.setBrush(QtGui.QColor("#72bdff" if dark else "#176bc3"))
     painter.drawRoundedRect(QtCore.QRectF(-8.5, -7.5, 17, 15), 4, 4)
     painter.rotate(90 * fraction)
-    pen = QtGui.QPen(QtGui.QColor("#09233d" if dark else "#ffffff"), 2.1)
+    _draw_chevron(painter, QtGui.QColor("#09233d" if dark else "#ffffff"), 2.1)
+    painter.restore()
+
+
+def _draw_chevron(painter, color, width):
+    pen = QtGui.QPen(color, width)
     pen.setCapStyle(QtCore.Qt.RoundCap)
     pen.setJoinStyle(QtCore.Qt.RoundJoin)
     painter.setPen(pen)
@@ -55,7 +130,6 @@ def _draw_toggle(painter, rect, fraction, dark):
     painter.drawPolyline(QtGui.QPolygonF([
         QtCore.QPointF(-1.5, -3.5), QtCore.QPointF(2, 0), QtCore.QPointF(-1.5, 3.5)
     ]))
-    painter.restore()
 
 
 def _toggle_rect(cursor_rect):
@@ -178,11 +252,16 @@ class SmartLog(QtCore.QObject):
         self.timer.setInterval(65)
         self.timer.timeout.connect(self.flush)
         self.transition = _FoldTransition(editor.viewport())
+        self.buttons = _PageButton(editor)
+        editor.verticalScrollBar().valueChanged.connect(self._scrolled)
         editor.paint_toggles = self.paint_toggles
-        editor.verticalScrollBar().valueChanged.connect(self.transition.cancel)
         editor.viewport().setMouseTracking(True)
         editor.viewport().installEventFilter(self)
         self.clear()
+
+    def _scrolled(self):
+        self.transition.cancel()
+        self.buttons.set_hover(None)
 
     def paint_toggles(self):
         editor = self.editor
@@ -212,6 +291,8 @@ class SmartLog(QtCore.QObject):
         self.total = 0
         self.discarded = 0
         self.pressed = None
+        self.buttons.set_hover(None)
+        self.buttons.down = None
 
     def append(self, message, level):
         """返回 True 表示已经并入摘要，无需追加正文块。"""
@@ -320,17 +401,23 @@ class SmartLog(QtCore.QObject):
             header.setLeftMargin(_GUTTER)
             cursor.setBlockFormat(header)
         if details and len(run.lines) > _PAGE:
-            cursor.insertText(f"   {start + 1}–{start + len(details)} / {len(run.lines)}", fmt)
+            # 变化的数字范围放在按钮后面，连续翻页时点击位置固定。
+            cursor.insertText("   ", fmt)
             for action, label, enabled in (
                 ("prev", tr("上一页"), start > 0),
                 ("next", tr("下一页"), start + len(details) < len(run.lines)),
             ):
-                if enabled:
-                    link = QtGui.QTextCharFormat(fmt)
-                    link.setAnchor(True)
-                    link.setAnchorHref(action)
-                    link.setFontUnderline(True)
-                    cursor.insertText("   " + label, link)
+                if action == "next":
+                    cursor.insertText("\u00a0", fmt)
+                link = QtGui.QTextCharFormat(fmt)
+                link.setObjectType(QtGui.QTextFormat.UserObject)
+                link.setVerticalAlignment(QtGui.QTextCharFormat.AlignTop)
+                link.setFontWeight(QtGui.QFont.Weight.DemiBold)
+                link.setAnchor(True)
+                link.setAnchorHref(action if enabled else "disabled-" + action)
+                link.setToolTip(label)
+                cursor.insertText("\ufffc", link)
+            cursor.insertText(f"   {start + 1}–{start + len(details)} / {len(run.lines)}", fmt)
         cursor.block().setUserState(state)
         if replace:
             header.setLeftMargin(0)
@@ -356,33 +443,50 @@ class SmartLog(QtCore.QObject):
             return True
         if kind in (QtCore.QEvent.Wheel, QtCore.QEvent.PaletteChange, QtCore.QEvent.Hide):
             self.transition.cancel()
+        if kind == QtCore.QEvent.Leave:
+            self.buttons.set_hover(None)
         if kind not in (QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonPress,
-                        QtCore.QEvent.MouseButtonRelease):
+                        QtCore.QEvent.MouseButtonDblClick, QtCore.QEvent.MouseButtonRelease):
             return False
         point = event.position().toPoint()
         index = self.editor.cursorForPosition(point).blockNumber()
         run = self.rows[index] if index < len(self.rows) else None
         header = run is not None and len(run.lines) >= 3
+        action = self.editor.anchorAt(point) if header else ""
+        key = (index, action) if action else None
+        disabled = action.startswith("disabled")
+        self.buttons.set_hover(None if disabled else key)
         if kind == QtCore.QEvent.MouseMove:
-            watched.setCursor(QtCore.Qt.PointingHandCursor if header else QtCore.Qt.IBeamCursor)
+            cursor = QtCore.Qt.PointingHandCursor if header else QtCore.Qt.IBeamCursor
+            watched.setCursor(QtCore.Qt.ArrowCursor if disabled else cursor)
             return False
         if event.button() != QtCore.Qt.LeftButton:
+            return False
+        if kind in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonDblClick) and key:
+            self.pressed = None
+            self.buttons.down = key
+            watched.update()
+            return True
+        if kind == QtCore.QEvent.MouseButtonDblClick:
             return False
         if kind == QtCore.QEvent.MouseButtonPress:
             self.pressed = (point, run) if header else None
             return False
+        if self.buttons.down:
+            down, self.buttons.down = self.buttons.down, None
+            watched.update()
+            if down == key and action in ("next", "prev"):
+                run.page += 1 if action == "next" else -1
+                self._render(index, run, run.shown, clicked=True)
+            return True
         pressed, self.pressed = self.pressed, None
         if not pressed or pressed[1] is not run or self.editor.textCursor().hasSelection():
             return False
         if (point - pressed[0]).manhattanLength() >= QtWidgets.QApplication.startDragDistance():
             return False
-        action = self.editor.anchorAt(point)
-        if action == "next":
-            run.page += 1
-        elif action == "prev":
-            run.page -= 1
-        else:
-            run.page = 0 if run.page < 0 else -1
+        if action:
+            return False
+        run.page = 0 if run.page < 0 else -1
         self._render(index, run, run.shown, clicked=True)
         return False
 

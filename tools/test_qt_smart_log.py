@@ -61,6 +61,33 @@ class SmartLogTests(base._WinBase):
         self.assertEqual(self.doc.blockCount(), 3)
         self.assertEqual(self.doc.begin().userState(), 2)
 
+    def test_pager_keeps_position_and_ignores_disabled_clicks(self):
+        self.copies(0, 403)
+        base.pump(150)
+        self.click(0)
+        self.click(0, "disabled-prev")
+        self.assertIn("file-0.jar", self.box.toPlainText())
+        y = self.box.cursorRect(QtGui.QTextCursor(self.doc.begin())).center().y()
+
+        def button_bounds(action):
+            pixels = [x for x in range(self.box.viewport().width())
+                      if self.box.anchorAt(QtCore.QPoint(x, y)) == action]
+            return min(pixels), max(pixels)
+
+        left, right = button_bounds("next")
+        point = QtCore.QPoint((left + right) // 2, y)
+        QTest.mousePress(self.box.viewport(), QtCore.Qt.LeftButton, pos=point)
+        QTest.mouseRelease(self.box.viewport(), QtCore.Qt.LeftButton, pos=QtCore.QPoint(5, y))
+        self.assertIn("file-0.jar", self.doc.begin().next().text())
+        for first in (100, 200, 300, 400, 400):
+            QTest.mouseClick(self.box.viewport(), QtCore.Qt.LeftButton, pos=point)
+            self.assertIn(f"file-{first}.jar", self.doc.begin().next().text())
+            action = "next" if first < 400 else "disabled-next"
+            self.assertEqual(button_bounds(action), (left, right))
+        self.assertEqual(self.box.anchorAt(point), "disabled-next")
+        self.click(0, "prev")
+        self.assertIn("file-300.jar", self.doc.begin().next().text())
+
     def test_badge_click_and_reverse_keep_detail_alignment(self):
         self.copies(0, 4)
         self.w.log("next", "WARNING")
