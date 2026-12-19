@@ -171,18 +171,23 @@ class FrameAnimTests(unittest.TestCase):
             p.fillRect(0, 4, 16, 5, QtCore.Qt.white)
             p.end()
             pix.setDevicePixelRatio(scale)
-            rows = []
-            for step in range(5):
-                img = QtGui.QImage(16, 16, QtGui.QImage.Format_RGB32)
-                img.setDevicePixelRatio(scale)
-                img.fill(QtCore.Qt.black)
-                p = QtGui.QPainter(img)
-                draw_slide(p, pix, step / (4 * scale))
-                p.end()
-                rows.append(img.pixelColor(3, 4).red())
-            self.assertEqual(rows[0], 255)
-            self.assertEqual(rows[-1], 0)
-            self.assertTrue(all(a > b for a, b in zip(rows, rows[1:])), (scale, rows))
+            for horizontal in (False, True):
+                if horizontal:
+                    pix.fill(QtCore.Qt.black)
+                    with QtGui.QPainter(pix) as p:
+                        p.fillRect(QtCore.QRectF(4 / scale, 0, 5 / scale, 16 / scale), QtCore.Qt.white)
+                samples = []
+                for step in range(5):
+                    img = QtGui.QImage(16, 16, QtGui.QImage.Format_RGB32)
+                    img.setDevicePixelRatio(scale)
+                    img.fill(QtCore.Qt.black)
+                    offset = step / (4 * scale)
+                    with QtGui.QPainter(img) as p:
+                        draw_slide(p, pix, QtCore.QPointF(offset, 0) if horizontal else offset)
+                    samples.append(img.pixelColor(4, 4).red())
+                self.assertEqual(samples[0], 255)
+                self.assertEqual(samples[-1], 0)
+                self.assertTrue(all(a > b for a, b in zip(samples, samples[1:])), (scale, samples))
 
     def test_finished_fires_exactly_once(self):
         _, _, _, fin, _ = self._run(60)

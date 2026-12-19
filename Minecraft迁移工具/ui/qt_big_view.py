@@ -2648,11 +2648,13 @@ class DetailStack(QtWidgets.QStackedWidget):
             return True
         return super().eventFilter(obj, ev)
 
-    def open_item(self, row, on_reveal, *, display_item=None):
+    def open_item(self, row, on_reveal, *, display_item=None, online=False):
         host = self.host
         if not host._alive or not 0 <= row < len(host.store.order):
             return None
         if self.detail is not None:
+            if online:
+                self.detail.tabs.setCurrentIndex(1)
             return self.detail
         cards = host.cards
         if cards._sw_busy():
@@ -2660,6 +2662,10 @@ class DetailStack(QtWidgets.QStackedWidget):
         item = host.store.at(row)
         page = DetailDialog(display_item or item, host.theme, on_reveal, self,
                             env=host.env, back=self.back)
+        if online:
+            # 工具栏直达搜索时先在隐藏状态构造目标页。展开后再切页会占用前几帧，
+            # 还会在整页移动的同时额外合成一层透明度动画。
+            page.tabs.setCurrentIndex(1)
         DetailStack._detail_warmed = True
         self.detail = page
         self.item = item
@@ -5183,11 +5189,11 @@ class QtBigView(QtWidgets.QWidget):
                 pass
         _drop()
 
-    def _open_detail(self, row):
+    def _open_detail(self, row, *, online=False):
         if self.store.is_mod:
             self._cancel_card_click()
             self._cur_row = row
-            return self.pages.open_item(row, self._reveal)
+            return self.pages.open_item(row, self._reveal, online=online)
 
     def _on_online_search(self):
         """与右键详情共用同一页和返回路径，直接选中联网搜索。"""
@@ -5196,9 +5202,7 @@ class QtBigView(QtWidgets.QWidget):
         row = getattr(self, "_cur_row", -1)
         if not (0 <= row < len(self.store.order)):
             row = next((i for i in range(len(self.store.order)) if self.store.at(i).checked), 0)
-        detail = self._open_detail(row)
-        if detail is not None:
-            detail.tabs.setCurrentIndex(1)
+        self._open_detail(row, online=True)
 
     def _defer(self, fn):
         """把"建窗 / 显示窗口"这类重操作丢回 Tk 的 after，不在 Qt 的事件栈上做。

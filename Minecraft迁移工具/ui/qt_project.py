@@ -9,11 +9,13 @@ from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 from shiboken6 import isValid
 
 from core import mod_search as api
-from ui.qt_frame_anim import FrameAnim
+from ui.qt_frame_anim import FrameAnim, draw_slide, translate_slide
 from ui.qt_mod_style import ModTabBar, SingleLineLabel, fallback_icon, draw_icon
 from ui.qt_project_media import AnimatedImage, ImageCache, decode_image, discard_movie, play_visible
 from ui.qt_project_art import Landscape, PageEntrance, ReleaseDelegate
-from ui.qt_big_view import _SmoothWheel, _mix
+from ui.qt_project_versions import (VersionFilters, VersionTable, channel_name, download_link,
+                                    loader_names, primary_file)
+from ui.qt_big_view import _SolidListView, _mix
 from utils import fx
 from utils.i18n import tr, trp
 
@@ -233,7 +235,7 @@ def _markdown_prose(text, images):
     return "".join(parser.parts)
 
 
-class _Body(_SmoothWheel, W.QTextBrowser):
+class _Body(_SolidListView, W.QTextBrowser):
     """禁用本地资源和自动跳转。只显示由后台显式加载的图片。"""
 
     _RETRY_IMAGE = G.QTextFormat.UserProperty.value + 1
@@ -480,13 +482,14 @@ class _Photo(W.QLabel):
 
     def __init__(self):
         super().__init__()
-        self.slide = FrameAnim(self)
+        self.slide = FrameAnim(self, smooth_long_frames=True)
         self.slide.setStartValue(0.)
         self.slide.setEndValue(1.)
         self.slide.setEasingCurve(C.QEasingCurve.OutCubic)
         self.slide.valueChanged.connect(self._step)
         self.slide.finished.connect(self._settle)
         self._previous = None
+        self._blend = None
 
     def _step(self, value):
         self.progress = value
@@ -494,16 +497,23 @@ class _Photo(W.QLabel):
 
     def _settle(self):
         self.slide.stop()
-        self._previous = None
+        self._previous = self._blend = None
         self.update()
 
     def display(self, media, direction=0):
         if media is self.media:
             return
         duration = fx.ms(210, floor=0)
-        self._settle()
+        previous = None
         if direction and duration and media is not None and self.image is not None and self.isVisible():
-            self._previous = self.image
+            # 快速折返时沿用最后实际画出的合成帧，不能闪到尚未到达的终点。
+            if self._blend is not None:
+                previous = G.QPixmap.fromImage(self._blend)
+            else:
+                previous = self._previous if self._previous is not None else self.image
+        self._settle()
+        if previous is not None:
+            self._previous = previous
             self.direction = direction
             self.progress = 0.
             self.slide.setDuration(duration)
@@ -535,39 +545,57 @@ class _Photo(W.QLabel):
         play_visible(self.movie, False)
         super().hideEvent(event)
 
+    def resizeEvent(self, event):
+        self._settle()
+        super().resizeEvent(event)
+
     def paintEvent(self, event):
         if self.image is None:
             return super().paintEvent(event)
         with G.QPainter(self) as painter:
             painter.setRenderHint(G.QPainter.SmoothPixmapTransform)
-            if self._previous is not None:
-                distance = min(48, self.width() * .05) * self.direction
-                painter.setOpacity(1. - self.progress)
-                self._draw(painter, self._previous, -distance * self.progress)
-                painter.setOpacity(self.progress)
-                self._draw(painter, self.image, distance * (1 - self.progress))
-            else:
+            if self._previous is None:
                 self._draw(painter, self.image, 0)
+                return
+            # 复用一张透明层，只保留到翻图结束。直接叠两张半透明图会透出底色。
+            scale = self.devicePixelRatioF()
+            if self._blend is None or self._blend.devicePixelRatio() != scale:
+                self._blend = G.QImage(self.size() * scale, G.QImage.Format_ARGB32_Premultiplied)
+                self._blend.setDevicePixelRatio(scale)
+            self._blend.fill(Qt.transparent)
+            distance = min(48, self.width() * .05) * self.direction
+            with G.QPainter(self._blend) as layer:
+                layer.setRenderHint(G.QPainter.SmoothPixmapTransform)
+                offset = -distance * self.progress
+                if isinstance(self._previous, G.QPixmap):
+                    draw_slide(layer, self._previous, C.QPointF(offset, 0))
+                else:
+                    self._draw(layer, self._previous, offset)
+                # Source 配合全局透明度直接按比例插值两图的预乘颜色与 alpha。
+                layer.setCompositionMode(G.QPainter.CompositionMode_Source)
+                layer.setOpacity(self.progress)
+                target = self._draw(layer, self.image, distance * (1 - self.progress))
+                # 横图换竖图时也要同步淡出新图没有盖住的部分。
+                outside = G.QPainterPath()
+                outside.addRect(C.QRectF(self.rect()))
+                outside.addRect(target)
+                layer.setOpacity(1.)
+                layer.setCompositionMode(G.QPainter.CompositionMode_DestinationOut)
+                layer.fillPath(outside, G.QColor(0, 0, 0, round(255 * self.progress)))
+            painter.drawImage(0, 0, self._blend)
 
     def _draw(self, painter, image, offset):
         area = self.size() - C.QSize(24, 24)
         rect = C.QRect(C.QPoint(), image.size().scaled(area, Qt.KeepAspectRatio))
         rect.moveCenter(self.rect().center())
-        rect.translate(round(offset), 0)
+        painter.save()
+        translate_slide(painter, C.QPointF(offset, 0))
         painter.drawImage(rect, image)
+        painter.restore()
+        return C.QRectF(rect).translated(offset, 0.)
 
 
-class _Versions(_SmoothWheel, W.QTableWidget):
-    def wheel_px(self):
-        return self.verticalHeader().defaultSectionSize() * 2
-
-
-def _loaders(values):
-    names = {"neoforge": "NeoForge", "liteloader": "LiteLoader"}
-    return ", ".join(names.get(x, x.capitalize()) for x in values or [])
-
-
-class _ReleaseList(_SmoothWheel, W.QListWidget):
+class _ReleaseList(_SolidListView, W.QListWidget):
     def wheel_px(self):
         return max(56, self.sizeHintForRow(0))
 
@@ -605,7 +633,7 @@ class _Changelog(W.QWidget):
         self.card.setObjectName("releaseCard")
         layout.addWidget(self.card, 4)
         content = W.QVBoxLayout(self.card)
-        content.setContentsMargins(0, 0, 0, 0)
+        content.setContentsMargins(0, 0, 0, 9)
         content.setSpacing(0)
         self.head = W.QWidget()
         head = W.QGridLayout(self.head)
@@ -637,7 +665,7 @@ class _Changelog(W.QWidget):
         self.placeholder.setTextFormat(Qt.PlainText)
         content.addWidget(self.placeholder, 1)
         self.fill([])
-        self.show_version(-1, {})
+        self.show_version({})
 
     def fill(self, rows):
         self.rail.setVisible(len(rows) > 1)
@@ -647,25 +675,23 @@ class _Changelog(W.QWidget):
             for row in rows[:api.PROJECT_PAGE]:
                 number = row.get("version_number") or row.get("name") or "—"
                 date = (row.get("date_published") or "")[:10]
-                loaders = _loaders(row.get("loaders"))
+                loaders = loader_names(row.get("loaders"))
                 item = W.QListWidgetItem(number + "\n" + date)
                 item.setData(Qt.UserRole, loaders)
                 item.setToolTip(item.text() + "  " + loaders)
                 self.history.addItem(item)
             self.history.scrollToTop()
 
-    def show_version(self, index, version):
-        with C.QSignalBlocker(self.history):
-            self.history.setCurrentRow(index)
+    def show_version(self, version):
         for widget in (self.head, self.rule, self.body):
             widget.setVisible(bool(version))
         self.placeholder.setVisible(not version)
         if not version:
-            self.body.markdown("")
+            if not self.body.document().isEmpty():
+                self.body.markdown("")
             return
         self.title.setText(version.get("name") or version.get("version_number") or tr("更新日志"))
-        kind = {"release": tr("正式版"), "beta": tr("测试版"), "alpha": tr("预览版")}.get(
-            version.get("version_type"), "")
+        kind = channel_name(version.get("version_type"))
         self.kind.setText(kind)
         self.kind.setVisible(bool(kind))
         self.kind.setProperty("channel", version.get("version_type", ""))
@@ -673,7 +699,7 @@ class _Changelog(W.QWidget):
         self.kind.style().polish(self.kind)
         number = version.get("version_number") or ""
         games = ", ".join(version.get("game_versions") or [])
-        loader = _loaders(version.get("loaders"))
+        loader = loader_names(version.get("loaders"))
         title = self.title.text().casefold()
         self.meta.setText("    ·    ".join(filter(None, (
             number if number.casefold() not in title else "",
@@ -703,6 +729,8 @@ class ProjectPage(W.QWidget):
         self.project = None
         self.inline_cache = ImageCache()
         self.pages = {}
+        self._page_positions = {}
+        self._log_dirty = False
         self.gallery = []
         self.photos = ImageCache()
         self.closed = False
@@ -757,6 +785,9 @@ class ProjectPage(W.QWidget):
         self.tabs = W.QTabWidget()
         self.tabs.setDocumentMode(True)
         self.tabs.setTabBar(ModTabBar())
+        self.version_filters = VersionFilters(filters)
+        self.tabs.setCornerWidget(self.version_filters)
+        self.version_filters.changed.connect(self._filter_versions)
         self.entrance = PageEntrance(self.tabs)
         self._last_tab = 0
         self._photo_direction = 0
@@ -764,18 +795,8 @@ class ProjectPage(W.QWidget):
         self.body = _Body()
         self.body.setPlainText(tr("正在加载项目…"))
         self.tabs.addTab(self.body, tr("描述"))
-        self.versions = _Versions(0, 4)
-        self.versions.setVerticalScrollMode(W.QAbstractItemView.ScrollPerPixel)
-        self.versions.setHorizontalHeaderLabels([tr("版本"), "Minecraft", tr("加载器"), tr("发布日期")])
-        self.versions.horizontalHeader().setSectionResizeMode(W.QHeaderView.Stretch)
-        self.versions.verticalHeader().hide()
-        self.versions.verticalHeader().setDefaultSectionSize(42)
-        self.versions.setEditTriggers(W.QAbstractItemView.NoEditTriggers)
-        self.versions.setSelectionBehavior(W.QAbstractItemView.SelectRows)
-        self.versions.setSelectionMode(W.QAbstractItemView.SingleSelection)
-        self.versions.setShowGrid(False)
-        self.versions.setAlternatingRowColors(True)
-        self.versions.cellDoubleClicked.connect(self._show_log)
+        self.versions = VersionTable(theme)
+        self.versions.logRequested.connect(self._show_log)
         self.tabs.addTab(self.versions, tr("版本"))
         self.changes = _Changelog()
         self.log = self.changes.body
@@ -794,16 +815,23 @@ class ProjectPage(W.QWidget):
         self.next = W.QPushButton("›")
         self.counter = W.QLabel()
         self.open_version = W.QPushButton(tr("版本详情 ↗"))
+        self.copy_link = W.QPushButton(tr("复制下载链接"))
+        self.copy_link.setObjectName("primary")
+        self.copy_link.clicked.connect(self._copy_link)
+        self._copied = C.QTimer(self, singleShot=True, interval=1500)
+        self._copied.timeout.connect(self._reset_copy)
         self.retry.clicked.connect(self._retry)
         self.previous.clicked.connect(lambda: self._move(-1))
         self.next.clicked.connect(lambda: self._move(1))
         self.open_version.clicked.connect(self._version_link)
-        for widget in (self.retry, self.open_version, self.previous, self.counter, self.next):
+        for widget in (self.retry, self.open_version, self.copy_link, self.previous, self.counter, self.next):
             nav.addWidget(widget)
         layout.addLayout(nav)
         self.tabs.currentChanged.connect(self._tab_changed)
-        self.versions.currentCellChanged.connect(self._select_version)
+        self.versions.currentCellChanged.connect(self._row_changed)
         self.changes.history.currentRowChanged.connect(self._choose_release)
+        for view in (self.body, self.versions, self.changes.history, self.log):
+            view.verticalScrollBar().valueChanged.connect(self._scrolled)
         for button in self.findChildren(W.QPushButton):
             button.setCursor(Qt.PointingHandCursor)
             button.setAutoDefault(False)
@@ -839,6 +867,8 @@ class ProjectPage(W.QWidget):
         self.photo._settle()
         bg, fg, surface, muted = th["bg"], th["fg"], th["entry_bg"], th["muted_fg"]
         self.background = bg
+        self.versions.set_theme(th)
+        self.version_filters.set_theme(th)
         self.changes.history.theme = th
         self.changes.history.viewport().update()
         selected, active = th["card_sel_bg"], th["card_sel_fg"]
@@ -873,15 +903,13 @@ class ProjectPage(W.QWidget):
             QTextBrowser,QTableWidget,_Photo {{background:{surface};border:1px solid {edge};border-radius:12px;
                  padding:6px;alternate-background-color:{bg};selection-background-color:{selected};
                  selection-color:{active}}}
-            QHeaderView::section {{background:{surface};color:{muted};padding:9px;border:0}}
+            QHeaderView::section {{background:{surface};color:{muted};padding:9px 2px;border:0;font-weight:bold}}
+            QHeaderView::section:first {{padding-left:17px}}
             QTableWidget {{outline:0}}
-            QTableWidget::item {{padding:0 5px;border:0}}
             QFrame#rail,QFrame#releaseCard {{background:{surface};border:1px solid {edge};border-radius:12px}}
             QFrame#rule {{background:{edge};border:none}}
-            QListWidget {{color:{fg};background:transparent;border:0;outline:0;padding:0}}
-            QTextBrowser#changes {{background:transparent;border:none;padding:2px;border-radius:0}}
-            QTableWidget::item:hover {{background:{hover}}}
-            QTableWidget::item:selected {{background:{selected};color:{active}}}
+            QListWidget {{color:{fg};background:{surface};border:0;outline:0;padding:0}}
+            QTextBrowser#changes {{background:{surface};border:none;padding:2px;border-radius:0}}
             QPushButton {{padding:7px 12px;border:1px solid {edge};border-radius:9px;background:{surface}}}
             QPushButton#primary {{font-weight:bold;background:{selected};color:{active}}}
             QPushButton:hover,QPushButton#primary:hover {{background:{hover};color:{fg}}}
@@ -951,6 +979,7 @@ class ProjectPage(W.QWidget):
                 self.body.setPlainText(self.hit.get("description") or tr("（该模组未提供描述）"))
             else:
                 self._stats(data)
+                self.version_filters.populate(data, self.version_filters.values())
                 self.subtitle.setText(data.get("description") or self.subtitle.text())
                 self.body.markdown(data.get("body") or self.subtitle.text() or tr("（该模组未提供描述）"))
                 self.gallery = [x for x in data.get("gallery") or [] if api.project_image_url(x.get("url"))]
@@ -965,6 +994,11 @@ class ProjectPage(W.QWidget):
                         browser.put_image(url, data)
                     else:
                         browser.image_failed(url)
+            # 后台图片返回时，不能为无关的版本表或图库多截一次整页快照。
+            visible = {0: self.body, 2: self.log}.get(self.tabs.currentIndex())
+            if visible is None or url not in visible.urls:
+                self._load_inline()
+                return
         elif key[0] == "photo":
             self.photos.store(key[1], data, self.photo_index)
             if self.tabs.currentIndex() != 3:
@@ -972,31 +1006,40 @@ class ProjectPage(W.QWidget):
             if key[1] != self.photo_index:
                 self._load_gallery()
                 return
-        else:
+        elif key[0] == "versions":
+            if key[2] != self.version_filters.values():
+                return
             self.pages[key[1]] = data
             if self.page != key[1]:
                 return
             self._fill_versions(data or [])
         self._render()
 
+    def _filter_versions(self):
+        # 项目内的筛选不改上层搜索条件。切换后旧响应不能覆盖同页码的新结果。
+        self.entrance.finish()
+        self.pages.clear()
+        self._page_positions.clear()
+        self.page = self.version_row = 0
+        self._fill_versions([])
+        self._render()
+
     def _fill_versions(self, rows):
-        self.versions._sw_cancel()
         self.changes.fill(rows)
-        with C.QSignalBlocker(self.versions):
-            self.versions.setRowCount(0)
-            self.versions.setRowCount(min(len(rows), api.PROJECT_PAGE))
-            for row, version in enumerate(rows[:api.PROJECT_PAGE]):
-                fields = (version.get("version_number"), ", ".join(version.get("game_versions") or []),
-                          _loaders(version.get("loaders")), (version.get("date_published") or "")[:10])
-                for col, value in enumerate(fields):
-                    item = W.QTableWidgetItem(value or "—")
-                    item.setTextAlignment(Qt.AlignCenter)
-                    item.setToolTip(value or "")
-                    self.versions.setItem(row, col, item)
-            if rows:
-                self.versions.selectRow(min(self.version_row, self.versions.rowCount() - 1))
-            self.versions.scrollToTop()
+        self.versions.fill(rows[:api.PROJECT_PAGE], self.version_row)
         self._select_version()
+
+    def _row_changed(self, row, column, previous, old_column):
+        if row != previous:
+            self._select_version()
+            if self.tabs.currentIndex() == 1:
+                self.entrance.finish()
+                self._render()
+
+    def _scrolled(self):
+        # 切页后立即滚动时要直接看到列表位移，不能让入场快照挡住前几帧。
+        if self.entrance.isVisible() and self.sender().isVisible():
+            self.entrance.finish()
 
     def _selected(self):
         rows = self.pages.get(self.page) or []
@@ -1004,11 +1047,14 @@ class ProjectPage(W.QWidget):
         return rows[row] if 0 <= row < len(rows) else {}
 
     def _select_version(self):
-        version = self._selected()
-        if version:
+        self._reset_copy()
+        if self._selected():
             self.version_row = self.versions.currentRow()
-        self.changes.show_version(self.versions.currentRow(), version)
-        self.open_version.setEnabled(bool(version.get("id")))
+        # 在页签获得焦点前同步时间线，避免 Qt 自动选择首项覆盖当前行。
+        with C.QSignalBlocker(self.changes.history):
+            self.changes.history.setCurrentRow(self.versions.currentRow())
+        # 方向键浏览版本时，不在后台反复排版整篇更新日志。
+        self._log_dirty = True
 
     def _choose_release(self, row):
         if row < 0 or row == self.version_row:
@@ -1037,9 +1083,20 @@ class ProjectPage(W.QWidget):
         self.entrance.finish()
         super().hideEvent(event)
 
-    def _show_log(self, row, column):
+    def _show_log(self, row):
         self.versions.selectRow(row)
         self.tabs.setCurrentIndex(2)
+
+    def _copy_link(self):
+        url = download_link(self._selected())
+        if url:
+            W.QApplication.clipboard().setText(url)
+            self.copy_link.setText(tr("已复制链接"))
+            self._copied.start()
+
+    def _reset_copy(self):
+        self._copied.stop()
+        self.copy_link.setText(tr("复制下载链接"))
 
     def _home(self):
         webbrowser.open(self.project_url)
@@ -1059,9 +1116,19 @@ class ProjectPage(W.QWidget):
         elif self.tabs.currentIndex() == 2 and 0 <= self.version_row + offset < self.versions.rowCount():
             self.versions.selectRow(self.version_row + offset)
         else:
-            self.version_row = api.PROJECT_PAGE - 1 if offset < 0 and self.tabs.currentIndex() == 2 else 0
+            listing = self.tabs.currentIndex() == 1
+            bar = self.versions.verticalScrollBar()
+            if listing and self.versions.rowCount():
+                self._page_positions[self.page] = (self.version_row, bar.value())
             self.page += offset
+            # 列表翻页记住上次读到的位置。日志跨页则顺着版本顺序读。
+            if listing:
+                self.version_row, top = self._page_positions.get(self.page, (0, 0))
+            else:
+                self.version_row = api.PROJECT_PAGE - 1 if offset < 0 else 0
             self._fill_versions(self.pages.get(self.page) or [])
+            if listing and top:
+                bar.setValue(top)
         self._render()
         if self.tabs.currentIndex() == 2 and self._selected():
             self.entrance.play(self.changes.card, offset, self.background, vertical=True)
@@ -1082,29 +1149,32 @@ class ProjectPage(W.QWidget):
         self._render()
 
     def _render(self):
-        self._load_inline()
         tab = self.tabs.currentIndex()
+        if tab == 2 and self._log_dirty:
+            self._log_dirty = False
+            self.changes.show_version(self._selected())
+        self._load_inline()
         versions = tab in (1, 2)
-        self.open_version.setVisible(versions)
+        self.version_filters.setVisible(versions)
+        self.open_version.setVisible(versions and bool(self._selected()))
         self.open_version.setEnabled(bool(self._selected().get("id")))
+        self.copy_link.setVisible(tab == 1 and bool(download_link(self._selected())))
         failed = False
         note = tr("加载中…")
         counter = ""
         if versions:
+            filters = self.version_filters.values()
             if self.page not in self.pages:
-                self._request(("versions", self.page),
-                              partial(api.fetch_modrinth_versions, self.pid, self.page, *self.filters))
+                self._request(("versions", self.page, filters),
+                              partial(api.fetch_modrinth_versions, self.pid, self.page, *filters))
             rows = self.pages.get(self.page)
             failed = self.page in self.pages and rows is None
-            mc, loader = self.filters
-            context = " · ".join(filter(None, (mc, _loaders([loader]) if loader else "")))
             if rows:
-                note = tr("双击版本查看更新日志") if tab == 1 else tr("当前版本的更新日志")
+                note = ((primary_file(self._selected()).get("filename") or tr("双击版本查看更新日志"))
+                        if tab == 1 else tr("当前版本的更新日志"))
                 counter = trp("第 {0} 页", self.page + 1)
             elif rows == []:
                 note = tr("没有符合筛选条件的版本。")
-            if context:
-                note = context + "    ·    " + note
             self.previous.setEnabled(self.page > 0)
             self.next.setEnabled(len(rows or []) > api.PROJECT_PAGE)
             if tab == 2 and rows:
@@ -1148,9 +1218,11 @@ class ProjectPage(W.QWidget):
             note = tr("部分图片未能加载。")
         if tab == 3:
             self.photo.setText("" if self.photo.image is not None else note)
+        if tab == 1 and not self.versions.rowCount():
+            self.versions.empty.setText(note)
         if tab == 2 and not self._selected():
             self.changes.placeholder.setText(note)
-        self.note.setText(note)
+        self.note.setText("" if versions and not self._selected() else note)
         self.retry.setVisible(failed)
         self.counter.setText(counter)
         titles = {2: (tr("上一个版本"), tr("下一个版本")), 3: (tr("上一张"), tr("下一张"))}

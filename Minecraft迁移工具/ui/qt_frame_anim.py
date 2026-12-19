@@ -46,16 +46,25 @@ def _frame_ms(widget):
     return anim.frame_ms(_window(widget))
 
 
-def draw_slide(painter, pixmap, offset):
-    """平移切页快照，静止帧保持逐像素清晰。"""
-    painter.save()
-    device_y = offset * painter.device().devicePixelRatioF()
-    if abs(device_y - round(device_y)) > 0.001:
+def translate_slide(painter, point):
+    """高 DPI 和原尺寸图片都保留亚像素位移，静止时按物理像素对齐。"""
+    scale = painter.device().devicePixelRatioF()
+    device = point * scale
+    fractional = (device - QtCore.QPointF(device.toPoint())).manhattanLength() > .001
+    painter.translate(point)
+    if fractional or scale != 1:
+        painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
+    if fractional:
         # Qt 栅格后端对纯平移直接取整，即使指定 SmoothPixmapTransform。
         # 微小缩放让它走双线性采样，万像素高度的误差也只有 0.0001px。
-        painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
         painter.scale(1.0, 1.00000001)
-    painter.drawPixmap(QtCore.QPointF(0, offset), pixmap)
+
+
+def draw_slide(painter, pixmap, offset):
+    """平移切页快照。数值沿用纵向偏移，QPointF 支持横向和纵向亚像素。"""
+    painter.save()
+    translate_slide(painter, offset if isinstance(offset, QtCore.QPointF) else QtCore.QPointF(0, offset))
+    painter.drawPixmap(0, 0, pixmap)
     painter.restore()
 
 

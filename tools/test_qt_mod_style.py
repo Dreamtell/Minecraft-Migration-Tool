@@ -187,6 +187,10 @@ class ModStyleTests(unittest.TestCase):
                 patch.object(view.QtCore.QThreadPool, "globalInstance"):
             win.btn_online.click()
             pages = win.pages
+            tabs = pages.detail.tabs
+            self.assertEqual(tabs.currentIndex(), 1)
+            self.assertIsNone(tabs.currentWidget().graphicsEffect())
+            self.assertEqual(tabs.tabBar()._slide.state(), view.QtCore.QAbstractAnimation.Stopped)
             pages.reveal.anim.setCurrentTime(pages.reveal.anim.duration())
             host = pages.detail
             p = host._search_panel
@@ -251,7 +255,7 @@ class ModStyleTests(unittest.TestCase):
             for tab, widget in enumerate((d.body, d.versions, d.log)):
                 d.tabs.setCurrentIndex(tab)
                 if tab == 1:
-                    d._received(("versions", 0), [dict(id=str(i), changelog=content) for i in range(10)])
+                    d._received(("versions", 0, d.filters), [dict(id=str(i), changelog=content) for i in range(10)])
                 app.processEvents()
                 bar = widget.verticalScrollBar()
                 self.assertGreater(bar.maximum(), 30)
@@ -299,12 +303,12 @@ class ModStyleTests(unittest.TestCase):
             task = pool.return_value.start.call_args.args[0]
             self.assertEqual(task.fetch.args, ("test", 0, "1.20.1", "fabric"))
             rows = [dict(id=str(i), version_number=str(i), changelog=f"log-{i}") for i in range(11)]
-            d._received(("versions", 0), rows)
+            d._received(("versions", 0, d.filters), rows)
             self.assertEqual(d.versions.rowCount(), 10)
             d.versions.cellDoubleClicked.emit(9, 0)
             self.assertIn("log-9", d.log.toPlainText())
             d.next.click()
-            d._received(("versions", 1), rows[10:])
+            d._received(("versions", 1, d.filters), rows[10:])
             self.assertIn("log-10", d.log.toPlainText())
             self.assertFalse(d.next.isEnabled())
             d.previous.click()
@@ -441,7 +445,7 @@ class ModStyleTests(unittest.TestCase):
             self.assertIn("MIT", d.note.text())
             self.assertEqual(d.body.toPlainText(), "See details")
             d.tabs.setCurrentIndex(2)
-            d._received(("versions", 0), [dict(id="abc", changelog="[link](https://modrinth.com)")])
+            d._received(("versions", 0, d.filters), [dict(id="abc", changelog="[link](https://modrinth.com)")])
             for theme in (LIGHT_THEME, DARK_THEME, LIGHT_THEME):
                 p.set_theme(theme)
                 for doc in (d.body, d.log):

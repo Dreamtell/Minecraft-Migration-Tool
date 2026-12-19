@@ -99,7 +99,7 @@ class ProjectTests(unittest.TestCase):
         rows[0]["changelog"] = f"![demo]({a})"
         rows[1]["changelog"] = f"![demo]({b})"
         d.tabs.setCurrentIndex(1)
-        d._received(("versions", 0), rows)
+        d._received(("versions", 0, d.filters), rows)
         self.assertNotIn(("body", a), d.pending)
         d.tabs.setCurrentIndex(2)
         self.assertIn(("body", a), d.pending)
@@ -149,6 +149,34 @@ class ProjectTests(unittest.TestCase):
         d.close()
         d._received(("photo", 2), picture("blue"))
         self.assertFalse(d.photos)
+
+    def test_gallery_true_crossfade_and_interrupt(self):
+        d = self.d
+        self.gallery(2)
+        photo = d.photo
+        first = G.QImage(400, 135, G.QImage.Format_RGB32)
+        first.fill(C.Qt.red)
+        second = G.QImage(150, 240, G.QImage.Format_RGB32)
+        second.fill(C.Qt.blue)
+        d._received(("photo", 0), first)
+        d._received(("photo", 1), second)
+        d.next.click()
+        photo.slide.setCurrentTime(round(photo.slide.duration() * .2063))
+        before = photo.grab().toImage()
+        center = before.pixelColor(before.rect().center())
+        self.assertAlmostEqual(center.red(), 128, delta=4)
+        self.assertAlmostEqual(center.blue(), 128, delta=4)
+        self.assertLess(center.green(), 3)
+        blend = photo._blend
+        edge = blend.pixelColor(blend.width() // 5, blend.height() // 2)
+        self.assertAlmostEqual(edge.alpha(), 128, delta=4)
+        self.assertEqual(edge.red(), 255)
+        d.previous.click()
+        after = photo.grab().toImage()
+        self.assertEqual(after.pixelColor(after.rect().center()), center)
+        d.tabs.setCurrentIndex(0)
+        self.assertIsNone(photo._blend)
+        self.assertIsNone(photo._previous)
 
     def test_gallery_animation_and_memory_limits(self):
         d = self.d
@@ -213,7 +241,7 @@ class ProjectTests(unittest.TestCase):
     def test_opaque_transition_interrupt_and_theme(self):
         d = self.d
         d.tabs.setCurrentIndex(1)
-        d._received(("versions", 0), versions())
+        d._received(("versions", 0, d.filters), versions())
         d.versions.cellDoubleClicked.emit(2, 0)
         motion = d.entrance
         self.assertIs(motion.target, d.changes)
@@ -241,10 +269,160 @@ class ProjectTests(unittest.TestCase):
         self.assertFalse(motion.isVisible())
         self.assertEqual(d.tabs.tabBar()._slide.state(), C.QAbstractAnimation.Stopped)
 
+    def test_version_filters_reject_late_pages_and_retry_current_query(self):
+        d = self.d
+        f = d.version_filters
+        self.assertFalse(f.isVisible())
+        d.tabs.setCurrentIndex(1)
+        first = self.pool.start.call_args.args[0]
+        self.assertEqual(first.fetch.args, ("test", 0, "1.20.1", "forge"))
+        d._received("project", dict(id="test", game_versions=["1.20.1", "1.21.1"],
+                                    loaders=["fabric", "forge"]))
+        self.assertTrue(f.isVisible())
+        self.assertEqual(f.game.itemData(1), "1.21.1")
+        self.assertEqual(f.values(), d.filters)
+        self.assertEqual(self.pool.start.call_count, 2)
+        d._received(first.key, versions(11))
+        d.next.click()
+        previous_page = self.pool.start.call_args.args[0]
+        self.assertEqual(previous_page.fetch.args[1], 1)
+        f.game.setCurrentIndex(f.game.findData("1.21.1"))
+        previous_filter = self.pool.start.call_args.args[0]
+        f.loader.setCurrentIndex(f.loader.findData("fabric"))
+        current = self.pool.start.call_args.args[0]
+        self.assertEqual(current.fetch.args, ("test", 0, "1.21.1", "fabric"))
+        self.assertEqual(d.page, 0)
+        self.assertTrue(d.versions.empty.isVisible())
+        self.assertFalse(d.open_version.isVisible())
+        d._received(current.key, versions(2))
+        d._received(previous_page.key, versions(9))
+        d._received(previous_filter.key, None)
+        self.assertEqual(d.versions.rowCount(), 2)
+        self.assertNotIn(1, d.pages)
+        self.assertFalse(d.retry.isVisible())
+        d.tabs.setCurrentIndex(2)
+        self.assertTrue(f.isVisible())
+        f.loader.setCurrentIndex(0)
+        latest = self.pool.start.call_args.args[0]
+        self.assertEqual(latest.fetch.args, ("test", 0, "1.21.1", ""))
+        d._received(latest.key, None)
+        self.assertTrue(d.retry.isVisible())
+        d.retry.click()
+        self.assertEqual(self.pool.start.call_args.args[0].key, latest.key)
+        d._received(latest.key, [])
+        d.tabs.setCurrentIndex(1)
+        self.assertIn("没有符合", d.versions.empty.text())
+        self.assertTrue(d.versions.horizontalHeader().isHidden())
+        self.assertFalse(d.note.text())
+        self.assertFalse(d.pending)
+        d.tabs.setCurrentIndex(0)
+        self.assertFalse(f.isVisible())
+        self.assertEqual(d.filters, ("1.20.1", "forge"))
+
+    def test_version_primary_file_and_log_actions(self):
+        d = self.d
+        t = d.versions
+        rows = versions()
+        url = URL + "versions/v/release.jar"
+        rows[0]["files"] = [dict(filename="sources.jar", url=URL + "sources.jar"),
+                            dict(filename="release.jar", primary=True, size=2048, url=url)]
+        rows[1].update(version_number=rows[0]["version_number"], loaders=["fabric", "quilt"],
+                       files=[dict(filename="other.jar", url=URL + "other.jar")])
+        rows[2]["files"] = [dict(url=url), dict(url=URL + "other.jar")]
+        rows[3]["files"] = [dict(url="https://example.org/a.jar", primary=True)]
+        d.tabs.setCurrentIndex(1)
+        with patch.object(d.log, "markdown", wraps=d.log.markdown) as render:
+            d._received(("versions", 0, d.filters), rows)
+            app.processEvents()
+            self.assertEqual(d.note.text(), "release.jar")
+            self.assertIn("2.0 KB", t.item(0, 0).toolTip())
+            self.assertTrue(d.copy_link.isVisible())
+            with patch.object(project.W.QApplication, "clipboard") as clipboard:
+                d.copy_link.click()
+                self.assertEqual(d.copy_link.text(), "已复制链接")
+                t.setFocus()
+                QTest.keyClick(t, C.Qt.Key_Down)
+                self.assertEqual(d.note.text(), "other.jar")
+                self.assertEqual(d.copy_link.text(), "复制下载链接")
+                for row in (2, 3):
+                    t.selectRow(row)
+                    self.assertFalse(d.copy_link.isVisible())
+                    d._copy_link()
+                clipboard.return_value.setText.assert_called_once_with(url)
+            render.assert_not_called()
+            QTest.mouseClick(t.viewport(), C.Qt.LeftButton, pos=t.visualRect(t.model().index(1, 4)).center())
+            self.assertEqual(d.tabs.currentIndex(), 2)
+            self.assertEqual(d.changes.history.currentRow(), 1)
+            self.assertIn("Update 1", d.log.toPlainText())
+            render.assert_called_once()
+            d.tabs.setCurrentIndex(1)
+            QTest.keyClick(t, C.Qt.Key_Down)
+            QTest.keyClick(t, C.Qt.Key_Return)
+            self.assertIn("Update 2", d.log.toPlainText())
+
+    def test_scroll_takes_over_transition_and_hidden_images_do_not_repaint_it(self):
+        d = self.d
+        url = URL + "badge.png"
+        d._received("project", dict(id="test", body=f"![badge]({url})"))
+        d.tabs.setCurrentIndex(1)
+        d._received(("versions", 0, d.filters), versions(10))
+        self.assertTrue(d.entrance.isVisible())
+        snapshot = d.entrance.snapshot
+        d._received(("body", url), picture("red"))
+        self.assertIs(snapshot, d.entrance.snapshot)
+        d.versions.verticalScrollBar().setValue(30)
+        self.assertIsNone(d.entrance.snapshot)
+
+    def test_cached_version_rows_theme_and_page_position(self):
+        d = self.d
+        t = d.versions
+        d.tabs.setCurrentIndex(1)
+        d._received(("versions", 0, d.filters), versions(11))
+        app.processEvents()
+        t.grab()
+        first = t._tiles[0][1]
+        t.grab()
+        self.assertIs(first, t._tiles[0][1])
+        d.set_theme(LIGHT_THEME)
+        app.processEvents()
+        t.grab()
+        self.assertIsNot(first, t._tiles[0][1])
+        self.assertTrue(t.viewport().autoFillBackground())
+        t.selectRow(8)
+        bar = t.verticalScrollBar()
+        top = bar.value()
+        self.assertGreater(top, 0)
+        d.next.click()
+        d._received(("versions", 1, d.filters), versions(3))
+        d.previous.click()
+        self.assertEqual(t.currentRow(), 8)
+        self.assertEqual(bar.value(), top)
+        d.version_filters.game.setCurrentIndex(0)
+        d._received(self.pool.start.call_args.args[0].key, versions(11))
+        self.assertEqual(t.currentRow(), 0)
+        self.assertEqual(bar.value(), 0)
+
+    def test_gallery_subpixel_motion_at_native_size(self):
+        photo = project._Photo()
+        self.addCleanup(photo.deleteLater)
+        photo.resize(40, 40)
+        src = G.QImage(16, 16, G.QImage.Format_RGB32)
+        src.fill(C.Qt.black)
+        with G.QPainter(src) as painter:
+            painter.fillRect(4, 0, 8, 16, C.Qt.white)
+        samples = []
+        for step in range(5):
+            out = G.QImage(40, 40, G.QImage.Format_RGB32)
+            out.fill(C.Qt.black)
+            with G.QPainter(out) as painter:
+                photo._draw(painter, src, step / 4)
+            samples.append(out.pixelColor(16, 14).red())
+        self.assertTrue(all(a > b for a, b in zip(samples, samples[1:])), samples)
+
     def test_timeline_selection_and_page_boundaries(self):
         d = self.d
         d.tabs.setCurrentIndex(1)
-        d._received(("versions", 0), versions(11))
+        d._received(("versions", 0, d.filters), versions(11))
         d.versions.cellDoubleClicked.emit(2, 0)
         timeline = d.changes.history
         self.assertEqual(timeline.currentRow(), 2)
@@ -259,7 +437,7 @@ class ProjectTests(unittest.TestCase):
         d.next.click()
         self.assertEqual(d.page, 1)
         self.assertTrue(d.changes.placeholder.isVisible())
-        d._received(("versions", 1), versions(1))
+        d._received(("versions", 1, d.filters), versions(1))
         self.assertTrue(d.changes.rail.isHidden())
         self.assertFalse(d.next.isEnabled())
         d.previous.click()

@@ -1,14 +1,16 @@
 """Modrinth 项目页的像素山谷、版本时间线和切换过渡。"""
+from functools import lru_cache
 from random import Random
 
 from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 
-from ui.qt_frame_anim import FrameAnim
+from ui.qt_frame_anim import FrameAnim, draw_slide
 from utils import fx
 
 Qt = C.Qt
 
 
+@lru_cache(maxsize=2)
 def _valley(night):
     """以一个像素为一格画远山、湖面和林中小屋。只在昼夜切换时重画。"""
     rng = Random(97)
@@ -148,7 +150,7 @@ class PageEntrance(W.QWidget):
         self.hide()
         self.target = None
         self.snapshot = None
-        self.anim = FrameAnim(self)
+        self.anim = FrameAnim(self, smooth_long_frames=True)
         self.anim.setStartValue(0.)
         self.anim.setEndValue(1.)
         self.anim.setEasingCurve(C.QEasingCurve.OutCubic)
@@ -167,8 +169,8 @@ class PageEntrance(W.QWidget):
             return
         self.target = target
         self.background = G.QColor(background)
-        self.offset = (C.QPoint(0, min(16, target.height() // 20)) if vertical
-                       else C.QPoint(min(40, target.width() // 24), 0)) * direction
+        self.offset = (C.QPointF(0, min(16, target.height() // 20)) if vertical
+                       else C.QPointF(min(40, target.width() // 24), 0)) * direction
         self.refresh()
         self.progress = 0.
         self.raise_()
@@ -177,11 +179,14 @@ class PageEntrance(W.QWidget):
         self.anim.start()
 
     def refresh(self):
-        # 加载结果可能在过渡中途到达，更新目标快照而不重新计时。
         if self.target is not None:
             origin = self.target.mapTo(self.parentWidget(), C.QPoint())
             self.setGeometry(C.QRect(origin, self.target.size()))
             self.snapshot = self.target.grab()
+            # 首次排版若恰好赶在第一拍之前，不让抓图耗时吃掉开头的位移。
+            # 已经动起来的页面只换快照，后续资源到达不重启动画。
+            if self.anim.state() == C.QAbstractAnimation.Running and self.progress == 0.:
+                self.anim.setCurrentTime(0)
 
     def _step(self, value):
         self.progress = value
@@ -193,7 +198,7 @@ class PageEntrance(W.QWidget):
             if self.snapshot is not None:
                 # 首帧即显示目标页，避免快速连点时整块内容闪空。
                 p.setOpacity(.55 + .45 * self.progress)
-                p.drawPixmap(self.offset * (1. - self.progress), self.snapshot)
+                draw_slide(p, self.snapshot, self.offset * (1. - self.progress))
 
 
 class ReleaseDelegate(W.QStyledItemDelegate):
