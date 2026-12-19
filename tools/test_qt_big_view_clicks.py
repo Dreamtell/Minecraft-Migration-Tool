@@ -114,6 +114,23 @@ class CardClickTests(unittest.TestCase):
         self.send(kind, stamp, pos)
         self.send(QtCore.QEvent.MouseButtonRelease, stamp + 30, pos)
 
+    def test_overview_keeps_missing_and_failed_red_when_checked(self):
+        store = self.win.store
+        store.at(0).status = "❌ 缺失"
+        store.at(1).status = "✅ 存在"
+        store.at(1).failed = True
+        store.at(2).status = "✅ 存在"
+        self.win._refresh_overview()
+        red = self.win.theme["fail_fg"]
+        blue = self.win.theme["card_sel_bar"]
+        self.click(1000)
+        self.assertTrue(store.at(0).checked)
+        self.assertEqual(self.win.overview._colors[0], red)
+        self.win._on_check("all")
+        self.assertEqual(self.win.overview._colors[:3], [red, red, blue])
+        self.win._on_check("none")
+        self.assertEqual(self.win.overview._colors[:2], [red, red])
+
     def test_slow_native_double_is_two_immediate_toggles(self):
         self.click(1000)
         self.assertTrue(self.win.store.at(0).checked)

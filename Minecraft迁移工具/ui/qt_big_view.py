@@ -553,7 +553,7 @@ class Store(QtCore.QObject):
         """右侧总览条的配色：**每个当前显示的行**一个颜色（顺序 = 屏幕上的顺序）。
 
         "正常"的行给 `(色, 半透明)` 淡下去（存在 → 绿、未检测 → 灰），
-        需要一眼看到的给原色：勾选蓝、缺失红、新加橙。
+        原色按优先级显示：缺失或失败红、勾选蓝、新加橙。
         """
         th = dict(theme or {})
         选 = th.get("card_sel_bar", "#2f7fd1")
@@ -565,10 +565,10 @@ class Store(QtCore.QObject):
         出 = []
         for i in self.order:
             it = self.items[i]
-            if it.checked:
-                出.append(选)
-            elif it.status == "❌ 缺失" or it.failed:
+            if it.status == "❌ 缺失" or it.failed:
                 出.append(缺)
+            elif it.checked:
+                出.append(选)
             elif it.is_new:
                 出.append(新)
             elif it.status == "✅ 存在":
