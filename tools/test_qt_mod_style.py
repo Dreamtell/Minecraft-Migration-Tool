@@ -209,6 +209,18 @@ class ModStyleTests(unittest.TestCase):
                 self.assertTrue(p.btn_page.isEnabled())
                 self.assertEqual(p._current()["title"], "Alpha")
 
+    def test_search_in_progress_keeps_emphasis_when_theme_changes(self):
+        panel = self.panel
+        panel.entry.setText("Alpha")
+        with patch.object(view.QtCore.QThreadPool, "globalInstance"):
+            panel.search()
+            self.dialog.set_theme(DARK_THEME)
+            self.assertIn(DARK_THEME["fg"], panel.status.styleSheet())
+            self.assertIn("font-weight:bold", panel.status.styleSheet())
+            self.assertEqual(panel.search_bar._color.name(), DARK_THEME["card_sel_bar"])
+            panel._on_error("offline")
+            self.assertIn(DARK_THEME["muted_fg"], panel.status.styleSheet())
+
     def test_off_and_repeated_search(self):
         fx.set_level("off")
         self.dialog.tabs.setCurrentIndex(1)

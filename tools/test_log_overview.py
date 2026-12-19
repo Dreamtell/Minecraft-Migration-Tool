@@ -117,11 +117,14 @@ class LogOverviewTests(unittest.TestCase):
         self.assertLess(self.text.yview()[0], 0.2)
 
     def test_theme_switch_repaints(self):
-        self.ov.set_theme(LIGHT_THEME)
-        _pump_until(self.root, lambda: self.ov.cget("bg") == LIGHT_THEME.get("bg")
-                    and len(self.ov.find_all()) > 0, 0.5)
-        self.assertEqual(self.ov.cget("bg"), LIGHT_THEME.get("bg"))
-        self.assertGreater(len(self.ov.find_all()), 0)
+        for theme in (LIGHT_THEME, DARK_THEME, dict(DARK_THEME, accent="#8056de")):
+            self.ov.set_theme(theme)
+            self.assertEqual(self.ov.cget("bg"), theme["bg"])
+            box, top, bottom = self.ov._box_items
+            accent = theme.get("accent", theme["card_sel_bar"])
+            self.assertEqual(self.ov.itemcget(box, "outline"), accent)
+            for line in (top, bottom):
+                self.assertEqual(self.ov.itemcget(line, "fill"), accent)
 
     def test_empty_text_is_safe(self):
         空白 = tk.Text(self.root, height=3)

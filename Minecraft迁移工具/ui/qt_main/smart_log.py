@@ -508,7 +508,8 @@ class SmartLog(QtCore.QObject):
             if opening:
                 rect = editor.cursorRect(cursor)
                 overflow = rect.bottom() + 3 * rect.height() - editor.viewport().height()
-                old_scroll += max(0, overflow)
+                # 尽量露出三行明细，日志区太矮时优先保留标题和翻页按钮。
+                old_scroll += min(max(0, overflow), rect.top())
         fmt = block.begin().fragment().charFormat()
         state = block.userState()
         start = run.page * _PAGE

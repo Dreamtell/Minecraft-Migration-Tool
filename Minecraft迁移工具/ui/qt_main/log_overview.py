@@ -63,6 +63,7 @@ class LogOverview(QtWidgets.QWidget):
         self._pixmap = QtGui.QPixmap()
         self._markers = []
         self._segments = []
+        self._layout_key = None
         self._dragging = False
         self._grab_offset = 0.0
         self._refresh_timer = QtCore.QTimer(self)
@@ -88,9 +89,27 @@ class LogOverview(QtWidgets.QWidget):
         """够宽就按缩略图列画（主日志卡的细色条走另一条绘制路径）。"""
         return self.width() >= _MINIMAP_W
 
+    def _geometry_key(self, revision=None):
+        # 翻页时字数和行数可能完全相同，仍须按新页的等级和行长绘制。
+        if revision is None:
+            revision = self.editor.document().revision()
+        return (self.width_is_minimap(), self.height(), self._editor_viewport.size(),
+                revision)
+
+    def text_recolored(self, previous_revision):
+        # 只合并文字颜色也会触发 contentsChanged。仅在旧布局有效时跳过这次重排。
+        if self._layout_key == self._geometry_key(previous_revision):
+            self._layout_key = self._geometry_key()
+            self._refresh_timer.stop()
+
     def set_theme(self, theme):
         self.theme = dict(theme)
-        self.schedule_rebuild()
+        # 换肤动画马上会截图。文档和布局均未变化时直接给现有标记换色。
+        if self._layout_key == self._geometry_key():
+            self._paint_track()
+        else:
+            self._refresh_timer.stop()
+            self._rebuild()
 
     def schedule_rebuild(self, *_args):
         if not self._refresh_timer.isActive():
@@ -171,19 +190,8 @@ class LogOverview(QtWidgets.QWidget):
         return rows
 
     def _rebuild(self):
-        width, height = max(1, self.width()), max(1, self.height())
-        dpr = max(1.0, self.devicePixelRatioF())
-        pixmap = QtGui.QPixmap(round(width * dpr), round(height * dpr))
-        pixmap.setDevicePixelRatio(dpr)
-        painter = QtGui.QPainter(pixmap)
+        height = max(1, self.height())
         minimap = self.width_is_minimap()
-        bg = QtGui.QColor(self.theme.get("bg", "#2e2e2e"))
-        if minimap:
-            # 缩略图列贴着日志文本框：底色用日志底色，才像同一块区域
-            bg = QtGui.QColor(self.theme.get("log_bg") or self.theme.get("bg", "#2e2e2e"))
-        fg = QtGui.QColor(self.theme.get("fg", "#ffffff"))
-        painter.fillRect(QtCore.QRectF(0, 0, width, height),
-                         bg if minimap else _mix(bg, fg, 0.10))
 
         doc = self.editor.document()
         doc_layout = doc.documentLayout()
@@ -211,31 +219,42 @@ class LogOverview(QtWidgets.QWidget):
             block = block.next()
 
         ranks = {state: level[2] for state, level in _LEVELS.items()}
-        palette = {state: QtGui.QColor(self.theme.get(key, "#888888"))
-                   for state, (_name, key, _priority) in _LEVELS.items()}
         if minimap:
             # 缩略图把每一行日志都画出来（含 INFO），条位所以按 blocks 排；
             # 命中用的 _segments 直接由这套几何生成，不会和画出来的错位。
             items = [(y, state, (y, block_number, state, frac))
                      for y, state, frac, block_number in blocks
                      if state is not None or frac > 0]
-            rows = self._layout_rows(items, ranks, height)
-            segments = [(y0, y1, state, [(m[0], m[1], m[2]) for m in payload])
-                        for y0, y1, state, payload in rows]
-            self._paint_minimap(painter, width, height, rows, palette, bg, fg)
         else:
             items = [(y, state, (y, block_number, state))
                      for y, block_number, state in markers]
-            rows = self._layout_rows(items, ranks, height)
-            segments = [(y0, y1, state, list(payload))
-                        for y0, y1, state, payload in rows]
-            for y0, y1, state, _marks in segments:
+        self._markers = markers
+        self._segments = self._layout_rows(items, ranks, height)
+        self._layout_key = self._geometry_key()
+        self._paint_track()
+
+    def _paint_track(self):
+        width, height = max(1, self.width()), max(1, self.height())
+        dpr = max(1.0, self.devicePixelRatioF())
+        pixmap = QtGui.QPixmap(round(width * dpr), round(height * dpr))
+        pixmap.setDevicePixelRatio(dpr)
+        bg = QtGui.QColor(self.theme.get("bg", "#2e2e2e"))
+        fg = QtGui.QColor(self.theme.get("fg", "#ffffff"))
+        minimap = self.width_is_minimap()
+        if minimap and self.theme.get("log_bg"):
+            bg = QtGui.QColor(self.theme["log_bg"])
+        pixmap.fill(bg if minimap else _mix(bg, fg, 0.10))
+        palette = {state: QtGui.QColor(self.theme.get(key, "#888888"))
+                   for state, (_name, key, _priority) in _LEVELS.items()}
+        painter = QtGui.QPainter(pixmap)
+        if minimap:
+            self._paint_minimap(painter, width, height, self._segments, palette, bg, fg)
+        else:
+            for y0, y1, state, _marks in self._segments:
                 painter.fillRect(QtCore.QRectF(1, y0, width - 2, y1 - y0), palette[state])
 
         painter.end()
         self._pixmap = pixmap
-        self._markers = markers
-        self._segments = segments
         self.update()
 
     def _paint_minimap(self, painter, width, height, rows, palette, bg, fg):
@@ -257,13 +276,9 @@ class LogOverview(QtWidgets.QWidget):
             color = palette[state] if state is not None else info
             painter.fillRect(QtCore.QRectF(3, y0, max(2.0, frac * span), y1 - y0), color)
 
-
     def _accent_color(self):
-        """视口框的强调色。与 Tk 侧同一取法:theme 里没有 "accent" 就用 #4a90d9。
-
-        不能用 accent_fg —— 那是「accent_bg 上的文字色」(浅色主题黑、深色白)。
-        """
-        return QtGui.QColor(self.theme.get("accent") or "#4a90d9")
+        """与卡片总览共用经过深浅主题对比度调整的强调色，兼容显式覆盖。"""
+        return QtGui.QColor(self.theme.get("accent") or self.theme.get("card_sel_bar") or "#4a90d9")
 
     def paintEvent(self, event):
         painter = QtGui.QPainter(self)

@@ -25,6 +25,7 @@ if _QT_DIR.is_dir() and str(_QT_DIR) not in sys.path:
 from PySide6 import QtWidgets, QtCore, QtGui  # noqa: E402
 
 from utils import fx  # noqa: E402
+from ui.qt_main.dialog_style import set_muted_label
 from ui.qt_win import fit_window
 from utils.i18n import tr, trp  # noqa: E402
 
@@ -985,11 +986,10 @@ class NetChartDialog(QtWidgets.QDialog):
         self.chart = _Chart(theme, parent=self)
         v.addWidget(self.chart, 1)
         self.stats = QtWidgets.QLabel("")
-        self.stats.setStyleSheet("color: %s; font-size: 11px;" % theme.get("muted_fg", "#888"))
         v.addWidget(self.stats)
-        note = QtWidgets.QLabel(tr("只测 TCP 443 连通耗时,不调用任何 API、不消耗配额"))
-        note.setStyleSheet("color: %s; font-size: 11px;" % theme.get("muted_fg", "#888"))
-        v.addWidget(note)
+        self.note = QtWidgets.QLabel(tr("只测 TCP 443 连通耗时,不调用任何 API、不消耗配额"))
+        v.addWidget(self.note)
+        self.set_theme(theme)
         self._timer = QtCore.QTimer(self)
         self._timer.timeout.connect(self._tick)
         self._timer.start(33)          # 对齐 Tk 版:每帧重画,曲线是"滑"过去的,不是每秒跳一格
@@ -1017,6 +1017,5 @@ class NetChartDialog(QtWidgets.QDialog):
 
     def set_theme(self, theme):
         self.chart.set_theme(theme)
-        if hasattr(self, "stats"):
-            self.stats.setStyleSheet("color: %s; font-size: 11px;"
-                                     % theme.get("muted_fg", "#888"))
+        for label in (self.stats, self.note):
+            set_muted_label(label, theme)

@@ -218,6 +218,21 @@ class LogEdit(_SmoothWheel, QtWidgets.QTextEdit):
         super().__init__(parent)
         self._on_dbl = on_double_click
         self.paint_toggles = None
+        self._target_height = None
+
+    def set_target_height(self, height):
+        if self._target_height != height:
+            self._target_height = height
+            self.setMaximumHeight(height)
+            self.resize(self.width(), height)
+            self.updateGeometry()
+
+    def minimumSizeHint(self):
+        # 让布局预留目标高度。小屏幕实在放不下时，编辑器仍能和总览条一起缩小。
+        size = super().minimumSizeHint()
+        if self._target_height is not None:
+            size.setHeight(self._target_height)
+        return size
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -703,6 +718,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
 
     def _switch_theme(self, theme, reveal=False):
         """顶栏和设置页共用换肤流程。动态背景在同步换肤期间也能显示最新帧。"""
+        self._flush_log_fades()
         old_shot, cover = theme_transition.capture(self, reveal)
         previous = self.theme
         self.theme = theme
@@ -1823,14 +1839,13 @@ class QtMainWindow(QtWidgets.QMainWindow):
             pass
 
     def _resize_log_area(self):
-        """Match Tk: keep the log at 160px, then give it 45% of taller-window space."""
+        """常规窗口预留 160px，更高时分给日志 45% 的增量。"""
         log = getattr(self, "log_text", None)
         if log is None:
             return
         extra = max(0, self.height() - 1080)
         height = 160 + min(180, round(extra * 0.45))
-        if log.minimumHeight() != height or log.maximumHeight() != height:
-            log.setFixedHeight(height)
+        log.set_target_height(height)
 
     def _open_button_prefs(self):
         from ui.qt_main.buttons import ButtonPrefsDialog, merge_into_config
@@ -4017,6 +4032,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
             toolbar.addWidget(close_btn)
             v.addLayout(toolbar)
             self._log_big_text = SmoothTextEdit()
+            self._log_big_text.setObjectName("logEdit")
             self._log_big_text.setReadOnly(True)
             # 单页保留与主日志相同的块数上限，较早的原文可向前翻页。
             # 同样多留一批给 _trim_log_head() 批量裁(它会跟着一起裁)
@@ -4682,7 +4698,10 @@ class QtMainWindow(QtWidgets.QMainWindow):
             return
         try:
             cursor = QtGui.QTextCursor(block)
-            cursor.select(QtGui.QTextCursor.LineUnderCursor)
+            # 淡入期间可能重新折行。始终更新完整文本块，避免旧行尾停在半透明。
+            cursor.movePosition(QtGui.QTextCursor.EndOfBlock, QtGui.QTextCursor.KeepAnchor)
+            if not cursor.hasSelection():
+                return
             fmt = QtGui.QTextCharFormat()
             face = QtGui.QColor(color)
             face.setAlpha(max(0, min(255, int(alpha))))
@@ -4904,14 +4923,16 @@ class QtMainWindow(QtWidgets.QMainWindow):
                  "SIMULATE": "log_simulate_fg"}
 
     def _refresh_log_colors(self, previous):
-        if previous.get("log_bg") == self.theme.get("log_bg"):
-            return  # 仅更换强调色
-        self._flush_log_fades()
+        # 只换强调色时跳过整份文档，日志正文或错误底色单独改变时仍须重刷。
+        if all(previous.get(key) == value for key, value in self.theme.items()
+               if key.startswith("log_") or key in ("fg", "danger_bg")):
+            return
         formats = {}
         for box in (self.log_text, getattr(self, "_log_big_text", None)):
             if box is None or (box is not self.log_text and not box.isVisible()):
-                continue  # 放大窗重开时会从主日志复制
+                continue  # 放大窗重开时会按当前主题从原始记录重建
             doc = box.document()
+            revision = doc.revision()
             cur = QtGui.QTextCursor(doc)
             # 每行由一次 insertText 写入。缓存格式索引，连续同色的整段只合并一次。
             roles = {i: fmt.property(self._LOG_ROLE) for i, fmt in enumerate(doc.allFormats())}
@@ -4942,6 +4963,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
                     cur.mergeCharFormat(formats[role])
             finally:
                 cur.endEditBlock()
+            overview = self.log_overview if box is self.log_text else self._log_big_overview
+            overview.text_recolored(revision)
 
     def _log_format(self, message, level):
         role = self._LOG_KEYS.get(level, "fg")

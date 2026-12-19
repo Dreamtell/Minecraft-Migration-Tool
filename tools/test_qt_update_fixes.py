@@ -6,7 +6,7 @@
   · 计数动画被中断后会被删除（stop() 不发 finished）
   · 尾部药丸长按：鼠标抓取被收回 / 左键已松开时取消
   · 滑动中改页签文字，选中药丸不会停在旧几何
-  · 总览条视口框不再拿 accent_fg 当强调色
+  · 日志淡入重排、总览条首帧、切页动画和延迟窗口同步主题
   · 底栏折线遍历前先做快照（跨线程 append 不会炸）
 """
 import os
@@ -104,6 +104,96 @@ class ClearLogTests(_WinBase):
         self.assertEqual(getattr(self.w, "_log_fade_anims", []), [])
         pump(250)                       # 原来排队的动画如果还在，这里会去改已删除的块
         self.assertEqual(self.w.log_text.document().blockCount(), 1)
+
+
+class LogThemeTests(_WinBase):
+    def test_rewrap_during_fade_restores_every_character(self):
+        w = self.w
+        w._clear_log()
+        w._log_fade_recent = []
+        with mock.patch("ui.qt_main.window.fx.anim_scale", return_value=1.0):
+            w.log("long path " * 100, "WARNING")
+        fade = w._log_fade_anims[-1]
+        fade.setCurrentTime(30)
+        w.log_text.setFixedWidth(160)
+        w.log_text.document().size()
+        fade.setCurrentTime(fade.duration())
+        block = w.log_text.document().begin()
+        self.assertGreater(block.layout().lineCount(), 1)
+        it = block.begin()
+        while not it.atEnd():
+            color = it.fragment().charFormat().foreground().color()
+            self.assertEqual(color, QtGui.QColor(w.theme["log_warning_fg"]))
+            it += 1
+
+    def test_switch_updates_both_logs_before_reveal(self):
+        from ui.qt_main import accent
+        w = self.w
+        w._clear_log()
+        w._open_big_log_view()
+        w.log("warning", "WARNING")
+        pairs = ((w.log_text, w.log_overview), (w._log_big_text, w._log_big_overview))
+        for box, overview in pairs:
+            overview._rebuild()
+        for base in (LIGHT_THEME, DARK_THEME):
+            theme = accent.palette(base, "#8056de")
+            w._switch_theme(theme)
+            for box, overview in pairs:
+                self.assertEqual(overview._accent_color().name(), theme["card_sel_bar"])
+                self.assertEqual(box.palette().base().color().name(), theme["log_bg"])
+                fmt = box.document().begin().begin().fragment().charFormat()
+                self.assertEqual(fmt.foreground().color(), QtGui.QColor(theme["log_warning_fg"]))
+                before = overview._pixmap.toImage()
+                overview._rebuild()
+                self.assertEqual(before, overview._pixmap.toImage())
+
+    def test_log_colors_can_change_without_changing_the_editor_background(self):
+        from ui.qt_main import accent
+        w = self.w
+        w._clear_log()
+        w.log("ordinary", "INFO")
+        w.log("failure", "ERROR")
+        theme = dict(w.theme, log_info_fg="#dedede", danger_bg="#661112")
+        w._switch_theme(theme)
+        doc = w.log_text.document()
+        self.assertEqual(doc.find("ordinary").charFormat().foreground().color().name(), "#dedede")
+        self.assertEqual(doc.find("failure").charFormat().background().color().name(), "#661112")
+        revision = doc.revision()
+        rows = w.log_overview._segments
+        w._switch_theme(accent.palette(theme, "#8056de"))
+        self.assertEqual(doc.revision(), revision)
+        self.assertIs(w.log_overview._segments, rows)
+
+    def test_accent_switch_finishes_fade_before_capture(self):
+        from ui.qt_main import accent, theme_transition
+        w = self.w
+        w._clear_log()
+        w._log_fade_recent = []
+        with mock.patch("ui.qt_main.window.fx.anim_scale", return_value=1.0):
+            w.log("still fading", "INFO")
+            w._log_fade_anims[-1].setCurrentTime(30)
+
+            def capture(window, reveal):
+                self.assertFalse(window._log_fade_anims)
+                fmt = window.log_text.document().begin().begin().fragment().charFormat()
+                self.assertEqual(fmt.foreground().color(), QtGui.QColor(window.theme["log_info_fg"]))
+                return None, None
+
+            with mock.patch.object(theme_transition, "capture", side_effect=capture) as spy:
+                w._switch_theme(accent.palette(w.theme, "#8056de"), reveal=True)
+            spy.assert_called_once()
+
+
+class ChildThemeTests(_WinBase):
+    def test_network_chart_recolors_both_labels_even_when_hidden(self):
+        self.w._open_net_chart()
+        dialog = self.w._net_chart
+        for theme in (LIGHT_THEME, DARK_THEME):
+            self.w._switch_theme(theme)
+            dialog.show()
+            for label in (dialog.stats, dialog.note):
+                self.assertEqual(label.palette().windowText().color(), QtGui.QColor(theme["muted_fg"]))
+            dialog.hide()
 
 
 class BigLogTests(_WinBase):
@@ -224,6 +314,15 @@ class TabGeometryTests(unittest.TestCase):
         self.addCleanup(t.deleteLater)
         return t
 
+    def test_theme_change_replaces_old_slide_with_live_page(self):
+        tabs = self.make()
+        tabs.setCurrentIndex(1, animate=True)
+        self.assertTrue(tabs.pages._sliding)
+        tabs.set_theme(LIGHT_THEME)
+        self.assertTrue(tabs.pages._slide.isHidden())
+        self.assertTrue(tabs.pages._cur_page.isVisible())
+        self.assertEqual(tabs.pages._cur_page.y(), 0)
+
     def test_set_tab_text_during_slide_recalibrates_selection(self):
         t = self.make()
         t.setCurrentIndex(1, animate=True)
@@ -251,7 +350,7 @@ class OverviewAccentTests(unittest.TestCase):
         for theme in (DARK_THEME, LIGHT_THEME):
             ov = LogOverview(editor, theme)
             self.addCleanup(ov.deleteLater)
-            self.assertEqual(ov._accent_color().name().lower(), "#4a90d9")
+            self.assertEqual(ov._accent_color().name(), theme["card_sel_bar"])
             self.assertNotEqual(ov._accent_color().name().lower(),
                                 theme["accent_fg"].lower())
 
@@ -284,6 +383,22 @@ class WindowSizingTests(_WinBase):
         from PySide6 import QtWidgets as W
         screen = self.w.screen() or W.QApplication.primaryScreen()
         return max(360, round(screen.availableGeometry().height() * 0.9)) if screen else 10 ** 6
+
+    def test_log_and_overview_share_the_available_height_on_small_screens(self):
+        w = self.w
+        w._clear_log()
+        for i in range(60):
+            w.log(f"line {i}")
+        for height, theme in ((1080, LIGHT_THEME), (720, DARK_THEME)):
+            w.resize(720, height)
+            w._switch_theme(theme)
+            pump(40)
+            w._log_jump_to_bottom()
+            box = w.log_text
+            self.assertEqual(box.height(), w.log_overview.height())
+            self.assertLessEqual(box.height(), box.parentWidget().height())
+            last = box.document().find("line 59")
+            self.assertTrue(box.viewport().rect().intersects(box.cursorRect(last)))
 
     def test_minimum_height_is_not_below_the_content(self):
         """原来最小高度写死 680，内容要 741 —— 拖到最小会把清单区压掉 61px。

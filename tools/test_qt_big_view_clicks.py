@@ -30,6 +30,19 @@ class DiffApplyTests(unittest.TestCase):
         self.diff = QtDiffView(rows, LIGHT_THEME, apply_callback=self.apply)
         self.addCleanup(self.diff.close)
 
+    def test_diff_theme_recolors_overview_cards_and_toolbar(self):
+        from utils.theme import DARK_THEME
+        win = self.diff
+        before = win.overview._colors
+        win.set_theme(DARK_THEME)
+        self.assertNotEqual(before, win.overview._colors)
+        self.assertEqual(win.overview._colors, win.store.overview_colors())
+        self.assertEqual(win.overview.theme, DARK_THEME)
+        self.assertEqual(win.scroll_progress.theme, DARK_THEME)
+        self.assertEqual(win.cards.viewport().palette().base().color().name(), DARK_THEME["bg"])
+        for button in win.frame.findChildren(view.AnimButton):
+            self.assertEqual(button.theme, DARK_THEME)
+
     def test_apply_all_includes_hidden_source_rows_only(self):
         self.diff._set_checked(lambda it: True)
         self.assertIn("可应用&nbsp;3", self.diff.summary.text())
@@ -276,6 +289,26 @@ class CardClickTests(unittest.TestCase):
         self.assertEqual(pages.count(), 1)
         self.assertTrue(self.cards.isVisible())
         self.assertTrue(pages.reveal.isHidden())
+
+    def test_theme_refreshes_cached_selection_and_overview(self):
+        from ui.qt_main.accent import palette
+        from utils.theme import DARK_THEME
+        win = self.win
+        item = win.store.at(0)
+        item.checked = True
+        item.status = "✅ 存在"
+        win._refresh_overview()
+        index = win.table_model.index(0, 0)
+        before = index.data(QtCore.Qt.BackgroundRole)
+        before_fg = index.data(QtCore.Qt.ForegroundRole)
+        theme = palette(DARK_THEME, "#db4383")
+        win.set_theme(theme)
+        self.assertTrue(item.checked)
+        self.assertNotEqual(index.data(QtCore.Qt.BackgroundRole), before)
+        self.assertNotEqual(index.data(QtCore.Qt.ForegroundRole), before_fg)
+        self.assertEqual(index.data(QtCore.Qt.ForegroundRole).name(), theme["card_sel_fg"])
+        self.assertEqual(win.overview._colors[0], theme["card_sel_bar"])
+        self.assertEqual(win.overview.theme, theme)
 
     def test_reverse_mid_open_then_switch_theme(self):
         from utils.theme import DARK_THEME

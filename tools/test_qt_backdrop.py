@@ -202,6 +202,31 @@ class BackdropTest(unittest.TestCase):
         for name, ed in eds.items():
             self.assertEqual(ed.styleSheet(), "", name)
 
+    def test_log_contrast_survives_switching_over_bright_and_dark_images(self):
+        from ui.qt_main.accent import _contrast
+        from utils.theme import LIGHT_THEME
+        w = self.win
+        self.addCleanup(w._switch_theme, w.theme)
+        self.bd.install(w, "")
+        w._clear_log()
+        for theme, background in ((LIGHT_THEME, "#000000"), (DARK_THEME, "#ffffff")):
+            path = Path(_tmp.name) / ("contrast-" + background[1:] + ".png")
+            image = QtGui.QImage(240, 180, QtGui.QImage.Format_RGB32)
+            image.fill(QtGui.QColor(background))
+            self.assertTrue(image.save(str(path)))
+            self.bd.apply_to_all(str(path))
+            w._switch_theme(theme)
+            pump(60)
+            vp = w.log_text.viewport()
+            center = vp.mapTo(w, vp.rect().center())
+            shot = w.grab()
+            bg = shot.toImage().pixelColor(center * shot.devicePixelRatioF()).name()
+            self.assertNotEqual(bg, theme["log_bg"], "日志区仍应透出少量背景")
+            for key, color in theme.items():
+                if key.startswith("log_") and key.endswith("_fg"):
+                    base = theme["danger_bg"] if key == "log_error_fg" else bg
+                    self.assertGreaterEqual(_contrast(color, base), 4.5, (key, base))
+
     def test_06_every_input_and_view_goes_transparent(self):
         """按类扫：路径框 / 存档名 / 三个清单 / 日志都要透。
 

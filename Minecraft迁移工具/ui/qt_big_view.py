@@ -3385,6 +3385,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         self._signals.results.connect(self._on_results)
         self._signals.error.connect(self._on_error)
         self._search_gen = 0
+        self._searching = False
         self._signals.version.connect(self._on_version)
         # 图标任务是"每条结果各抓一次"，用单独的信号对象，别和搜索/版本混在一起
         self._icon_signals = _IconSignals(self)
@@ -3632,7 +3633,8 @@ class OnlineSearchDialog(QtWidgets.QDialog):
             label.setStyleSheet("background:%s;color:%s;border-radius:7px;"
                                 "padding:4px 10px;font-weight:bold;"
                                 % (_mix(th["bg"], color, .16), _mix(color, th["fg"], .57)))
-        for w in (self.status, self.lbl_prefix, self.lbl_filter):
+        self._style_search_status()
+        for w in (self.lbl_prefix, self.lbl_filter):
             w.setStyleSheet("color:%s;" % th["muted_fg"])
         self.entry.setStyleSheet(_entry_qss(th) + "QLineEdit { font-size:11pt; }")
         for cb in (self.cb_mc, self.cb_loader):
@@ -3841,8 +3843,14 @@ class OnlineSearchDialog(QtWidgets.QDialog):
             QtCore.QTimer.singleShot(200, self.search)   # 打开就直接搜一次
 
     # ---------------- 搜索 ----------------
+    def _style_search_status(self):
+        if self._searching:
+            self.status.setStyleSheet("color:%s;font-weight:bold;" % self.theme["fg"])
+        else:
+            self.status.setStyleSheet("color:%s;" % self.theme["muted_fg"])
+
     def _开始搜索动画(self):
-        self.status.setStyleSheet("color:%s;font-weight:bold;" % self.theme["fg"])
+        self._style_search_status()
         self.placeholder.message.setText(tr("正在搜索…"))
         self.stack.setCurrentWidget(self.placeholder)
         self.placeholder.icon.set_busy(True)
@@ -3856,7 +3864,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
 
     def _停止搜索动画(self):
         self.placeholder.icon.set_busy(False)
-        self.status.setStyleSheet("color:%s;" % self.theme["muted_fg"])
+        self._style_search_status()
         self.btn.setEnabled(True)
         self.btn._soft_disable = False
         self.btn.setText(tr("🔍 联网搜索"))
@@ -4375,6 +4383,8 @@ class QtBigView(QtWidgets.QWidget):
         self.theme = dict(theme)
         self.pages.set_theme(self.theme)
         self.table_model.theme = self.theme
+        self.table_model._bg_cache.clear()
+        self.table_model._fg_cache.clear()
         self.card_delegate.theme = self.theme
         self.card_delegate._pix.clear()
         self.table_model._status_cache = {}

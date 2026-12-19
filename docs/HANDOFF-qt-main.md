@@ -237,14 +237,19 @@ PySide6 缺失时打印安装提示返回 1（`:32-34`）；正式入口则是**
 - `LogEdit`（`window.py:217`，`_SmoothWheel + QTextEdit`）；双击判定 `_dispatch_double_click:230` → 回调
   `_locate_from_log_line:4614`。挂载 `:1496`，`setMaximumBlockCount(_LOG_KEEP + _LOG_TRIM_BATCH)` = **6025**
   （`_LOG_KEEP = 5001` 在 `:456`、`_LOG_TRIM_BATCH = 1024` 在 `:461`；挂载处 `:1501`，放大日志窗同样 `:4086`）。
-- `LogOverview`（`log_overview.py:49`）挂 `:1508`，右侧 14px 细色条；docstring（`:3-6`）说明宽度 ≥48px 时变缩略图列
-  （`_MINIMAP_W = 48`，`:36`），封装 `row_with_overview:373`。
+- 主日志和放大日志共用 `LogOverview`，默认宽 14px，宽度达到 48px 时绘制缩略图。
+  `set_theme()` 在换肤截图前立即重画轨道。宽窄模式、视口尺寸或文档修订号变化时先补排版，
+  避免快速翻到等长的另一页时沿用上页的错误标记。
+  视口框优先取显式 `accent`，通常使用随主题调整的 `card_sel_bar`，Tk 总览条取色顺序相同。
+- 主日志通过 `LogEdit.set_target_height()` 和 `minimumSizeHint()` 预留空间。小屏幕上布局可以压缩编辑器，
+  保持与总览条等高。固定编辑器高度会让末行落到父容器的裁剪区外。空间不足时，展开日志优先保留翻页按钮。
 - `log()`（`window.py:4920`，`@QtCore.Slot(str, str)`，`:4919`）：`secrets.redact` → `session_log.append(save=True)`（`:4934`）
   → 级别配色（`color_map`，`:4939-4947`）→ INFO 子类色走 `ui/log_kinds.classify`（`:4956`）→ `cursor.insertText`（`:4982`）
   → 块 `setUserState(级别码)`（`:4986`，码表 `:4560`）→ 批量裁头（`:4999`）→ ERROR 记失败项（`:5001`）→ 滚底（`:5006-5011`）
   → `_refresh_log_jump`（`:5012`）→ `_fade_log_block`（`:5013`）→ `_append_big_log`（`:5014`）。
-- 行淡入 `_fade_log_block`（`:4760`）：`FrameAnim` alpha 0→255，时长 `180 * fx.anim_scale()`；
-  写 alpha 的是 `_set_log_block_alpha`（`:4699`，`LineUnderCursor` + `mergeCharFormat`）。
+- 行淡入由 `_fade_log_block` 驱动。`_set_log_block_alpha` 从段首选到 `EndOfBlock`，保证淡入中重新折行时
+  所有字符都恢复不透明。`_switch_theme` 在截图前结束淡入，再按 `_LOG_ROLE` 更新主日志和可见的放大日志。
+  两个编辑器都使用 `logEdit` 样式。回归见 `test_qt_update_fixes.py`、`test_qt_main_overview.py` 和 `test_qt_smart_log.py`。
 - **「↓ 回到底部 / 新日志 N 行」浮标** `LogJumpButton`（类 `window.py:276`，`GradientButton` 子类）：主日志挂 `:1519`、
   放大日志挂 `:4098`；跟尾/未读判定在 `_refresh_log_jump:4861` / `_refresh_big_log_jump:4875`，滚动条 `valueChanged` 走 `_on_log_scrolled`。
 - **放大日志窗不另立文件**：`_open_big_log_view`（`:4060`）就地建 `QDialog(self)`（`fit_window(660,420,1000,700)` 在 `:4068`），
@@ -652,7 +657,7 @@ Tk 侧只在 `ui/main_window.py` 的 `save_config()` 里加了这个键（`self.
 **改正前一版这里的错误结论**：早先记的「QSS rgba() 不分档、只有 255 才实色」是**错的** ——
 在 viewport 上设 `background: rgba(46,46,46,a)`，实测 a = 40 / 90 / 140 / 190 / 230 取样各不相同
 （`#2f7036` → `#2e352e`）。当时测出「一样」是因为同时把控件背景设成 `transparent`、又只量整屏计数，
-量的其实是别的东西。现在浓度连续可调，`PANEL_ALPHA` 一个常量管住全部面板。
+量的其实是别的东西。现在普通面板的浓度由 `PANEL_ALPHA` 控制，执行日志有独立取值，见 §17.8。
 
 还原：值都存在动态属性里 —— 控件样式表 `_bd_ss`、viewport 样式表 `_bd_vp_ss`、
 viewport `autoFillBackground` 的 `_bd_vp_afb`；挂点三处：`install()`（新窗口补一次）、
@@ -720,6 +725,9 @@ viewport 因此从 `(9, 3)` 才开始（实测 `modListEdit` 946×215、viewport
   `_radius_of` 必须按**基类** `isinstance` 判断 —— 主界面真正用的是 `SmoothList` / `SmoothTree` /
   `ListEdit` 这些子类，拿 `type(wdg).__name__` 查表会是 0。
 - 尺寸跟随：`_GlassFitter`（事件过滤器）盯 `Resize` / `Show` 调 `sync()`。
+- 执行日志的分类色按 `log_bg` 设计。背景图或视频开启时，`_GlassLayer` 给 `logEdit` 单独使用这个底色，
+  深色主题的 alpha 为 230，浅色为 246。这样亮暗画面下的普通文字和警告仍有足够对比度。
+  调色后用 `tools/test_qt_backdrop.py` 的黑白背景用例复核。
 - 还原：`_drop_glass(wdg)` —— 先 `hide()`，再 `setParent(None)`（不断开父子关系的话 `findChild` 还能
   找到它），最后 `deleteLater()`；图层与过滤器存在普通属性 `_bd_glass` / `_bd_glass_fit` 上
   （`setProperty` 存 Qt 对象时 Python 包装可能被回收）。没有 viewport 的 `QLineEdit` 仍走

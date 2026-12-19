@@ -518,6 +518,11 @@ class _Pages(QtWidgets.QWidget):
     def set_bg(self, color):
         self._bg = QtGui.QColor(color)
         self._slide.set_bg(color)
+        if self._sliding:
+            # 换肤截图前撤掉旧主题的整页位图，包含落位后等待激活的那几帧。
+            self._anim.stop()
+            self._dy = 0
+            self._end_slide()
         self.update()
 
     def paintEvent(self, e):

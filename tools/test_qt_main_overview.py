@@ -131,6 +131,33 @@ class LogOverviewTests(unittest.TestCase):
         self.assertIs(overview._pixmap, cached)
         self.assertFalse(overview._refresh_timer.isActive())
 
+    def test_theme_reuses_layout_unless_size_or_log_changed(self):
+        _host, editor, overview = self.make(["info", "error"], {1: 3})
+        rows = overview._segments
+        overview.set_theme(dict(THEME, log_error_fg="#a12345"))
+        self.assertIs(overview._segments, rows)
+        for width in (96, 14):
+            overview.setFixedWidth(width)
+            overview.set_theme(THEME)
+            self.assertEqual(overview._snap(self.marker_for(overview, 1)[0]), (1, 3))
+            self.assertEqual(len(overview._segments), 2 if width == 96 else 1)
+        editor.clear()
+        overview.set_theme(THEME)
+        self.assertEqual(overview._segments, [])
+        self.assertEqual(overview._markers, [])
+
+    def test_switch_right_after_replacing_log_with_same_length_page(self):
+        _host, editor, overview = self.make(["1111", "2222"], {0: 2, 1: 3})
+        overview.setFixedWidth(96)
+        overview._rebuild()
+        editor.setPlainText("3333\n4444\n")
+        editor.document().findBlockByNumber(1).setUserState(4)
+        overview.set_theme(dict(THEME, log_success_fg="#33aa77"))
+        self.assertEqual([(i, state) for _, i, state in overview._markers], [(1, 4)])
+        first_frame = overview._pixmap.toImage()
+        overview._rebuild()
+        self.assertEqual(first_frame, overview._pixmap.toImage())
+
     def test_dragging_viewport_scrolls_without_rebuilding_map(self):
         _host, editor, overview = self.make(["line %d" % i for i in range(200)], {30: 2})
         box = overview._viewport_box()

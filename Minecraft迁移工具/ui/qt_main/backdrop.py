@@ -40,6 +40,10 @@ VIDEO_VEIL_ALPHA = 40  # 约 16% 的主题底色，视频保留约 84% 的原色
 #: 取样各不相同),所以面板可以做得既透又不像「没画」—— 图能看见,字也压得住。
 PANEL_ALPHA = 170
 
+# 日志分类色按 log_bg 设计。即便背后是纯白或纯黑的视频帧，也为正文保留 4.5:1 对比度。
+_LOG_ALPHA_DARK = 230
+_LOG_ALPHA_LIGHT = 246
+
 #: 太大原图先缩到这个宽度再缓存,避免 8K 照片一张吃掉几百 MB
 _MAX_SRC_W = 3840
 
@@ -1604,10 +1608,15 @@ def _panel_fill(win):
     return "rgba(%d, %d, %d, %d)" % panel_color(win).getRgb()
 
 
-def panel_color(win):
-    """路径、存档名、清单与日志共用的半透明输入底色。"""
+def panel_color(win, *, log=False):
+    """执行日志用自己的底色和透明度，其他面板沿用输入框底色。"""
     try:
         th = getattr(win, "theme", None) or {}
+        if log and th.get("log_bg"):
+            c = QtGui.QColor(th["log_bg"])
+            if c.isValid():
+                c.setAlpha(_LOG_ALPHA_DARK if c.lightness() < 128 else _LOG_ALPHA_LIGHT)
+                return c
         c = QtGui.QColor(str(th.get("entry_bg") or th.get("bg") or "#3e3e3e"))
     except Exception:
         c = QtGui.QColor("#3e3e3e")
@@ -1664,7 +1673,8 @@ class _GlassLayer(QtWidgets.QWidget):
         try:
             p.setRenderHint(QtGui.QPainter.Antialiasing, True)
             p.setPen(QtCore.Qt.NoPen)
-            p.setBrush(panel_color(self.window()))
+            is_log = host is not None and host.objectName() == "logEdit"
+            p.setBrush(panel_color(self.window(), log=is_log))
             r = QtCore.QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
             p.drawRoundedRect(r, self._radius, self._radius)
         finally:

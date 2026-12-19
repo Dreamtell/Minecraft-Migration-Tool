@@ -157,6 +157,8 @@ class SmartLogTests(base._WinBase):
         self.assertEqual(self.doc.blockCount(), 3)
 
     def test_transparent_viewport_paints_only_current_animation_frame(self):
+        # 为标题、展开中的明细和底部 32px 的透明采样区留足空间。
+        self.w.resize(self.w.width(), 1080)
         viewport = self.box.viewport()
         viewport.setAutoFillBackground(False)
         viewport.setStyleSheet("background: transparent;")
@@ -257,7 +259,26 @@ class SmartLogTests(base._WinBase):
         self.assertEqual(self.w._smart_log.total, 2)
         self.assertNotIn("file-0.jar", self.box.toPlainText())
 
+    def test_short_viewport_keeps_pager_visible_across_theme_change(self):
+        self.box.setMaximumHeight(60)
+        self.copies(0, 105)
+        base.pump(120)
+        self.click(0)
+        self.w._switch_theme(base.LIGHT_THEME)
+        self.assertFalse(self.w._smart_log.transition.active)
+        self.assertFalse(self.box.extraSelections())
+        header = QtGui.QTextCursor(self.doc.begin())
+        self.assertTrue(self.box.viewport().rect().contains(self.box.cursorRect(header).center()))
+        self.click(0, "next")
+        self.w._switch_theme(base.DARK_THEME)
+        self.assertFalse(self.box.extraSelections())
+        detail = self.doc.begin().next()
+        self.assertIn("file-100.jar", detail.text())
+        self.assertEqual(detail.begin().fragment().charFormat().foreground().color(),
+                         QtGui.QColor(base.DARK_THEME["log_success_fg"]))
+
     def test_open_at_bottom_reveals_details_and_keeps_warning_locatable(self):
+        self.w.resize(self.w.width(), 1080)
         for n in range(30):
             self.w.log(str(n))
         self.w.log("early-warning", "WARNING")

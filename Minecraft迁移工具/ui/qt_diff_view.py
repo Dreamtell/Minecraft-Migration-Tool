@@ -538,6 +538,9 @@ class QtDiffView(QtWidgets.QWidget):
     def _apply_style(self):
         th = self.theme
         self.frame.setStyleSheet("#root{background:%s;}" % th.get("bg", "#ffffff"))
+        for button in self.frame.findChildren(AnimButton):
+            button.theme = th
+            button.update()
         self.title_label.setStyleSheet("color:%s;" % th.get("fg"))
         self.tag_label.setStyleSheet("color:%s;background:%s;border-radius:7px;"
                                      "padding:1px 8px;"
@@ -557,6 +560,7 @@ class QtDiffView(QtWidgets.QWidget):
             "padding:0 8px;}"
             % (th.get("entry_bg"), th.get("fg"), th.get("muted_fg")))
         _style_view_palette(self.table, th)
+        _style_view_palette(self.cards, th)
         self.table.horizontalHeader().setStyleSheet(_header_qss(th))
         self.scroll_progress.set_theme(th)
         if getattr(self, "overview", None) is not None:
@@ -573,7 +577,6 @@ class QtDiffView(QtWidgets.QWidget):
         self.store.theme = self.theme          # 卡片状态色/表格圆点都从这儿取
         self.card_delegate.theme = self.theme
         self.card_delegate._pix.clear()
-        self.scroll_progress.theme = self.theme
         self._apply_style()
         self._update_summary()
         self.table.viewport().update()
