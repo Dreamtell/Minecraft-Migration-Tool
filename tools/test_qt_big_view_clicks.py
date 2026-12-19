@@ -236,7 +236,7 @@ class CardClickTests(unittest.TestCase):
         self.win._open_detail(3)
         self.assertIsNotNone(layer.cards)
         self.assertIsNone(layer.detail)
-        self.assertEqual(layer.anim.duration(), view.fx.ms(320))
+        self.assertEqual(layer.anim.duration(), view.fx.ms(230))
         self.assertEqual(layer._bounds(1.), QtCore.QRectF(pages.rect()))
         self.assertAlmostEqual(layer._bounds(0.).height(), 0.)
         banner = pages.detail.banner
@@ -250,7 +250,7 @@ class CardClickTests(unittest.TestCase):
         self.assertEqual(pages.detail.y(), 0)
         self.assertIsNone(layer.cards)
         pages.back()
-        self.assertEqual(layer.anim.duration(), view.fx.ms(240))
+        self.assertEqual(layer.anim.duration(), view.fx.ms(170))
         self.assertIsNotNone(layer.detail)
         self.assertIsNone(layer.cards)
         layer.anim.setCurrentTime(layer.anim.duration())

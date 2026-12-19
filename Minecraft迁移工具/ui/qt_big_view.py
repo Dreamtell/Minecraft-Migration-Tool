@@ -2528,7 +2528,7 @@ class _CardReveal(QtWidgets.QWidget):
         # 中途返回时沿原轨迹收回，切换端点时不能发出旧时间线上的插值。
         with QtCore.QSignalBlocker(self.anim):
             self.anim.setCurrentTime(0)
-            self.anim.setDuration(max(1, round(fx.ms(320 if opening else 240)
+            self.anim.setDuration(max(1, round(fx.ms(230 if opening else 170)
                                                * (1 - start if opening else start))))
             self.anim.setStartValue(start)
             self.anim.setEndValue(1. if opening else 0.)
