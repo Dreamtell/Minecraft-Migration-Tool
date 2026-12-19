@@ -644,6 +644,60 @@ class SmartLog(QtCore.QObject):
         return False
 
 
+class _ProgressLabel(QtWidgets.QLabel):
+    """任务进行时只扫亮进度文字，文件名保持原色。"""
+
+    def __init__(self):
+        super().__init__()
+        self.status_width = 0
+        self.sweep = FrameAnim(self)
+        self.sweep.setDuration(1400)  # 与开始按钮的文字波浪同周期
+        self.sweep.setStartValue(0.0)
+        self.sweep.setEndValue(1.0)
+        self.sweep.valueChanged.connect(self._repaint_status)
+        self.sweep.finished.connect(self.sync_motion)
+
+    def sync_motion(self):
+        enabled = (self.isVisible() and not self.window().isMinimized()
+                   and self.status_width > 0 and fx.anim_scale() > 0)
+        if enabled and self.sweep.state() == QtCore.QAbstractAnimation.Stopped:
+            self.sweep.start()
+        elif not enabled and self.sweep.state() == QtCore.QAbstractAnimation.Running:
+            self.sweep.stop()
+            self.update()
+
+    def hideEvent(self, event):
+        self.sweep.stop()
+        super().hideEvent(event)
+
+    def _repaint_status(self, _value):
+        self.update(0, 0, self.status_width, self.height())
+
+    def paintEvent(self, event):
+        scale = fx.anim_scale()
+        width = min(self.status_width, self.width())
+        if scale <= 0 or width <= 0 or self.sweep.state() == QtCore.QAbstractAnimation.Stopped:
+            return super().paintEvent(event)
+        ink = self.palette().color(self.foregroundRole())
+        muted = QtGui.QColor(ink)
+        muted.setAlphaF(ink.alphaF() * (1 - 0.30 * min(1.0, scale)))
+        radius = width * 0.32
+        center = self.sweep.currentValue() * (width + 2 * radius) - radius
+        gradient = QtGui.QLinearGradient(center - radius, 0, center + radius, 0)
+        gradient.setColorAt(0, muted)
+        gradient.setColorAt(0.5, ink)
+        gradient.setColorAt(1, muted)
+        # 用同一行的坐标裁剪，避免分段排版导致文件名偏移。动画帧只重绘进度区。
+        with QtGui.QPainter(self) as painter:
+            painter.setClipRect(0, 0, width, self.height())
+            painter.setPen(QtGui.QPen(QtGui.QBrush(gradient), 1))
+            painter.drawText(self.contentsRect(), self.alignment(), self.text())
+            if event.rect().right() >= width:
+                painter.setClipRect(width, 0, self.width() - width, self.height())
+                painter.setPen(ink)
+                painter.drawText(self.contentsRect(), self.alignment(), self.text())
+
+
 class LogProgress(QtWidgets.QWidget):
     """迁移期间共用日志脚注。进度回调只在文件完成时到达。"""
 
@@ -652,7 +706,7 @@ class LogProgress(QtWidgets.QWidget):
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(2)
-        self.label = QtWidgets.QLabel()
+        self.label = _ProgressLabel()
         self.label.setTextFormat(QtCore.Qt.PlainText)
         self.label.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
         self.bar = ListProgress(theme, height=4)
@@ -707,14 +761,17 @@ class LogProgress(QtWidgets.QWidget):
         width = self.label.width()
         sep = "  ·  "
         text = sep.join(parts)
+        self.label.status_width = metrics.horizontalAdvance(text)
         self.label.setToolTip(text + sep + filename if filename else text)
         room = width - metrics.horizontalAdvance(text + sep)
         if filename and room > metrics.horizontalAdvance("…"):
             text += sep + metrics.elidedText(filename, QtCore.Qt.ElideMiddle, room)
         self.label.setText(metrics.elidedText(text, QtCore.Qt.ElideRight, width))
+        self.label.sync_motion()
 
     def finish(self):
         self.timer.stop()
+        self.label.status_width = 0
         self.label.clear()
         self.label.setToolTip("")
         self.hide()

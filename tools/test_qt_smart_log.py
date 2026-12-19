@@ -347,6 +347,40 @@ class SmartLogTests(base._WinBase):
         self.copies(0, 3)
         self.assertIn("已复制 3 个", self.doc.lastBlock().previous().text())
 
+    def test_progress_sweep_tracks_task_visibility_and_effects(self):
+        progress = self.w._log_progress
+        label = progress.label
+        running = QtCore.QAbstractAnimation.Running
+        stopped = QtCore.QAbstractAnimation.Stopped
+        with mock.patch("ui.qt_main.smart_log.fx.anim_scale", return_value=1.0) as scale:
+            progress.begin(100, 0, False)
+            base.pump(60)
+            self.assertEqual(label.sweep.state(), running)
+            label.sweep.setCurrentTime(700)
+            progress.report(42, "example.jar", 0)
+            progress._refresh()
+            self.assertEqual(label.sweep.currentValue(), 0.5)
+            self.assertIn("42%", label.text())
+            label.sweep.setCurrentTime(1400)
+            self.assertEqual(label.sweep.state(), running)
+            self.assertEqual(label.sweep.currentValue(), 0.0)
+            progress.hide()
+            progress._refresh()
+            self.assertEqual(label.sweep.state(), stopped)
+            progress.show()
+            progress._refresh()
+            self.assertEqual(label.sweep.state(), running)
+            scale.return_value = 0
+            progress._refresh()
+            self.assertEqual(label.sweep.state(), stopped)
+            self.assertIn("example.jar", label.toolTip())
+            scale.return_value = 0.6
+            progress._refresh()
+            self.assertEqual(label.sweep.state(), running)
+            progress.finish()
+            self.assertEqual(label.sweep.state(), stopped)
+            self.assertEqual(label.text(), "")
+
     def test_progress_speed_stale_sample_and_simulation(self):
         progress = self.w._log_progress
         with mock.patch("ui.qt_main.smart_log.time.monotonic", return_value=0) as clock:
