@@ -581,6 +581,9 @@ def ask_migrate_confirm(parent, 主题, info):
          覆盖 or 其它覆盖),
     ]
     调色 = 配色(主题)
+    impact = info.get("impact")
+    if impact:
+        行们.append((trp("影响范围"), impact["summary"], bool(impact["counts"]["conflict"])))
     dlg = _Card(parent, 调色, "⚠ " + trp("即将开始迁移（会覆盖目标整合包里的同名文件）"),
                 "", "", [], 行们,
                 [(trp("开始迁移"), True, True, _开始绿, 34, 150),
@@ -588,6 +591,18 @@ def ask_migrate_confirm(parent, 主题, info):
                 宽=560, 图标级别="warn", 标题色=错色,
                 脚注=("迁移前会自动备份目标实例的 mods / config / saves，出问题可一键回滚。",
                      "不想每次都问：设置 → 🚚 迁移与分类 → 关掉「正式迁移前再确认一次」。"))
+    if impact and impact["text"]:
+        details = QtWidgets.QPlainTextEdit(dlg)
+        details.setReadOnly(True)
+        details.setLineWrapMode(QtWidgets.QPlainTextEdit.NoWrap)
+        details.setAccessibleName(trp("迁移明细"))
+        details.setStyleSheet("QPlainTextEdit {color:%s;background:%s;border:1px solid %s;"
+                              "border-radius:6px;padding:5px;}" %
+                              (调色["字"], 调色["条"], 调色["边"]))
+        details.setPlainText(impact["text"])
+        details.setFixedHeight(_u(118))
+        dlg._outer.insertWidget(2, details)
+        dlg.adjustSize()
     dlg._last_value = lambda: False
     dlg.exec()
     return bool(dlg.value())

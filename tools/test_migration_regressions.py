@@ -71,6 +71,70 @@ class MigrationTests(unittest.TestCase):
         return {p.relative_to(self.tgt).as_posix(): p.read_bytes() if p.is_file() else None
                 for p in self.tgt.rglob('*') if '.migrate_backup' not in p.relative_to(self.tgt).parts}
 
+    def test_cross_loader_alias_and_same_name_are_protected(self):
+        for name in ('new.jar', 'old.jar'):
+            self.jar(self.src, 'mods/' + name, forge=True)
+            self.jar(self.tgt, 'mods/old.jar')
+            before = self.snapshot()
+            plan = build_migration_plan(self.src, self.tgt, '', [name], [], overwrite=True)
+            self.assertEqual(plan['total_files'], 0)
+            self.assertIn('old.jar', plan['impact']['text'])
+            self.assertEqual(plan['impact']['counts']['conflict'], 1)
+            for dry in (True, False):
+                self.assertFalse(self.migrate([name], plan=plan, dry_run=dry, add_history=True))
+                self.assertIn('加载器', self.records[-1]['log'])
+                after = self.snapshot()
+                history = after.pop('.migration_history.json', None)
+                self.assertEqual(history is None, dry)
+                self.assertEqual(after, before)
+                self.assertEqual(self.records[-1]['stats']['mods']['failed'], 1)
+            (self.tgt / '.migration_history.json').unlink()
+        self.assertFalse((self.tgt / '.migrate_backup/removed_mods').exists())
+
+    def test_mixed_source_loaders_are_not_ranked_as_versions(self):
+        self.jar(self.src, 'mods/mod-1.0.jar', forge=True)
+        self.jar(self.src, 'mods/mod-2.0.jar', version='2.0')
+        plan = build_migration_plan(self.src, self.tgt, '', ['mod-1.0.jar', 'mod-2.0.jar'], [])
+        self.assertEqual(plan['impact']['counts']['conflict'], 2)
+        self.assertEqual(plan['total_files'], 0)
+
+    def test_alias_moves_listed_in_preview_and_both_logs(self):
+        self.jar(self.src, 'mods/new.jar', version='2')
+        self.jar(self.tgt, 'mods/old.jar')
+        self.put(self.src, 'config/file.ini')
+        self.put(self.tgt, 'config/file.ini', b'before')
+        self.put(self.src, 'options.txt')
+        self.put(self.tgt, 'options.txt', b'keep')
+        plan = build_migration_plan(self.src, self.tgt, '', ['new.jar'], ['file.ini'],
+                                    ['options.txt'], extra_overwrite=False)
+        self.assertEqual(plan['impact']['counts'],
+                         dict(add=1, retire=1, replace=1, keep=1, conflict=0))
+        self.assertIn('old.jar → new.jar', plan['impact']['text'])
+        for dry in (True, False):
+            self.assertTrue(self.migrate(['new.jar'], plan=plan, dry_run=dry, add_history=True))
+            self.assertIn('old.jar → new.jar', self.records[-1]['log'])
+            self.assertEqual((self.tgt / 'mods/old.jar').exists(), dry)
+            self.assertEqual((self.tgt / 'options.txt').read_bytes(), b'keep')
+
+    def test_stale_replacement_refused_even_when_size_and_timestamp_match(self):
+        self.jar(self.src, 'mods/new.jar')
+        old = self.jar(self.tgt, 'mods/old.jar')
+        plan = build_migration_plan(self.src, self.tgt, '', ['new.jar'], [])
+        st = old.stat()
+        old.write_bytes(b'x' * st.st_size)
+        os.utime(old, ns=(st.st_atime_ns, st.st_mtime_ns))
+        before = self.snapshot()
+        self.assertFalse(self.migrate(['new.jar'], plan=plan))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_new_target_jar_after_confirmation_stops_before_copy(self):
+        self.jar(self.src, 'mods/new.jar')
+        plan = build_migration_plan(self.src, self.tgt, '', ['new.jar'], [])
+        self.jar(self.tgt, 'mods/unseen.jar')
+        before = self.snapshot()
+        self.assertFalse(self.migrate(['new.jar'], plan=plan))
+        self.assertEqual(self.snapshot(), before)
+
     def test_normal_migrate_and_full_restore(self):
         self.jar(self.src, 'mods/new.jar', version='2.0')
         self.jar(self.tgt, 'mods/old.jar')

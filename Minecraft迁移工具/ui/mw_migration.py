@@ -1865,6 +1865,7 @@ class MigrationMixin:
         self.log(trp("📦 待迁移文件 {0} 个，总大小 {1:.1f} MB",
                      total_files, total_size / 1024 / 1024), "INFO")
         selected_mods = sum(item["dst"].parent == plan["target"] / "mods"
+                            and item.get("action") not in ("keep", "conflict")
                             and item["dst"].suffix.lower() == ".jar" for item in plan["files"])
         skipped_mods = sum(len(item["skipped"]) for item in plan.get("mod_resolutions", []))
         if skipped_mods:
@@ -1878,6 +1879,7 @@ class MigrationMixin:
         if not params["dry_run"] and params["confirm"]:
             confirm = _打桩优先("ask_migrate_confirm", ask_migrate_confirm)
             if not confirm(self.root, self.theme, {
+                    "impact": plan.get("impact"),
                     "源": str(params["src_path"]), "目标": str(params["tgt_path"]),
                     "存档": params["world"], "模组": selected_mods,
                     "config": len(params["configlist"]), "其它文件": len(params["extralist"]),

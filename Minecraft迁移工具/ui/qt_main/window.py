@@ -3700,8 +3700,10 @@ class QtMainWindow(QtWidgets.QMainWindow):
             from ui.qt_main.precheck import ask_migrate_confirm
             mods_n = sum(1 for it in plan["files"]
                          if it["dst"].parent == plan["target"] / "mods"
+                         and it.get("action") not in ("keep", "conflict")
                          and it["dst"].suffix.lower() == ".jar")
             ok = ask_migrate_confirm(self, self.theme, {
+                "impact": plan.get("impact"),
                 "src": str(params["src_path"]), "tgt": str(params["tgt_path"]),
                 "world": params["world"], "mods": mods_n,
                 "configs": len(params["configlist"]), "extras": len(params["extralist"]),

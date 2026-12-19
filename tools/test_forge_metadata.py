@@ -126,7 +126,8 @@ class ForgeMetadataTests(unittest.TestCase):
         rows = scanner.scan_mod_differences(self.src, self.tgt)
         self.assertEqual([(r[0], r[1]) for r in rows],
                          [('[Forge]demo.jar', '新增'), ('[Fabric]demo.jar', '目标独有')])
-        self.assertIn('移走', rows[1][4])
+        self.assertIn('跳过', rows[0][4])
+        self.assertIn('不会移走', rows[1][4])
         self.jar('old.jar', DEPENDENCY_FIRST.replace('2.1.4', '1.0.0'), self.tgt)
         rows = scanner.scan_mod_differences(self.src, self.tgt)
         self.assertEqual([(r[0], r[1]) for r in rows],

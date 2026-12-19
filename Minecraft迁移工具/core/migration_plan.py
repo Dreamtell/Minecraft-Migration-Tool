@@ -1,4 +1,5 @@
 """One filesystem inventory shared by preview, space checking and execution."""
+import hashlib
 import os
 import stat
 from pathlib import Path
@@ -74,6 +75,126 @@ def _inventory_tree(path, check_cancel=None):
                     pending.append(item)
                 elif stat.S_ISREG(info.st_mode):
                     yield item, False, info.st_size
+
+
+def _stamp(path, check_cancel, *, digest=False):
+    _check_cancel(check_cancel)
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(trp("目标路径类型冲突：{0}", path))
+    key = st.st_size, st.st_mtime_ns, st.st_ino, st.st_ctime_ns
+    if digest:
+        h = hashlib.sha256()
+        with path.open("rb") as stream:
+            while chunk := stream.read(1024 * 1024):
+                _check_cancel(check_cancel)
+                h.update(chunk)
+        key += (h.digest(),)
+    return key
+
+
+def verify_item(item, target, check_cancel=None):
+    """Never extend the approved removal set at execution time."""
+    if item["action"] in ("keep", "conflict"):
+        return
+    _check_cancel(check_cancel)
+    for path, expected in item["stamps"].items():
+        if path != item["src"]:
+            _checked_path(target, path.relative_to(target))
+        if _stamp(path, check_cancel, digest=bool(expected and len(expected) == 5)) != expected:
+            raise ValueError(trp("预览后文件已变化，请重新检查：{0}", path))
+
+
+def _plan_actions(plan, ids, loaders, check_cancel):
+    target = plan["target"]
+    mods = target / "mods"
+    active = [it for it in plan["files"] if it["dst"].parent == mods
+              and it["dst"].suffix.lower() == ".jar"]
+    installed = {}
+    by_id = {}
+    if active:
+        _checked_path(target, "mods")
+        paths = sorted(p for p in mods.glob("*.jar") if p.is_file())
+        plan["target_jars"] = {p.name: _stamp(p, check_cancel) for p in paths}
+        for path in paths:
+            _checked_path(target, path.relative_to(target))
+        installed = _modids_for(paths, check_cancel, loaders=loaders)
+        for path in paths:
+            if path not in installed:
+                raise ValueError(trp("预览后文件已变化，请重新检查：{0}", path))
+            if installed[path]:
+                by_id.setdefault(installed[path], []).append(path)
+    reserved = {it["dst"] for it in active}
+    counts = dict(add=0, replace=0, keep=0, retire=0, conflict=0)
+    details = {key: [] for key in counts}
+    for item in plan["files"]:
+        _check_cancel(check_cancel)
+        src, dst = item["src"], item["dst"]
+        before = _stamp(dst, check_cancel)
+        action = "add" if before is None else ("replace" if item["overwrite"] else "keep")
+        if dst.parent == mods and dst.suffix.lower() == ".jar":
+            mid = ids[src]
+            item.update(modid=mid, retire={})
+            if action != "keep":
+                candidates = by_id.get(mid, [])
+                conflicts = [p for p in candidates if loaders[p] != loaders[src]
+                             or (p != dst and p in reserved)]
+                if before and (installed.get(dst) != mid or loaders.get(dst) != loaders[src]):
+                    conflicts.append(dst)
+                if conflicts or item.get("conflict"):
+                    action = "conflict"
+                    if conflicts:
+                        item["conflict"] = trp("模组 ID、加载器或目标路径冲突，保留原文件：{0}",
+                                               " / ".join(p.name for p in dict.fromkeys(conflicts)))
+                else:
+                    item["retire"] = {p: _stamp(p, check_cancel, digest=True)
+                                      for p in candidates if p != dst}
+        item["action"] = action
+        counts[action] += 1
+        details[action].append(item["label"])
+        if action == "conflict":
+            details[action][-1] += "  ·  " + item["conflict"]
+        if action in ("keep", "conflict"):
+            continue
+        retiring = item.get("retire", {})
+        counts["retire"] += len(retiring)
+        details["retire"].extend(f"{p.name} → {dst.name}" for p in retiring)
+        strong = "retire" in item and (bool(retiring) or before is not None)
+        if strong and before:
+            before = _stamp(dst, check_cancel, digest=True)
+        source_stamp = _stamp(src, check_cancel, digest=strong)
+        if not source_stamp or source_stamp[0] != item["size"] or None in retiring.values():
+            raise ValueError(trp("预览后文件已变化，请重新检查：{0}", src))
+        item["stamps"] = {src: source_stamp, dst: before, **retiring}
+    summary = trp("新增 {0} · 覆盖 {1} · 移走 {2} · 跳过 {3} · 冲突 {4}",
+                  counts["add"], counts["replace"], counts["retire"], counts["keep"],
+                  counts["conflict"])
+    plan["impact"] = {"summary": summary, "counts": counts, "details": details}
+    # Keep potentially large text preparation on the planning thread, not the GUI.
+    lines = []
+    for key, heading in (("conflict", trp("冲突，未复制")), ("retire", trp("移走旧模组")),
+                         ("replace", trp("覆盖文件")), ("keep", trp("保留目标文件")),
+                         ("add", trp("新增文件"))):
+        lines.extend(f"{heading}    {label}" for label in details[key])
+    lines.extend(r["message"] for r in plan["mod_resolutions"])
+    lines.extend(plan["warnings"])
+    lines.extend(f"{label}    {error}" for _, label, error in plan["errors"])
+    plan["impact"]["text"] = "\n".join(lines)
+
+
+def verify_plan(plan, check_cancel=None):
+    """Recheck the inventory before any write, including newly installed aliases."""
+    target = plan["target"]
+    if "target_jars" in plan:
+        mods = _checked_path(target, "mods")
+        now = {p.name: _stamp(p, check_cancel) for p in mods.glob("*.jar") if p.is_file()}
+        if now != plan["target_jars"]:
+            raise ValueError(trp("预览后文件已变化，请重新检查：{0}", mods))
+    for item in plan["files"]:
+        verify_item(item, target, check_cancel)
 
 
 def build_migration_plan(src, tgt, world, mods, configs, extras=None,
@@ -203,10 +324,13 @@ def build_migration_plan(src, tgt, world, mods, configs, extras=None,
         _check_cancel(check_cancel)
         if item["dst"].parent == target / "mods" and item["dst"].suffix.lower() == ".jar":
             jars.append(item)
-    ids = _modids_for((item["src"] for item in jars), check_cancel)
+    loaders = {}
+    ids = _modids_for((item["src"] for item in jars), check_cancel, loaders=loaders)
     selected_ids = {}
     for item in jars:
-        modid = ids.get(item["src"])
+        if item["src"] not in ids:
+            raise ValueError(trp("预览后文件已变化，请重新检查：{0}", item["src"]))
+        modid = ids[item["src"]]
         if modid:
             selected_ids.setdefault(modid, []).append(item)
     excluded = set()
@@ -214,6 +338,10 @@ def build_migration_plan(src, tgt, world, mods, configs, extras=None,
         if len(items) < 2:
             continue
         _check_cancel(check_cancel)
+        if len({loaders[it["src"]] for it in items}) > 1:
+            for item in items:
+                item["conflict"] = trp("同一 Mod ID 选中了不同加载器的文件：{0}", modid)
+            continue
         chosen, reason = _choose_mod([item["src"] for item in items], check_cancel)
         skipped = [item for item in items if item["src"] != chosen]
         excluded.update(item["dst"] for item in skipped)
@@ -233,7 +361,8 @@ def build_migration_plan(src, tgt, world, mods, configs, extras=None,
                             " / ".join(item["src"].name for item in skipped), reason_text),
         })
     plan["files"] = [item for item in plan["files"] if item["dst"] not in excluded]
-    copied = [item for item in plan["files"] if item["overwrite"] or not item["dst"].exists()]
+    _plan_actions(plan, ids, loaders, check_cancel)
+    copied = [item for item in plan["files"] if item["action"] in ("add", "replace")]
     plan["total_files"] = len(copied)
     plan["total_size"] = sum(item["size"] for item in copied)
     return plan

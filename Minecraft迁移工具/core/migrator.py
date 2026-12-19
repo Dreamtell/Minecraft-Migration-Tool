@@ -896,10 +896,10 @@ def do_restore(target_path, log_func=None, backup_dir=None, parts=None):
 # 迁移是"按文件名复制"的：更新版文件名不同（create-6.0.8.jar → create-6.0.9.jar），
 # 目标的旧版不会被覆盖，于是同一个 mod 两个版本共存——Forge 启动直接
 # Duplicate mod 崩溃，Fabric 报 Duplicate mod ID。这里按 **modid** 找出旧版并移走。
-_MODID_CACHE = {}          # {路径: (mtime, size, modid)} 进程内缓存，同一文件只解压一次
+_MODID_CACHE = {}          # 路径 -> (文件指纹, modid, loader)
 
 
-def _modids_for(paths, check_cancel=None):
+def _modids_for(paths, check_cancel=None, *, loaders=None):
     """按路径收集 modid；只把未命中的 JAR 交给批量解析器，命中时不启进程。"""
     from core.scanner import iter_mod_metadata
 
@@ -910,10 +910,12 @@ def _modids_for(paths, check_cancel=None):
             st = path.stat()
         except OSError:
             continue
-        stamp = (st.st_mtime_ns, st.st_size)
+        stamp = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
         hit = _MODID_CACHE.get(str(path))
-        if hit and hit[:2] == stamp:
-            ids[path] = hit[2]
+        if hit and hit[0] == stamp:
+            ids[path] = hit[1]
+            if loaders is not None:
+                loaders[path] = hit[2]
         else:
             pending[path] = stamp
 
@@ -921,16 +923,21 @@ def _modids_for(paths, check_cancel=None):
         _check_cancel(check_cancel)
         raw = metadata[0]
         modid = raw.strip().lower() if isinstance(raw, str) else None
-        if not modid or modid in ("未知", "unknown", "?", "无"):
+        if not modid or modid in ("未知", "unknown", "?", "无") or modid.startswith("$"):
             modid = None
+        loader = (metadata[2] or "").partition("(")[0]
+        if loader not in ("Forge", "NeoForge", "Fabric"):
+            loader = ""
         # 批量等待期间文件可能被替换；不能据过期 ID 清理目标里的旧版。
         try:
             st = path.stat()
         except OSError:
             continue
-        if (st.st_mtime_ns, st.st_size) == stamp:
+        if (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns) == stamp:
             ids[path] = modid
-            _MODID_CACHE[str(path)] = (*stamp, modid)
+            if loaders is not None:
+                loaders[path] = loader
+            _MODID_CACHE[str(path)] = (stamp, modid, loader)
     return ids
 
 
@@ -981,12 +988,14 @@ def _record_removed(target_path, modid, moved_names, replaced_by):
         pass
 
 
-def _install_mod(target_path, src, dst, index, log_func):
+def _install_mod(target_path, item, check_cancel):
     """Stage the new JAR, then retire old versions as one reversible operation."""
+    from core.migration_plan import verify_item
+    src, dst = item["src"], item["dst"]
     dst.parent.mkdir(parents=True, exist_ok=True)
-    modid = _modid_of(src)
-    olds = [p for p in index.get(modid, []) if p.exists() and p != dst]
-    if dst.exists():
+    modid = item["modid"]
+    olds = list(item["retire"])
+    if item["action"] == "replace":
         olds.append(dst)
     dest_dir = get_backup_path(target_path) / "removed_mods"
     for candidate in (dest_dir.parent, dest_dir):
@@ -998,6 +1007,7 @@ def _install_mod(target_path, src, dst, index, log_func):
         ok, message = safe_copy(src, staged, False, True)
         if not ok:
             return False, message
+        verify_item(item, target_path, check_cancel)
         moved = []
         try:
             if olds:
@@ -1015,8 +1025,6 @@ def _install_mod(target_path, src, dst, index, log_func):
             for original, saved in reversed(moved):
                 os.replace(saved, original)
             raise
-    if modid:
-        index[modid] = [dst]
     if moved:
         _record_removed(target_path, modid, [p.name for p, _ in moved], dst.name)
     return True, trp("复制成功")
@@ -1028,7 +1036,7 @@ def run_migration(src_path, tgt_path, world_name, modlist, configlist, dry_run,
                   check_cancel=None, add_history=True, rename_marker=None,
                   extralist=None, extra_overwrite=True, record_id=None, plan=None):
     """Execute a validated inventory; False includes partial failure/cancellation."""
-    from core.migration_plan import build_migration_plan
+    from core.migration_plan import build_migration_plan, verify_item, verify_plan
     src_path, tgt_path = Path(src_path).resolve(), Path(tgt_path).resolve()
     started = time.perf_counter()
     logs, failures = [], []
@@ -1062,6 +1070,8 @@ def run_migration(src_path, tgt_path, world_name, modlist, configlist, dry_run,
         # Revalidate endpoints immediately before any mutation (plans may wait on confirmation).
         for item in plan["files"] + plan["dirs"]:
             _checked_path(tgt_path, item["dst"].relative_to(plan["target"]))
+        verify_plan(plan, check_cancel)
+        log(plan["impact"]["summary"], "INFO")
         for category, label, error in plan["errors"]:
             failed(category, label, error)
         for warning in plan["warnings"]:
@@ -1072,7 +1082,6 @@ def run_migration(src_path, tgt_path, world_name, modlist, configlist, dry_run,
             log(resolution["message"], "WARNING" if resolution["reason"] in
                 ("unknown", "equal_version") else "INFO")
 
-        index = index_modids(tgt_path / "mods", check_cancel) if not dry_run else {}
         for category in ("mods", "saves", "config", "extra"):
             log(trp("【复制阶段】{0}", category), "INFO")
             for item in plan["dirs"]:
@@ -1091,25 +1100,35 @@ def run_migration(src_path, tgt_path, world_name, modlist, configlist, dry_run,
                 _check_cancel(check_cancel)
                 src, dst, label = item["src"], item["dst"], item["label"]
                 _checked_path(tgt_path, dst.relative_to(plan["target"]))
-                if dst.exists() and not item["overwrite"]:
+                if item["action"] == "conflict":
+                    failed(category, label, item["conflict"])
+                    continue
+                if item["action"] == "keep":
                     stats[category]["skipped"] += 1
                     log(trp("⏭️ 目标已存在，按设置跳过: {0}", label), "INFO")
                     continue
                 try:
-                    if (dst.parent == tgt_path / "mods" and dst.suffix.lower() == ".jar"
-                            and not dry_run):
-                        ok, message = _install_mod(tgt_path, src, dst, index, log)
+                    if "retire" in item and not dry_run:
+                        ok, message = _install_mod(tgt_path, item, check_cancel)
                     else:
+                        verify_item(item, tgt_path, check_cancel)
                         ok, message = safe_copy(src, dst, dry_run, item["overwrite"])
+                except MigrationCancelled:
+                    raise
                 except Exception as error:
                     ok, message = False, str(error)
                 if not ok:
                     failed(category, label, message)
                     continue
                 stats[category]["success"] += 1
+                for old in item.get("retire", ()):
+                    log(trp("[模拟] 将移走旧模组：{0} → {1}" if dry_run else
+                            "已移走旧模组：{0} → {1}", old.name, dst.name),
+                        "SIMULATE" if dry_run else "INFO")
                 file_index += 1
                 copied_bytes += item["size"]
-                log(trp("[模拟] 将复制: {0}", label) if dry_run
+                log(trp("[模拟] 将覆盖：{0}" if item["action"] == "replace" else
+                        "[模拟] 将复制: {0}", label) if dry_run
                     else trp("✅ 已复制: {0}", label), "SIMULATE" if dry_run else "SUCCESS")
                 if progress_callback:
                     progress_callback(file_index, label, copied_bytes,

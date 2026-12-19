@@ -584,6 +584,12 @@ def scan_mod_differences(src_path, tgt_path, progress_queue=None, total=0):
     matches = {name: name for name in src_files if name in tgt_files}
     processed_tgt_names = set(matches)
     source_ids = set()
+    source_keys = set()
+    target_loaders = {}
+    for info in tgt_files.values():
+        mid, loader = identity(info)
+        if mid and loader:
+            target_loaders.setdefault(mid, set()).add(loader)
     by_id = {}
     by_norm = {}
     for name, info in tgt_files.items():
@@ -598,6 +604,7 @@ def scan_mod_differences(src_path, tgt_path, progress_queue=None, total=0):
         key = identity(info)
         if key[0]:
             source_ids.add(key[0])
+            source_keys.add(key)
         candidates = by_id.get(key)
         if name not in matches and candidates:
             matches[name] = candidates.pop()
@@ -667,12 +674,14 @@ def scan_mod_differences(src_path, tgt_path, progress_queue=None, total=0):
                     str(src_info["path"])
                 ))
         else:
+            mid, loader = identity(src_info)
+            conflict = loader and target_loaders.get(mid, set()) - {loader}
             results.append((
                 src_name,
                 "新增",
                 src_name,
                 round(src_info["size"] / 1024, 1),
-                "仅存在于源目录",
+                trp("目标有同 ID 的其他加载器模组，迁移时将跳过此文件。") if conflict else "仅存在于源目录",
                 src_info["modid"] or "?",
                 src_info["version"] or "?",
                 src_info["mod_type"] or "未知",
@@ -687,6 +696,8 @@ def scan_mod_differences(src_path, tgt_path, progress_queue=None, total=0):
                 tgt_name,
                 round(tgt_info["size"] / 1024, 1),
                 (trp("源目录有相同 Mod ID，迁移该模组时此文件可能被移走。")
+                 if identity(tgt_info) in source_keys else
+                 trp("同 ID 但加载器不同，不会移走此文件。")
                  if identity(tgt_info)[0] in source_ids else "仅存在于目标（建议保留）"),
                 tgt_info["modid"] or "?",
                 tgt_info["version"] or "?",

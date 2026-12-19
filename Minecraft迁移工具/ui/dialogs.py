@@ -359,6 +359,17 @@ def ask_migrate_confirm(parent, theme, info):
                        else "跳过（目标保持不动）")),
        强调=覆盖)
 
+    impact = info.get("impact")
+    if impact:
+        一行(trp("影响范围"), impact["summary"], 强调=bool(impact["counts"]["conflict"]))
+        if impact["text"]:
+            from tkinter.scrolledtext import ScrolledText
+            details = ScrolledText(win, width=56, height=6, wrap="char", relief="flat",
+                                   bg=卡["bg"], fg=theme["fg"], padx=8, pady=5)
+            details.insert("1.0", impact["text"])
+            details.configure(state="disabled")
+            details.pack(fill="x", padx=24, pady=(5, 0))
+
     tk.Label(win, text="迁移前会自动备份目标实例的 mods / config / saves，出问题可一键回滚。",
              bg=theme["bg"], fg=theme.get("muted_fg", theme["fg"]),
              font=("微软雅黑", 8), justify="left").pack(padx=26, pady=(10, 0), anchor="w")

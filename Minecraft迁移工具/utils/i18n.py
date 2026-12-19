@@ -678,6 +678,26 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "目标独有的模组不在源目录中，无法加入迁移清单。": "Target-only mods are not in the source folder and cannot be added to the migration list.",
     "可应用 {0}": "Can apply {0}",
     "另有 {0} 项已选被隐藏": "{0} selected source items hidden",
+    "影响范围": "Impact",
+    "目标有同 ID 的其他加载器模组，迁移时将跳过此文件。":
+        "The target has this mod ID for a different loader. This file will be skipped.",
+    "同 ID 但加载器不同，不会移走此文件。":
+        "Same mod ID, different loader. This file will stay in place.",
+    "迁移明细": "Migration details",
+    "冲突，未复制": "Conflict, not copied",
+    "移走旧模组": "Move old mod aside",
+    "覆盖文件": "Replace file",
+    "保留目标文件": "Keep target file",
+    "新增文件": "Add file",
+    "新增 {0} · 覆盖 {1} · 移走 {2} · 跳过 {3} · 冲突 {4}":
+        "Add {0} · Replace {1} · Move aside {2} · Skip {3} · Conflicts {4}",
+    "预览后文件已变化，请重新检查：{0}": "Files changed since preview. Review again: {0}",
+    "模组 ID、加载器或目标路径冲突，保留原文件：{0}":
+        "Mod ID, loader or destination conflict. Keeping the original: {0}",
+    "同一 Mod ID 选中了不同加载器的文件：{0}": "Multiple loaders selected for the same mod ID: {0}",
+    "[模拟] 将移走旧模组：{0} → {1}": "[Dry run] Would move old mod aside: {0} → {1}",
+    "已移走旧模组：{0} → {1}": "Moved old mod aside: {0} → {1}",
+    "[模拟] 将覆盖：{0}": "[Dry run] Would replace: {0}",
     "加载器不同：{0} → {1}": "Different loaders: {0} → {1}",
     "源目录有相同 Mod ID，迁移该模组时此文件可能被移走。": "The source has the same mod ID. Migrating that mod may move this file aside.",
     "自动识别自 %s": "auto-detected from %s",
