@@ -1,7 +1,6 @@
 """执行日志的可见行映射。原文只保存脱敏后的字符串，明细按页临时排版。"""
 from collections import deque
 from dataclasses import dataclass
-from functools import lru_cache
 import time
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -645,18 +644,6 @@ class SmartLog(QtCore.QObject):
         return False
 
 
-@lru_cache(maxsize=16)
-def _sweep_color(accent, background, ink):
-    """自选强调色可能与背景接近，按小字号正文的对比度修正。"""
-    from ui.qt_main.accent import _contrast, _mix
-
-    for step in range(20):
-        color = _mix(accent, ink, step / 20)
-        if _contrast(color, background) >= 4.5:
-            return color
-    return ink
-
-
 class _ProgressLabel(QtWidgets.QLabel):
     """任务进行时只扫亮进度文字，文件名保持原色。"""
 
@@ -694,22 +681,14 @@ class _ProgressLabel(QtWidgets.QLabel):
         ink = self.palette().color(self.foregroundRole())
         muted = QtGui.QColor(ink)
         muted.setAlphaF(ink.alphaF() * (1 - 0.40 * min(1.0, scale)))
-        theme = getattr(self.window(), "theme", {}) or {}
-        dark = ink.lightness() > 127
-        color = _sweep_color(theme.get("card_sel_bar") or ("#4da3f0" if dark else "#2f7fd1"),
-                             theme.get("bg") or ("#2e2e2e" if dark else "#f0f0f0"), ink.name())
-        band = QtGui.QColor(color) if scale >= 1 else muted
         radius = width * 0.42
         center = self.sweep.currentValue() * (width + 2 * radius) - radius
         gradient = QtGui.QLinearGradient(center - radius, 0, center + radius, 0)
-        gradient.setColorAt(0, muted)
-        gradient.setColorAt(0.20, band)
-        gradient.setColorAt(0.30, band)
-        gradient.setColorAt(0.44, ink)
-        gradient.setColorAt(0.56, ink)
-        gradient.setColorAt(0.70, band)
-        gradient.setColorAt(0.80, band)
-        gradient.setColorAt(1, muted)
+        # 只改变正文不透明度，亮带中心保留几个完整字形的原色。
+        gradient.setColorAt(0.10, muted)
+        gradient.setColorAt(0.40, ink)
+        gradient.setColorAt(0.60, ink)
+        gradient.setColorAt(0.90, muted)
         # 用同一行的坐标裁剪，避免分段排版导致文件名偏移。动画帧只重绘进度区。
         with QtGui.QPainter(self) as painter:
             painter.setClipRect(0, 0, width, self.height())
