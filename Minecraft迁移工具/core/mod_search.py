@@ -241,7 +241,11 @@ def fetch_modrinth_versions(project_id, page, mc_version="", loader=""):
 
 
 def project_image_url(url):
-    return isinstance(url, str) and url.startswith("https://cdn.modrinth.com/data/")
+    # 老项目常把演示图和社群徽标放在 Imgur。只接受图片直链，不跟随相册或跳转。
+    return isinstance(url, str) and (
+        url.startswith("https://cdn.modrinth.com/data/")
+        or re.fullmatch(r"https://i\.imgur\.com/[A-Za-z0-9]{5,8}\.(?:png|jpe?g|webp|gif)", url) is not None
+    )
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

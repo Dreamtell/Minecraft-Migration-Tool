@@ -66,6 +66,52 @@ def _gallery_image(item):
     return None
 
 
+class _InlineImages:
+    """Qt 导入 Markdown 时会丢失图片外层的链接。先按文本导入，再就地换成图片。"""
+
+    def __init__(self):
+        self.items = []
+
+    def add(self, url, attrs):
+        def pixels(key):
+            raw = attrs.get(key) or ""
+            return min(1600, int(raw)) if re.fullmatch(r"[0-9]{1,4}", raw) else 0
+
+        marker = f"\ue000{len(self.items)}\ue001"
+        self.items.append((marker, url, pixels("width"), pixels("height")))
+        return marker
+
+    def markdown(self, text):
+        def replace(match):
+            url = match["src"]
+            return self.add(url, {}) if api.project_image_url(url) else match[0]
+
+        # 缩进代码与转义的叹号交给 Qt 按原文处理，不能触发额外图片请求。
+        return re.sub(r'(?m)^(?: {4}|\t)[^\n]*|(?<!\\)!\[[^\]\n]*\]\('
+                      r'<?(?P<src>https://[^\s<>()]+)>?(?:\s+"[^"\n]*")?\)', replace, text)
+
+    def insert(self, doc):
+        pos = 0
+        for marker, url, width, height in self.items:
+            cursor = doc.find(marker, pos)
+            if cursor.isNull():
+                continue
+            fmt = G.QTextImageFormat()
+            fmt.setName(url)
+            href = cursor.charFormat().anchorHref()
+            if href.startswith(("https://", "#")):
+                fmt.setAnchor(True)
+                fmt.setAnchorHref(href)
+                fmt.setToolTip(href)
+            # 记录每一处的原始尺寸，窗口缩放后仍能恢复，重复图片可以有不同大小。
+            fmt.setProperty(G.QTextFormat.UserProperty, C.QSize(width, height))
+            if width and height:
+                fmt.setWidth(width)
+                fmt.setHeight(height)
+            cursor.insertImage(fmt)
+            pos = cursor.position()
+
+
 class _Article(HTMLParser):
     """整篇 HTML 仅保留文档结构和安全链接，不采纳来源的颜色、样式或外部资源。"""
 
@@ -73,8 +119,9 @@ class _Article(HTMLParser):
             "code", "blockquote", "ul", "ol", "li", "table", "tr", "td", "th",
             "h1", "h2", "h3", "h4", "h5", "h6", "div", "br", "hr"}
 
-    def __init__(self):
+    def __init__(self, images):
         super().__init__()
+        self.images = images
         self.parts = []
         self.skip = 0
         self.anchor = ""
@@ -99,7 +146,7 @@ class _Article(HTMLParser):
             attrs = dict(attrs)
             src = attrs.get("src") or ""
             if api.project_image_url(src):
-                self.parts.append(f'<img src="{escape(src)}">')
+                self.parts.append(self.images.add(src, attrs))
             elif src.startswith("https://"):
                 target = C.QUrl(self.anchor).host() or self.anchor
                 label = escape(attrs.get("alt") or attrs.get("title") or target or tr("查看外部图片 ↗"))
@@ -125,19 +172,21 @@ class _Article(HTMLParser):
 class _MarkdownTags(HTMLParser):
     """转换项目说明里常见的排版标签，不交给浏览器执行。"""
 
-    def __init__(self):
+    def __init__(self, images):
         super().__init__(convert_charrefs=False)
+        self.images = images
         self.parts = []
         self.links = []
 
     def handle_data(self, data):
-        self.parts.append(data)
+        self.parts.append(self.images.markdown(data))
 
     def handle_starttag(self, tag, attrs):
         if tag == "img":
-            src = dict(attrs).get("src")
+            attrs = dict(attrs)
+            src = attrs.get("src")
             if api.project_image_url(src) and not any(c in src for c in "<>\n"):
-                self.parts.append(f"![ ](<{src}>)")
+                self.parts.append(self.images.add(src, attrs))
         elif tag == "a":
             href = dict(attrs).get("href") or ""
             if href.startswith(("https://", "#")) and not any(c in href for c in "<>\r\n"):
@@ -169,19 +218,19 @@ class _MarkdownTags(HTMLParser):
         self.parts.append("&#" + name + ";")
 
 
-def _markdown(text):
+def _markdown(text, images):
     # 代码示例中的 HTML 与图片语法都是原文，不能转换成排版标记。
     chunks = re.split(r"(?ms)(^ {0,3}~~~[^\n]*\n.*?^ {0,3}~~~+[ \t]*$|```.*?```|`[^`\n]+`)", text)
-    return "".join(chunk if i % 2 else _markdown_prose(chunk)
+    return "".join(chunk if i % 2 else _markdown_prose(chunk, images)
                    for i, chunk in enumerate(chunks))
 
 
-def _markdown_prose(text):
+def _markdown_prose(text, images):
     # Qt 的 Markdown 导入器会直接略过 alt 为空的图片。
     text = text.replace("![](", "![ ](")
     if not re.search(r"<(?:a|img|details|center|h[1-6]|summary|br|b|strong|i|em|del|s|p)\b", text, re.I):
-        return text
-    parser = _MarkdownTags()
+        return images.markdown(text)
+    parser = _MarkdownTags(images)
     parser.feed(text)
     parser.close()
     return "".join(parser.parts)
@@ -189,6 +238,8 @@ def _markdown_prose(text):
 
 class _Body(_SmoothWheel, W.QTextBrowser):
     """禁用本地资源和自动跳转。只显示由后台显式加载的图片。"""
+
+    _RETRY_IMAGE = G.QTextFormat.UserProperty.value + 1
 
     def __init__(self):
         super().__init__()
@@ -214,14 +265,16 @@ class _Body(_SmoothWheel, W.QTextBrowser):
         self._sw_cancel()
         self.images.clear()
         doc = self.document()
+        images = _InlineImages()
         if re.match(r"\s*<(?:p|h[1-6]|div|ul|ol|article|html)\b", text, re.I) and not re.search(
                 r"(?m)^\s{0,3}(?:#{1,6} |[-*] |```)|!?\[[^\]\n]*\]\(|\*\*[^*\n]+\*\*", text):
             prefix = f"<h2>{escape(heading)}</h2>" if heading else ""
-            doc.setHtml(prefix + _Article().render(text))
+            doc.setHtml(prefix + _Article(images).render(text))
         else:
             prefix = f"## {heading}\n\n" if heading else ""
-            doc.setMarkdown(prefix + _markdown(text),
+            doc.setMarkdown(prefix + _markdown(text, images),
                             G.QTextDocument.MarkdownDialectGitHub | G.QTextDocument.MarkdownNoHTML)
+        images.insert(doc)
         self._typeset()
         if self.link_color:
             self.set_link_color(self.link_color)
@@ -235,7 +288,9 @@ class _Body(_SmoothWheel, W.QTextBrowser):
             block = cursor.block()
             level = block.blockFormat().headingLevel()
             style = G.QTextBlockFormat()
-            style.setLineHeight(130, G.QTextBlockFormat.ProportionalHeight.value)
+            # 图片已含自身留白，正文的 130% 行高会在大图下方额外撑出一截空白。
+            image_only = not block.text().replace("\ufffc", "").strip()
+            style.setLineHeight(100 if image_only else 130, G.QTextBlockFormat.ProportionalHeight.value)
             if level and block.text().strip():
                 style.setTopMargin(16 if block.position() else 0)
                 style.setBottomMargin(5)
@@ -282,11 +337,45 @@ class _Body(_SmoothWheel, W.QTextBrowser):
     def pictures(self):
         for fragment in self._fragments():
             if fragment.charFormat().isImageFormat():
-                yield fragment.position(), fragment.charFormat().toImageFormat()
+                for i in range(fragment.length()):
+                    yield fragment.position() + i, fragment.charFormat().toImageFormat()
+
+    def image_failed(self, url):
+        # 无法连接图床时仍能访问原链接。保留原图片格式，重试成功后原地恢复。
+        cursor = G.QTextCursor(self.document())
+        for pos, fmt in reversed(list(self.pictures())):
+            if fmt.name() != url:
+                continue
+            target = fmt.anchorHref() or url
+            link = G.QTextCharFormat()
+            link.setAnchor(True)
+            link.setAnchorHref(target)
+            link.setFontUnderline(True)
+            if self.link_color:
+                link.setForeground(G.QColor(self.link_color))
+            link.setProperty(self._RETRY_IMAGE, fmt)
+            # 相邻相同的文本格式会被 Qt 合成一个 fragment，重试时必须逐张恢复。
+            link.setProperty(self._RETRY_IMAGE + 1, pos)
+            cursor.setPosition(pos)
+            cursor.setPosition(pos + 1, G.QTextCursor.KeepAnchor)
+            cursor.insertText(C.QUrl(target).host() or target, link)
 
     def put_image(self, url, image):
         scroll = self.verticalScrollBar()
         top = scroll.value()
+        cursor = G.QTextCursor(self.document())
+        for fragment in reversed(list(self._fragments())):
+            fmt = fragment.charFormat().property(self._RETRY_IMAGE)
+            if fmt is not None and fmt.name() == url:
+                cursor.setPosition(fragment.position())
+                cursor.setPosition(fragment.position() + fragment.length(), G.QTextCursor.KeepAnchor)
+                cursor.insertImage(fmt)
+        # QTextDocument 默认快速缩放会让高清徽标的斜边出现锯齿。
+        width = max((fmt.width() or image.width() for _, fmt in self.pictures() if fmt.name() == url),
+                    default=image.width())
+        pixels = round(width * self.devicePixelRatioF())
+        if 0 < pixels < image.width():
+            image = image.scaledToWidth(pixels, Qt.SmoothTransformation)
         self.images[url] = image
         self.document().addResource(G.QTextDocument.ImageResource, C.QUrl(url), image)
         self._fit()
@@ -301,10 +390,16 @@ class _Body(_SmoothWheel, W.QTextBrowser):
             img = self.images.get(fmt.name())
             if img is None:
                 continue
+            requested = fmt.property(G.QTextFormat.UserProperty)
             w = min(width, img.width())
-            if fmt.width() != w:
+            if requested and requested.width() > 0:
+                w = min(w, requested.width())
+            elif requested and requested.height() > 0:
+                w = min(w, requested.height() * img.width() / img.height())
+            h = w * img.height() / img.width()
+            if fmt.width() != w or fmt.height() != h:
                 fmt.setWidth(w)
-                fmt.setHeight(w * img.height() / img.width())
+                fmt.setHeight(h)
                 cursor = G.QTextCursor(doc)
                 cursor.setPosition(pos)
                 cursor.movePosition(G.QTextCursor.NextCharacter, G.QTextCursor.KeepAnchor)
@@ -567,6 +662,7 @@ class ProjectPage(W.QWidget):
                 self.body.put_image(key[1], data)
             else:
                 self.missing_images.add(key[1])
+                self.body.image_failed(key[1])
             self._load_inline()
             if self.tabs.currentIndex() != 0:
                 return

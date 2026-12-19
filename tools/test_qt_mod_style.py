@@ -321,6 +321,75 @@ class ModStyleTests(unittest.TestCase):
             d.close()
             self.assertIsNone(p._project)
 
+    def test_project_linked_badge_click_and_retry(self):
+        from ui import qt_project as project
+        url = "https://i.imgur.com/Example.png"
+        href = "https://discord.gg/test"
+        tag = f'<a href="{href}"><img src="{url}" width="200" height="68" /></a>'
+        p = self.panel
+        self.dialog.tabs.setCurrentIndex(1)
+        with patch.object(view.QtCore.QThreadPool, "globalInstance"), patch.object(project.webbrowser, "open") as browse:
+            p._on_results([dict(title="Test", project_id="a")], "", "")
+            p._open_detail(p.card_model.index(0, 0))
+            d = p._project
+            d._received("project", dict(id="a", body=f"<p>{tag}</p><p>Join us!</p>"))
+            self.assertEqual(d.pending, {("body", url)})
+            d._received(("body", url), None)
+            self.assertIn("discord.gg", d.body.toPlainText())
+            self.assertEqual(d.body.document().find("discord.gg").charFormat().anchorHref(), href)
+            d.set_theme(DARK_THEME)
+            d.retry.click()
+            self.assertEqual(d.pending, {("body", url)})
+            img = view.QtGui.QImage(800, 272, view.QtGui.QImage.Format_RGB32)
+            img.fill(view.QtCore.Qt.blue)
+            d._received(("body", url), img)
+            app.processEvents()
+            self.assertNotIn("discord.gg", d.body.toPlainText())
+            self.assertIn("Join us!", d.body.toPlainText())
+            pos, fmt = next(d.body.pictures())
+            self.assertEqual((fmt.name(), fmt.width(), fmt.height(), fmt.anchorHref()), (url, 200, 68, href))
+            c = view.QtGui.QTextCursor(d.body.document())
+            c.setPosition(pos)
+            point = d.body.cursorRect(c).center() + view.QtCore.QPoint(75, 0)
+            browse.assert_not_called()
+            QTest.mouseClick(d.body.viewport(), view.QtCore.Qt.LeftButton, pos=point)
+            browse.assert_called_once_with(href)
+            d.close()
+
+    def test_project_inline_badge_formats_and_widths(self):
+        from ui import qt_project as project
+        body = project._Body()
+        self.addCleanup(body.close)
+        url = "https://i.imgur.com/Example.png"
+        img = view.QtGui.QImage(800, 272, view.QtGui.QImage.Format_RGB32)
+        img.fill(view.QtCore.Qt.blue)
+        body.resize(450, 360)
+        body.show()
+        body.markdown(f'## Links\n\n<a href="https://example.org/1"><img src="{url}" width="200"></a>\n\n'
+                      f'<a href="https://example.org/2"><img src="{url}" height="34"></a>\n\n'
+                      f'[![badge]({url})](https://example.org/3)\n\n'
+                      f'`![example]({url})`')
+        body.put_image(url, img)
+        app.processEvents()
+        pics = [fmt for _, fmt in body.pictures()]
+        self.assertEqual([fmt.anchorHref() for fmt in pics], [f"https://example.org/{i}" for i in (1, 2, 3)])
+        self.assertEqual([fmt.width() for fmt in pics[:2]], [200, 100])
+        self.assertIn(f"![example]({url})", body.toPlainText())
+        body.resize(145, 360)
+        app.processEvents()
+        narrow = next(body.pictures())[1]
+        self.assertLess(narrow.width(), 145)
+        self.assertAlmostEqual(narrow.height() / narrow.width(), 68 / 200)
+        body.resize(460, 360)
+        app.processEvents()
+        self.assertEqual(next(body.pictures())[1].width(), 200)
+        body.markdown(f'![a]({url})![a]({url})\n\n    ![sample]({url})\n\n\\![escaped]({url})')
+        self.assertEqual(len(list(body.pictures())), 2)
+        self.assertIn(f"![sample]({url})", body.toPlainText())
+        body.image_failed(url)
+        body.put_image(url, img)
+        self.assertEqual(len(list(body.pictures())), 2)
+
     def test_project_mixed_markdown_images_and_gallery_fallback(self):
         from ui import qt_project as project
         url = "https://cdn.modrinth.com/data/id/test.png"
@@ -416,8 +485,15 @@ class ModStyleTests(unittest.TestCase):
     def test_project_urls_and_filter_paging(self):
         from urllib.parse import urlsplit, parse_qs
         from core import mod_search as api
-        for url in ("file:///local.png", "https://cdn.modrinth.com.example/data/a", None):
+        self.assertTrue(api.project_image_url("https://i.imgur.com/Example.png"))
+        self.assertTrue(api.project_image_url("https://i.imgur.com/Ab123.gif"))
+        for url in ("file:///local.png", "https://cdn.modrinth.com.example/data/a", None,
+                    "https://i.imgur.com.example/Example.png", "http://i.imgur.com/Example.png",
+                    "https://i.imgur.com/Example.svg", "https://imgur.com/Example",
+                    "https://i.imgur.com/Example.png?token=1", "https://i.imgur.com/../Example.png"):
             self.assertFalse(api.project_image_url(url))
+            with self.assertRaises(ValueError):
+                api.fetch_project_image(url)
         with patch.object(api, "_json_get", return_value=[]) as get:
             api.fetch_modrinth_versions("test", 2, "1.20.1", "fabric")
             query = parse_qs(urlsplit(get.call_args.args[0]).query)
