@@ -233,7 +233,9 @@ class CardClickTests(unittest.TestCase):
         del self.win._open_detail
         pages = self.win.pages
         layer = pages.reveal
+        self.win.card_delegate._intro_frame(.15)
         self.win._open_detail(3)
+        self.assertEqual(self.win.card_delegate._intro_t, 1.)
         self.assertIsNotNone(layer.cards)
         self.assertIsNone(layer.detail)
         self.assertEqual(layer.anim.duration(), view.fx.ms(230))
@@ -242,12 +244,17 @@ class CardClickTests(unittest.TestCase):
         banner = pages.detail.banner
         self.assertEqual(banner.mapTo(pages, banner.rect().center()).y(), layer.origin.center().y())
         layer.anim.setCurrentTime(layer.anim.duration() // 3)
+        # 模拟首次显示时延迟送达的布局请求，裁剪和真实页面必须仍在同一位置。
+        pages.layout().invalidate()
+        QtCore.QCoreApplication.sendPostedEvents(pages, QtCore.QEvent.LayoutRequest)
+        self.assertEqual(pages.detail.y(), layer._offset(layer.progress))
         self.assertGreater(pages.detail.y(), 0)
         self.assertLess(pages.detail.y(), layer._offset(0.))
         layer.anim.setCurrentTime(layer.anim.duration() * 3 // 4)
         self.assertEqual(pages.detail.y(), -6)
         layer.anim.setCurrentTime(layer.anim.duration())
         self.assertEqual(pages.detail.y(), 0)
+        self.assertTrue(pages.layout().isEnabled())
         self.assertIsNone(layer.cards)
         pages.back()
         self.assertEqual(layer.anim.duration(), view.fx.ms(170))
@@ -256,6 +263,19 @@ class CardClickTests(unittest.TestCase):
         layer.anim.setCurrentTime(layer.anim.duration())
         self.assertIsNone(layer.detail)
         self.assertTrue(self.cards.isVisible())
+
+    def test_detail_warmup_is_hidden_and_runs_once(self):
+        pages = self.win.pages
+        with patch.object(view.DetailStack, "_detail_warmed", False), patch.object(
+                view, "DetailDialog", wraps=view.DetailDialog) as create:
+            pages._warm_detail()
+            pages._warm_detail()
+            self.assertEqual(create.call_count, 1)
+            self.assertTrue(pages._detail_warmed)
+        self.assertIsNone(pages.detail)
+        self.assertEqual(pages.count(), 1)
+        self.assertTrue(self.cards.isVisible())
+        self.assertTrue(pages.reveal.isHidden())
 
     def test_reverse_mid_open_then_switch_theme(self):
         from utils.theme import DARK_THEME
@@ -270,6 +290,7 @@ class CardClickTests(unittest.TestCase):
         bounds = pages.reveal._bounds(progress)
         offset = pages.detail.y()
         pages.back()
+        self.assertTrue(pages.layout().isEnabled())
         self.assertAlmostEqual(anim.startValue(), progress)
         self.assertEqual(pages.reveal._bounds(pages.reveal.progress), bounds)
         self.assertEqual(pages.reveal._offset(pages.reveal.progress), offset)

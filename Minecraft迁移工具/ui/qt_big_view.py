@@ -2593,6 +2593,8 @@ class _CardReveal(QtWidgets.QWidget):
 class DetailStack(QtWidgets.QStackedWidget):
     """卡片与详情共用顶层窗口，列表和过滤条件在详情期间留在原页。"""
 
+    _detail_warmed = False
+
     def __init__(self, host, frame):
         super().__init__(host)
         self.host = host
@@ -2608,7 +2610,25 @@ class DetailStack(QtWidgets.QStackedWidget):
         self.open_row = callback
         cards.viewport().installEventFilter(self)
 
+    def _warm_detail(self):
+        # 字体和样式缓存由同进程的放大窗口、差异窗口共用，只离屏绘制一次。
+        if (DetailStack._detail_warmed or not self.host.cards.isVisible()
+                or self.detail is not None or fx.anim_scale() <= 0):
+            return
+        if self.host.cards._sw_busy() or QtWidgets.QApplication.mouseButtons():
+            QtCore.QTimer.singleShot(300, self, self._warm_detail)
+            return
+        page = DetailDialog(Entry(""), self.host.theme, None, self, back=self.back)
+        try:
+            page.resize(self.size().boundedTo(QtCore.QSize(880, 600)))
+            page.grab()
+            DetailStack._detail_warmed = True
+        finally:
+            page.deleteLater()
+
     def eventFilter(self, obj, ev):
+        if ev.type() == QtCore.QEvent.Show and not DetailStack._detail_warmed:
+            QtCore.QTimer.singleShot(400, self, self._warm_detail)
         # 吃掉按下和系统随后生成的菜单事件，避免勾选或重复打开。
         if ev.type() == QtCore.QEvent.ContextMenu:
             return True
@@ -2633,14 +2653,19 @@ class DetailStack(QtWidgets.QStackedWidget):
         item = host.store.at(row)
         page = DetailDialog(display_item or item, host.theme, on_reveal, self,
                             env=host.env, back=self.back)
+        DetailStack._detail_warmed = True
         self.detail = page
         self.item = item
         self.addWidget(page)
         self.back_key.setEnabled(True)
         if fx.anim_scale() > 0 and self.isVisible():
+            host.card_delegate._finish_intro()
             self._prepare_cards(cards)
             self.reveal.cards = self.widget(0).grab()
             self.setCurrentWidget(page)
+            # 首次显示的 LayoutRequest 会把移动中的详情拉回原点。只暂停外层
+            # 堆叠布局，详情内部仍可正常排版，收尾或中途返回时恢复。
+            self.layout().setEnabled(False)
             self.reveal.progress = 0.
             self.reveal.play(True)
         else:
@@ -2671,6 +2696,7 @@ class DetailStack(QtWidgets.QStackedWidget):
             layer.cards = None
             if layer.isHidden():
                 layer.progress = 1.
+        self._restore_layout()
         self.setCurrentIndex(0)
         self.host.cards.setFocus(QtCore.Qt.OtherFocusReason)
         if animate:
@@ -2679,10 +2705,17 @@ class DetailStack(QtWidgets.QStackedWidget):
         else:
             self.finish()
 
+    def _restore_layout(self):
+        layout = self.layout()
+        if not layout.isEnabled():
+            layout.setEnabled(True)
+            layout.activate()
+
     def finish(self):
         self.reveal.anim.stop()
         self.reveal.hide()
         self.reveal.cards = self.reveal.detail = None
+        self._restore_layout()
         if self.currentIndex() == 1 and self.detail is not None:
             self.detail.move(0, 0)
         if self.currentIndex() == 0 and self.detail is not None:
@@ -5332,6 +5365,8 @@ class QtBigView(QtWidgets.QWidget):
             QtCore.QTimer.singleShot(150, self._warm_paint)
 
     def _warm_paint(self):
+        if self.pages.detail is not None or not self.isVisible():
+            return
         for w in (getattr(self, "table", None), getattr(self, "cards", None)):
             if w is None:
                 continue
