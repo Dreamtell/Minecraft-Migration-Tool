@@ -598,14 +598,13 @@ def main():
     poll_id = {"v": None}          # tray_poll 的 after id（退出时要撤掉）
     quitting = {"v": False}
 
-    def notify_task_done(name, detail="", force=False):
+    def notify_task_done(title, detail="", force=False):
         """任务跑完时弹个系统通知。
 
-        force=True 是"后台静默执行"用的：那种模式下没有任何窗口反馈，
-        所以不管界面是不是挂在托盘里都得通知一声。
+        静默执行时即使窗口在前台也通知。标题由任务提供，失败时不能套用成功标题。
         """
         if hidden["v"] or force:
-            send_toast(trp("✅ {0}完成", name), detail or trp("点托盘图标打开主界面查看"))
+            send_toast(title, detail or trp("点托盘图标打开主界面查看"))
 
     app._task_done_cb = notify_task_done
     app._in_tray_cb = lambda: hidden["v"]

@@ -127,6 +127,25 @@ class MainWindowTests(unittest.TestCase):
         crit.assert_not_called()
         self.assertEqual(notify.call_count, 1)
 
+    def test_notice_matches_task_and_current_tray_state(self):
+        for dry in (True, False):
+            for silent, tray in ((True, False), (True, True), (False, True)):
+                for success in (False, True):
+                    with self.subTest(dry=dry, silent=silent, tray=tray, success=success):
+                        self.w._hidden_in_tray = tray
+                        _, _, notify, _ = self._finish_direct(success, silent=silent, dry_run=dry)
+                        notify.assert_called_once()
+                        title, body = notify.call_args.args
+                        self.assertIn("模拟运行" if dry else "迁移", title)
+                        self.assertIn("✅" if success else "⚠", title)
+                        self.assertEqual("未改动游戏文件" in body, dry)
+                        self.assertEqual("托盘" in body, tray)
+                        self.assertNotIn("后台", body)
+                        self.assertIn("执行日志", body)
+                        self.assertFalse(self.w._silent_run)
+        self.w._hidden_in_tray = False
+        self._finish_direct(False, silent=False, dry_run=True)[2].assert_not_called()
+
     def test_dry_run_completion_logs_and_shows_no_card(self):
         """模拟运行跑完:不弹任何窗口,只有日志里那行「模拟运行完成」。"""
         info, crit, notify, log = self._finish_direct(True, dry_run=True, total_files=7)
@@ -136,6 +155,7 @@ class MainWindowTests(unittest.TestCase):
         self.assertIsNone(getattr(self.w, "_done_card", None), "模拟运行不该弹卡片")
         消息 = [str(c.args[0]) for c in log.call_args_list if c.args]
         self.assertTrue(any("模拟运行完成" in m for m in 消息), 消息)
+        self.assertNotIn("✅ 迁移完成", 消息)
 
     def test_completion_shows_a_card_instead_of_message_box(self):
         """真跑完不再弹原生 QMessageBox.information,改成自绘完成卡片。

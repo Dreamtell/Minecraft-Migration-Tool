@@ -537,21 +537,18 @@ class MigrationGUI(
         except Exception:
             return False
 
-    def _notify_task_done(self, name, detail="", force=False):
-        """任务跑完时弹个系统通知。
-
-        force=True：静默模式下即使窗口没挂在托盘里也要通知（否则用户完全收不到反馈）。
-        """
+    def _notify_task_done(self, title, detail="", force=False):
+        """转发完整的结果标题。静默模式下即使窗口在前台也要通知。"""
         if not force and not self._in_tray():
             return
         cb = self._task_done_cb
         if cb is None:
             return
         try:
-            cb(name, detail, force)
+            cb(title, detail, force)
         except TypeError:
             try:
-                cb(name, detail)     # 兼容只有一个参数位的旧回调
+                cb(title, detail)    # 兼容未接收 force 的旧回调
             except Exception:
                 pass
         except Exception:

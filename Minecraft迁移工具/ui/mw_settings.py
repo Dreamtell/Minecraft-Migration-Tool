@@ -641,7 +641,7 @@ class SettingsMixin:
               ("exit", "直接退出程序", ""), ("ask", "每次问我", "")),
              self.set_close_action, 名="close")
         self.settings_silent_var = tk.BooleanVar(value=self.silent_background)
-        开关(box3, "后台静默执行任务（不弹进度/结果窗口，完成后系统通知）",
+        开关(box3, "静默执行任务（隐藏进度和结果窗口，前台也发系统通知）",
              self.settings_silent_var, self._toggle_silent, 名="silent").pack(fill="x", pady=(6, 0))
 
         # ---------- 快捷链接（放"外观与启动"页最下面）----------
@@ -1451,10 +1451,10 @@ class SettingsMixin:
             self.toast(trp("❌ 起不了测试线程，详见日志"), level="warn")
 
     def _toggle_silent(self):
-        """后台静默执行开关。"""
+        """静默执行开关。"""
         self.silent_background = bool(self.settings_silent_var.get())
         self.save_config()
-        self.toast(trp("🤫 后台静默执行已{0}（跑任务时不再弹进度/结果窗口）",
+        self.toast(trp("🤫 静默执行已{0}",
                        i18n.tr('开启' if self.silent_background else '关闭')),
                    level="ok", key="silent_bg")
 

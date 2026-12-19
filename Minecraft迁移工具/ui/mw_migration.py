@@ -23,6 +23,7 @@ from core.migration_plan import build_migration_plan, backup_size
 from pathlib import Path
 from tkinter import messagebox
 from ui.dialogs import ProgressWindow, ScanProgressWindow, ask_migrate_confirm
+from ui.migration_notice import migration_notice
 from ui.mw_common import (
     _SCAN_DONE, _UI_PUMP_BUDGET_MS, _UI_PUMP_MAX_ITEMS, _UI_PUMP_MS,
     _center_window, _file_task_lock, _grad_width,
@@ -1069,7 +1070,7 @@ class MigrationMixin:
         self.log("=" * 50, level="INFO")
         if success:
             messagebox.showinfo("回滚完成", "目标实例已恢复到迁移前的状态。")
-            self._notify_task_done("回滚", trp("目标实例已恢复到迁移前的状态"))
+            self._notify_task_done(trp("✅ 回滚完成"), trp("目标实例已恢复到迁移前的状态"))
         else:
             messagebox.showerror("回滚失败",
                                  "回滚未能完整完成，详情见日志。\n"
@@ -1358,7 +1359,7 @@ class MigrationMixin:
         if error_msg:
             self.log(trp("❌ 扫描出错: {0}", error_msg), level="ERROR")
             if self._in_tray():
-                self._notify_task_done("扫描模组差异", trp("扫描出错：{0}", error_msg))
+                self._notify_task_done(trp("扫描模组差异"), trp("扫描出错：{0}", error_msg))
             else:
                 messagebox.showerror("扫描错误", trp("扫描过程中发生异常：{0}", error_msg))
             return
@@ -1369,7 +1370,8 @@ class MigrationMixin:
         if not data:
             self.log("📊 扫描完成：无差异", level="INFO")
             if self._in_tray():
-                self._notify_task_done("扫描模组差异", trp("两个 mods 目录完全一致，没有差异"))
+                self._notify_task_done(trp("✅ {0}完成", trp("扫描模组差异")),
+                                       trp("两个 mods 目录完全一致，没有差异"))
             else:
                 messagebox.showinfo("提示", "两个 mods 目录完全一致，没有任何差异。")
             return
@@ -1390,7 +1392,7 @@ class MigrationMixin:
         if self._in_tray():
             # 窗口挂在托盘里：别突然弹出这个窗口，先压着，等叫回主界面再开
             self._pending_diff = (data, apply_callback)
-            self._notify_task_done("扫描模组差异",
+            self._notify_task_done(trp("✅ {0}完成", trp("扫描模组差异")),
                                    trp("发现 {0} 项差异，点托盘图标查看", len(data)))
             return
         self._open_diff_window(data, apply_callback)
@@ -1856,6 +1858,7 @@ class MigrationMixin:
                       confirm=bool(self.confirm_migrate.get()),
                       silent=bool(self.silent_background),
                       cancel_event=self._migration_cancel)
+        self._mig_dry_run = params["dry_run"]
         threading.Thread(target=self._prepare_migration, args=(params,), daemon=True).start()
 
     def _prepare_migration(self, params):
@@ -2037,10 +2040,10 @@ class MigrationMixin:
             self._flip_start_btn(结束后=lambda: self._flip_progress(None))
             self._refresh_busy_state()
         self.when_log_bottom(finish)
-        if getattr(self, "_silent_notify_on_finish", False):
-            self._silent_notify_on_finish = False
-            self._notify_task_done("迁移", trp("后台静默执行已结束，点托盘图标查看日志"),
-                                   force=True)
-            return
-        self._notify_task_done("迁移", trp("迁移结束：{0}",
-                              trp("成功") if success else trp("未完成，请检查日志")))
+        silent = getattr(self, "_silent_notify_on_finish", False)
+        self._silent_notify_on_finish = False
+        in_tray = self._in_tray()
+        if silent or in_tray:
+            title, detail = migration_notice(dry_run=self._mig_dry_run, success=success,
+                                             in_tray=in_tray)
+            self._notify_task_done(title, detail, force=silent)

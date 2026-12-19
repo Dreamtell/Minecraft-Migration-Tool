@@ -1634,8 +1634,8 @@ class SettingsDialog(QtWidgets.QDialog):
         self.close_cards.valueChanged.connect(lambda v: self._live({"close_action": v}))
         sec.add(self.close_cards)
         self.silent_switch = self._switch(
-            sec, "后台静默执行任务", "", "silent_background", False, 8)
-        sec.add(MutedLabel(tr("不弹出进度和结果窗口，任务完成后发送系统通知。"), self._theme))
+            sec, "静默执行任务", "", "silent_background", False, 8)
+        sec.add(MutedLabel(tr("不弹出进度和结果窗口。即使主窗口在前台，任务结束时也会发送系统通知。"), self._theme))
         self._tabs.addTab(page, tr("🚪 后台与退出"))
 
     # ================= 取值（保持旧接口，测试与 _apply_settings 都靠它） =================

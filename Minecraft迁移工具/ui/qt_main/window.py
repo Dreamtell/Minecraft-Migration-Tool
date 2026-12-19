@@ -29,6 +29,7 @@ from ui.qt_main.grad_button import GradientButton, HoloGradientButton, RadarGrad
 from ui.qt_main.rounded_edit import RoundedLineEdit
 from ui.qt_big_view import SmoothTextEdit
 from ui.qt_frame_anim import FrameAnim, FrameTimer
+from ui.migration_notice import migration_notice
 from ui.qt_palette import apply_palette
 from ui.qt_main.switch_row import SwitchRow
 from ui.qt_main.settings_widgets import SegmentedControl, _c, _mix, _fg_on
@@ -3857,15 +3858,12 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self._flip_prog(1.0)
         self._schedule_finish_flip()
 
-        # 系统通知:挂在托盘里时发(对齐 Tk 版 notify_task_done);
-        # 后台静默执行没有进度窗和结果框,不管窗口在不在托盘都要发,否则用户收不到任何反馈
+        # 静默模式下前台也发通知。只有窗口确实收进托盘时才提示点托盘图标。
         silent, self._silent_run = bool(getattr(self, "_silent_run", False)), False
-        if silent:
-            self._notify(tr("✅ 迁移完成") if success else tr("⚠️ 迁移结束"),
-                         tr("后台静默执行已结束，点托盘图标查看日志"))
-        elif getattr(self, "_hidden_in_tray", False):
-            self._notify(tr("✅ 迁移完成") if success else tr("⚠️ 迁移结束"),
-                         tr("点托盘图标打开主界面查看"))
+        in_tray = self._in_tray()
+        if silent or in_tray:
+            self._notify(*migration_notice(dry_run=self._mig_dry_run, success=success,
+                                           in_tray=in_tray))
 
         # 结果(静默模式只写日志 + 吐司,不弹模态框)
         if error_message:
@@ -3875,27 +3873,23 @@ class QtMainWindow(QtWidgets.QMainWindow):
             else:
                 QtWidgets.QMessageBox.critical(self, tr("迁移错误"), error_message)
         elif success:
-            self.log(tr("✅ 迁移完成"), "OK")
             耗时 = self._migration_elapsed()
-            if self._mig_dry_run or silent:
-                # 模拟运行只是一次预览、静默模式又没有进度窗:两者都不弹任何窗口
-                # (用户要求)。日志照旧写 —— 上面那行 + 下面这句就是全部反馈。
-                if self._mig_dry_run:
-                    self.log(trp("🧪 模拟运行完成:{0} 个文件只是演练,没有改动任何文件",
-                                 int(getattr(self, "_mig_total_files", 0) or 0)), "OK")
-                else:
-                    self.toast(tr("✅ 迁移完成"), "ok")
-            elif getattr(self, "_hidden_in_tray", False):
-                # 收在托盘里时不把卡片甩到用户正在用的窗口上,系统通知已经发过了
-                self.toast(tr("✅ 迁移完成"), "ok")
-            else:
-                self.toast(tr("✅ 迁移完成"), "ok")
+            if self._mig_dry_run:
+                self.log(trp("🧪 模拟运行完成:{0} 个文件只是演练,没有改动任何文件",
+                             int(getattr(self, "_mig_total_files", 0) or 0)), "OK")
+                return
+            self.log(tr("✅ 迁移完成"), "OK")
+            self.toast(tr("✅ 迁移完成"), "ok")
+            if not silent and not in_tray:
                 self._show_migration_done(耗时)
         else:
             # run_migration 返回 False 有两种:有条目复制失败 / 被取消。
             # 有出错条目就说出错,别笼统写"可能被取消"(用户看着像是自己点错了)
             n_fail = len(getattr(self, "_failed_items", []) or [])
-            if n_fail:
+            if self._mig_dry_run:
+                msg = (trp("⚠️ 模拟运行有 {0} 个条目出错，未改动游戏文件", n_fail)
+                       if n_fail else tr("⚠️ 模拟运行未完成，未改动游戏文件"))
+            elif n_fail:
                 msg = trp("⚠️ 迁移完成但有 {0} 个条目出错(点「📍 定位错误」查看)", n_fail)
             else:
                 msg = tr("⚠️ 迁移未完成(被取消或有失败,详见日志)")

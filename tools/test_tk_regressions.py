@@ -67,27 +67,42 @@ class MigrationThreadTests(unittest.TestCase):
 
 
 class SilentNotifyTests(unittest.TestCase):
-    def _complete(self, silent):
-        ns = {"messagebox": mock.Mock(), "trp": lambda s, *a: s.format(*a)}
-        cls = extract_methods("ui/mw_migration.py", "MigrationMixin", ["_complete_migration"], ns)
-        obj = cls()
+    def _complete(self, silent, *, dry=False, tray=False, success=True):
+        from ui.main_window import MigrationGUI
+        obj = MigrationGUI.__new__(MigrationGUI)
         obj.after_id = None
         obj.progress_window = None
         obj.root = mock.Mock()
         obj._日志尾巴起步 = mock.Mock()
         obj.when_log_bottom = mock.Mock()
-        obj._notify_task_done = mock.Mock()
+        obj._in_tray_cb = lambda: tray
+        obj._task_done_cb = mock.Mock()
         obj._silent_notify_on_finish = silent
-        obj._complete_migration(True)
-        return obj._notify_task_done
+        obj._mig_dry_run = dry
+        obj._complete_migration(success)
+        self.assertFalse(obj._silent_notify_on_finish)
+        return obj._task_done_cb
 
     def test_silent_mode_forces_notification(self):
-        notify = self._complete(True)
-        self.assertTrue(notify.call_args.kwargs.get("force"))
+        notify = self._complete(True, dry=True, success=False)
+        notify.assert_called_once()
+        title, body, force = notify.call_args.args
+        self.assertTrue(force)
+        self.assertIn("模拟运行", title)
+        self.assertIn("⚠", title)
+        self.assertIn("未改动游戏文件", body)
+        self.assertNotIn("托盘", body)
+        self.assertNotIn("后台", body)
 
     def test_normal_mode_does_not_force(self):
-        notify = self._complete(False)
-        self.assertFalse(notify.call_args.kwargs.get("force", False))
+        self._complete(False).assert_not_called()
+        notify = self._complete(False, tray=True)
+        notify.assert_called_once()
+        title, body, force = notify.call_args.args
+        self.assertFalse(force)
+        self.assertEqual(title, "✅ 迁移完成")
+        self.assertIn("托盘", body)
+        self.assertNotIn("未改动游戏文件", body)
 
 
 class ConfigFileTests(unittest.TestCase):

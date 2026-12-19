@@ -334,9 +334,8 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "点空白处退出主界面编辑": "Leave edit mode when clicking empty space",
     "关闭后只能用编辑开关自己关": "When off, only the edit switch leaves edit mode",
     "迁移完成后按任意键关闭": "Close on any key when the migration finishes",
-    "后台静默执行任务（不弹进度/结果窗口，完成后系统通知）":
-        "Run tasks silently in the background (no progress/result windows; a system "
-        "notification when done)",
+    "静默执行任务（隐藏进度和结果窗口，前台也发系统通知）":
+        "Silent mode (hide progress and results, notify even in the foreground)",
     "⚠ 已开启": "⚠ Enabled",
     "覆盖（先备份）": "Overwrite (back up first)",
     "跳过（目标保持不变）": "Skip (keep target)",
@@ -1050,10 +1049,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "(windows opened from now on use it immediately)",
     "🎬 启动动画已{0}（下次启动程序生效）":
         "🎬 Splash screen {0} (applies on next launch)",
-    "🤫 后台静默执行已{0}（跑任务时不再弹进度/结果窗口）":
-        "🤫 Silent background run {0} (no progress/result windows while working)",
-    "🤫 后台静默执行已开启：不显示进度窗口，完成后用系统通知提醒":
-        "🤫 Silent background run on: no progress window; a system notification when done",
+    "🤫 静默执行已{0}": "🤫 Silent mode {0}",
     "📂 已打开日志文件夹：{0}": "📂 Opened the log folder: {0}",
     "📝 已标记本次回滚到历史记录": "📝 Marked this rollback in the history",
     "📝 已记录迁移历史到 {0}": "📝 Migration history written to {0}",
@@ -1329,9 +1325,9 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "最小化到托盘": "Minimize to tray",
     "结束整个程序": "Stop the app",
     "关闭时弹一次询问": "Prompt on close",
-    "后台静默执行任务": "Run tasks silently in the background",
-    "不弹出进度和结果窗口，任务完成后发送系统通知。":
-        "Hide progress and result windows. Show a system notification when the task finishes.",
+    "静默执行任务": "Silent mode",
+    "不弹出进度和结果窗口。即使主窗口在前台，任务结束时也会发送系统通知。":
+        "Hide progress and result windows. Notify me when a task ends, even with the app in the foreground.",
     "效果（{0}）：{1} create-1.20.1-6.0.9.jar": "Preview ({0})  {1} create-1.20.1-6.0.9.jar",
     "本地分类缓存：{0} 条（{1}）": "Local tag cache • {0} entries ({1})",
     "迁移历史保留份数（1–15，超出后删除最旧记录）": "History entries to keep (1–15, oldest removed first)",
@@ -1919,8 +1915,18 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "Running a migration",
     "正在执行迁移任务（模拟运行）":
         "Running a migration (dry run)",
-    "后台静默执行已结束，点托盘图标查看日志":
-        "Silent background run finished — click the tray icon to check the log",
+    "✅ 模拟运行完成": "✅ Dry run complete",
+    "⚠️ 模拟运行未通过": "⚠️ Dry run unsuccessful",
+    "未改动游戏文件。点托盘图标查看执行日志。":
+        "No game files were changed. Click the tray icon to see the log.",
+    "未改动游戏文件。详情见主窗口的执行日志。":
+        "No game files were changed. See the log in the main window for details.",
+    "点托盘图标查看执行日志。": "Click the tray icon to see the log.",
+    "详情见主窗口的执行日志。": "See the log in the main window for details.",
+    "⚠️ 模拟运行有 {0} 个条目出错，未改动游戏文件":
+        "⚠️ Dry run found errors in {0} entries. No game files were changed.",
+    "⚠️ 模拟运行未完成，未改动游戏文件":
+        "⚠️ Dry run did not finish. No game files were changed.",
     "❌ 打开配置文件失败，详见日志":
         "❌ Failed to open the config file; see the log for details",
     "🔔 消息提示已关闭（右下角不再弹卡片）":

@@ -134,6 +134,13 @@ v5 之后**开发主线是 Qt 主界面**（`Minecraft迁移工具/ui/qt_main/`�
 - 图表窗口三态点击：关→开、开着在后面→提前、已在前→关（用 `WindowFromPoint` 判断，
   **不能用前台窗口**）
 
+### 迁移完成通知
+
+Qt 和 Tk 共用 `ui/migration_notice.py`。任务启动时记录模拟运行和静默设置，结束时再判断窗口是否收进托盘。
+`silent_background` 控制进度、结果弹窗和系统通知。开启后，前台也发通知。关闭后，只有托盘状态下才发通知。
+模拟运行的通知明确说明未改动游戏文件。Tk 的 `_notify_task_done` 接收完整标题，入口直接转发，避免给失败通知加上成功标记。
+回归见 `tools/test_qt_main_parity.py` 和 `tools/test_tk_regressions.py`。
+
 ### 迁移历史
 
 - 2026-12-19 的迁移预览与回滚保护由 Tk 和 Qt 共用。差异窗口批选只影响搜索命中行，

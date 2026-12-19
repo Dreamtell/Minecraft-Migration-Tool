@@ -177,7 +177,9 @@ class TaskResponsivenessTests(unittest.TestCase):
             self.assertLess(painted[0], len(lines), "日志一次刷到底才允许背景重绘")
             text = win.log_text.toPlainText().splitlines()
             self.assertEqual([s for s in text if s.startswith("file-")], lines)
-            self.assertIn("迁移完成", "\n".join(text[text.index(lines[-1]) + 1:]))
+            tail = text[text.index(lines[-1]) + 1:]
+            self.assertIn("模拟运行完成", "\n".join(tail))
+            self.assertNotIn("✅ 迁移完成", tail)
         finally:
             if win._worker_thread is not None:
                 win._worker_thread.quit()
