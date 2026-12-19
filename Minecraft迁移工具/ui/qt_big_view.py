@@ -2123,17 +2123,17 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
 
     hover_row = property(_get_hover_row, _set_hover_row)
 
-    @property
-    def hover_action(self):
+    def _get_hover_action(self):
         return self._hover_action
 
-    @hover_action.setter
-    def hover_action(self, action):
+    def _set_hover_action(self, action):
         if self._hover_action != action:
             self._hover_action = action
             # 放大查看与差异窗口都从新命中按钮的静止帧开始。
             if self.parent() is not None:
                 qt_button_icons.forget(self.parent().viewport())
+
+    hover_action = property(_get_hover_action, _set_hover_action)
 
     def _hover_frame(self, value):
         self._hover_t = value
