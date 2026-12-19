@@ -48,6 +48,42 @@ class DiffApplyTests(unittest.TestCase):
         self.assertIn("目标独有", warning.call_args.args[2])
         self.assertTrue(self.diff.isVisible())
 
+    def test_filter_actions_preserve_hidden_without_adding_downgrades(self):
+        self.diff.search.setText("up.jar")
+        self.diff.btn_all.click()  # within the debounce period
+        self.assertEqual(self.diff.store.checked_data(), ["new.jar", "up.jar"])
+        self.assertIn("另有&nbsp;1", self.diff.summary.text())
+        self.diff.btn_none.click()
+        self.assertEqual(self.diff.store.checked_data(), ["new.jar"])
+        self.diff.search.setText("not-found")
+        self.diff.btn_upd.click()
+        self.diff.btn_apply.click()
+        self.apply.assert_called_once_with(["new.jar"])
+
+    def test_icon_priority_tracks_filter_and_async_completion(self):
+        import threading
+        win = self.diff
+        win._icon_queue = {i: it.name for i, it in enumerate(win.store.items)}
+        win.store.set_query("down")
+        worker = []
+
+        def decode(path):
+            worker.append(threading.get_ident())
+            return path + ".png"
+
+        with patch.object(win, "_schedule_icon"), patch("core.scanner.get_mod_icon", decode):
+            win._icon_tick()
+            item, future = win._icon_pending
+            self.assertEqual(future.result(3), "down.jar.png")
+            self.assertNotEqual(worker[0], threading.get_ident())
+            win.store.set_query("new")
+            win._icon_tick()
+            self.assertEqual(item.icon_path, "down.jar.png")
+            self.assertEqual(win._icon_pending[1].result(3), "new.jar.png")
+            win.close()
+            win._icon_tick()
+            self.assertIsNone(win._icon_pending)
+
 
 class CardClickTests(unittest.TestCase):
     def setUp(self):

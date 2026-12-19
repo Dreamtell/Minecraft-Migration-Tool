@@ -10,9 +10,8 @@
 所有"改 Tk 控件"的动作都要走 `hooks["defer"]`（从 Qt 回调里直接改 Tk 会让两套
 消息循环打架）。
 """
-import os
 import time
-from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 
 from PySide6 import QtCore, QtGui, QtWidgets
 from shiboken6 import isValid
@@ -181,7 +180,8 @@ class DiffStore(QtCore.QObject):
         return None
 
     def set_checked(self, pred):
-        for it in self.items:
+        for index in self.order:
+            it = self.items[index]
             it.checked = bool(pred(it))
             it.sel_t = 1.0 if it.checked else 0.0     # 批量改直接到位，不逐个动画
         self._want_top = False        # 批量全选/清空不该把列表拽回顶部
@@ -316,13 +316,12 @@ class QtDiffView(QtWidgets.QWidget):
         self._dc_row = None
         self._sel_anims = {}          # id(Entry) -> Tk after job（卡片选中动画）
         self._build()
-        # 图标懒解析：**用 Tk 的 after 驱动，不用 QTimer**。
-        # 解析一个图标要解压 jar + PIL 解码（主线程上 ~9ms），放在 Qt 的定时器回调里
-        # 就是"在 Qt 的事件处理内部再回调进 Python"—— 那正是 shiboken 线程状态
-        # 保存/恢复最容易出错的地方。改到 Tk 的 after 里做，和别的 Tk 操作同一上下文；
-        # 间隔也放宽到 120ms（413 个约 50 秒铺完，反正图标是慢慢出现的）。
+        # 最多一个后台解码任务。只传路径，定时器在主线程取结果并按当前视口继续调度。
         self._icon_job = None
-        self._icon_queue = list(range(len(self.store.items)))
+        self._icon_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="diff-icon")
+        self._icon_pending = None
+        self._icon_queue = {i: self.store.jar_of(it) for i, it in enumerate(self.store.items)
+                            if self.store.jar_of(it)}
         if self._icon_queue:
             self._schedule_icon()
 
@@ -782,12 +781,14 @@ class QtDiffView(QtWidgets.QWidget):
                                     if self.store.sort_rev else QtCore.Qt.AscendingOrder)
 
     def _by_status(self, *statuses):
-        self.store.set_checked(lambda it: it.status in statuses)
-        self._update_summary()
+        self._set_checked(lambda it: it.status in statuses)
 
     def _set_checked(self, pred):
+        # 输入后马上点全选时，不要用防抖前的旧结果。
+        if self._search_timer.isActive():
+            self._search_timer.stop()
+            self.store.set_query(self.search.text())
         self.store.set_checked(pred)
-        self._update_summary()
 
     def _t(self, msg):
         """记一行操作时间线（排查崩溃用：`.minecraft_migrate_clicks.log`）。"""
@@ -878,6 +879,10 @@ class QtDiffView(QtWidgets.QWidget):
         段 = [num(tr("总计 %d 项差异") % total, fg, True)]
         if self.store.query.strip():
             段.append(num(tr("已过滤，显示 %d 项") % shown, accent, True))
+            hidden = sum(it.checked and it.status != "目标独有" and self.store.row_of(it) < 0
+                         for it in self.store.items)
+            if hidden:
+                段.append(num(trp("另有 {0} 项已选被隐藏", hidden), warn, True))
         for 名, 色 in (("新增", good), ("更新", warn), ("降级", bad),
                        ("目标独有", muted)):
             n = sum(1 for it in self.store.items if it.status == 名)
@@ -941,45 +946,55 @@ class QtDiffView(QtWidgets.QWidget):
 
     def _schedule_icon(self):
         """排下一张图标的解析（走 Tk 的 after；拿不到就退回 QTimer 单次触发）。"""
-        if not self._icon_queue or not self._alive:
+        if not self._alive or (not self._icon_queue and self._icon_pending is None):
             return
         after = self.hooks.get("after")
         if after is not None:
             try:
-                self._icon_job = after(120, self._icon_tick)
+                self._icon_job = after(32, self._icon_tick)
                 return
             except Exception:
                 pass
         try:
-            QtCore.QTimer.singleShot(120, self._icon_tick)
+            QtCore.QTimer.singleShot(32, self._icon_tick)
             self._icon_job = None
         except Exception:
             self._icon_job = None
 
+    def _next_icon(self):
+        order = self.store.order
+        first = self.cards.verticalScrollBar().value() // Q.CARD_H
+        end = first + self.cards.viewport().height() // Q.CARD_H + 2
+        for index in order[first:end + 5] + order[max(0, first - 5):first]:
+            if index in self._icon_queue:
+                return index
+        return next(iter(self._icon_queue))
+
     def _icon_tick(self):
-        """懒解析卡片图标：一次一个，解完通知那一行重画。"""
         self._icon_job = None
-        if not self._icon_queue or not self._alive:
+        if not self._alive:
             return
-        # 解压和解码会占掉高刷屏的一整帧。滚动和详情过渡期间保留队首，空闲再取。
         if self.cards._sw_busy() or not self.pages.reveal.isHidden():
             self._schedule_icon()
             return
-        row = self._icon_queue.pop(0)
-        it = self.store.items[row] if 0 <= row < len(self.store.items) else None
-        if it is not None:
+        if self._icon_pending is not None:
+            it, future = self._icon_pending
+            if not future.done():
+                self._schedule_icon()
+                return
+            self._icon_pending = None
             try:
-                jar = self.store.jar_of(it)
-                if jar and os.path.exists(jar):
-                    from core.scanner import get_mod_icon
-                    path = get_mod_icon(jar)
-                    if path:
-                        it.icon_path = path
-            except Exception:
-                pass
+                it.icon_path = future.result()
+            except Exception as exc:
+                trace_exc("qt_diff_view/icon", exc)
             r = self.store.row_of(it)
-            if r >= 0:
+            if it.icon_path and r >= 0:
                 self.store.row_data.emit(r)
+        if self._icon_queue:
+            from core.scanner import get_mod_icon
+            index = self._next_icon()
+            jar = self._icon_queue.pop(index)
+            self._icon_pending = self.store.items[index], self._icon_pool.submit(get_mod_icon, jar)
         self._schedule_icon()
 
     def keyPressEvent(self, ev):
@@ -1059,10 +1074,9 @@ class QtDiffView(QtWidgets.QWidget):
                 cancel(job)
             except Exception:
                 pass
-        try:
-            self._icon_queue = []
-        except Exception:
-            pass
+        self._icon_queue.clear()
+        self._icon_pending = None
+        self._icon_pool.shutdown(wait=False, cancel_futures=True)
         cancel = self.hooks.get("after_cancel")
         for job in list(getattr(self, "_sel_anims", {}).values()):
             if cancel is not None:

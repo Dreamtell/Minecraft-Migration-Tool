@@ -677,6 +677,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "没有勾选任何模组": "No mods ticked",
     "目标独有的模组不在源目录中，无法加入迁移清单。": "Target-only mods are not in the source folder and cannot be added to the migration list.",
     "可应用 {0}": "Can apply {0}",
+    "另有 {0} 项已选被隐藏": "{0} selected source items hidden",
     "加载器不同：{0} → {1}": "Different loaders: {0} → {1}",
     "源目录有相同 Mod ID，迁移该模组时此文件可能被移走。": "The source has the same mod ID. Migrating that mod may move this file aside.",
     "自动识别自 %s": "auto-detected from %s",

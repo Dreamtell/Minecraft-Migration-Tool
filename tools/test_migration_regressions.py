@@ -604,8 +604,9 @@ class OtherRegressions(unittest.TestCase):
         self.assertEqual(len(calls), 6)
         for call in calls:
             self.assertTrue(all(isinstance(a, ast.Constant) and a.value in ('新增', '更新', '目标独有') for a in call.args))
-        cls = extract_methods('ui/qt_diff_view.py', 'QtDiffView', ['_by_status'], {})
+        cls = extract_methods('ui/qt_diff_view.py', 'QtDiffView', ['_by_status', '_set_checked'], {})
         obj = cls()
+        obj._search_timer = types.SimpleNamespace(isActive=lambda: False)
         obj.store = types.SimpleNamespace(set_checked=mock.Mock())
         obj._update_summary = mock.Mock()
         obj._by_status('新增')

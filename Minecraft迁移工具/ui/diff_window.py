@@ -360,7 +360,7 @@ def show_diff_window(parent, data: list, theme, current_theme, apply_callback, c
                     break
         return hits
 
-    def refresh_rows():
+    def refresh_rows(keep_view=False):
         """按当前搜索/排序条件重算「表格里显示哪些行」，然后刷新表格。
 
         不动 `_sorted_once`：刚打开时数据保持扫描顺序，表头也不该标个 ▲/▼。
@@ -374,7 +374,7 @@ def show_diff_window(parent, data: list, theme, current_theme, apply_callback, c
         table.refresh()
         # 卡片视图开着的话，卡片也要跟着重算（两种视图共用 visible）
         if view_state["cards"] and card_state["list"] is not None:
-            card_state["list"].set_rows(card_rows())
+            card_state["list"].set_rows(card_rows(), keep_view=keep_view)
         # 底部统计：**按语义分段上色**（和放大查看顶部那行一个规矩）——
         # 整行一个灰白色看不出哪个数字要紧。这里用 DataText，一段一个主题色键。
         try:
@@ -382,6 +382,12 @@ def show_diff_window(parent, data: list, theme, current_theme, apply_callback, c
             if search_var.get().strip():
                 段 += [(" | ", "muted_fg"),
                        (trp("已过滤，显示 {0} 项", len(visible)), "data_num_fg")]
+                shown = set(visible)
+                hidden = sum(checked and i not in shown and all_data[i][1] != "目标独有"
+                             for i, checked in selection_state.items())
+                if hidden:
+                    段 += [(" | ", "muted_fg"),
+                           (trp("另有 {0} 项已选被隐藏", hidden), "log_warning_fg")]
             段 += [(" | ", "muted_fg"), (trp("{0} 新增", new_count), "ok_fg"),
                    (" | ", "muted_fg"),
                    (trp("{0} 更新", update_count), "log_warning_fg")]
@@ -481,22 +487,19 @@ def show_diff_window(parent, data: list, theme, current_theme, apply_callback, c
     btn_frame = tk.Frame(toolbar_frame, bg=theme["bg"])
     btn_frame.pack(side="right", padx=10)
 
+    def set_matching(predicate):
+        for idx in matched_indices():
+            selection_state[idx] = predicate(all_data[idx])
+        refresh_rows(keep_view=True)
+
     def select_by_status(*statuses):
-        """按一个或多个状态组合全选（例如 ("新增","更新") 即排除"目标独有"）。
-        勾选状态记在 selection_state 里，与搜索过滤无关 —— 被过滤掉的行一样会被应用。"""
-        for idx, item in enumerate(all_data):
-            selection_state[idx] = (item[1] in statuses)
-        table.refresh()
+        set_matching(lambda item: item[1] in statuses)
 
     def select_all():
-        for idx in list(selection_state):
-            selection_state[idx] = True
-        table.refresh()
+        set_matching(lambda item: True)
 
     def deselect_all():
-        for idx in list(selection_state):
-            selection_state[idx] = False
-        table.refresh()
+        set_matching(lambda item: False)
 
     def apply_selection():
         """应用所选：直接按 all_data 取值，不依赖表格行——
