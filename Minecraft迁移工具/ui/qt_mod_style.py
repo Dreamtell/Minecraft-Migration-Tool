@@ -295,7 +295,7 @@ class ModTabBar(QtWidgets.QTabBar):
         self._index = -1
         self._moving = None
         self._slide = FrameAnim(self)
-        self._slide.setDuration(260)
+        self.keyboard_select = False
         self._slide.setEasingCurve(QtCore.QEasingCurve.InOutCubic)
         self._slide.valueChanged.connect(self._move_indicator)
         self._slide.finished.connect(self._settle)
@@ -324,13 +324,27 @@ class ModTabBar(QtWidgets.QTabBar):
         start = self.indicator_rect()
         self._index = index
         self._slide.stop()
-        if not self.isVisible() or start.isEmpty():
+        duration = min(280, fx.ms(260, floor=0))
+        if not self.isVisible() or start.isEmpty() or not duration or self.keyboard_select:
             self._settle()
             return
         # 连点反向时从正在显示的位置接续。
+        self._slide.setDuration(duration)
         self._slide.setStartValue(start)
         self._slide.setEndValue(self._target())
         self._slide.start()
+
+    def keyPressEvent(self, event):
+        self.keyboard_select = True
+        try:
+            super().keyPressEvent(event)
+        finally:
+            self.keyboard_select = False
+
+    def hideEvent(self, event):
+        self._slide.stop()
+        self._settle()
+        super().hideEvent(event)
 
     def paintEvent(self, event):
         p = QtGui.QPainter(self)
@@ -369,7 +383,7 @@ class ModTabs(QtWidgets.QTabWidget):
     def _transition(self, index):
         self._clear()
         duration = fx.ms(190, floor=0)
-        if index < 0 or not self.isVisible() or not duration:
+        if index < 0 or not self.isVisible() or not duration or self.tabBar().keyboard_select:
             return
         self._page = self.widget(index)
         self._page.setGraphicsEffect(QtWidgets.QGraphicsOpacityEffect(self._page))

@@ -1,0 +1,251 @@
+"""Modrinth 项目页的像素山谷、版本时间线和切换过渡。"""
+from random import Random
+
+from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
+
+from ui.qt_frame_anim import FrameAnim
+from utils import fx
+
+Qt = C.Qt
+
+
+def _valley(night):
+    """以一个像素为一格画远山、湖面和林中小屋。只在昼夜切换时重画。"""
+    rng = Random(97)
+    art = G.QImage(202, 44, G.QImage.Format_RGB32)
+    with G.QPainter(art) as p:
+        def block(x, y, w, h, color):
+            p.fillRect(x, y, w, h, G.QColor(color))
+
+        sky = G.QLinearGradient(0, 0, 0, 34)
+        for stop, day, dark in ((0, "#61bafa", "#182453"), (.55, "#a8e5fe", "#4e569a"),
+                                (1, "#ffebb7", "#e99094")):
+            sky.setColorAt(stop, G.QColor(dark if night else day))
+        p.fillRect(art.rect(), sky)
+        if night:
+            for _ in range(64):
+                x, y = rng.randrange(201), rng.randrange(22)
+                block(x, y, 1, 1, rng.choice(("#8b9ed3", "#c4d4ff", "#8493c7")))
+            for x, y in ((84, 10), (166, 6), (114, 6), (188, 12)):
+                block(x - 1, y, 3, 1, "#a6b6f1")
+                block(x, y - 1, 1, 3, "#f3f7ff")
+        else:
+            for x, y, w in ((36, 9, 25), (96, 6, 11), (152, 9, 17), (183, 4, 19)):
+                block(x, y, w, 2, "#d4f1ff")
+                block(x + 3, y - 2, w // 2, 3, "#f2fbff")
+                block(x + w - 3, y, 6, 1, "#edf9ff")
+        for pad in (6, 3, 1):
+            block(131 - pad, 7 - pad, 9 + pad * 2, 9 + pad * 2, "#19fff9ca")
+        block(131, 7, 9, 9, "#fff0bf" if night else "#fff6b5")
+        if night:
+            for x, y in ((133, 9), (136, 13), (132, 12)):
+                block(x, y, 2, 2, "#e4ddb6")
+        for x, y, w in ((76, 16, 24), (124, 15, 12), (148, 13, 18), (175, 8, 11)):
+            block(x, y, w, 1, "#77ffcecb" if night else "#aaf7fdff")
+
+        def ridge(points, lit, shade, snow=None):
+            for (left, a), (right, b) in zip(points, points[1:]):
+                for x in range(left, right):
+                    y = a + (b - a) * (x - left) // (right - left)
+                    block(x, y, 1, 35 - y, lit if b < a else shade)
+                    if snow and y < 17:
+                        block(x, y, 1, max(1, (17 - y) // 2 + rng.randrange(3)), snow)
+
+        ridge([(0, 28), (58, 12), (78, 25), (97, 10), (107, 20), (112, 17),
+               (129, 28), (153, 16), (159, 22), (178, 12), (202, 24)],
+              *(("#6066a8", "#444d8f", "#c5ccff") if night else ("#95c5dc", "#609ccc", "#f1faff")))
+        ridge([(0, 34), (68, 21), (84, 28), (102, 23), (124, 32), (144, 24),
+               (160, 29), (184, 17), (202, 22)],
+              *(("#353f77", "#2c366a") if night else ("#569ca7", "#468799")))
+        block(0, 34, 202, 10, "#364b87" if night else "#60bdd0")
+        for y in range(34, 44):
+            for _ in range(7):
+                block(rng.randrange(202), y, rng.randrange(2, 9), 1, "#40d1eafa")
+            block(131 + rng.randrange(-3, 3), y, rng.randrange(3, 11), 1,
+                  "#d5a6a0" if night else "#ffecb3")
+
+        def pine(x, y, size, color):
+            block(x, y - size, 1, size, color)
+            for row in range(2, size - 2):
+                radius = (row + 1) // 4 + (row % 4 == 3)
+                block(x - radius, y - size + row, 2 * radius + 1, 1, color)
+
+        bank = "#1c2b53" if night else "#22687b"
+        front = "#101c3c" if night else "#124754"
+        for x in range(202):
+            if x < 110 or x > 148:
+                y = 34 - min(9, max(0, 110 - x, x - 148) // 7) + rng.randrange(2)
+                block(x, y, 1, 36 - y, bank)
+                if x % 3 == 0:
+                    pine(x, y + 1, rng.randrange(4, 11), bank)
+        block(149, 34, 45, 3, front)
+        block(158, 30, 34, 5, front)
+        # 尖顶木屋与湖中的窗光。
+        block(161, 25, 17, 8, "#764959" if night else "#aa6646")
+        block(161, 25, 9, 8, "#b56d55" if night else "#e9a162")
+        block(173, 18, 2, 7, "#493446")
+        for i in range(6):
+            block(165 - i, 20 + i, 10 + i * 2, 1, "#432f51" if night else "#894533")
+            block(166 - i, 21 + i, i * 2, 1, "#ae645d" if night else "#d9834c")
+            block(164 - i, 20 + i, 2, 1, "#e9aaa1" if night else "#ffcf88")
+        for x in (162, 167, 172, 175):
+            block(x, 27, 2, 3, "#ffe899" if night else "#fff0bf")
+        block(164, 28, 2, 5, "#4d344a")
+        for x, y in ((173, 16), (172, 14), (170, 13), (169, 11)):
+            block(x, y, 2, 2, "#77f6e8ff")
+        for y in range(37, 44, 2):
+            block(163 + rng.randrange(6), y, rng.randrange(2, 6), 1, "#a8fba571")
+        for x, y, size in ((76, 41, 22), (88, 40, 17), (108, 41, 9),
+                           (155, 35, 12), (183, 35, 18), (192, 37, 31), (200, 36, 23)):
+            pine(x, y, size, front)
+        for x in range(202):
+            y = min(44, 35 + x // 14, 31 + (202 - x) // 2)
+            block(x, y, 1, 44 - y, front)
+    return art
+
+
+class Landscape(W.QWidget):
+    def __init__(self):
+        super().__init__()
+        self.night = None
+
+    def set_theme(self, background, edge):
+        self.background, self.edge = G.QColor(background), G.QColor(edge)
+        night = self.background.lightness() < 128
+        if night != self.night:
+            self.art = _valley(night)
+            self.night = night
+        self.update()
+
+    def paintEvent(self, event):
+        with G.QPainter(self) as p:
+            p.setRenderHint(G.QPainter.Antialiasing)
+            clip = G.QPainterPath()
+            clip.addRoundedRect(C.QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 14, 14)
+            p.setClipPath(clip)
+            p.fillRect(self.rect(), self.background)
+            width = min(round(self.width() * .61), round(self.height() * 5.5))
+            left = self.width() - width
+            p.drawImage(C.QRect(left, 0, width, self.height()), self.art)
+            shade = G.QLinearGradient(left, 0, self.width(), 0)
+            for stop, alpha in ((0., 255), (.32, 238), (.43, 140), (.57, 0)):
+                color = G.QColor(self.background)
+                color.setAlpha(alpha)
+                shade.setColorAt(stop, color)
+            p.fillRect(self.rect(), shade)
+            p.setClipping(False)
+            p.setPen(self.edge)
+            p.drawPath(clip)
+
+
+class PageEntrance(W.QWidget):
+    """实底承托一张新页快照，淡入时不会透出旧表格。输入始终交给真实控件。"""
+
+    def __init__(self, tabs):
+        super().__init__(tabs)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WA_OpaquePaintEvent)
+        self.hide()
+        self.target = None
+        self.snapshot = None
+        self.anim = FrameAnim(self)
+        self.anim.setStartValue(0.)
+        self.anim.setEndValue(1.)
+        self.anim.setEasingCurve(C.QEasingCurve.OutCubic)
+        self.anim.valueChanged.connect(self._step)
+        self.anim.finished.connect(self.finish)
+
+    def finish(self):
+        self.anim.stop()
+        self.hide()
+        self.snapshot = self.target = None
+
+    def play(self, target, direction, background, *, vertical=False):
+        self.finish()
+        duration = fx.ms(165 if vertical else 210, floor=0)
+        if not duration or not target.isVisible() or target.size().isEmpty():
+            return
+        self.target = target
+        self.background = G.QColor(background)
+        self.offset = (C.QPoint(0, min(16, target.height() // 20)) if vertical
+                       else C.QPoint(min(40, target.width() // 24), 0)) * direction
+        self.refresh()
+        self.progress = 0.
+        self.raise_()
+        self.show()
+        self.anim.setDuration(duration)
+        self.anim.start()
+
+    def refresh(self):
+        # 加载结果可能在过渡中途到达，更新目标快照而不重新计时。
+        if self.target is not None:
+            origin = self.target.mapTo(self.parentWidget(), C.QPoint())
+            self.setGeometry(C.QRect(origin, self.target.size()))
+            self.snapshot = self.target.grab()
+
+    def _step(self, value):
+        self.progress = value
+        self.update()
+
+    def paintEvent(self, event):
+        with G.QPainter(self) as p:
+            p.fillRect(self.rect(), self.background)
+            if self.snapshot is not None:
+                # 首帧即显示目标页，避免快速连点时整块内容闪空。
+                p.setOpacity(.55 + .45 * self.progress)
+                p.drawPixmap(self.offset * (1. - self.progress), self.snapshot)
+
+
+class ReleaseDelegate(W.QStyledItemDelegate):
+    """用时间线串起同页的版本，各行共用一个委托。"""
+
+    def sizeHint(self, option, index):
+        return C.QSize(150, max(56, option.fontMetrics.height() * 2 + 18))
+
+    def paint(self, painter, option, index):
+        th = self.parent().theme
+        rect = option.rect
+        selected = bool(option.state & W.QStyle.State_Selected)
+        hovered = bool(option.state & W.QStyle.State_MouseOver)
+        accent = G.QColor(th["card_sel_bar"])
+        painter.save()
+        painter.setClipRect(rect)
+        painter.setRenderHint(G.QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        if selected or hovered:
+            color = G.QColor(th["card_sel_bg"])
+            if not selected:
+                color.setAlpha(110)
+            painter.setBrush(color)
+            painter.drawRoundedRect(rect.adjusted(2, 2, -2, -2), 9, 9)
+        y = rect.center().y()
+        x = rect.left() + 17
+        line = G.QColor(th["muted_fg"])
+        line.setAlpha(75)
+        top = rect.top() if index.row() else y
+        bottom = rect.bottom() + 1 if index.row() + 1 < index.model().rowCount() else y
+        painter.fillRect(x, top, 1, bottom - top, line)
+        painter.setBrush(accent if selected else G.QColor(th["muted_fg"]))
+        radius = 4 if selected else 2.5
+        painter.drawEllipse(C.QPointF(x + .5, y), radius, radius)
+        title, _, meta = index.data().partition("\n")
+        loader = index.data(Qt.UserRole) or ""
+        font = G.QFont(option.font)
+        height = option.fontMetrics.height() + 2
+        for label, offset, strong in ((title, -height, True), (meta, 0, False)):
+            font.setBold(strong)
+            painter.setFont(font)
+            fg = "card_sel_fg" if selected else ("fg" if strong else "muted_fg")
+            painter.setPen(G.QColor(th[fg]))
+            box = C.QRect(x + 13, y + offset, rect.width() - 39, height)
+            if strong and loader:
+                metrics = option.fontMetrics
+                space = min(round(box.width() * .56), metrics.horizontalAdvance(loader))
+                painter.setFont(option.font)
+                painter.drawText(box, Qt.AlignVCenter | Qt.AlignRight,
+                                 metrics.elidedText(loader, Qt.ElideRight, space))
+                painter.setFont(font)
+                box.setRight(box.right() - space - 5)
+            text = painter.fontMetrics().elidedText(label, Qt.ElideRight, box.width())
+            painter.drawText(box, Qt.AlignVCenter | Qt.AlignLeft, text)
+        painter.restore()
