@@ -46,7 +46,7 @@ if _QT_DIR.is_dir() and str(_QT_DIR) not in sys.path:
 
 from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
-from ui.qt_frame_anim import FrameAnim  # noqa: E402
+from ui.qt_frame_anim import FrameAnim, draw_slide  # noqa: E402
 from ui.qt_button_icons import IconButton  # noqa: E402
 from ui import qt_button_icons as icons
 from ui.qt_main import fonts, look  # noqa: E402
@@ -697,6 +697,111 @@ def _forget_thread(thread):
 # ======================================================================
 # 窗口
 # ======================================================================
+class _ResultTransition(QtWidgets.QWidget):
+    """从上向下揭开真实报告，只缓存切换前可见的内容。"""
+
+    def __init__(self, scroll):
+        super().__init__(scroll.parentWidget())
+        self.scroll = scroll
+        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+        self.hide()
+        self.before = None
+        self.progress = 0.0
+        self.anim = FrameAnim(self)
+        self.anim.setStartValue(0.0)
+        self.anim.setEndValue(1.0)
+        self.anim.setEasingCurve(QtCore.QEasingCurve.InOutSine)
+        self.anim.valueChanged.connect(self._step)
+        self.anim.finished.connect(self.cancel)
+        scroll.verticalScrollBar().sliderPressed.connect(self.cancel)
+        scroll.installEventFilter(self)
+        scroll.viewport().installEventFilter(self)
+
+    def begin(self, opening=False):
+        scale = fx.anim_scale()
+        if not self.scroll.isVisible() or scale <= 0:
+            self.cancel()
+            return
+        self.anim.stop()
+        self.setGeometry(self.scroll.geometry())
+        # 父窗口的局部快照包含未播完的过渡，连点时从当前画面接续。
+        self.before = None if opening else self.parentWidget().grab(self.geometry())
+        self.progress = 0.0
+        self.raise_()
+        self.show()
+        self.update()
+        self.anim.setDuration(round(240 * scale))
+        self.anim.start()
+
+    def _step(self, value):
+        self.progress = value
+        self.update()
+
+    def cancel(self):
+        self.anim.stop()
+        self.hide()
+        self.before = None
+
+    def eventFilter(self, obj, event):
+        kind = event.type()
+        if kind in (QtCore.QEvent.Wheel, QtCore.QEvent.MouseButtonPress):
+            self.cancel()
+        elif obj is self.scroll and kind in (QtCore.QEvent.Move, QtCore.QEvent.Resize):
+            self.cancel()
+        return False
+
+    def paintEvent(self, event):
+        # 旧内容轻轻上移，柔边遮罩在两段文字之间隔开一小段，避免叠字。
+        band = min(64.0, self.height() * .22)
+        edge = (self.height() + band) * self.progress
+        clear = QtGui.QColor(self.background)
+        clear.setAlpha(0)
+        fade = QtGui.QLinearGradient(0, edge - band, 0, edge)
+        fade.setColorAt(0, clear)
+        fade.setColorAt(1, self.background)
+        with QtGui.QPainter(self) as p:
+            p.fillRect(self.rect(), fade)
+            if self.before is not None:
+                p.setClipRect(QtCore.QRectF(0, edge, self.width(), self.height()))
+                p.setOpacity(1 - self.progress)
+                draw_slide(p, self.before, -10 * self.progress)
+
+
+class _ScanLine(QtWidgets.QWidget):
+    """只重绘分析提示下方的小条，隐藏时暂停。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setFixedSize(168, 3)
+        self.sweep = FrameAnim(self)
+        self.sweep.setStartValue(-.35)
+        self.sweep.setEndValue(1.0)
+        self.sweep.setDuration(1150)
+        self.sweep.valueChanged.connect(lambda _: self.update())
+        self.sweep.finished.connect(self.sweep.start)
+
+    def showEvent(self, event):
+        self.sweep.start()
+
+    def hideEvent(self, event):
+        self.sweep.stop()
+
+    def paintEvent(self, event):
+        accent = QtGui.QColor(card_colors(self.parentWidget()._theme)["accent"])
+        clear = QtGui.QColor(accent)
+        clear.setAlpha(0)
+        x = self.width() * self.sweep.currentValue()
+        glow = QtGui.QLinearGradient(x, 0, x + self.width() * .35, 0)
+        glow.setColorAt(0, clear)
+        glow.setColorAt(.5, accent)
+        glow.setColorAt(1, clear)
+        with QtGui.QPainter(self) as p:
+            p.setOpacity(.14)
+            p.fillRect(self.rect(), accent)
+            p.setOpacity(1)
+            p.fillRect(self.rect(), glow)
+
+
 class CrashWindow(QtWidgets.QDialog):
     """崩溃诊断窗口（非模态、单例复用；由 open_crash_window 创建）。"""
 
@@ -830,6 +935,7 @@ class CrashWindow(QtWidgets.QDialog):
         self.cards_layout.addStretch(1)
         self.scroll.setWidget(self.inner)
         root.addWidget(self.scroll, 1)
+        self._transition = _ResultTransition(self.scroll)
 
         # ---- 底部：打开实例日志文件夹 + 关闭（同设置窗的「✕ 关闭」，改完即生效） ----
         bar = QtWidgets.QHBoxLayout()
@@ -893,6 +999,7 @@ class CrashWindow(QtWidgets.QDialog):
         """主窗口切了主题且这个窗口还开着时跟着换（幂等）。"""
         if not isinstance(theme, dict) or not theme:
             return
+        self._transition.cancel()
         self._theme = dict(theme)
         self._apply_style()
         if self.overview_card is not None:
@@ -937,6 +1044,7 @@ class CrashWindow(QtWidgets.QDialog):
         c = card_colors(th)
         dark = look.is_dark(th)
         bg = "#141d2c" if dark else "#f2f6fc"
+        self._transition.background = QtGui.QColor(bg)
         fg, muted, edge = c["fg"], c["muted"], c["edge"]
         entry_bg, entry_fg = ("#152031" if dark else "#f7faff"), fg
         hover = "#304866" if dark else "#e5f0ff"
@@ -1003,8 +1111,10 @@ class CrashWindow(QtWidgets.QDialog):
 
     def set_display_mode(self, mode):
         """切换诊断结论展示风格（both / plain / tech），实时更新现有卡片。"""
-        if mode not in DISPLAY_MODES:
+        if mode not in DISPLAY_MODES or mode == self.display_mode:
             return
+        if self.overview_card or any(isinstance(card, FindingCard) for card in self.cards):
+            self._transition.begin()
         self.display_mode = mode
         self.mode_btn.setText(self._mode_btn_label())
         if self.overview_card is not None:
@@ -1018,6 +1128,7 @@ class CrashWindow(QtWidgets.QDialog):
         self.set_display_mode(DISPLAY_MODES[(idx + 1) % len(DISPLAY_MODES)])
 
     def _clear_cards(self):
+        self._transition.begin()
         if self.overview_card is not None:
             self.cards_layout.removeWidget(self.overview_card)
             self.overview_card.setParent(None)
@@ -1034,7 +1145,6 @@ class CrashWindow(QtWidgets.QDialog):
         # 末尾永远留一根 stretch：卡片按顺序插在它前面
         self.cards_layout.insertWidget(max(0, self.cards_layout.count() - 1), widget)
         self.cards.append(widget)
-        self._fade_in(widget)
 
     def _add_info(self, title, body):
         self._add_widget(InfoCard(title, body, self._theme, self.inner))
@@ -1057,33 +1167,6 @@ class CrashWindow(QtWidgets.QDialog):
         self.cards_layout.insertWidget(0, card)
         self.overview_card = card
         self.overview_card.setVisible(self.display_mode in ("both", "plain"))
-        self._fade_in(card)
-
-    def _fade_in(self, widget):
-        """卡片淡入：时长乘 fx.anim_scale()，特效关闭（0）时直接到位。"""
-        if not self.isVisible():
-            return
-        try:
-            scale = float(fx.anim_scale())
-        except Exception:
-            scale = 1.0
-        if scale <= 0.0:
-            return
-        try:
-            effect = QtWidgets.QGraphicsOpacityEffect(widget)
-            widget.setGraphicsEffect(effect)
-            anim = FrameAnim(widget)
-            anim.setDuration(max(1, int(round(150.0 * scale))))
-            anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
-            anim.setStartValue(0.0)
-            anim.setEndValue(1.0)
-            anim.valueChanged.connect(
-                lambda value, e=effect: e.setOpacity(float(value)))
-            anim.finished.connect(lambda w=widget: w.setGraphicsEffect(None))
-            widget._fade_anim = anim          # 挂在卡片上，动画期间不被回收
-            anim.start()
-        except Exception:
-            pass
 
     # ---------------- 交互 ----------------
     def _browse(self):
@@ -1331,6 +1414,9 @@ class CrashWindow(QtWidgets.QDialog):
         self.status_label.setText(tr("正在读取日志并跑规则…"))
         self._add_info(tr("正在分析…"),
                        tr("正在收集日志、崩溃报告、比对模组快照并跑规则，请稍候。"))
+        if fx.anim_scale() > 0:
+            card = self.cards[0]
+            card.layout().addWidget(_ScanLine(card), 0, QtCore.Qt.AlignCenter)
 
         thread = QtCore.QThread()                  # 不挂 parent：窗口销毁也不能带走它
         worker = CrashWorker(path, i18n.language(), custom_files=custom)
@@ -1420,6 +1506,14 @@ class CrashWindow(QtWidgets.QDialog):
             pass
 
     # ---------------- 生命周期 ----------------
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._transition.begin(opening=True)
+
+    def hideEvent(self, event):
+        self._transition.cancel()
+        super().hideEvent(event)
+
     def closeEvent(self, event):
         """关窗只是隐藏：分析线程照常收尾，结果回到隐藏的窗口（下次打开还在）。
 
