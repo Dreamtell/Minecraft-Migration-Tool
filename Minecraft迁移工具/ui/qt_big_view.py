@@ -2604,7 +2604,14 @@ class DetailStack(QtWidgets.QStackedWidget):
         self.back_key = QtGui.QShortcut(QtGui.QKeySequence("Esc"), self)
         self.back_key.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
         self.back_key.setEnabled(False)
-        self.back_key.activated.connect(self.back)
+        self.back_key.activated.connect(self._escape)
+
+    def _escape(self):
+        search = getattr(self.detail, "_search_panel", None)
+        if search is not None and search.isVisible() and search._project is not None:
+            search._project.close()
+        else:
+            self.back()
 
     def bind_cards(self, cards, callback):
         self.open_row = callback
@@ -2867,8 +2874,17 @@ class DetailDialog(QtWidgets.QDialog):
             else:
                 self.tabs.addTab(panel, tr("🌐 联网搜索"))
             self._search_panel = panel
+            panel.pages.currentChanged.connect(self._sync_navigation)
+            self.tabs.currentChanged.connect(self._sync_navigation)
         except Exception as e:
             trace_exc(tr("DetailDialog/联网搜索标签"), e)
+
+    def _sync_navigation(self):
+        # 阅读项目时只保留一层导航，返回搜索后再显示宿主标签和返回列表按钮。
+        reading = self.tabs.currentIndex() == 1 and self._search_panel._project is not None
+        self.tabs.tabBar().setVisible(not reading)
+        if self.tabs.cornerWidget() is not None:
+            self.tabs.cornerWidget().setVisible(not reading)
 
     def eventFilter(self, obj, ev):
         # 嵌套的 QDialog 默认自行吞掉 Esc，宿主未激活时快捷键也收不到。
@@ -3398,7 +3414,10 @@ class OnlineSearchDialog(QtWidgets.QDialog):
     # ---------------- UI ----------------
     def _build(self, title, query, local_version):
         th = self.theme
-        lay = QtWidgets.QVBoxLayout(self)
+        self.pages = QtWidgets.QStackedLayout(self)
+        self.results_page = QtWidgets.QWidget()
+        self.pages.addWidget(self.results_page)
+        lay = QtWidgets.QVBoxLayout(self.results_page)
         lay.setContentsMargins(12, 10, 12, 10)
         lay.setSpacing(8)
 
@@ -4109,23 +4128,25 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         hit = self._current()
         if not hit.get("project_id") or hit.get("source", "modrinth") != "modrinth":
             return self._open_project_page()
-        from ui.qt_project import ProjectDialog
+        from ui.qt_project import ProjectPage
         if self._project is not None:
             if self._project.pid == hit["project_id"] and self._project.filters == self._result_filters:
-                if self._project.isMinimized():
-                    self._project.showNormal()
-                self._project.raise_()
-                self._project.activateWindow()
                 return
             self._project.close()
         item = self.card_store.at(self._sel_row)
-        self._project = ProjectDialog(hit, self._result_filters, item.icon_path, self.theme, self)
-        _set_window_icon(self._project)
-        self._project.finished.connect(self._project_closed)
-        self._project.show()
+        self._project = ProjectPage(hit, self._result_filters, item.icon_path, self.theme, self)
+        self._project.back.connect(self._project_closed)
+        self.pages.addWidget(self._project)
+        self.pages.setCurrentWidget(self._project)
+        self._project.body.setFocus(QtCore.Qt.OtherFocusReason)
 
     def _project_closed(self):
+        page = self._project
         self._project = None
+        self.pages.setCurrentWidget(self.results_page)
+        self.pages.removeWidget(page)
+        page.deleteLater()
+        self.cards.setFocus(QtCore.Qt.OtherFocusReason)
 
     def _open_project_page(self, *_a):
         r = self._current()
@@ -4455,8 +4476,7 @@ class QtBigView(QtWidgets.QWidget):
             w.update()
         self.table_model.layoutChanged.emit()
         self.card_model.layoutChanged.emit()
-        # 工具栏打开的联网搜索窗是**独立顶层窗**，不跟着上面这套刷新，
-        # 得把新主题显式推过去 —— 否则会出现"大视图浅色、详情窗还是深色"的花脸。
+        # 其他独立子窗也要同步主题。
         for _w in list(getattr(self, "_dialogs", []) or []):
             _fn = getattr(_w, "set_theme", None)
             if callable(_fn):
@@ -5170,28 +5190,15 @@ class QtBigView(QtWidgets.QWidget):
             return self.pages.open_item(row, self._reveal)
 
     def _on_online_search(self):
-        """联网搜索当前行（和 Tk 版详情窗口同一套 Modrinth 逻辑）。
-
-        非模态窗口 + Qt 线程池联网，主界面在这期间照常能点、能滚。
-        """
-        if not self.store.items:
+        """与右键详情共用同一页和返回路径，直接选中联网搜索。"""
+        if not self.store.order:
             return
         row = getattr(self, "_cur_row", -1)
         if not (0 <= row < len(self.store.order)):
-            sel = [i for i, it in enumerate(self.store.items) if it.checked]
-            row = self.store.row_of(self.store.items[sel[0]]) if sel else 0
-        it = self.store.at(max(0, row))
-
-        def _show():
-            dlg = OnlineSearchDialog(it.title, guess_query(it), str(it.version or ""),
-                                     str(it.modid or ""), self.theme, self, env=self.env)
-            self._track(dlg)
-            dlg.show()
-            dlg.raise_()
-            dlg.activateWindow()
-            return dlg
-        self._defer(_show)
-        return None
+            row = next((i for i in range(len(self.store.order)) if self.store.at(i).checked), 0)
+        detail = self._open_detail(row)
+        if detail is not None:
+            detail.tabs.setCurrentIndex(1)
 
     def _defer(self, fn):
         """把"建窗 / 显示窗口"这类重操作丢回 Tk 的 after，不在 Qt 的事件栈上做。
@@ -5451,7 +5458,7 @@ class QtBigView(QtWidgets.QWidget):
         k = ev.key()
         if self.pages.detail is not None:
             if k == QtCore.Qt.Key_Escape:
-                self.pages.back()
+                self.pages._escape()
             return
         if k == QtCore.Qt.Key_Escape:
             self.close()

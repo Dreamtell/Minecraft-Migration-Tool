@@ -672,6 +672,8 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "回车开始搜索。双击 Modrinth 结果查看详情，双击 CurseForge 结果打开主页。":
         "Press Enter to search. Double-click for Modrinth details or the CurseForge website.",
     "项目详情": "Project details",
+    "← 返回搜索": "← Back to search",
+    "查看外部图片 ↗": "View external image ↗",
     "项目主页 ↗": "Project page ↗",
     "正在加载项目…": "Loading project…",
     "描述": "Description",

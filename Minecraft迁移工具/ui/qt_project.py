@@ -1,6 +1,7 @@
 """Modrinth 项目详情。只在用户打开项目后加载，网络任务不持有窗口。"""
 from collections import deque
 from functools import partial
+from html import escape
 from html.parser import HTMLParser
 import re
 import webbrowser
@@ -9,8 +10,7 @@ from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 
 from core import mod_search as api
 from ui.qt_mod_style import ModTabs, SingleLineLabel, fallback_icon, draw_icon
-from ui.qt_win import fit_window
-from utils.helpers import style_window_hwnd
+from ui.qt_big_view import _SmoothWheel, _mix
 from utils.i18n import tr, trp
 
 Qt = C.Qt
@@ -66,6 +66,62 @@ def _gallery_image(item):
     return None
 
 
+class _Article(HTMLParser):
+    """整篇 HTML 仅保留文档结构和安全链接，不采纳来源的颜色、样式或外部资源。"""
+
+    tags = {"p", "b", "strong", "i", "em", "u", "s", "del", "sub", "sup", "pre",
+            "code", "blockquote", "ul", "ol", "li", "table", "tr", "td", "th",
+            "h1", "h2", "h3", "h4", "h5", "h6", "div", "br", "hr"}
+
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+        self.skip = 0
+        self.anchor = ""
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.parts.append(escape(data))
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "iframe"):
+            self.skip += 1
+        if self.skip:
+            return
+        if tag in self.tags:
+            self.parts.append(f"<{tag}>")
+        elif tag == "a":
+            href = dict(attrs).get("href") or ""
+            self.anchor = href if href.startswith(("https://", "#")) else ""
+            if self.anchor:
+                self.parts.append(f'<a href="{escape(href)}">')
+        elif tag == "img":
+            attrs = dict(attrs)
+            src = attrs.get("src") or ""
+            if api.project_image_url(src):
+                self.parts.append(f'<img src="{escape(src)}">')
+            elif src.startswith("https://"):
+                target = C.QUrl(self.anchor).host() or self.anchor
+                label = escape(attrs.get("alt") or attrs.get("title") or target or tr("查看外部图片 ↗"))
+                self.parts.append(label if self.anchor else f'<a href="{escape(src)}">{label}</a>')
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "iframe"):
+            self.skip = max(0, self.skip - 1)
+        elif not self.skip and tag == "a" and self.anchor:
+            self.parts.append("</a>")
+            self.anchor = ""
+        elif not self.skip and tag in self.tags and tag not in ("br", "hr"):
+            self.parts.append(f"</{tag}>")
+
+    def render(self, text):
+        # 部分项目用标题标签包裹横幅，图片占位链接不应继承标题字号。
+        text = re.sub(r"<(h[1-6])\b[^>]*>\s*(<img\b[^>]*>)\s*</\1>", r"<p>\2</p>", text, flags=re.I)
+        self.feed(text)
+        self.close()
+        return re.sub(r"<(p|h[1-6])>\s*</\1>", "", "".join(self.parts))
+
+
 class _MarkdownTags(HTMLParser):
     """转换项目说明里常见的排版标签，不交给浏览器执行。"""
 
@@ -91,15 +147,19 @@ class _MarkdownTags(HTMLParser):
                 self.links.append("")
         elif tag in ("br", "p", "summary"):
             self.parts.append("\n\n")
-        elif tag in ("h1", "h2", "h3", "h4"):
+        elif tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
             self.parts.append("\n\n" + "#" * int(tag[1]) + " ")
+        elif tag in ("b", "strong", "i", "em", "code", "del", "s"):
+            self.handle_endtag(tag)
         elif tag not in ("center", "sup", "sub", "details", "div", "span"):
             self.parts.append(self.get_starttag_text())
 
     def handle_endtag(self, tag):
         if tag == "a" and self.links:
             self.parts.append(self.links.pop())
-        elif tag in ("h1", "h2", "h3", "h4", "p", "summary", "details", "center"):
+        elif tag in ("b", "strong", "i", "em", "code", "del", "s"):
+            self.parts.append({"code": "`", "i": "*", "em": "*", "del": "~~", "s": "~~"}.get(tag, "**"))
+        elif tag in ("h1", "h2", "h3", "h4", "h5", "h6", "p", "summary", "details", "center"):
             self.parts.append("\n\n")
 
     def handle_entityref(self, name):
@@ -110,9 +170,16 @@ class _MarkdownTags(HTMLParser):
 
 
 def _markdown(text):
+    # 代码示例中的 HTML 与图片语法都是原文，不能转换成排版标记。
+    chunks = re.split(r"(?ms)(^ {0,3}~~~[^\n]*\n.*?^ {0,3}~~~+[ \t]*$|```.*?```|`[^`\n]+`)", text)
+    return "".join(chunk if i % 2 else _markdown_prose(chunk)
+                   for i, chunk in enumerate(chunks))
+
+
+def _markdown_prose(text):
     # Qt 的 Markdown 导入器会直接略过 alt 为空的图片。
     text = text.replace("![](", "![ ](")
-    if not re.search(r"<(?:a|img|details|center|h[1-4]|summary|br)\b", text, re.I):
+    if not re.search(r"<(?:a|img|details|center|h[1-6]|summary|br|b|strong|i|em|del|s|p)\b", text, re.I):
         return text
     parser = _MarkdownTags()
     parser.feed(text)
@@ -120,16 +187,19 @@ def _markdown(text):
     return "".join(parser.parts)
 
 
-class _Body(W.QTextBrowser):
+class _Body(_SmoothWheel, W.QTextBrowser):
     """禁用本地资源和自动跳转。只显示由后台显式加载的图片。"""
 
     def __init__(self):
         super().__init__()
         self.setOpenLinks(False)
         self.anchorClicked.connect(self._open)
-        self.document().setDocumentMargin(12)
+        self.document().setDocumentMargin(14)
         self.images = {}
         self.link_color = None
+
+    def wheel_px(self):
+        return max(48, self.fontMetrics().lineSpacing() * 3)
 
     def _open(self, url):
         if url.isRelative() and url.fragment():
@@ -140,13 +210,49 @@ class _Body(W.QTextBrowser):
     def loadResource(self, kind, url):
         return self.images.get(url.toString(), G.QImage())
 
-    def markdown(self, text):
+    def markdown(self, text, heading=""):
+        self._sw_cancel()
         self.images.clear()
         doc = self.document()
-        doc.setMarkdown(_markdown(text), G.QTextDocument.MarkdownDialectGitHub | G.QTextDocument.MarkdownNoHTML)
+        if re.match(r"\s*<(?:p|h[1-6]|div|ul|ol|article|html)\b", text, re.I) and not re.search(
+                r"(?m)^\s{0,3}(?:#{1,6} |[-*] |```)|!?\[[^\]\n]*\]\(|\*\*[^*\n]+\*\*", text):
+            prefix = f"<h2>{escape(heading)}</h2>" if heading else ""
+            doc.setHtml(prefix + _Article().render(text))
+        else:
+            prefix = f"## {heading}\n\n" if heading else ""
+            doc.setMarkdown(prefix + _markdown(text),
+                            G.QTextDocument.MarkdownDialectGitHub | G.QTextDocument.MarkdownNoHTML)
+        self._typeset()
         if self.link_color:
             self.set_link_color(self.link_color)
         self.verticalScrollBar().setValue(0)
+
+    def _typeset(self):
+        # Qt 默认将 h5/h6 缩得比正文更小，统一两种文档的标题层次与段落间距。
+        cursor = G.QTextCursor(self.document())
+        cursor.beginEditBlock()
+        while True:
+            block = cursor.block()
+            level = block.blockFormat().headingLevel()
+            style = G.QTextBlockFormat()
+            style.setLineHeight(130, G.QTextBlockFormat.ProportionalHeight.value)
+            if level and block.text().strip():
+                style.setTopMargin(16 if block.position() else 0)
+                style.setBottomMargin(5)
+                font = G.QTextCharFormat()
+                font.setFontPointSize((18, 16, 15, 14, 12, 11)[min(level, 6) - 1])
+                font.setProperty(G.QTextFormat.FontSizeAdjustment, 0)
+                font.setFontWeight(G.QFont.Bold)
+                cursor.movePosition(G.QTextCursor.EndOfBlock, G.QTextCursor.KeepAnchor)
+                cursor.mergeCharFormat(font)
+                cursor.clearSelection()
+            elif not block.textList():
+                style.setTopMargin(0)
+                style.setBottomMargin(8)
+            cursor.mergeBlockFormat(style)
+            if not cursor.movePosition(G.QTextCursor.NextBlock):
+                break
+        cursor.endEditBlock()
 
     def _fragments(self):
         block = self.document().begin()
@@ -223,10 +329,18 @@ class _Photo(W.QLabel):
             painter.drawImage(rect, self.image)
 
 
-class ProjectDialog(W.QDialog):
+class _Versions(_SmoothWheel, W.QTableWidget):
+    def wheel_px(self):
+        return self.verticalHeader().defaultSectionSize() * 2
+
+
+class ProjectPage(W.QWidget):
+    back = C.Signal()
+
     def __init__(self, hit, filters, icon_path, theme, parent):
         super().__init__(parent)
-        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.setObjectName("projectPage")
+        self.setAttribute(Qt.WA_StyledBackground)
         self.setFont(G.QFont("Microsoft YaHei", 10))
         self.hit = dict(hit)
         self.pid = hit["project_id"]
@@ -242,17 +356,29 @@ class ProjectDialog(W.QDialog):
         self.gallery = []
         self.photos = {}
         self.closed = False
-        self.setWindowTitle(hit["title"] + " · Modrinth")
-        fit_window(self, 600, 430, 900, 730)
         layout = W.QVBoxLayout(self)
-        layout.setContentsMargins(20, 18, 20, 18)
-        layout.setSpacing(14)
+        layout.setContentsMargins(10, 10, 10, 8)
+        layout.setSpacing(10)
+        toolbar = W.QHBoxLayout()
+        toolbar.setSpacing(12)
+        self.back_button = W.QPushButton(tr("← 返回搜索"))
+        self.back_button.setToolTip("Esc")
+        self.back_button.clicked.connect(self.close)
+        toolbar.addWidget(self.back_button)
+        source = SingleLineLabel("Modrinth")
+        source.setObjectName("muted")
+        toolbar.addWidget(source, 1)
+        home = W.QPushButton(tr("项目主页 ↗"))
+        home.setObjectName("primary")
+        home.clicked.connect(self._home)
+        toolbar.addWidget(home)
+        layout.addLayout(toolbar)
         head = W.QGridLayout()
         head.setHorizontalSpacing(15)
         head.setVerticalSpacing(4)
         head.setColumnStretch(1, 1)
         self.icon = W.QLabel()
-        self.icon.setFixedSize(88, 88)
+        self.icon.setFixedSize(72, 72)
         self.set_icon(icon_path)
         head.addWidget(self.icon, 0, 0, 3, 1)
         title = SingleLineLabel(hit["title"])
@@ -260,10 +386,10 @@ class ProjectDialog(W.QDialog):
         self.subtitle = SingleLineLabel(hit.get("description") or "")
         self.subtitle.setObjectName("muted")
         head.addWidget(title, 0, 1)
-        head.addWidget(self.subtitle, 1, 1, 1, 2)
+        head.addWidget(self.subtitle, 1, 1)
         stats = W.QHBoxLayout()
         stats.setSpacing(7)
-        head.addLayout(stats, 2, 1, 1, 2)
+        head.addLayout(stats, 2, 1)
         self.stats = W.QLabel()
         self.stats.setTextFormat(Qt.PlainText)
         stats.addWidget(self.stats)
@@ -274,24 +400,14 @@ class ProjectDialog(W.QDialog):
             stats.addWidget(tag, 0, Qt.AlignVCenter)
         stats.addStretch()
         self._stats(hit)
-        home = W.QPushButton(tr("项目主页 ↗"))
-        home.setObjectName("primary")
-        home.clicked.connect(self._home)
-        head.addWidget(home, 0, 2, Qt.AlignTop)
         layout.addLayout(head)
-        line = W.QFrame()
-        line.setObjectName("rule")
-        line.setFixedHeight(1)
-        layout.addWidget(line)
         self.tabs = ModTabs()
-        source = W.QLabel("Modrinth")
-        source.setObjectName("muted")
-        self.tabs.setCornerWidget(source)
         layout.addWidget(self.tabs, 1)
         self.body = _Body()
         self.body.setPlainText(tr("正在加载项目…"))
         self.tabs.addTab(self.body, tr("描述"))
-        self.versions = W.QTableWidget(0, 4)
+        self.versions = _Versions(0, 4)
+        self.versions.setVerticalScrollMode(W.QAbstractItemView.ScrollPerPixel)
         self.versions.setHorizontalHeaderLabels([tr("版本"), "Minecraft", tr("加载器"), tr("发布日期")])
         self.versions.horizontalHeader().setSectionResizeMode(W.QHeaderView.Stretch)
         self.versions.verticalHeader().hide()
@@ -328,6 +444,10 @@ class ProjectDialog(W.QDialog):
         layout.addLayout(nav)
         self.tabs.currentChanged.connect(self._render)
         self.versions.currentCellChanged.connect(self._select_version)
+        for button in self.findChildren(W.QPushButton):
+            button.setCursor(Qt.PointingHandCursor)
+            button.setAutoDefault(False)
+        self.tabs.tabBar().setCursor(Qt.PointingHandCursor)
         self.set_theme(theme)
         self._request("project", partial(api.fetch_modrinth_project, self.pid))
         self._render()
@@ -347,7 +467,7 @@ class ProjectDialog(W.QDialog):
         source = G.QPixmap(path) if path else G.QPixmap()
         if source.isNull():
             source = fallback_icon(self.hit["title"])
-        pm = G.QPixmap(176, 176)
+        pm = G.QPixmap(self.icon.size() * 2)
         pm.fill(Qt.transparent)
         with G.QPainter(pm) as painter:
             draw_icon(painter, C.QRectF(pm.rect()), source)
@@ -357,39 +477,59 @@ class ProjectDialog(W.QDialog):
     def set_theme(self, th):
         bg, fg, surface, muted = th["bg"], th["fg"], th["entry_bg"], th["muted_fg"]
         selected, active = th["card_sel_bg"], th["card_sel_fg"]
+        edge = _mix(surface, fg, .11)
+        thumb = _mix(surface, fg, .32)
+        hover = _mix(surface, th["card_sel_bar"], .22)
         self.tabs.tabBar().set_color(selected)
         for browser in (self.body, self.log):
             browser.set_link_color(th.get("data_fg", active))
         self.setStyleSheet(f"""
-            QDialog {{background:{bg}}}
+            QWidget#projectPage {{background:{bg}}}
             QLabel, QTextBrowser, QTableWidget, QPushButton {{color:{fg}}}
             QLabel#title {{font-size:21px;font-weight:bold}}
             QLabel#muted {{color:{muted}}}
             QLabel#tag {{color:{active};background:{selected};padding:4px 9px;border-radius:8px}}
-            QFrame#rule {{background:{muted}}}
             QTabWidget::pane {{border:0;padding-top:10px}}
-            QTabBar {{background:{surface};border-radius:15px}}
-            QTabBar::tab {{padding:10px 18px;margin-right:6px;color:{fg};font-weight:bold;
+            QTabBar {{background:{surface};border-radius:10px}}
+            QTabBar::tab {{padding:9px 16px;margin-right:6px;color:{muted};font-weight:bold;
                            background:transparent;border:none}}
+            QTabBar::tab:hover {{color:{fg}}}
             QTabBar::tab:selected {{color:{active}}}
             QTextBrowser {{font-size:11pt}}
-            QTextBrowser,QTableWidget,_Photo {{background:{surface};border:0;border-radius:12px;
+            QTextBrowser,QTableWidget,_Photo {{background:{surface};border:1px solid {edge};border-radius:12px;
                  padding:6px;alternate-background-color:{bg};selection-background-color:{selected};
                  selection-color:{active}}}
             QHeaderView::section {{background:{surface};color:{muted};padding:9px;border:0}}
-            QPushButton {{padding:8px 14px;border:0;border-radius:10px;background:{surface}}}
-            QPushButton#primary,QPushButton:hover {{background:{selected};color:{active}}}
-            QPushButton#primary {{font-weight:bold}}
+            QTableWidget::item {{padding-left:9px;border:0}}
+            QTableWidget::item:hover {{background:{hover}}}
+            QTableWidget::item:selected {{background:{selected};color:{active}}}
+            QPushButton {{padding:7px 12px;border:1px solid {edge};border-radius:9px;background:{surface}}}
+            QPushButton#primary {{font-weight:bold;background:{selected};color:{active}}}
+            QPushButton:hover,QPushButton#primary:hover {{background:{hover};color:{fg}}}
+            QPushButton:pressed,QPushButton#primary:pressed {{background:{edge}}}
+            QPushButton:focus {{border-color:{th["card_sel_bar"]}}}
             QPushButton:disabled {{color:{muted};background:{bg}}}
+            QScrollBar:vertical {{background:transparent;width:10px;margin:4px 1px}}
+            QScrollBar::handle:vertical {{background:{thumb};min-height:26px;border-radius:4px}}
+            QScrollBar::handle:vertical:hover {{background:{muted}}}
+            QScrollBar::sub-line:vertical,QScrollBar::add-line:vertical {{height:0}}
+            QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical {{background:transparent}}
         """)
-        self.dark = G.QColor(bg).lightness() < 128
-        if self.isVisible():
-            style_window_hwnd(int(self.winId()), self.dark)
         self.update()
 
-    def showEvent(self, event):
-        super().showEvent(event)
-        style_window_hwnd(int(self.winId()), self.dark)
+    def event(self, event):
+        # 优先消费本层 Esc，避免宿主 DetailStack 的快捷键同时退出模组详情。
+        if event.type() == C.QEvent.ShortcutOverride and event.key() == Qt.Key_Escape:
+            event.accept()
+            return True
+        return super().event(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.close()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def _request(self, key, fetch):
         if key not in self.pending and not self.closed:
@@ -442,6 +582,7 @@ class ProjectDialog(W.QDialog):
         self._render()
 
     def _fill_versions(self, rows):
+        self.versions._sw_cancel()
         with C.QSignalBlocker(self.versions):
             self.versions.setRowCount(0)
             self.versions.setRowCount(min(len(rows), api.PROJECT_PAGE))
@@ -450,6 +591,7 @@ class ProjectDialog(W.QDialog):
                           ", ".join(version.get("loaders") or []), (version.get("date_published") or "")[:10])
                 for col, value in enumerate(fields):
                     item = W.QTableWidgetItem(value or "—")
+                    item.setTextAlignment(Qt.AlignCenter)
                     item.setToolTip(value or "")
                     self.versions.setItem(row, col, item)
             if rows:
@@ -469,8 +611,7 @@ class ProjectDialog(W.QDialog):
             title = "  ·  ".join(filter(None, (version.get("version_number"),
                                               ", ".join(version.get("loaders") or []),
                                               (version.get("date_published") or "")[:10])))
-            self.log.markdown("## " + title + "\n\n" +
-                              (version.get("changelog") or tr("该版本没有更新日志。")))
+            self.log.markdown(version.get("changelog") or tr("该版本没有更新日志。"), heading=title)
         else:
             self.log.clear()
         self.open_version.setEnabled(bool(version.get("id")))
@@ -583,6 +724,8 @@ class ProjectDialog(W.QDialog):
             button.setAccessibleName(title)
             button.setVisible(bool(counter) or (versions and self.page > 0))
 
-    def done(self, result):
-        self.closed = True
-        super().done(result)
+    def closeEvent(self, event):
+        if not self.closed:
+            self.closed = True
+            self.back.emit()
+        super().closeEvent(event)

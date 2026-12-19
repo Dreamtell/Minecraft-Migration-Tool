@@ -176,7 +176,101 @@ class ModStyleTests(unittest.TestCase):
         app.sendEvent(button, view.QtCore.QEvent(view.QtCore.QEvent.Leave))
         self.assertAlmostEqual(button._t, height, delta=.03)
 
-    def test_project_dialog_lazy_tabs_navigation_and_retry(self):
+    def test_project_inline_roundtrip(self):
+        win = view.QtBigView([f"{i}.jar" for i in range(25)], True, "", "mods",
+                             DARK_THEME, online_tags=False)
+        self.addCleanup(win.close)
+        win.show()
+        app.processEvents()
+        win.cards.verticalScrollBar().setValue(320)
+        with patch.object(view.OnlineSearchDialog, "_auto_searched", True, create=True), \
+                patch.object(view.QtCore.QThreadPool, "globalInstance"):
+            win.btn_online.click()
+            pages = win.pages
+            pages.reveal.anim.setCurrentTime(pages.reveal.anim.duration())
+            host = pages.detail
+            p = host._search_panel
+            p.entry.setText("plaques")
+            p.model.filters = ("1.20.1", "fabric")
+            p._on_results([dict(title=str(i), project_id=str(i)) for i in range(30)], "", "")
+            app.processEvents()
+            bar = p.cards.verticalScrollBar()
+            bar.setValue(bar.maximum() // 2)
+            pos = bar.value()
+            self.assertGreater(pos, 0)
+            p.cards.doubleClicked.emit(p.card_model.index(15, 0))
+            self.assertIs(p._project.window(), win)
+            self.assertFalse(host.tabs.tabBar().isVisible())
+            self.assertFalse(host.close_btn.isVisible())
+            QTest.keyClick(p._project.body, view.QtCore.Qt.Key_Escape)
+            app.processEvents()
+            self.assertIsNone(p._project)
+            self.assertTrue(host.tabs.tabBar().isVisible())
+            self.assertTrue(host.close_btn.isVisible())
+            self.assertEqual((bar.value(), p._sel_row, p.entry.text()), (pos, 15, "plaques"))
+            p.btn_detail.click()
+            self.assertEqual(p._project.filters, ("1.20.1", "fabric"))
+            p._project.back_button.click()
+            QTest.keyClick(p.cards, view.QtCore.Qt.Key_Escape)
+            pages.reveal.anim.setCurrentTime(pages.reveal.anim.duration())
+            self.assertIsNone(pages.detail)
+            self.assertEqual(win.cards.verticalScrollBar().value(), 320)
+
+    def test_project_html_article_and_log(self):
+        from ui import qt_project as project
+        body = project._Body()
+        self.addCleanup(body.deleteLater)
+        body.markdown('<p><b>R</b>eplace</p><p>&nbsp;</p><h4><img src="https://example.org/a.gif"></h4>'
+                      '<h4>Client / Server</h4><h5>Forge</h5><script>hidden</script>'
+                      '<style>hidden</style><p><a href="https://modrinth.com/mod/iceberg">here</a></p>')
+        self.assertEqual(body.toPlainText().splitlines(),
+                         ["Replace", "查看外部图片 ↗", "Client / Server", "Forge", "here"])
+        self.assertFalse(list(body.pictures()))
+        self.assertEqual(body.document().find("Forge").blockFormat().headingLevel(), 5)
+        formats = {f.text(): f.charFormat() for f in body._fragments()}
+        self.assertEqual(formats["R"].fontWeight(), view.QtGui.QFont.Bold)
+        self.assertEqual(formats["here"].anchorHref(), "https://modrinth.com/mod/iceberg")
+        body.markdown("<p><strong>Changes</strong></p><ul><li>Fixed</li></ul>", heading="1.2.3")
+        self.assertEqual(body.toPlainText().splitlines(), ["1.2.3", "Changes", "Fixed"])
+        body.markdown("<p>**Hello**</p>\n\n## World")
+        self.assertEqual(body.toPlainText().strip().splitlines(), ["Hello", "World"])
+        body.markdown("<b>Example</b>\n\n```html\n<b>code</b>\n```\n\n`<em>tag</em>`")
+        self.assertEqual(body.toPlainText().splitlines(), ["Example", "<b>code</b>", "<em>tag</em>"])
+
+    def test_project_wheel_and_touchpad(self):
+        self.dialog.tabs.setCurrentIndex(1)
+        p = self.panel
+        with patch.object(view.QtCore.QThreadPool, "globalInstance"):
+            p._on_results([dict(title="Test", project_id="a")], "", "")
+            p._open_detail(p.card_model.index(0, 0))
+            d = p._project
+            content = "Paragraph\n\n" * 100
+            d._received("project", dict(id="a", body=content))
+            c = view.QtCore
+            point = c.QPointF(20, 20)
+            for tab, widget in enumerate((d.body, d.versions, d.log)):
+                d.tabs.setCurrentIndex(tab)
+                if tab == 1:
+                    d._received(("versions", 0), [dict(id=str(i), changelog=content) for i in range(10)])
+                app.processEvents()
+                bar = widget.verticalScrollBar()
+                self.assertGreater(bar.maximum(), 30)
+                bar.setValue(0)
+                for pixels in (0, -7):
+                    event = view.QtGui.QWheelEvent(point, point, c.QPoint(0, pixels), c.QPoint(0, -120),
+                                                   c.Qt.NoButton, c.Qt.NoModifier, c.Qt.NoScrollPhase, False)
+                    app.sendEvent(widget.viewport(), event)
+                    if not pixels:
+                        self.assertEqual(bar.value(), 0)
+                        widget.tick_scroll(widget._sw_last + .016)
+                        midway = bar.value()
+                        self.assertGreater(midway, 0)
+                        self.assertLess(midway, min(widget.wheel_px(), bar.maximum()))
+                self.assertEqual(bar.value(), midway + 7)
+                self.assertFalse(widget._sw_busy())
+            d.close()
+
+    def test_project_page_lazy_tabs_navigation_and_retry(self):
         p = self.panel
         self.dialog.tabs.setCurrentIndex(1)
         p.model.filters = ("1.20.1", "fabric")
@@ -185,8 +279,8 @@ class ModStyleTests(unittest.TestCase):
             p._on_results([hit], "", "Example")
             p.cards.doubleClicked.emit(p.card_model.index(0, 0))
             d = p._project
-            self.addCleanup(d.close)
-            self.assertFalse(d.isModal())
+            self.assertFalse(d.isWindow())
+            self.assertIs(d.window(), self.dialog)
             self.assertEqual(d.pending, {"project"})
             d._received("project", None)
             self.assertFalse(d.retry.isHidden())
