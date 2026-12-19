@@ -154,6 +154,46 @@ class CrashWindowTests(unittest.TestCase):
         self.assertTrue(w.clear_files_btn.isHidden())
         self.assertTrue(w.files_list.isHidden())
 
+    def test_诊断滚轮按视口调整步长且反向立即接管(self):
+        from PySide6 import QtGui
+
+        w = self.win
+        w.resize(880, 680)
+        w.show()
+        w._clear_cards()
+        for i in range(12):
+            w._add_info(str(i), "line\n" * 10)
+        pump(60)
+        view = w.scroll
+        bar = view.verticalScrollBar()
+
+        def wheel(angle, pixels=0):
+            point = QtCore.QPointF(20, 20)
+            event = QtGui.QWheelEvent(point, point, QtCore.QPoint(0, pixels),
+                                      QtCore.QPoint(0, angle), QtCore.Qt.NoButton,
+                                      QtCore.Qt.NoModifier, QtCore.Qt.NoScrollPhase, False)
+            APP.sendEvent(view.viewport(), event)
+
+        step = view.wheel_px()
+        self.assertGreaterEqual(step, 90)
+        for _ in range(4):
+            wheel(-120)
+        self.assertEqual(view._sw_target, 4 * step)
+        view.tick_scroll(view._sw_last + .016)
+        position = bar.value()
+        self.assertGreater(position, 0)
+        wheel(120)
+        view.tick_scroll(view._sw_last + .016)
+        self.assertLess(bar.value(), position)
+        position = bar.value()
+        wheel(0, -7)
+        self.assertEqual(bar.value(), position + 7)
+        self.assertFalse(view._sw_active)
+        w.resize(660, 460)
+        pump(40)
+        self.assertLess(view.wheel_px(), step)
+        self.assertLessEqual(view.wheel_px(), view.viewport().height() / 2)
+
     def test_结果分批排版后首屏逐卡入场(self):
         from ui.qt_main import crash_page
 

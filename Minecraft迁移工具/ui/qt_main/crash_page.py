@@ -606,6 +606,22 @@ def _forget_thread(thread):
 # ======================================================================
 # 窗口
 # ======================================================================
+class _ReportScroll(SmoothScrollArea):
+    """按报告可见高度调整鼠标滚轮步长，触控板仍按像素跟手。"""
+
+    def wheel_px(self) -> float:
+        height = self.viewport().height()
+        # 默认一格约四分之一屏，窄小视口至少保留半屏上下文。
+        return min(height / 2, max(72, min(128, round(height / 4))))
+
+    def wheelEvent(self, event):
+        if getattr(self, "_sw_active", False) and not event.pixelDelta().y():
+            remaining = self._sw_target - self._sw_cur
+            if remaining * event.angleDelta().y() > 0:
+                self._sw_cancel()
+        super().wheelEvent(event)
+
+
 class _ResultTransition(QtWidgets.QWidget):
     """切换时揭开内容；分析回包时等首屏排好，再逐卡入场。"""
 
@@ -901,7 +917,7 @@ class CrashWindow(QtWidgets.QDialog):
         root.addLayout(results)
 
         # ---- 结论卡片（可滚动；滚轮平滑，同设置窗） ----
-        self.scroll = SmoothScrollArea(self)
+        self.scroll = _ReportScroll(self)
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
@@ -1072,13 +1088,17 @@ class CrashWindow(QtWidgets.QDialog):
             QScrollArea QScrollBar::add-line:vertical, QScrollArea QScrollBar::sub-line:vertical {{
                 height: 0;
             }}
-            QWidget#crashInner {{ background: transparent; }}
             QListWidget#crashFilesList {{
                 background: {entry_bg}; color: {entry_fg};
                 border: 1px solid {edge}; border-radius: 8px; padding: 3px 6px;
                 selection-background-color: {sel_bg}; selection-color: {sel_fg};
             }}
         """)
+        # 与窗口同色的实底允许 Qt 滚动时复用已画好的富文本。
+        palette = self.inner.palette()
+        palette.setColor(self.inner.backgroundRole(), QtGui.QColor(bg))
+        self.inner.setPalette(palette)
+        self.inner.setAutoFillBackground(True)
         self.status_label.setStyleSheet(
             "color: %s; background: transparent; font-size: 9pt;" % muted)
         self.custom_hint_label.setStyleSheet(
@@ -1111,6 +1131,7 @@ class CrashWindow(QtWidgets.QDialog):
         self.set_display_mode(DISPLAY_MODES[(idx + 1) % len(DISPLAY_MODES)])
 
     def _clear_cards(self, preparing=False):
+        self.scroll._sw_cancel()
         self._transition.begin(preparing=preparing)
         if self.overview_card is not None:
             self.cards_layout.removeWidget(self.overview_card)
