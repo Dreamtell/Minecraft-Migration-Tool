@@ -2504,7 +2504,7 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
 # 详情窗口（Qt 版）
 # --------------------------------------------------------------------------- #
 class _CardReveal(QtWidgets.QWidget):
-    """只覆盖离开的页面，裁剪边缘内外始终各显示一页，文字不移动、不叠印。"""
+    """让卡片里的标题升到详情横幅，沿途展开正文。只截取离开的页面。"""
 
     def __init__(self, stack):
         super().__init__(stack)
@@ -2518,44 +2518,61 @@ class _CardReveal(QtWidgets.QWidget):
     def play(self, opening):
         start = self.progress
         self.anim.stop()
-        self.setGeometry(self.parentWidget().rect())
+        stack = self.parentWidget()
+        if opening or self.isHidden():
+            banner = stack.detail.banner
+            self.banner_y = banner.mapTo(stack.detail, banner.rect().center()).y()
+        self.setGeometry(stack.rect())
         self.show()
         self.raise_()
-        self.anim.setEasingCurve(QtCore.QEasingCurve.OutQuad if opening
-                                 else QtCore.QEasingCurve.InOutQuad)
-        self.anim.setDuration(max(1, round(fx.ms(210 if opening else 165)
-                                            * (1 - start if opening else start))))
-        self.anim.setStartValue(start)
-        self.anim.setEndValue(1. if opening else 0.)
+        # 中途返回时沿原轨迹收回，切换端点时不能发出旧时间线上的插值。
+        with QtCore.QSignalBlocker(self.anim):
+            self.anim.setCurrentTime(0)
+            self.anim.setDuration(max(1, round(fx.ms(320 if opening else 240)
+                                               * (1 - start if opening else start))))
+            self.anim.setStartValue(start)
+            self.anim.setEndValue(1. if opening else 0.)
+        self._step(start)
         self.anim.start()
+
+    def _offset(self, t):
+        # 前 3/4 段带着整页滑向横幅，越过落点 6px 后柔和回弹。
+        distance = self.origin.center().y() - self.banner_y
+        if t < .75:
+            u = t / .75
+            return round((distance + 6) * (1 - u) ** 3 * (1 + 3 * u) - 6)
+        u = (1 - t) * 4
+        return round(-6 * u * u * (3 - 2 * u))
 
     def _step(self, progress):
         old = self._bounds(self.progress)
         self.progress = progress
         new = self._bounds(progress)
-        # 两页内容都固定在原位，只重绘轮廓扫过的部分，给圆角和阴影留余量。
-        outer = old.united(new).toAlignedRect().adjusted(-8, -8, 8, 8)
-        inner = old.intersected(new).toRect().adjusted(16, 16, -16, -16)
-        dirty = QtGui.QRegion(outer)
-        if not inner.isEmpty():
-            dirty -= QtGui.QRegion(inner)
-        self.update(dirty)
+        if self.cards is not None:
+            self.parentWidget().detail.move(0, self._offset(progress))
+        self.update(old.united(new).toAlignedRect().adjusted(-10, -10, 10, 10))
 
     def _bounds(self, t):
-        origin = self.origin
-        # 从点击行中心展开。前段优先露出顶部标题，底部卡片也能很快看到模组信息。
-        y = origin.y() + origin.height() / 2
-        rect = QtCore.QRectF()
-        rect.setCoords(origin.x() * (1 - t), y * (1 - t) ** 2,
-                       self.width() - (self.width() - origin.x() - origin.width()) * (1 - t),
-                       y + (self.height() - y) * t)
-        return rect
+        # 先露出卡片高度的横幅，正文稍后向下展开。只裁剪，不缩放文字。
+        y = self.origin.center().y()
+        # 滚动到视口边缘时，起点跟随可见部分，展开高度仍按完整卡片算。
+        half = CARD_H * .5 * (1 - (1 - t) ** 14)
+        u = max(0., (t - .08) / .92)
+        folded = (1 - u) ** 3 * (1 + 3 * u)
+        dy = self._offset(t)
+        top = max(0, dy, dy + (self.banner_y - half) * folded)
+        bottom = min(self.height(), self.height() + dy,
+                     self.height() - (self.height() - y - half) * folded)
+        inset = 32 * t * (1 - t)
+        left = self.origin.x() * folded + inset
+        right = (self.width() - self.origin.right() - 1) * folded + inset
+        return QtCore.QRectF(left, top, self.width() - left - right, bottom - top)
 
     def paintEvent(self, event):
         t = self.progress
         rect = self._bounds(t)
         path = QtGui.QPainterPath()
-        radius = 14 * (1 - t)
+        radius = 18 * (1 - t * t)
         path.addRoundedRect(rect, radius, radius)
         with QtGui.QPainter(self) as p:
             p.setRenderHint(QtGui.QPainter.Antialiasing)
@@ -2565,12 +2582,12 @@ class _CardReveal(QtWidgets.QWidget):
             if self.cards is not None:
                 p.drawPixmap(0, 0, self.cards)
             strength = min(1., t * 6, (1 - t) * 6)
-            for width, alpha in ((12, 10), (6, 16), (2, 26)):
+            for width, alpha in ((18, 12), (10, 18), (3, 30)):
                 p.setPen(QtGui.QPen(QtGui.QColor(7, 17, 36, round(alpha * strength)), width))
                 p.drawPath(path)
             if self.detail is not None:
                 p.setClipPath(path)
-                p.drawPixmap(0, 0, self.detail)
+                p.drawPixmap(0, self._offset(t), self.detail)
 
 
 class DetailStack(QtWidgets.QStackedWidget):
@@ -2666,6 +2683,8 @@ class DetailStack(QtWidgets.QStackedWidget):
         self.reveal.anim.stop()
         self.reveal.hide()
         self.reveal.cards = self.reveal.detail = None
+        if self.currentIndex() == 1 and self.detail is not None:
+            self.detail.move(0, 0)
         if self.currentIndex() == 0 and self.detail is not None:
             surface = self.host.cards.surface
             if surface is not None and surface.widget.isHidden():
