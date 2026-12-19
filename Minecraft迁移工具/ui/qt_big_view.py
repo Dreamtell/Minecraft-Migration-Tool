@@ -1609,6 +1609,12 @@ class SmoothCards(_SolidListView, QtWidgets.QListView):
             self._sw_setup()
         self.motion.wheel(event)
 
+    def mousePressEvent(self, event):
+        # 按下时固定指针下的卡片，避免惯性把另一行滑到松手位置。
+        if self._sw_busy():
+            self._sw_cancel()
+        super().mousePressEvent(event)
+
     def _sw_ensure_timer(self):
         if self.surface is not None and self.surface.scene.isExposed():
             self.surface.root.setProperty("moving", True)

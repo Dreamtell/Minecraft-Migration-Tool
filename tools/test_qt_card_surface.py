@@ -81,6 +81,35 @@ class ProductionCards(unittest.TestCase):
             self.assertGreater(frames[0], frames[1])
             self.assertGreater(frames[1], frames[2])
 
+    def test_glide_decelerates_and_press_stops_it(self):
+        v = self.view
+        with patch("ui.qt_card_surface.anim.refresh_hz", return_value=100):
+            wheel(v)
+            start = v._sw_last
+            positions = []
+            for i in range(1, 13):
+                v.tick_scroll(start + i / 100)
+                positions.append(self.bar.value())
+            self.assertEqual(positions[-1], 78)
+            self.assertFalse(v._sw_busy())
+            steps = [positions[i] - positions[i-3] for i in (3, 6, 9)]
+            self.assertGreater(steps[0], steps[1])
+            self.assertGreater(steps[1], steps[2])
+            self.assertGreater(steps[2], 0)
+            wheel(v)
+            wheel(v)
+            start = v._sw_last
+            for i in range(1, 8):
+                v.tick_scroll(start + i / 100)
+            before = self.bar.value()
+            target = v.surface.scene if v.surface else v.viewport()
+            pos = C.QPoint(85, 105)
+            QTest.mousePress(target, C.Qt.LeftButton, pos=pos)
+            self.assertFalse(v._sw_busy())
+            self.assertFalse(v.tick_scroll(start + .2))
+            self.assertEqual(self.bar.value(), before)
+            QTest.mouseRelease(target, C.Qt.LeftButton, pos=pos)
+
     def test_interrupt_and_reset(self):
         v = self.view
         wheel(v)

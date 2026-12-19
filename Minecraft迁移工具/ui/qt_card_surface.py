@@ -13,8 +13,13 @@ from utils.helpers import trace_exc
 
 
 class CardMotion:
-    """与 QuickCards.qml 相同的速度曲线。每次输入独立推进，同向可叠加。"""
-    duration = .084
+    """每格短促起步、匀减速滑停。同向输入叠加，反向立即清掉余速。"""
+    _ramp = .014
+    _cruise = .010
+    _brake = .106
+    duration = _ramp + _cruise + _brake
+    # 梯形速度曲线的面积。保持 70ms 等效匀速时间，峰值速度和每格距离都不变。
+    _area = (_ramp + _brake) / 2 + _cruise
 
     def __init__(self, view, pitch):
         self.step = pitch
@@ -26,13 +31,14 @@ class CardMotion:
         self.residual = 0.
         self.position = float(self.view.verticalScrollBar().value())
 
-    @staticmethod
-    def progress(age):
-        if age < .014:
-            return age * age / (.028 * .070)
-        if age < .070:
-            return (age - .007) / .070
-        return 1 - max(0., .084 - age) ** 2 / (.028 * .070)
+    @classmethod
+    def progress(cls, age):
+        if age < cls._ramp:
+            return age * age / (2 * cls._ramp * cls._area)
+        if age < cls._ramp + cls._cruise:
+            return (age - cls._ramp / 2) / cls._area
+        remaining = max(0., cls.duration - age)
+        return 1 - remaining * remaining / (2 * cls._brake * cls._area)
 
     def period(self):
         hz = anim.refresh_hz(self.view.window()) or 60
