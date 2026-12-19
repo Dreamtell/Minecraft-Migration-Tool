@@ -887,6 +887,8 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "✅ 已复制: {0}": "✅ Copied: {0}",
     "✅ 已复制 {0} 个": "✅ Copied {0} files",
     "[模拟] 将复制 {0} 个": "[dry run] Would copy {0} files",
+    "[模拟] 将覆盖 {0} 个": "[dry run] Would replace {0} files",
+    "[模拟] 将复制 {0} 个，覆盖 {1} 个": "[dry run] Would copy {0} and replace {1}",
     "⏭️ 已跳过 {0} 个": "⏭️ Skipped {0} files",
     "{0}  ·  最近 {1}": "{0}  ·  Latest {1}",
     "上一页": "Previous",

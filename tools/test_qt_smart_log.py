@@ -216,6 +216,40 @@ class SmartLogTests(base._WinBase):
         self.assertNotIn("▶", big.toPlainText())
         self.assertTrue(big.toPlainText().endswith("late\nlater\n"))
 
+    def test_mixed_simulation_keeps_counts_and_original_order(self):
+        lines = []
+        for n in range(1, 38):
+            prefix = "[模拟] 将覆盖：" if n in (25, 31, 37) else "[模拟] 将复制: "
+            lines.append(prefix + f"serverconfig/file-{n}.toml")
+            self.w.log(lines[-1], "SIMULATE")
+        self.w._smart_log.flush()
+        self.assertEqual(self.box.toPlainText(),
+                         "[模拟] 将复制 34 个，覆盖 3 个  ·  最近 serverconfig/file-37.toml\n")
+        self.assertIsNone(self.w._smart_log.numbers.cursor)
+        self.click(0)
+        self.assertEqual(self.box.toPlainText().splitlines()[1:], lines)
+        self.w._open_big_log_view()
+        self.assertEqual(self.w._log_big_text.toPlainText().splitlines(), lines)
+        self.w._session_log.flush()
+        self.assertTrue(self.w._session_log.path.read_text(encoding="utf-8").endswith(
+            "\n".join(lines) + "\n"))
+
+    def test_replace_first_and_simulation_boundaries(self):
+        with mock.patch.object(i18n, "_激活", True):
+            for n in range(2):
+                self.w.log(i18n.trp("[模拟] 将覆盖：{0}", n), "SIMULATE")
+            self.assertEqual(self.doc.blockCount(), 3)
+            self.w.log(i18n.trp("[模拟] 将覆盖：{0}", 2), "SIMULATE")
+            self.assertIn("Would replace 3 files", self.doc.begin().text())
+            self.w.log(i18n.trp("[模拟] 将复制: {0}", "new.jar"), "SIMULATE")
+            self.w.log("other operation", "SIMULATE")
+            self.w.log("warning", "WARNING")
+            self.w.log(i18n.trp("[模拟] 将覆盖：{0}", "last.jar"), "SIMULATE")
+            self.assertIn("Would copy 1 and replace 3", self.doc.begin().text())
+            self.assertTrue(self.doc.begin().text().endswith("new.jar"))
+            self.assertEqual(self.box.toPlainText().splitlines()[1:], [
+                "other operation", "warning", "[Dry run] Would replace: last.jar"])
+
     def test_exact_templates_and_level_boundaries(self):
         for level in ("INFO", "ERROR", "WARNING"):
             for n in range(3):

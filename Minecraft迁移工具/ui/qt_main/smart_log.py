@@ -24,13 +24,20 @@ class _Run:
     level: str
     lines: list[str]
     prefix: str = ""
+    replacements: int = 0
     page: int = -1
     shown: int = 0
     displayed: int = 0
 
     def caption(self):
         recent = self.lines[-1][len(self.prefix):]
-        title = trp(_TEMPLATES[self.level][1], len(self.lines))
+        copies = len(self.lines) - self.replacements
+        if not self.replacements:
+            title = trp(_TEMPLATES[self.level][1], len(self.lines))
+        elif not copies:
+            title = trp("[模拟] 将覆盖 {0} 个", self.replacements)
+        else:
+            title = trp("[模拟] 将复制 {0} 个，覆盖 {1} 个", copies, self.replacements)
         if self.page < 0:
             return trp("{0}  ·  最近 {1}", title, recent)
         return title
@@ -68,6 +75,9 @@ class _NumberMotion:
             last = min(first + _PAGE, len(run.lines))
             self.old_range = f"{first + 1}–{last} / {len(run.lines)}"
         else:
+            # 混合摘要没有总数，避免把最近路径里的同值数字当成计数。
+            if 0 < run.replacements < len(run.lines):
+                return
             start = text.find(str(len(run.lines)))
             end = start + len(str(len(run.lines)))
         if start < 0 or end <= start:
@@ -425,20 +435,27 @@ class SmartLog(QtCore.QObject):
         self.total += len(lines)
         template = _TEMPLATES.get(level)
         prefix = trp(template[0], "") if template and len(lines) == 1 else ""
+        replacing = False
+        if prefix and level == "SIMULATE" and not message.startswith(prefix):
+            prefix = trp("[模拟] 将覆盖：{0}", "")
+            replacing = True
         if not prefix or not message.startswith(prefix) or len(message) == len(prefix):
             self.flush()
             self.tail = None
             self.rows.extend(_Run(level, [line]) for line in lines)
             return False
 
-        if self.tail is None or self.tail.level != level or self.tail.prefix != prefix:
+        # 每个可折叠级别对应一组操作，模拟复制和覆盖按原顺序共用一组。
+        if self.tail is None or self.tail.level != level:
             self.flush()
-            self.tail = _Run(level, [message], prefix)
+            self.tail = _Run(level, [message], prefix, replacements=int(replacing))
             self.rows.append(self.tail)
             return False
 
         run = self.tail
         run.lines.append(message)
+        run.prefix = prefix
+        run.replacements += int(replacing)
         if len(run.lines) == 2:
             self.rows.append(None)
             return False
