@@ -202,9 +202,18 @@ class BackdropTest(unittest.TestCase):
         for name, ed in eds.items():
             self.assertEqual(ed.styleSheet(), "", name)
 
+    def _prepare_log_viewport(self):
+        # 高缩放下离屏虚拟屏幕可能只剩 400×400，零高度视口会采到面板之外。
+        w = self.win
+        self.addCleanup(w.resize, w.size())
+        w.resize(w.size().expandedTo(QtCore.QSize(1024, 820)))
+        pump(60)
+        self.assertGreater(w.log_text.viewport().height(), 20)
+
     def test_log_contrast_survives_switching_over_bright_and_dark_images(self):
         from ui.qt_main.accent import _contrast
         from utils.theme import LIGHT_THEME
+        self._prepare_log_viewport()
         w = self.win
         self.addCleanup(w._switch_theme, w.theme)
         self.bd.install(w, "")
@@ -226,6 +235,66 @@ class BackdropTest(unittest.TestCase):
                 if key.startswith("log_") and key.endswith("_fg"):
                     base = theme["danger_bg"] if key == "log_error_fg" else bg
                     self.assertGreaterEqual(_contrast(color, base), 4.5, (key, base))
+
+    def test_log_video_shows_motion_and_keeps_text_legible(self):
+        from unittest.mock import patch
+        from ui.qt_main.accent import _contrast
+        from utils.theme import LIGHT_THEME
+
+        self._prepare_log_viewport()
+        w = self.win
+        bd = self.bd.install(w, "")
+        self.addCleanup(w._switch_theme, w.theme)
+        self.addCleanup(self.bd.apply_to_all, "")
+        w._clear_log()
+        w.log("已有日志", "INFO")
+        path = _red_image(Path(_tmp.name) / "before-video.png")
+        self.bd.apply_to_all(path)
+
+        def start_video(_path):
+            bd._video_active = True
+            bd._video_img = QtGui.QImage(160, 90, QtGui.QImage.Format_RGB32)
+            bd._video_img.fill(QtCore.Qt.black)
+
+        # 图片切到视频时，面板本来就已经启用。旧日志也要同步更新。
+        with patch.object(bd, "_start_video", start_video):
+            self.bd.apply_to_all("test.mp4")
+        w._open_big_log_view()
+        self.addCleanup(w._log_big_view.hide)
+        lines = [("新增日志", "INFO"), ("注意", "WARNING"), ("演练", "SIMULATE"),
+                 ("完成", "SUCCESS"), ("失败", "ERROR"), ("开始迁移", "INFO"),
+                 ("检查结果", "INFO"), ("目标里已有", "INFO"), ("📍 定位", "INFO")]
+        for message, level in lines:
+            w.log(message, level)
+        w._flush_log_fades()
+        doc = w.log_text.document()
+        big = w._log_big_text.document()
+        self.assertEqual(big.find("新增日志").charFormat().foreground().color().name(),
+                         w.theme["log_info_fg"])
+        for theme in (DARK_THEME, LIGHT_THEME, DARK_THEME):
+            w._switch_theme(theme)
+            pump(60)
+            vp = w.log_text.viewport()
+            self.assertGreater(vp.height(), 20)
+            point = vp.mapTo(w, QtCore.QPoint(vp.width() * 3 // 4, vp.height() // 2))
+            colors = []
+            for frame in (QtCore.Qt.black, QtCore.Qt.white):
+                bd._video_img.fill(frame)
+                shot = w.grab()
+                colors.append(shot.toImage().pixelColor(point * shot.devicePixelRatioF()))
+            self.assertGreaterEqual(colors[1].red() - colors[0].red(), 60)
+            for message, _ in [("已有日志", "INFO"), *lines]:
+                fmt = doc.find(message).charFormat()
+                role = fmt.property(w._LOG_ROLE)
+                fg = fmt.foreground().color()
+                self.assertEqual(fg.alpha(), 255)
+                self.assertEqual(big.find(message).charFormat().foreground().color().name(), theme[role])
+                bases = [fmt.background().color()] if role == "log_error_fg" else colors
+                for bg in bases:
+                    self.assertGreaterEqual(_contrast(fg, bg), 4.5, (role, fg.name(), bg.name()))
+        self.bd.apply_to_all(path)
+        self.assertEqual(doc.begin().begin().fragment().charFormat().foreground().color().name(),
+                         DARK_THEME["log_info_fg"])
 
     def test_06_every_input_and_view_goes_transparent(self):
         """按类扫：路径框 / 存档名 / 三个清单 / 日志都要透。

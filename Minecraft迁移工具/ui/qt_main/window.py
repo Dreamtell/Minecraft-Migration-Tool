@@ -588,6 +588,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self._tray = None
         self._notify_cb = None
         self._hidden_in_tray = False
+        self._video_log_colors = None  # None 表示无视频，字典只覆盖主窗口对比度不足的分类色
         self._quitting = False
         self._scanning = False
 
@@ -4916,15 +4917,30 @@ class QtMainWindow(QtWidgets.QMainWindow):
                  "OK": "log_success_fg", "SUCCESS": "log_success_fg",
                  "SIMULATE": "log_simulate_fg"}
 
-    def _refresh_log_colors(self, previous):
+    def _set_log_video(self, enabled):
+        if enabled == (self._video_log_colors is not None):
+            return
+        self._flush_log_fades()
+        self._video_log_colors = {} if enabled else None
+        self._refresh_log_colors({}, main_only=True)
+        self.log_text.update()
+
+    def _refresh_log_colors(self, previous, *, main_only=False):
         # 只换强调色时跳过整份文档，日志正文或错误底色单独改变时仍须重刷。
         if all(previous.get(key) == value for key, value in self.theme.items()
-               if key.startswith("log_") or key in ("fg", "danger_bg")):
+               if key.startswith("log_") or key in ("fg", "bg", "danger_bg")):
             return
-        formats = {}
-        for box in (self.log_text, getattr(self, "_log_big_text", None)):
+        if self._video_log_colors is not None:
+            from ui.qt_main.backdrop import video_log_colors
+            self._video_log_colors = video_log_colors(self.theme)
+        boxes = (self.log_text,) if main_only else (self.log_text, getattr(self, "_log_big_text", None))
+        for box in boxes:
             if box is None or (box is not self.log_text and not box.isVisible()):
                 continue  # 放大窗重开时会按当前主题从原始记录重建
+            formats = {}
+            colors = self.theme
+            if box is self.log_text and self._video_log_colors:
+                colors = {**colors, **self._video_log_colors}
             doc = box.document()
             revision = doc.revision()
             cur = QtGui.QTextCursor(doc)
@@ -4943,7 +4959,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
                         continue
                     if role not in formats:
                         fmt = QtGui.QTextCharFormat()
-                        fmt.setForeground(QtGui.QColor(self.theme[role]))
+                        fmt.setForeground(QtGui.QColor(colors[role]))
                         if role == "log_error_fg":
                             fmt.setBackground(QtGui.QColor(self.theme["danger_bg"]))
                         formats[role] = fmt
@@ -5021,6 +5037,14 @@ class QtMainWindow(QtWidgets.QMainWindow):
             doc = self.log_text.document()
             doc.setMaximumBlockCount(doc.maximumBlockCount() + extra)
         fmt = self._log_format(message, level)
+        # 放大窗有实色底，仍用原格式。只在它打开时才需要保留一份副本。
+        big_fmt = fmt
+        if self._video_log_colors:
+            override = self._video_log_colors.get(fmt.property(self._LOG_ROLE))
+            if override:
+                if getattr(self, "_log_big_view", None) and self._log_big_view.isVisible():
+                    big_fmt = QtGui.QTextCharFormat(fmt)
+                fmt.setForeground(QtGui.QColor(override))
         color = fmt.foreground().color().name()
         bar = self.log_text.verticalScrollBar()
         follow_tail = bar.value() >= bar.maximum() - 4
@@ -5067,7 +5091,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
             self._log_scroll_guard = False
         self._refresh_log_jump()
         self._fade_log_block(blk, color)
-        self._append_big_log(str(message), fmt, level)
+        self._append_big_log(str(message), big_fmt, level)
 
     def _trim_log_head(self, box):
         """超出行数上限时,一次从开头裁掉一批,返回裁掉的高度(像素)。

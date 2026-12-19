@@ -725,9 +725,11 @@ viewport 因此从 `(9, 3)` 才开始（实测 `modListEdit` 946×215、viewport
   `_radius_of` 必须按**基类** `isinstance` 判断 —— 主界面真正用的是 `SmoothList` / `SmoothTree` /
   `ListEdit` 这些子类，拿 `type(wdg).__name__` 查表会是 0。
 - 尺寸跟随：`_GlassFitter`（事件过滤器）盯 `Resize` / `Show` 调 `sync()`。
-- 执行日志的分类色按 `log_bg` 设计。背景图或视频开启时，`_GlassLayer` 给 `logEdit` 单独使用这个底色，
-  深色主题的 alpha 为 230，浅色为 246。这样亮暗画面下的普通文字和警告仍有足够对比度。
-  调色后用 `tools/test_qt_backdrop.py` 的黑白背景用例复核。
+- 静态图和动图下，执行日志使用 `log_bg`，深色主题的 alpha 为 230，浅色为 246。
+  视频下日志与清单共用 `PANEL_ALPHA`（170）。`backdrop.video_log_colors` 按最不利的黑白帧、
+  视频遮罩和面板底色估算对比度，只在进入视频模式或换肤时调整主日志分类色，避免随帧闪动。
+  错误行和放大窗有实色底，保留原配色。图片与视频互换时全局 `_ACTIVE` 可能不变，
+  仍需同步已有文字并结束淡入。调色后用 `tools/test_qt_backdrop.py` 的黑白帧和静态图用例复核。
 - 还原：`_drop_glass(wdg)` —— 先 `hide()`，再 `setParent(None)`（不断开父子关系的话 `findChild` 还能
   找到它），最后 `deleteLater()`；图层与过滤器存在普通属性 `_bd_glass` / `_bd_glass_fit` 上
   （`setProperty` 存 Qt 对象时 Python 包装可能被回收）。没有 viewport 的 `QLineEdit` 仍走

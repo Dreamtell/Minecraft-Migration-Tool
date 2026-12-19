@@ -40,7 +40,7 @@ VIDEO_VEIL_ALPHA = 40  # 约 16% 的主题底色，视频保留约 84% 的原色
 #: 取样各不相同),所以面板可以做得既透又不像「没画」—— 图能看见,字也压得住。
 PANEL_ALPHA = 170
 
-# 日志分类色按 log_bg 设计。即便背后是纯白或纯黑的视频帧，也为正文保留 4.5:1 对比度。
+# 静态图片和动图沿用原日志底色。视频改用与清单相同的透明度，另算正文对比度。
 _LOG_ALPHA_DARK = 230
 _LOG_ALPHA_LIGHT = 246
 
@@ -1608,11 +1608,44 @@ def _panel_fill(win):
     return "rgba(%d, %d, %d, %d)" % panel_color(win).getRgb()
 
 
+def _video_log_fill(theme):
+    # 深色用更深的中性色压住高光，让画面透出时不必把分类色都提成白色。
+    dark = QtGui.QColor(theme["log_bg"]).lightness() < 128
+    fill = QtGui.QColor("#0c0c0c" if dark else "#ffffff")
+    fill.setAlpha(PANEL_ALPHA)
+    return fill
+
+
+def video_log_colors(theme):
+    """只在换肤或进入视频模式时计算一次，避免文字随每帧明暗闪烁。"""
+    from ui.qt_main.accent import _contrast, _mix
+
+    fill = _video_log_fill(theme)
+    ink = "#ffffff" if fill.lightness() < 128 else "#000000"
+    # 用最不利的纯白/纯黑帧，依次叠加视频纱和面板。为合成取整留一点余量。
+    veil = _mix(ink, theme["bg"], VIDEO_VEIL_ALPHA / 255)
+    base = _mix(veil, fill, fill.alphaF())
+    colors = {}
+    for key, color in theme.items():
+        if not (key.startswith("log_") and key.endswith("_fg")) or key == "log_error_fg":
+            continue  # 错误行自带实色底
+        if _contrast(color, base) >= 4.7:
+            continue
+        for step in range(1, 21):
+            candidate = _mix(color, ink, step / 20)
+            if _contrast(candidate, base) >= 4.7:
+                colors[key] = candidate
+                break
+    return colors
+
+
 def panel_color(win, *, log=False):
     """执行日志用自己的底色和透明度，其他面板沿用输入框底色。"""
     try:
         th = getattr(win, "theme", None) or {}
         if log and th.get("log_bg"):
+            if getattr(win, "_video_log_colors", None) is not None:
+                return _video_log_fill(th)
             c = QtGui.QColor(th["log_bg"])
             if c.isValid():
                 c.setAlpha(_LOG_ALPHA_DARK if c.lightness() < 128 else _LOG_ALPHA_LIGHT)
@@ -1818,6 +1851,10 @@ def _refresh_active():
     global _ACTIVE
     _prune()
     want = any(bd.has_image() for _w, bd, _f in _INSTALLED)
+    # 图片和视频互换时 want 不变，日志仍须按各自窗口的媒体类型刷新。
+    for win, bd, _f in _INSTALLED:
+        if hasattr(win, "_set_log_video"):
+            win._set_log_video(bd.is_video())
     if want != _ACTIVE:
         _ACTIVE = want
         for w, _bd, _f in _INSTALLED:
@@ -1902,6 +1939,8 @@ def uninstall(win):
             bd.setParent(None)
             bd.deleteLater()
             _INSTALLED.pop(i)
+            if hasattr(win, "_set_log_video"):
+                win._set_log_video(False)
             _set_panels(win, False)
             _refresh_active()
             return
