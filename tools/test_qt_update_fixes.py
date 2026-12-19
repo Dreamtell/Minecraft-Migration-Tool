@@ -69,7 +69,16 @@ class _WinBase(unittest.TestCase):
         pump(30)
 
 
-class ClearLogTests(_WinBase):
+class _LogWindowBase(_WinBase):
+    def setUp(self):
+        super().setUp()
+        # 高缩放离屏屏幕很小，视口不足一行时空文档也会出现滚动条。
+        self.w.resize(1024, 820)
+        pump(30)
+        self.assertGreater(self.w.log_text.viewport().height(), self.w.log_text.fontMetrics().height())
+
+
+class ClearLogTests(_LogWindowBase):
     def test_clear_log_keeps_the_locate_error_entries(self):
         """「定位错误」的条目来自三个清单，和日志文字无关；清日志不该把它一起清掉。"""
         self.w._failed_items = [(0, "a.jar"), (1, "b.orig")]
@@ -97,7 +106,8 @@ class ClearLogTests(_WinBase):
         self.assertIn("0", self.w._log_big_count.text())
 
     def test_clear_log_stops_pending_fade_animations(self):
-        for i in range(10):
+        self.w._clear_log()
+        for i in range(2):
             self.w.log("第 %d 行" % i, "INFO")
         self.assertTrue(getattr(self.w, "_log_fade_anims", []))
         self.w._clear_log()
@@ -106,7 +116,75 @@ class ClearLogTests(_WinBase):
         self.assertEqual(self.w.log_text.document().blockCount(), 1)
 
 
-class LogThemeTests(_WinBase):
+class LogArrivalTests(_LogWindowBase):
+    def setUp(self):
+        super().setUp()
+        self.w._clear_log()
+        self.w._open_big_log_view()
+        pump(40)
+        self.boxes = (self.w.log_text, self.w._log_big_text)
+
+    def test_same_motion_without_document_edits(self):
+        w = self.w
+        w._migration_running = True
+        with mock.patch("ui.qt_main.window.fx.anim_scale", return_value=1.0):
+            w.log("❌ Example", "ERROR")
+        anim, = w._log_fade_anims
+        revisions = [box.document().revision() for box in self.boxes]
+        frames = []
+        for ms in (0, 45, anim.duration() - 1, anim.duration()):
+            anim.setCurrentTime(ms)
+            frames.append([box.viewport().grab().toImage() for box in self.boxes])
+        for i, box in enumerate(self.boxes):
+            self.assertEqual(box.document().revision(), revisions[i])
+            self.assertFalse(box.arrivals)
+            empty, moving, settled, final = (pair[i] for pair in frames)
+            self.assertEqual(settled, final)
+            # 红底随字一起上浮。只看前 100 个物理像素，避开滚动条和浮标。
+            def first_change(frame):
+                for y in range(frame.height()):
+                    for x in range(min(100, frame.width())):
+                        if frame.pixel(x, y) != empty.pixel(x, y):
+                            return y
+                self.fail("新行不可见")
+            self.assertGreater(first_change(moving), first_change(final))
+
+    def test_stagger_then_fast_output_and_effects_off(self):
+        w = self.w
+        with mock.patch("ui.qt_main.window.fx.anim_scale", return_value=1.0):
+            for n in range(3):
+                w.log(str(n))
+            first, second, third = w._log_fade_anims
+            self.assertGreater(first.currentValue(), second.currentValue())
+            self.assertGreater(second.currentValue(), third.currentValue())
+            for n in range(3, 100):
+                w.log(str(n))
+        self.assertFalse(w._log_fade_anims)
+        for box in self.boxes:
+            self.assertFalse(box.arrivals)
+            self.assertEqual(box.toPlainText().splitlines(), list(map(str, range(100))))
+        w._clear_log()
+        with mock.patch("ui.qt_main.window.fx.anim_scale", return_value=0):
+            w.log("no motion")
+        self.assertFalse(w._log_fade_anims)
+
+    def test_reading_and_refresh_interrupt_only_their_own_view(self):
+        w = self.w
+        main, big = self.boxes
+        with mock.patch("ui.qt_main.window.fx.anim_scale", return_value=1.0):
+            w.log("first")
+            main.setTextCursor(main.document().find("first"))
+            w.log("second")
+            self.assertFalse(main.arrivals)
+            self.assertEqual(main.textCursor().selectedText(), "first")
+            self.assertTrue(big.arrivals)
+            w._refresh_big_log()
+            self.assertFalse(big.arrivals)
+            w._flush_log_fades()
+            self.assertEqual(big.toPlainText(), main.toPlainText())
+
+
+class LogThemeTests(_LogWindowBase):
     def test_rewrap_during_fade_restores_every_character(self):
         w = self.w
         w._clear_log()

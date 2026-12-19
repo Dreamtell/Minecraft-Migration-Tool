@@ -246,14 +246,16 @@ PySide6 缺失时打印安装提示返回 1（`:32-34`）；正式入口则是**
 - `log()`（`window.py:4920`，`@QtCore.Slot(str, str)`，`:4919`）：`secrets.redact` → `session_log.append(save=True)`（`:4934`）
   → 级别配色（`color_map`，`:4939-4947`）→ INFO 子类色走 `ui/log_kinds.classify`（`:4956`）→ `cursor.insertText`（`:4982`）
   → 块 `setUserState(级别码)`（`:4986`，码表 `:4560`）→ 批量裁头（`:4999`）→ ERROR 记失败项（`:5001`）→ 滚底（`:5006-5011`）
-  → `_refresh_log_jump`（`:5012`）→ `_fade_log_block`（`:5013`）→ `_append_big_log`（`:5014`）。
-- 行淡入由 `_fade_log_block` 驱动。`_set_log_block_alpha` 从段首选到 `EndOfBlock`，保证淡入中重新折行时
-  所有字符都恢复不透明。`_switch_theme` 在截图前结束淡入，再按 `_LOG_ROLE` 更新主日志和可见的放大日志。
+  → `_refresh_log_jump` → `_append_big_log` → `_fade_log_block`。
+- 主日志与放大窗的新行共用一条 `FrameAnim`。跟尾时上浮淡入 180ms，同帧最多三行错开 30ms，
+  200ms 内超过三行就全部立即显示。零散的迁移日志也可入场。关闭特效、回看旧页或选中文字时直接显示。
+  `LogEdit._paint_arrivals` 按当前段落在重绘区内绘制，额外覆盖上下相邻行以容纳跨行字形。不要逐帧改文档前景色，
+  以免换行时遗留暗字。`_switch_theme` 在截图前结束入场，再按 `_LOG_ROLE` 更新两个窗口的颜色。
   两个编辑器都使用 `logEdit` 样式。回归见 `test_qt_update_fixes.py`、`test_qt_main_overview.py` 和 `test_qt_smart_log.py`。
 - **「↓ 回到底部 / 新日志 N 行」浮标** `LogJumpButton`（类 `window.py:276`，`GradientButton` 子类）：主日志挂 `:1519`、
   放大日志挂 `:4098`；跟尾/未读判定在 `_refresh_log_jump:4861` / `_refresh_big_log_jump:4875`，滚动条 `valueChanged` 走 `_on_log_scrolled`。
 - **放大日志窗不另立文件**：`_open_big_log_view`（`:4060`）就地建 `QDialog(self)`（`fit_window(660,420,1000,700)` 在 `:4068`），
-  内含 `SmoothTextEdit`（`:4084`）+ `row_with_overview`（`:4088-4090`）；单例 `self._log_big_view`，关掉只是 hide、再点复用；刷新 `_refresh_big_log:4113`，
+  内含 `LogEdit` + `row_with_overview`；单例 `self._log_big_view`，关掉只是 hide、再点复用；刷新 `_refresh_big_log`，
   计数动画 `_update_big_log_count:4129`。
 - 配套入口：`_open_full_log:4028`（开会话日志文件）、`_open_log_folder:4044`、`_clear_log:4652`、`_refresh_log_status:4682`。
 - 容量：内存 `deque(maxlen=5000)`（`utils/session_log.py:21`，`ui/mw_log.py:417`、`window.py:597` 传 5000）；UI 块上限放宽到

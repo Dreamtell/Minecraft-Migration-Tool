@@ -219,6 +219,8 @@ class LogEdit(_SmoothWheel, QtWidgets.QTextEdit):
         super().__init__(parent)
         self._on_dbl = on_double_click
         self.paint_toggles = None
+        self.arrivals = {}  # FrameAnim → 已按最终颜色、行高写入文档的文本块
+        self.selectionChanged.connect(self.finish_arrivals)
         self._target_height = None
 
     def set_target_height(self, height):
@@ -235,8 +237,55 @@ class LogEdit(_SmoothWheel, QtWidgets.QTextEdit):
             size.setHeight(self._target_height)
         return size
 
+    def finish_arrivals(self):
+        if self.arrivals:
+            self.arrivals.clear()
+            self.viewport().update()
+
+    def update_arrival(self, anim):
+        block = self.arrivals.get(anim)
+        if block is None or not block.isValid():
+            return
+        # 固定行高、字体回退和分数缩放都可能让字形越过段落边界。
+        # 上下各多刷新一行，覆盖上浮距离和错误行底色。
+        rect = self.document().documentLayout().blockBoundingRect(block).toAlignedRect()
+        pad = self.fontMetrics().lineSpacing()
+        self.viewport().update(0, rect.y() - self.verticalScrollBar().value() - pad,
+                               self.viewport().width(), rect.height() + 2 * pad)
+
+    def _paint_arrivals(self, event):
+        # 选择、折叠计数等临时高亮优先，交还原生绘制。
+        if self.extraSelections() or self.textCursor().hasSelection():
+            self.finish_arrivals()
+            return False
+        progress = {block.blockNumber(): anim.currentValue()
+                    for anim, block in self.arrivals.items() if block.isValid()}
+        # 用 Qt 原有的排版绘制脏区（含两侧可能跨行的字形），不修改文档和滚动位置。
+        first = self.cursorForPosition(event.rect().topLeft()).blockNumber()
+        last = self.cursorForPosition(event.rect().bottomLeft()).blockNumber()
+        if not any(first - 1 <= i <= last + 1 for i in progress):
+            return False
+        block = self.document().findBlockByNumber(max(0, first - 1))
+        offset = QtCore.QPointF(-self.horizontalScrollBar().value(), -self.verticalScrollBar().value())
+        dpr = self.devicePixelRatioF()
+        distance = self.fontMetrics().lineSpacing() * .35
+        painter = QtGui.QPainter(self.viewport())
+        try:
+            while block.isValid() and block.blockNumber() <= last + 1:
+                t = progress.get(block.blockNumber(), 1.0)
+                if t > 0:
+                    remaining = (1 - t) ** 2  # OutQuad
+                    painter.setOpacity(min(1.0, (1 - remaining) / .9))
+                    dy = round(distance * remaining * dpr) / dpr
+                    block.layout().draw(painter, offset + QtCore.QPointF(0, dy))
+                block = block.next()
+        finally:
+            painter.end()
+        return True
+
     def paintEvent(self, event):
-        super().paintEvent(event)
+        if not self.arrivals or not self._paint_arrivals(event):
+            super().paintEvent(event)
         if self.paint_toggles:
             self.paint_toggles()
 
@@ -969,6 +1018,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
         # 3d) 特效强度:存档位 + 立刻刷新缓存(吐司动画/浮标粒子/全息与雷达按钮读它)
         level = fx.normalize(vals.get("fx_level", self.config.get("fx_level")))
         fx.set_level(level)
+        if level == "off":
+            self._flush_log_fades()
         from ui.qt_button_icons import sync_effects
         sync_effects()
         self.config["fx_level"] = level
@@ -3825,10 +3876,9 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self._smart_log.flush()
         self._migration_running = False
         self._refresh_busy_state()
-        # 迁移期间不淡入(见 _fade_log_block),但刚结束时队列里可能还剩几个;
-        # 它们跑在已经滚出屏幕的行上没有任何意义,还可能让最后几行停在半透明。
-        # 这里一次性收尾,后面的新行照常淡入(节流窗口此时是空的)。
+        # 结果行单独入场，不延续任务启动时的动画。
         self._flush_log_fades()
+        self._log_fade_recent = []
         self._prewarm_tab_snapshots()
         if self._progress_dialog:
             # 先摘掉取消回调:close() 会触发 closeEvent,否则又 set 一次 cancel_event
@@ -4026,7 +4076,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
             close_btn.clicked.connect(win.close)
             toolbar.addWidget(close_btn)
             v.addLayout(toolbar)
-            self._log_big_text = SmoothTextEdit()
+            self._log_big_text = LogEdit()
             self._log_big_text.setObjectName("logEdit")
             self._log_big_text.setReadOnly(True)
             # 单页保留与主日志相同的块数上限，较早的原文可向前翻页。
@@ -4095,6 +4145,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         model = self._smart_log
         self._big_start = start if end is not None else None
         self._big_end = end
+        box.finish_arrivals()
         if end is None:
             end = model.discarded + model.total
         if start is None:
@@ -4209,6 +4260,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self._refresh_big_log_jump()
         self._update_big_log_count(immediate=True)
         self._update_big_pages()
+        return box if at_bottom else None
 
     # ---------------- 放大查看(进程内直接用 QtBigView) ----------------
     def _open_big_view(self, which):
@@ -4643,10 +4695,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
         「定位错误」的条目来自三个清单,和日志文字无关 —— 清日志不该把它一起清掉:
         迁移部分失败时界面会提示「点「📍 定位错误」查看」,清一次日志就把这个入口废了。
         """
-        # 先把还在跑的淡入动画停掉:它们的回调会去改已经被 clear() 掉的块。
-        # 顺手把行置满(而不是只 stop)—— stop() 不发 finished,不补这一下,
-        # 万一后面 clear() 出岔子,留下的就是一行看不见的半透明日志
         self._flush_log_fades()
+        self._log_fade_recent = []
         self.log_text.clear()
         self._smart_log.clear()
         # 清空后视口必然在底部:未读归零、浮动按钮收起
@@ -4686,24 +4736,6 @@ class QtMainWindow(QtWidgets.QMainWindow):
             label.setText(text)
             label.setVisible(bool(text))
 
-    @staticmethod
-    def _set_log_block_alpha(block, color, alpha):
-        """Apply one foreground alpha to a newly inserted log block."""
-        if block is None or not block.isValid():
-            return
-        try:
-            cursor = QtGui.QTextCursor(block)
-            # 淡入期间可能重新折行。始终更新完整文本块，避免旧行尾停在半透明。
-            cursor.movePosition(QtGui.QTextCursor.EndOfBlock, QtGui.QTextCursor.KeepAnchor)
-            if not cursor.hasSelection():
-                return
-            fmt = QtGui.QTextCharFormat()
-            face = QtGui.QColor(color)
-            face.setAlpha(max(0, min(255, int(alpha))))
-            fmt.setForeground(face)
-            cursor.mergeCharFormat(fmt)
-        except Exception:
-            pass
 
     def _fade_rate_ok(self):
         """最近 200ms 内写进来的行数是否还够少(同 Tk _fade_log_line 的滑动窗口)。
@@ -4718,84 +4750,45 @@ class QtMainWindow(QtWidgets.QMainWindow):
         return sum(1 for t in recent if now - t <= _LOG_FADE_WINDOW) <= _LOG_FADE_BUDGET
 
     def _discard_fade(self, anim):
-        """停掉一个淡入动画,并先把它的行置满。
-
-        FrameAnim.stop() 不发 finished,不补这一下,那一行就永远停在半透明上
-        (最坏是 alpha=0,整行看不见)—— "行已写进文档但始终不显示"就是这么来的。
-        """
-        try:
-            block = getattr(anim, "_log_blk", None)
-            if block is not None:
-                self._set_log_block_alpha(block, getattr(anim, "_log_col", None), 255)
-        except Exception:
-            pass
-        try:
-            anim.stop()
-            anim.deleteLater()
-        except Exception:
-            pass
-        animations = getattr(self, "_log_fade_anims", None)
-        if animations is not None:
-            try:
-                animations.remove(anim)
-            except ValueError:
-                pass
+        anim.stop()
+        for box in anim.editors:
+            box.update_arrival(anim)
+            box.arrivals.pop(anim, None)
+        self._log_fade_anims.remove(anim)
+        anim.deleteLater()
 
     def _flush_log_fades(self):
-        """把还在淡入的行全部置满并停掉动画(迁移结束时调)。
-
-        这时日志已经滚过上千行:残留的动画要么跑在早就滚出屏幕的行上(纯浪费),
-        要么因为事件循环刚忙完还排在队列里 —— 留着它们只会让最后几行继续半透明。
-        """
-        for anim in list(getattr(self, "_log_fade_anims", []) or []):
+        for anim in list(getattr(self, "_log_fade_anims", ())):
             self._discard_fade(anim)
-        self.__dict__["_log_fade_anims"] = []
 
-    def _fade_log_block(self, block, color):
-        """Fade one log line in, respecting the global effects setting.
-
-        只有**慢速零散输出**才淡入(同 Tk):
-          · 200ms 内已经写了 3 行以上 → 直接显示(迁移 / 批量复制时每秒几百行,
-            每行一个动画会让每一帧都在改文档,UI 线程被自己拖死,新行反而卡在
-            alpha=0 上看不见,整程序一起发卡);
-          · 迁移 / 模拟运行期间 → 一律不淡入,跑完自然恢复(见 _migration_running)。
-        """
-        try:
-            scale = float(fx.anim_scale())
-        except Exception:
-            scale = 1.0
-        if scale <= 0.0:
-            # 特效关掉:插入时就是正常不透明,不用再动文档
+    def _fade_log_block(self, main, big):
+        """同一条新日志在两个跟尾视口共用时间轴，按实际输出速度节流。"""
+        if not self._fade_rate_ok():
+            # 突然开始刷屏时，前几行也立即落定，避免后写入的行反而先出现。
+            if getattr(self, "_log_fade_anims", None):
+                self._flush_log_fades()
             return
-        rate_ok = self._fade_rate_ok()
-        if not rate_ok or getattr(self, "_migration_running", False):
-            self._set_log_block_alpha(block, color, 255)
+        scale = fx.anim_scale()
+        if scale <= 0:
+            return
+        editors = [box for box in (main, big) if box is not None and box.isVisible()
+                   and not box.textCursor().hasSelection() and not box.extraSelections()]
+        if not editors:
             return
         animations = self.__dict__.setdefault("_log_fade_anims", [])
-        # 并发上限:慢机器上动画跑不满会越积越多,超过就把最早的直接显示。
-        # 先 pop 再丢弃 —— 保证每轮列表都短一截,不会在 while 里空转
         while len(animations) >= _LOG_FADE_MAX_ANIMS:
-            self._discard_fade(animations.pop(0))
-        self._set_log_block_alpha(block, color, 0)
+            self._discard_fade(animations[0])
         anim = FrameAnim(self)
-        anim.setStartValue(0)
-        anim.setEndValue(255)
-        anim.setDuration(max(1, round(180 * scale)))
-        anim.valueChanged.connect(
-            lambda value, b=block, c=color: self._set_log_block_alpha(b, c, value))
-        # 记下这一行,被丢弃(_discard_fade)时要靠它把 alpha 补回 255
-        anim._log_blk = block
-        anim._log_col = color
-
-        def finish():
-            self._set_log_block_alpha(block, color, 255)
-            try:
-                animations.remove(anim)
-            except ValueError:
-                pass
-            anim.deleteLater()
-
-        anim.finished.connect(finish)
+        anim.editors = editors
+        # 同帧写入的几行稍微错开，不排队等上一行动画结束。
+        delay = min(2, sum(a.currentValue() <= 0 for a in animations)) * 30
+        anim.setDuration(max(1, round((180 + delay) * scale)))
+        anim.setStartValue(-delay / 180)
+        anim.setEndValue(1.0)
+        for box in editors:
+            box.arrivals[anim] = box.document().lastBlock().previous()
+            anim.valueChanged.connect(lambda _, ed=box: ed.update_arrival(anim))
+        anim.finished.connect(lambda: self._discard_fade(anim))
         animations.append(anim)
         anim.start()
 
@@ -4804,7 +4797,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
     def _editor_at_bottom(editor, tol=2):
         """滚动条是不是已经停在最后一行(同 Tk LiveLogView.at_bottom,给一点像素容差)。
 
-        主日志和执行日志放大窗共用(两处的编辑器都是 QTextEdit 派生,SmoothTextEdit)。
+        主日志和执行日志放大窗共用 LogEdit。
         """
         try:
             bar = editor.verticalScrollBar()
@@ -4850,6 +4843,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
         """滚动条一动就重判一次(滚轮、拖滑块、键盘、总览条跳转都会走到这里)。"""
         if getattr(self, "_log_scroll_guard", False):
             return
+        if not self._log_at_bottom():
+            self.log_text.finish_arrivals()
         self._refresh_log_jump()
 
     def _refresh_log_jump(self):
@@ -4864,6 +4859,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
     def _on_big_log_scrolled(self, _value=None):
         if getattr(self, "_log_big_scroll_guard", False):
             return
+        if not self._editor_at_bottom(self._log_big_text, 4):
+            self._log_big_text.finish_arrivals()
         self._refresh_big_log_jump()
 
     def _refresh_big_log_jump(self):
@@ -5029,7 +5026,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
             if not self._log_following:
                 self._log_unread += 1
             if getattr(self, "_log_big_view", None) and self._log_big_view.isVisible():
-                self._append_big_log(message, self._log_format(message, level), level)
+                big = self._append_big_log(message, self._log_format(message, level), level)
+                self._fade_log_block(None, big)
             return
         # QTextCursor 也会把 Unicode 段落分隔符当成新块，先给这批行留足空间。
         extra = message.count("\u2029")
@@ -5045,7 +5043,6 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 if getattr(self, "_log_big_view", None) and self._log_big_view.isVisible():
                     big_fmt = QtGui.QTextCharFormat(fmt)
                 fmt.setForeground(QtGui.QColor(override))
-        color = fmt.foreground().color().name()
         bar = self.log_text.verticalScrollBar()
         follow_tail = bar.value() >= bar.maximum() - 4
         old_scroll = bar.value()
@@ -5090,8 +5087,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
         finally:
             self._log_scroll_guard = False
         self._refresh_log_jump()
-        self._fade_log_block(blk, color)
-        self._append_big_log(str(message), big_fmt, level)
+        big = self._append_big_log(str(message), big_fmt, level)
+        self._fade_log_block(self.log_text if follow_tail else None, big)
 
     def _trim_log_head(self, box):
         """超出行数上限时,一次从开头裁掉一批,返回裁掉的高度(像素)。
