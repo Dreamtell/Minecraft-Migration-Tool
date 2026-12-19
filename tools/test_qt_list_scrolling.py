@@ -111,8 +111,10 @@ class ListScrollingTests(unittest.TestCase):
                         values.append(bar.value())
                     steps = [b - a for a, b in zip(values, values[1:])]
                     self.assertGreaterEqual(min(steps), 0)
-                    self.assertLessEqual(max(steps), 1 + height / (.120 * hz))
-                    distance = round(height * 2 / 3)
+                    distance = round(height * 2 / 3) if cls is SmoothCards else height
+                    # 三次缓动的峰值速度为平均速度的 1.5 倍。
+                    peak = 1.5 * distance / (view.WHEEL_DURATION_S * hz)
+                    self.assertLessEqual(max(steps), 1 + peak)
                     self.assertEqual(values[round(.125 * hz)], distance)
                     self.assertEqual(bar.value(), distance)
                     self.assertFalse(view._sw_busy())
@@ -124,7 +126,27 @@ class ListScrollingTests(unittest.TestCase):
                     start = view._sw_last
                     for frame in range(1, hz // 4 + 1):
                         view.tick_scroll(start + frame / hz)
-                    self.assertEqual(bar.value(), height * 2)
+                    self.assertEqual(bar.value(), height * 2 if cls is SmoothCards else height * 3)
+
+    def test_archive_reverse_discards_pending_forward_motion(self):
+        from ui.qt_main.history import ArchiveListWidget
+        view = ArchiveListWidget()
+        self.addCleanup(view.deleteLater)
+        self.addCleanup(view.hide)
+        view.resize(340, 200)
+        view.addItems([str(n) for n in range(100)])
+        view.show()
+        APP.processEvents()
+        bar = view.verticalScrollBar()
+        bar.setValue(300)
+        for _ in range(3):
+            wheel(view)
+        view.tick_scroll(view._sw_last + .016)
+        position = bar.value()
+        wheel(view, angle=120)
+        view.tick_scroll(view._sw_last + .016)
+        self.assertLess(bar.value(), position)
+        self.assertEqual(view._sw_target, position - view.wheel_px())
 
     def test_card_frame_stall_is_smoothed_at_display_rate(self):
         from ui.qt_big_view import SmoothCards

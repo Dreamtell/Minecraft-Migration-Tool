@@ -47,7 +47,7 @@ class SmartLogTests(base._WinBase):
         self.assertIn("105 个", self.box.toPlainText())
         with mock.patch("ui.qt_main.smart_log.fx.anim_scale", return_value=1.0):
             self.click(1)
-            self.assertTrue(self.w._smart_log.transition.isVisible())
+            self.assertTrue(self.w._smart_log.transition.active)
         self.assertEqual(self.doc.blockCount(), 103)
         self.click(1, "next")
         self.assertIn("file-100.jar", self.box.toPlainText())
@@ -71,21 +71,41 @@ class SmartLogTests(base._WinBase):
             rect = self.box.cursorRect(QtGui.QTextCursor(block))
             self.assertGreaterEqual(rect.x(), 20)
             point = QtCore.QPoint(rect.x() - 14, rect.center().y())
-            if transition.isVisible():
+            if transition.active:
                 transition.anim.setCurrentTime(transition.anim.duration() // 3)
                 previous = transition.fraction
             else:
                 previous = 0.0
             QTest.mouseClick(viewport, QtCore.Qt.LeftButton, pos=point)
             self.assertAlmostEqual(transition.anim.startValue(), previous)
-            self.assertTrue(transition.isVisible())
+            self.assertTrue(transition.active)
             self.assertEqual(transition.opening, opening)
             self.assertGreater(transition.distance, 0)
             self.assertEqual(self.doc.begin().next().blockFormat().leftMargin(), 0)
             self.assertEqual(self.doc.lastBlock().previous().userState(), 2)
         base.pump(230)
-        self.assertTrue(transition.isHidden())
+        self.assertFalse(transition.active)
         self.assertEqual(self.doc.blockCount(), 3)
+
+    def test_transparent_viewport_paints_only_current_animation_frame(self):
+        viewport = self.box.viewport()
+        viewport.setAutoFillBackground(False)
+        viewport.setStyleSheet("background: transparent;")
+        self.copies(0, 12)
+        base.pump(100)
+        transition = self.w._smart_log.transition
+        self.click(0)
+        transition.anim.stop()
+        # 展开起点和中间帧的下半部均应透出实时背景，不能画出最终明细或黑底。
+        for fraction in (0.0, 0.35, 0.5):
+            transition._step(fraction)
+            image = QtGui.QImage(viewport.size(), QtGui.QImage.Format_ARGB32_Premultiplied)
+            image.fill(QtCore.Qt.transparent)
+            viewport.render(image, QtCore.QPoint(), QtGui.QRegion(), viewport.RenderFlag(0))
+            area = image.copy(0, image.height() - 32, image.width(), 32)
+            self.assertFalse(any(area.constBits()))
+            self.assertTrue(any(image.constBits()))
+        transition.cancel()
 
     def test_effects_off_skips_fold_capture(self):
         self.copies(0, 4)

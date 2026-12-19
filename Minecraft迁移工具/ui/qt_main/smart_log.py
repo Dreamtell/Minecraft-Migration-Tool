@@ -65,14 +65,14 @@ def _toggle_rect(cursor_rect):
     return rect
 
 
-class _FoldTransition(QtWidgets.QWidget):
+class _FoldTransition(QtCore.QObject):
     """用展开和收起状态的视口拼出中间帧，明细下方的内容随边界平移。"""
 
     def __init__(self, viewport):
         super().__init__(viewport)
-        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
-        self.hide()
-        self.anim = FrameAnim(self)
+        self.viewport = viewport
+        self.active = False
+        self.anim = FrameAnim(viewport)
         self.anim.setStartValue(0.0)
         self.anim.setEndValue(1.0)
         self.anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
@@ -81,8 +81,11 @@ class _FoldTransition(QtWidgets.QWidget):
         self.capturing = None
 
     def cancel(self):
+        if not self.active:
+            return
+        self.active = False
         self.anim.stop()
-        self.hide()
+        self.viewport.update()
         self.expanded = self.closed = None
 
     def capture(self, editor, block, count):
@@ -93,9 +96,9 @@ class _FoldTransition(QtWidgets.QWidget):
             ratio = viewport.devicePixelRatioF()
             image = QtGui.QPixmap(viewport.size() * ratio)
             image.setDevicePixelRatio(ratio)
-            image.fill(viewport.palette().base().color())
+            image.fill(QtCore.Qt.transparent)
             viewport.render(image, QtCore.QPoint(), QtGui.QRegion(),
-                            QtWidgets.QWidget.DrawWindowBackground)
+                            QtWidgets.QWidget.RenderFlag(0))
         finally:
             self.capturing = None
         cursor = QtGui.QTextCursor(block)
@@ -110,8 +113,7 @@ class _FoldTransition(QtWidgets.QWidget):
         return image, icon, top
 
     def play(self, before, after, index, opening, start):
-        viewport = self.parentWidget()
-        self.setGeometry(viewport.rect())
+        self.active = True
         self.index = index
         self.opening = opening
         self.expanded, self.closed = (after, before) if opening else (before, after)
@@ -121,15 +123,14 @@ class _FoldTransition(QtWidgets.QWidget):
         remaining = abs(float(opening) - start)
         duration = (180 if opening else 150) * max(0.35, remaining)
         self.anim.setDuration(max(1, round(duration * fx.anim_scale())))
-        self.show()
-        self.raise_()
         self.anim.start()
+        self.viewport.update()
 
     def _step(self, fraction):
         self.fraction = fraction
-        self.update()
+        self.viewport.update()
 
-    def paintEvent(self, event):
+    def paint(self):
         fraction = self.fraction
         expanded, open_icon, open_top = self.expanded
         closed, closed_icon, closed_top = self.closed
@@ -140,29 +141,26 @@ class _FoldTransition(QtWidgets.QWidget):
         offset = icon.y() - head_icon.y()
         top = head_bottom + offset
         bottom = top + round(self.distance * fraction)
-        painter = QtGui.QPainter(self)
-        background = self.parentWidget().palette().base().color()
-        painter.fillRect(self.rect(), background)
+        painter = QtGui.QPainter(self.viewport)
+        width = self.viewport.width()
         if offset > 0:
-            painter.setClipRect(0, 0, self.width(), offset)
+            painter.setClipRect(0, 0, width, offset)
             painter.drawPixmap(0, shift, closed)
-        painter.setClipRect(0, max(0, offset), self.width(), max(0, top - max(0, offset)))
+        painter.setClipRect(0, max(0, offset), width, max(0, top - max(0, offset)))
         painter.drawPixmap(0, offset, head)
-        painter.setClipRect(0, top, self.width(), bottom - top)
-        painter.drawPixmap(0, top - open_top, expanded)
-        # 移动边缘柔化一行，避免硬切半个字。完全展开时恢复原始像素。
+        # 只改变文字透明度，避免用透明视口的调色板颜色覆盖玻璃面板。
         fade = min(18, bottom - top, round(100 * (1 - fraction)))
-        if fade > 0:
-            gradient = QtGui.QLinearGradient(0, bottom - fade, 0, bottom)
-            transparent = QtGui.QColor(background)
-            transparent.setAlpha(0)
-            gradient.setColorAt(0, transparent)
-            gradient.setColorAt(1, background)
-            painter.fillRect(0, bottom - fade, self.width(), fade, gradient)
-        painter.setClipRect(0, bottom, self.width(), max(0, self.height() - bottom))
+        painter.setClipRect(0, top, width, bottom - top - fade)
+        painter.drawPixmap(0, top - open_top, expanded)
+        for y in range(bottom - fade, bottom, 2):
+            painter.setClipRect(0, y, width, min(2, bottom - y))
+            painter.setOpacity((bottom - y) / fade)
+            painter.drawPixmap(0, top - open_top, expanded)
+        painter.setOpacity(1.0)
+        painter.setClipRect(0, bottom, width, max(0, self.viewport.height() - bottom))
         painter.drawPixmap(0, bottom - closed_top, closed)
         painter.setClipping(False)
-        _draw_toggle(painter, icon, fraction, background.lightness() < 128)
+        _draw_toggle(painter, icon, fraction, self.viewport.palette().base().color().lightness() < 128)
         painter.end()
 
 
@@ -290,7 +288,7 @@ class SmartLog(QtCore.QObject):
         if clicked:
             # 快速反向时承接屏幕上的展开比例，避免从另一端重新播放。
             progress = float(bool(old_count))
-            if self.transition.isVisible() and self.transition.index == index:
+            if self.transition.active and self.transition.index == index:
                 progress = self.transition.fraction
             self.transition.cancel()
             opening = run.page >= 0
@@ -352,7 +350,11 @@ class SmartLog(QtCore.QObject):
 
     def eventFilter(self, watched, event):
         kind = event.type()
-        if kind in (QtCore.QEvent.Wheel, QtCore.QEvent.PaletteChange):
+        # 复用原视口的底色与实时视频，只替换 QTextEdit 本帧的正文绘制。
+        if kind == QtCore.QEvent.Paint and self.transition.active:
+            self.transition.paint()
+            return True
+        if kind in (QtCore.QEvent.Wheel, QtCore.QEvent.PaletteChange, QtCore.QEvent.Hide):
             self.transition.cancel()
         if kind not in (QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonPress,
                         QtCore.QEvent.MouseButtonRelease):

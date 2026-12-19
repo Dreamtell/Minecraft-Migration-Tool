@@ -24,7 +24,7 @@ from utils import history_store  # noqa: E402
 from ui.qt_frame_anim import FrameAnim  # noqa: E402
 from ui.qt_button_icons import IconButton  # noqa: E402
 from ui.qt_main.dialog_style import apply_button_styles, set_button_kind, theme_for  # noqa: E402
-from ui.qt_big_view import CARD_GLIDE_S, _SmoothWheel  # noqa: E402
+from ui.qt_big_view import SmoothTextEdit, _SmoothWheel  # noqa: E402
 
 # 回滚类别的中文标签(键见 core.migrator._RESTORE_PARTS)
 _PART_LABELS = {
@@ -330,11 +330,22 @@ class ArchiveListWidget(_SmoothWheel, QtWidgets.QListWidget):
         # Tk 版是逐像素平滑滚动;按行跳在 92px 的卡片上看得出"跳格"
         self.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
 
-    CARD_SCROLL = True
-    WHEEL_DURATION_S = CARD_GLIDE_S
-
     def wheel_px(self) -> float:
-        return (CARD_H + CARD_GAP) * 2 / 3
+        return CARD_H + CARD_GAP
+
+    def wheelEvent(self, event):
+        # 一格一张档案。反向时从当前画面起步，避免先走完旧方向积攒的目标。
+        if getattr(self, "_sw_active", False) and event.pixelDelta().isNull():
+            remaining = self._sw_target - self._sw_cur
+            if remaining * event.angleDelta().y() > 0:
+                self._sw_cancel()
+        super().wheelEvent(event)
+
+    def scrollContentsBy(self, dx, dy):
+        super().scrollContentsBy(dx, dy)
+        viewport = self.viewport()
+        if viewport.underMouse():
+            self._sync_hover(viewport.mapFromGlobal(QtGui.QCursor.pos()))
 
     def _sync_hover(self, pos):
         row = self.indexAt(pos).row() if pos.x() >= 0 else -1
@@ -613,7 +624,7 @@ class HistoryDialog(QtWidgets.QDialog):
         # 右栏放进裁剪容器:放大/还原与切档案时整块滑入(同 Tk,见 _SlideHost)
         self.right_host = _SlideHost(self.right_panel, background=self.colors["bg"])
         split.addWidget(self.right_host, 1)
-        self.detail = QtWidgets.QTextEdit()
+        self.detail = SmoothTextEdit()
         self.detail.setReadOnly(True)
         self.detail.setObjectName("histOverview")
         right.addWidget(self.detail)
@@ -854,6 +865,7 @@ class HistoryDialog(QtWidgets.QDialog):
 
     def _on_select(self, row):
         self._log_timer.stop()
+        self.detail._sw_cancel()
         rec = self.records[row] if 0 <= row < len(self.records) else None
         # 只排版最终状态，避免清空旧文档、插入表格和日志时反复触发滚动条和高度变化。
         overview = self.detail.document()
