@@ -37,6 +37,7 @@ if _QT_DIR.is_dir() and str(_QT_DIR) not in sys.path:
 from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
 from ui.qt_main import look  # noqa: E402
+from ui.qt_gpu import PaintWidget  # noqa: E402
 from ui.qt_scenery import draw_scenery  # noqa: E402
 from ui.qt_main.chunk_tools import ChunkTools  # noqa: E402
 from ui.qt_main.chunk_motion import MotionButton, MotionMenu, PulseLabel, ToolDialog  # noqa: E402
@@ -836,7 +837,7 @@ def _button(text, parent, kind="normal"):
     return button
 
 
-class ChunkPreview(QtWidgets.QWidget):
+class ChunkPreview(PaintWidget):
     """MCA Selector 风格的地图视图。
 
     坐标模型与 Java 版一致：``_scale`` 是「一个屏幕像素代表多少方块」，
@@ -860,7 +861,12 @@ class ChunkPreview(QtWidgets.QWidget):
     regionNeeded = QtCore.Signal(int, int)
 
     def __init__(self, theme=None, parent=None):
-        super().__init__(parent)
+        super().__init__(parent, feature="MAP")
+        if self.canvas is not None:
+            # OpenGL 画笔依靠多重采样平滑细网格。只给地图分配这部分显存。
+            fmt = self.canvas.format()
+            fmt.setSamples(4)
+            self.canvas.setFormat(fmt)
         self._theme = dict(theme or {})
         self._dim_dir = ""
         self._scale = 1.0
@@ -1466,17 +1472,15 @@ class ChunkPreview(QtWidgets.QWidget):
             self._draw_selection(painter, *coord, self.region_rect(*coord), False)
 
     # ---------------- 绘制 ----------------
-    def paintEvent(self, event):
+    def draw_content(self, painter):
         self._ensure_offset()
-        painter = QtGui.QPainter(self)
-        painter.fillRect(self.rect(), QtGui.QColor(BACKGROUND_COLOR))
+        painter.fillRect(self.rect().adjusted(0, 0, 1, 1), QtGui.QColor(BACKGROUND_COLOR))
         painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
         painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, False)
         painter.setClipRect(self.rect())
 
         if not self._dim_dir:
             self._draw_placeholder(painter)
-            painter.end()
             return
 
         painter.setRenderHint(QtGui.QPainter.Antialiasing, False)
@@ -1503,7 +1507,6 @@ class ChunkPreview(QtWidgets.QWidget):
             painter.drawRoundedRect(box, 8, 8)
             painter.setPen(QtGui.QColor("#f7fafc"))
             painter.drawText(box, QtCore.Qt.AlignCenter, notice)
-        painter.end()
 
     def _draw_terrain(self, painter):
         # 先确定整屏是否为空。部分为空时不能用别的高度填补空洞。

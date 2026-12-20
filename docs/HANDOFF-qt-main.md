@@ -1,5 +1,37 @@
 # Qt 主界面分册（Hand-off · Qt）
 
+### 2026-12-20 Qt 界面的 GPU 加速
+
+在「设置 → 外观与启动 → GPU 加速」选择档位，重启生效。主窗进程与 Tk 拉起的
+`--qt-host` 各自首次选择渲染方式时缓存 `ui_gpu`，避免运行中切换整个窗口的合成后端。
+
+| 档位 | Windows 上启用的绘制层 |
+|---|---|
+| 自动（`auto`，默认） | Qt Quick 合成大视图、差异、搜索及迁移档案卡片。OpenGL 绘制区块地图和视频背景。 |
+| 优先 GPU（`on`） | 另加主日志及放大日志的滚动和新行入场、设置窗动态背景、清单和设置切页、项目详情和诊断过渡、档案切换和放大还原、主题揭示。 |
+| 关闭（`off`） | 关闭以上应用可选绘制层，保留 QWidget 绘制。系统桌面合成和媒体解码仍由系统和 Qt 管理。 |
+
+- `ui/qt_gpu.py` 集中判断是否启用。Windows 用离屏表面验证硬件桌面 OpenGL 3.3+，
+  恢复此前的上下文。软件驱动、无对应模块、冲突的 Widgets RHI 或初始化失败时回退。
+  `ui/qt_gl_canvas.py` 的画布只绘制，原控件仍负责输入和布局。地图读取和文本排版仍在 CPU。
+- `ui/qt_card_surface.py` 复用现有 Qt Quick 场景，Windows 通常走 Direct3D 11。
+  `history.py` 的档案卡片最多缓存 40 行，放大还原抓图前暂停子窗。单抓父窗口句柄可能漏掉
+  原生子窗，验收需看实际桌面或 Quick 场景。卡片层故障时保留原列表和滚动条。
+- `ui/qt_main/log_motion.py` 滚动时复用 128 逻辑像素高的分片，缓存预算为每个日志视口
+  24 MiB。静止、选区及交互时交还原生绘制。轻量界面单独合成可能多等一次垂直同步，
+  因此日志和快照过渡默认沿用原绘制方式。
+- 视频上的透明内容共用 `video_gl.py` 的帧缓冲。只有新帧才上传纹理，切换主题时只画整窗
+  快照以免叠字。某个前景绘制失败只撤下该前景。GIF 和软件视频继续走原透明绘制。
+- `settings.py` 的星空背景单独更新画布，复用原有的动画时钟与慢变层缓存。滚动时暂停，
+  切页时在同一画布合成页面快照，省去背景读回。`MCTOOL_ANIMATION_GPU=0` 同时禁用这层和过渡加速。
+- 排查时用 `MCTOOL_UI_GPU=0` 或 `1` 临时覆盖配置。单项设
+  `MCTOOL_{CARD,HISTORY,MAP,VIDEO,LOG,ANIMATION}_GPU=0` 可分别禁用对应层。
+  `MCTOOL_CARD_GPU=0` 也关闭档案卡片。离屏平台和显式指定软件渲染时禁用这些可选层。
+- 默认运行 `python tools/run_all.py qt_gpu` 检查策略与回退。在有硬件驱动的 Windows 桌面，
+  设 `MCTOOL_TEST_UI_GPU=1` 后运行 `python tools/test_qt_gpu.py`。另测
+  `tools/test_qt_card_surface.py` 和 `tools/test_qt_video_gl.py` 时设 `QT_QPA_PLATFORM=windows`、
+  `MCTOOL_TEST_CARD_GPU=1` 和 `MCTOOL_UI_GPU=1`。测试使用临时配置。
+
 ### 2026-12-20 迁移档案滚动
 
 `history.py` 的 `HistoryCardDelegate.set_records()` 与窗口共用筛选后的 `records`。
@@ -412,27 +444,20 @@ PySide6 缺失时打印安装提示返回 1（`:32-34`）；正式入口则是**
 
 ### 11.1 两边的 `save_config()` 不对称
 
-- **Qt 是合并**：`config = dict(self.config)`（`window.py:5052`），只 `update` 它自己编辑的 15 个键（`:5053-5068`：
-  `source/target/world/dry_run/overwrite/extra_conflict/mod_list/config_list/extra_list/list_tab/edit_enabled/`
-  `blank_exit_edit/sfx_on/sfx_hover/sfx_press`），再 `save_raw_config(config)`（`:5070`）。**不清理任何键**。
+- **Qt 按登记范围合并**。`window.py` 将内存配置和控件现值交给 `core/config_schema.py`
+  的 `qt_write_plan()`，只写入 `QT_MEMORY_KEYS | QT_RENDERED_KEYS`，控件现值优先。
+  `_persist_config()` 调用 `save_raw_config()`。
 - **Tk 是全量重建** 40+ 键、没有 `dict(self.config)` 底（`ui/main_window.py:744-815`），写盘
   `atomic_json(CONFIG_FILE, config, indent=4)`（`:819-820`）。**配置键的权威列表就在这里**（注释 `:804-805`、`utils/config.py:65-69`）。
 - `save_raw_config` 本身是读-改-写保留式：`merged = load_raw_config(); merged.update(dict(data))` + `atomic_json`（`utils/config.py:72-76`）。
 
 ### 11.2 后果（三个真实陷阱）
 
-1. Qt 的 `self.config` 是**启动快照**（`window.py:540` 读一次，全文 58 处 `self.config.get(`），
-   所以外部（Tk 设置窗 / 另一个进程 / 手改 JSON）在 Qt 启动后改的键，会被 Qt 下次保存用快照旧值**写回**。
-2. 手删的键会被 Qt 的 `save_raw_config` **复活**（因为快照里还在）。
-3. 唯一明确只有 Qt 写的键：`extra_defaults` 被 Qt 清成 `[]` 并写回（`window.py:3275`），Tk 故意不写（`ui/main_window.py:776-777`）。
-   清之前先由 `_merge_legacy_extra_defaults`（`window.py:3244-3284`）把老勾选按 `core.extra_presets.EXTRA_PRESETS`
-   并进「其它文件」清单、去重，再清键 + `save_config()` + 写一条 INFO 日志——所以这个键清空**不是丢数据**。
-
-走原始字典的写路径现在有**六处**：设置窗 `save_raw_config(dict(self._cfg))`（`settings.py:1392`，写的是它启动时的整份快照）、
-theme（`window.py:686`）、pack_warning_collapsed（`:2169`）、edit_enabled + blank_exit_edit（`:2289`）、
-net_float_x/y（`:2600`）、net_float_on（`:2616`）；另有启动时写语言（`app_qt.py:127`）。它们都不经过 15 键的 `save_config()`。
-设置保存的总落盘点在 `_apply_settings`（`window.py:1073`），`save_config()` 末尾还会调 `_log_saved_soon()`（`:5075`）——
-「配置已保存」这句推迟约 220ms 合并成一次再写日志，避开药丸/分段条的滑动动画。
+1. Qt 的 `self.config` 是启动快照加上运行期修改。只有写入范围内的键可能覆盖进程外的编辑。
+2. 设置窗经 `_apply_settings()` 更新主窗配置再保存。像 `ui_gpu` 这样的内存键缺少登记时，
+   当前窗口可能显示新选项，但重启后会丢失。语言切换另有 `save_raw_config({"language": lang})`。
+3. 旧键 `extra_defaults` 在 `_merge_legacy_extra_defaults` 中合并进「其它文件」清单后
+   单独清为 `[]`，不进入常规写入范围。
 
 ### 11.3 启动读了哪些键
 
@@ -443,15 +468,15 @@ net_float_x/y（`:2600`）、net_float_on（`:2616`）；另有启动时写语�
 `toast_on`（`:2494`）、`msg_click_outside_close`（`:2526`）、`net_float_on`（`:2563`）、`silent_background`（`:3584`）、
 `start_countdown`（`:3591`）。另有 `net_float_size/shadow/dock`（`:2565`/`:2583`）、`online_tags`/`big_view_view`（`:4247`/`:4249`）、
 `diff_view`（`:4544`）等在**建子窗口时才读**，`confirm_migrate` 在迁移前读（`:3775`）。
-唯一晚读盘的是滚轮档位：首次滚轮 `apply_config_speed()` 才 `load_raw_config()`（`ui/qt_big_view.py:1326-1333`）。
+滚轮档位和 GPU 偏好分别在 `apply_config_speed()` 与 `ui.qt_gpu._startup_mode()` 首次使用时读盘。
 `window.py` 里**没有** `scroll_speed` 覆盖逻辑（`:853` 现在是主题揭示动画）；这个键只在设置页落地时写（`:1155-1157`）。
 
 ### 11.4 所以「加一个新配置键」要怎么做
 
 - 键必须进 Tk 的 `ui/main_window.py save_config()` 全量列表，否则用户下次在任何地方改设置就会把它抹掉
   （这条是仓库硬约束，见根 `AGENTS.md`）。
-- Qt 侧如果要写它，**优先走 `save_raw_config({...})` 单键写**（保留式，不碰别人的键）；
-  别只把它塞进 `self.config` 再整体 `save_config()` —— 那会把快照里其它键的旧值一起写回。
+- 同步更新 `core/config_schema.py` 的 `TK_SAVE_KEYS`。Qt 主窗经 `save_config()` 写的键还需
+  加入 `QT_MEMORY_KEYS` 或 `QT_RENDERED_KEYS`。独立落盘可用 `save_raw_config({...})` 单键写。
 - 启动后要立刻读（`load_config()` 之后马上），晚读会被别处的 `save_config()` 用默认值写回。
 
 ---
@@ -621,7 +646,7 @@ net_float_x/y（`:2600`）、net_float_on（`:2616`）；另有启动时写语�
 | `grad_button.py` | `_corner_paint_color()`（见 17.3） |
 
 配置键 `main_bg_image`（空串 = 纯色底）。**`apply_to_all` 里除了 `save_raw_config` 还要同步 `win.config`**：
-主窗口的 `save_config` 是「启动快照合并」（见 §11.1），不同步的话它下一次保存会把旧值写回去。
+主窗口和下次打开的设置窗都要读到新值。背景路径单独落盘，不在主窗口的 `QT_WRITE_KEYS` 中。
 Tk 侧只在 `ui/main_window.py` 的 `save_config()` 里加了这个键（`self.main_bg_image`），不认也不画——
 它的作用是**别让 Tk 保存时把它抹掉**。
 

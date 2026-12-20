@@ -23,6 +23,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from ui.qt_frame_anim import FrameAnim, FrameTimer, TransitionInput, draw_slide
 from ui import qt_button_icons as icons
 from ui.qt_main import backdrop
+from ui import qt_gpu
 
 BAR_H = 44
 PILL_H = 34
@@ -413,7 +414,7 @@ class _Bar(QtWidgets.QWidget):
             icons.forget(self)
 
 
-class _SnapSlide(QtWidgets.QWidget):
+class _SnapSlide(qt_gpu.PaintWidget):
     """切页动画期间盖在页面上的那张位图。
 
     为什么不让页本身滑动:Qt 里每挪一像素,露出来的区域都要重画,页里装着 QTextEdit
@@ -426,6 +427,8 @@ class _SnapSlide(QtWidgets.QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._pix = None
+        self._backdrop = None
+        self._video = qt_gpu.VideoOverlay(self, self._draw_page)
         self.offset = 0.0
         self._bg = QtGui.QColor("#f0f0f0")
         self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
@@ -438,17 +441,39 @@ class _SnapSlide(QtWidgets.QWidget):
 
     def set_pixmap(self, pix):
         self._pix = pix
+        self._backdrop = None
+        if pix is not None and qt_gpu.active(self.canvas):
+            if backdrop.is_active_for(self.window()):
+                self._backdrop = self.window().findChild(backdrop.Backdrop)
+            animated = self._backdrop is not None and self._backdrop.is_animated()
+            self.canvas.setVisible(not animated)
+            if animated:
+                self._video.start(self._backdrop._video_layer)
         self.update()
 
-    def paintEvent(self, e):
-        p = QtGui.QPainter(self)
-        # WA_NoSystemBackground 下没人替我们铺底:位图比控件小(刚缩放/位图空)时,
-        # 不填就是未初始化的黑块。先铺主题底色,再画位图。
-        if not backdrop.is_active_for(self.window()):
-            p.fillRect(self.rect(), self._bg)
+    def hideEvent(self, event):
+        if self._video.layer is not None:
+            self._video.stop()
+        super().hideEvent(event)
+
+    def update(self, *args):
+        if self._video.layer is not None:
+            self._video.layer.request_frame()
+        else:
+            super().update(*args)
+
+    def draw_content(self, p):
+        if self._video.layer is not None and not self._backdrop._capturing_foreground:
+            return
+        if self._backdrop is not None and qt_gpu.active(self.canvas) and not self.canvas.isHidden():
+            self._backdrop.draw_static(p, self)
+        elif not backdrop.is_active_for(self.window()):
+            p.fillRect(self.rect().adjusted(0, 0, 1, 1), self._bg)
+        self._draw_page(p)
+
+    def _draw_page(self, p):
         if self._pix is not None and not self._pix.isNull():
             draw_slide(p, self._pix, self.offset)
-        p.end()
 
 
 class _LegendCache(QtWidgets.QGraphicsEffect):

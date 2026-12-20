@@ -387,6 +387,7 @@ class SmartLog(QtCore.QObject):
         self.buttons = _PageButton(editor)
         editor.verticalScrollBar().valueChanged.connect(self._scrolled)
         editor.paint_toggles = self.paint_toggles
+        editor.motion_allowed = self.motion_allowed
         editor.viewport().setMouseTracking(True)
         editor.viewport().installEventFilter(self)
         self.clear()
@@ -395,7 +396,11 @@ class SmartLog(QtCore.QObject):
         self.transition.cancel()
         self.buttons.set_hover(None)
 
-    def paint_toggles(self):
+    def motion_allowed(self):
+        return (not self.transition.active and self.transition.capturing is None
+                and self.numbers.cursor is None and not self.buttons.hover and not self.buttons.down)
+
+    def paint_toggles(self, painter=None):
         editor = self.editor
         viewport = editor.viewport()
         if not self.rows:
@@ -403,7 +408,9 @@ class SmartLog(QtCore.QObject):
         first = editor.cursorForPosition(QtCore.QPoint(0, 0)).blockNumber()
         last = editor.cursorForPosition(viewport.rect().bottomLeft()).blockNumber()
         dark = viewport.palette().base().color().lightness() < 128
-        painter = QtGui.QPainter(viewport)
+        own = painter is None
+        if own:
+            painter = QtGui.QPainter(viewport)
         for index in range(first, min(last + 1, len(self.rows))):
             run = self.rows[index]
             if run is None or len(run.lines) < 3 or index == self.transition.capturing:
@@ -412,7 +419,8 @@ class SmartLog(QtCore.QObject):
             rect = editor.cursorRect(QtGui.QTextCursor(block))
             _draw_toggle(painter, _toggle_rect(rect), float(run.page >= 0), dark)
         self.numbers.paint(painter)
-        painter.end()
+        if own:
+            painter.end()
 
     def clear(self):
         self.timer.stop()

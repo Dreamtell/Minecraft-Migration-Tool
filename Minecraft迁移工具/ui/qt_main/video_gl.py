@@ -5,6 +5,7 @@ from PySide6 import QtCore, QtGui, QtOpenGL
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from shiboken6 import VoidPtr
 
+from ui.qt_gpu import _hardware
 from ui.qt_main.backdrop import VIDEO_VEIL_ALPHA, _cover_draw_rects
 from ui.qt_scroll_clock import main_list_scrolling
 
@@ -110,6 +111,8 @@ class VideoLayer(QOpenGLWidget):
         self.failed = False
         self.renderer = ""
         self._textures = {}
+        self._uploaded = [None, None]  # 当前帧、循环交叉淡化的下一帧
+        self.overlays = []
         self._sizes = {}
         self._program = self._vao = None
         self.aboutToCompose.connect(self._compose)
@@ -117,6 +120,10 @@ class VideoLayer(QOpenGLWidget):
         self._flush.setSingleShot(True)
         self._flush.setTimerType(QtCore.Qt.PreciseTimer)
         self._flush.timeout.connect(self._request_composition)
+
+    def clear_overlays(self):
+        for overlay in tuple(self.overlays):
+            overlay.stop()
 
     def set_foreground_veil(self, active):
         """换肤快照已经包含主题纱，切换期间只合成原视频。暂停帧也要重画。"""
@@ -159,8 +166,7 @@ class VideoLayer(QOpenGLWidget):
         try:
             ctx = self.context()
             self.renderer = ctx.functions().glGetString(0x1F01) or ""
-            if (ctx.isOpenGLES() or ctx.format().version() < (3, 3)
-                    or any(name in self.renderer.lower() for name in ("llvmpipe", "softpipe", "gdi generic"))):
+            if not _hardware(ctx, self.renderer):
                 self._fail()
                 return
             ctx.aboutToBeDestroyed.connect(self.release_resources)
@@ -179,6 +185,7 @@ class VideoLayer(QOpenGLWidget):
             self._fail()
 
     def release_resources(self):
+        self._uploaded = [None, None]
         if self._program is None:
             return
         if not self.isValid():
@@ -216,28 +223,27 @@ class VideoLayer(QOpenGLWidget):
         finally:
             self.doneCurrent()
 
-    def _upload(self, f, index, plane):
+    def _upload(self, f, key, plane):
         w, h, channels, stride, data = plane
-        f.glActiveTexture(_TEXTURE0 + index)
-        if index not in self._textures:
+        if key not in self._textures:
             T = QtOpenGL.QOpenGLTexture
             tex = T(T.Target2D)
             if not tex.create():
                 raise RuntimeError("Cannot allocate video texture")
             tex.setMinMagFilters(T.Linear, T.Linear)
             tex.setWrapMode(T.ClampToEdge)
-            self._textures[index] = tex
-        self._textures[index].bind()
+            self._textures[key] = tex
+        self._textures[key].bind()
         internal, fmt = (_RG8, _RG) if channels == 2 else (_R8, _RED)
         f.glPixelStorei(_ROW_LENGTH, stride)
         size = (w, h, channels)
-        if self._sizes.get(index) != size:
+        if self._sizes.get(key) != size:
             f.glTexImage2D(_TEXTURE_2D, 0, internal, w, h, 0, fmt, _UNSIGNED_BYTE, VoidPtr(data))
-            self._sizes[index] = size
+            self._sizes[key] = size
         else:
             f.glTexSubImage2D(_TEXTURE_2D, 0, 0, 0, w, h, fmt, _UNSIGNED_BYTE, VoidPtr(data))
 
-    def _draw(self, f, frame, opacity):
+    def _draw(self, f, frame, opacity, stream=0):
         w, h = frame.planes[0][:2]
         src, dst = _cover_draw_rects(w, h, self.width(), self.height(), *self.parentWidget().offset())
         sx, sy = src.width() / dst.width() / w, src.height() / dst.height() / h
@@ -248,9 +254,30 @@ class VideoLayer(QOpenGLWidget):
         f.glUniform1i(loc["fullRange"], int(frame.full))
         f.glUniform1i(loc["bt709"], int(frame.bt709))
         f.glUniform1f(loc["opacity"], opacity)
+        # 解码约 24–60Hz，前景动画可能是 144Hz。只上传新帧，重绘时复用已驻留的纹理。
         for index, plane in enumerate(frame.planes):
-            self._upload(f, index, plane)
+            key = stream, index
+            f.glActiveTexture(_TEXTURE0 + index)
+            if frame is self._uploaded[stream]:
+                self._textures[key].bind()
+            else:
+                self._upload(f, key, plane)
+        self._uploaded[stream] = frame
         f.glDrawArrays(0x0004, 0, 3)  # GL_TRIANGLES
+
+    def _draw_overlays(self, dpr):
+        # aboutToCompose 也会调用 paintGL，此时 QWidget 没有可用的绘制事件。
+        # 直接指向当前视频 FBO，坐标与原 QWidget 保持一致。
+        device = QtOpenGL.QOpenGLPaintDevice(self.size() * dpr)
+        device.setDevicePixelRatio(dpr)
+        with QtGui.QPainter(device) as painter:
+            if not painter.isActive():
+                self._fail()
+                return
+            for overlay in tuple(self.overlays):
+                # 换肤快照已经包含日志和清单，不能再叠一层正在滚动的文字。
+                if overlay.full_window == self._foreground_veil:
+                    overlay.paint(painter)
 
     def paintGL(self):
         if self.failed or self._program is None:
@@ -261,11 +288,14 @@ class VideoLayer(QOpenGLWidget):
         try:
             f = self.context().functions()
             dpr = self.devicePixelRatioF()
-            f.glViewport(0, 0, round(self.width()*dpr), round(self.height()*dpr))
+            size = self.size() * dpr
+            f.glViewport(0, 0, size.width(), size.height())
             color = bg._bg_color().getRgbF()
             if bg._video_img.isNull():
                 f.glClearColor(*color)
                 f.glClear(0x4000)
+                if self.overlays:
+                    self._draw_overlays(dpr)
                 return
             if not self._program.bind():
                 self._fail()
@@ -282,7 +312,14 @@ class VideoLayer(QOpenGLWidget):
                 if bg._video_blend_alpha > 0 and not bg._video_blend_img.isNull():
                     f.glEnable(_BLEND)
                     f.glBlendFuncSeparate(_SRC_ALPHA, _ONE_MINUS_SRC_ALPHA, 0, 1)
-                    self._draw(f, bg._video_blend_img, min(1.0, bg._video_blend_alpha))
+                    self._draw(f, bg._video_blend_img, min(1.0, bg._video_blend_alpha), stream=1)
+                elif self._uploaded[1] is not None:
+                    # 淡化结束就释放副帧及其显存，不长期占用两份高分辨率纹理。
+                    self._uploaded[1] = None
+                    for key in tuple(self._textures):
+                        if key[0] == 1:
+                            self._textures.pop(key).destroy()
+                            self._sizes.pop(key, None)
                 if f.glGetError():
                     self._fail()
             finally:
@@ -292,5 +329,7 @@ class VideoLayer(QOpenGLWidget):
                 f.glActiveTexture(_TEXTURE0)
                 self._vao.release()
                 self._program.release()
+            if self.overlays:
+                self._draw_overlays(dpr)
         except Exception:
             self._fail()

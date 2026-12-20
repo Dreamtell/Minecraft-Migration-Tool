@@ -98,10 +98,8 @@ class PlaneTests(unittest.TestCase):
         worker = backdrop._VideoWorker(mm)
         with mock.patch.dict(os.environ, MCTOOL_VIDEO_GPU="1"), \
                 mock.patch.object(G.QGuiApplication, "platformName", return_value="windows"), \
-                mock.patch.object(G, "QOpenGLContext") as context, \
+                mock.patch.object(backdrop.qt_gpu, "_supported", return_value=True), \
                 mock.patch("ui.qt_main.video_gl.VideoLayer") as layer:
-            context.return_value.isOpenGLES.return_value = False
-            context.return_value.format.return_value.version.return_value = (4, 6)
             layer.return_value.show.side_effect = RuntimeError("GL startup failed")
             bg._start_video_layer(worker)
             layer.return_value.deleteLater.assert_called_once()
@@ -205,6 +203,28 @@ class NativeTests(unittest.TestCase):
         self._send(_frame(88, 90, 210))
         self.assertGreater(self._pixel().red(), self._pixel().blue() + 120)
 
+    def test_crossfade_keeps_both_frames_until_blend_ends(self):
+        layer = self.bg._video_layer
+        with mock.patch.object(layer, "_upload", wraps=layer._upload) as upload:
+            self._send(_frame(16), _frame(235, planar=True), .25)
+            first = self._pixel()
+            self.assertEqual(upload.call_count, 5)
+            # 只变混合比例或刷新图层时，两组纹理都应复用。
+            upload.reset_mock()
+            self.bg._video_blend_alpha = .75
+            layer.request_frame()
+            _pump()
+            self.assertGreater(self._pixel().red(), first.red() + 90)
+            upload.assert_not_called()
+            self.bg._video_blend_alpha = 0.
+            self.assertLess(self._pixel().red(), first.red())
+            upload.assert_not_called()
+            self.assertIsNone(layer._uploaded[1])
+            self.assertEqual(len(layer._textures), 2)
+            self.assertEqual(len(layer._sizes), 2)
+            self._send(_frame(235))
+            self.assertGreater(self._pixel().red(), first.red() + 120)
+
     def test_reveal_keeps_video_on_gpu_and_applies_veil_once(self):
         from ui.qt_main.window import _LiveThemeCover
 
@@ -285,6 +305,46 @@ class NativeTests(unittest.TestCase):
         self.assertTrue(self.bg.is_video())
         self._send(_frame(160))
         self.assertIsInstance(self.bg._video_img, G.QImage)
+
+    def test_foreground_reuses_frame_and_fails_independently(self):
+        from ui import qt_gpu
+
+        class Front(W.QWidget):
+            broken = False
+
+            def draw(self, painter):
+                if self.broken:
+                    raise RuntimeError("overlay")
+                painter.fillRect(self.rect(), C.Qt.red)
+
+        self._send(_frame(16))
+        layer = self.bg._video_layer
+        front = Front(self.win)
+        front.setGeometry(0, 0, 40, 40)
+        front.show()
+        overlay = qt_gpu.VideoOverlay(front, front.draw)
+        with mock.patch.object(layer, "_upload", wraps=layer._upload) as upload:
+            self.assertTrue(overlay.start(layer))
+            self.assertTrue(overlay.start(layer))
+            self.assertEqual(layer.overlays, [overlay])
+            _pump()
+            self.assertEqual(self._pixel(), G.QColor(C.Qt.red))
+            upload.assert_not_called()
+            # 换肤快照绘制时，普通前景不能从它下方透出。
+            layer.set_foreground_veil(True)
+            _pump()
+            self.assertLessEqual(self._pixel().red(), 1)
+            layer.set_foreground_veil(False)
+            front.broken = True
+            with mock.patch.object(qt_gpu, "trace_exc") as report:
+                _pump()
+                report.assert_called_once()
+            self.assertFalse(overlay.start(layer))
+            self.assertEqual(layer.overlays, [])
+            self.assertFalse(layer.failed)
+            self._send(_frame(235))
+            self.assertEqual(upload.call_count, 2)
+            self.assertGreater(self._pixel().red(), 210)
 
 
 if __name__ == "__main__":

@@ -4,11 +4,42 @@ import math
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ui.qt_frame_anim import FrameAnim
+from ui import qt_gpu
 from utils import fx
 
 _REVEAL_FEATHER = 8.0
 _REVEAL_MAX_MS = 560
 THEME_CLICK_GUARD_MS = _REVEAL_MAX_MS + 60
+
+
+class _RevealSurface(qt_gpu.PaintWidget):
+    """重复利用主窗 GL 上下文。两张截图各上传一次，径向蒙版在显存中合成。"""
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+        self.setAttribute(QtCore.Qt.WA_OpaquePaintEvent)
+        self.hide()
+        self._reveal = None
+
+    def draw_content(self, p):
+        st = self._reveal
+        if not st:
+            return
+        if not qt_gpu.active(self.canvas):
+            # 播放中丢失上下文时，直接显示已经完成换肤的新界面。
+            p.drawPixmap(0, 0, st["new"])
+            return
+        p.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
+        p.drawPixmap(0, 0, st["old"])
+        radius = max(1., st["r"])
+        mask = QtGui.QRadialGradient(QtCore.QPointF(st["cx"], st["cy"]), radius)
+        mask.setColorAt(max(.5, 1. - _REVEAL_FEATHER / radius), QtCore.Qt.black)
+        mask.setColorAt(1., QtCore.Qt.transparent)
+        p.setCompositionMode(QtGui.QPainter.CompositionMode_DestinationOut)
+        p.fillRect(self.rect(), mask)
+        p.setCompositionMode(QtGui.QPainter.CompositionMode_DestinationOver)
+        p.drawPixmap(0, 0, st["new"])
 
 
 class _LiveThemeCover(QtWidgets.QWidget):
@@ -18,6 +49,7 @@ class _LiveThemeCover(QtWidgets.QWidget):
         super().__init__(window)
         self.background = background
         self.front = foreground
+        self.video = qt_gpu.VideoOverlay(self, self._draw_front, full_window=True)
         self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
         self.setAttribute(QtCore.Qt.WA_OpaquePaintEvent)
         self.setGeometry(window.rect())
@@ -33,6 +65,8 @@ class _LiveThemeCover(QtWidgets.QWidget):
             layer.set_foreground_veil(True)
 
     def hideEvent(self, event):
+        if self.video.layer is not None:
+            self.video.stop()
         layer = self.background._video_layer
         if layer is not None:
             layer.set_foreground_veil(False)
@@ -43,7 +77,25 @@ class _LiveThemeCover(QtWidgets.QWidget):
         if self.background._video_layer is None and self.background.take_pending_frame():
             self.repaint()
 
+    def _draw_front(self, p):
+        # 旧、新前景都已经包含各自的半透明主题纱。互斥裁剪，避免重叠处叠两次。
+        st = self._reveal
+        circle = QtGui.QPainterPath()
+        circle.addEllipse(QtCore.QPointF(st["cx"], st["cy"]), st["r"], st["r"])
+        outside = QtGui.QPainterPath(circle)
+        outside.addRect(QtCore.QRectF(self.rect()))
+        p.setClipPath(outside)
+        p.drawPixmap(0, 0, self.front)
+        if st["r"] > 0:
+            p.setClipPath(circle)
+            p.drawPixmap(0, 0, st["new"])
+
     def paintEvent(self, event):
+        if self.video.layer is not None:
+            with QtGui.QPainter(self) as p:
+                p.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
+                p.fillRect(self.rect(), QtCore.Qt.transparent)
+            return
         st = getattr(self, "_reveal", None)
         if st and st["r"] > st["drawn_radius"]:
             # 圆只扩大，Source 将旧控件连同透明度一起替换，避免双层残影。
@@ -76,8 +128,14 @@ def dispose(overlay):
     anim = overlay.findChild(FrameAnim)
     if anim is not None:
         anim.stop()
+        if isinstance(overlay, _RevealSurface):
+            anim.setParent(None)
+            anim.deleteLater()
     overlay.hide()
-    overlay.deleteLater()
+    if isinstance(overlay, _RevealSurface):
+        overlay._reveal = None
+    else:
+        overlay.deleteLater()
 
 
 def cancel(window):
@@ -124,13 +182,6 @@ def play(window, shot, cover=None):
                 + max(origin.y(), window.height() - origin.y()) ** 2) ** 0.5)
         feather = _REVEAL_FEATHER
         radius_max = far + feather
-        # ⚠ grab() 得到的位图通常**没有 alpha 通道**，直接 DestinationOut
-        # 擦出来是黑色；必须先转成 ARGB32_Premultiplied 再挖洞。
-        if cover is None:
-            base = shot.toImage().convertToFormat(QtGui.QImage.Format_ARGB32_Premultiplied)
-            if base.isNull():
-                return
-            work = base.copy()
         cancel(window)
         # 新画面也截一张：浮层随即声明为「不透明」，自己负责把洞里的新界面
         # 画出来。否则 Qt 认为浮层是半透明的，每帧都要把它底下那几十个
@@ -140,13 +191,29 @@ def play(window, shot, cover=None):
             new_shot = cover.background.grab_foreground() if cover else window.grab()
         except Exception:
             new_shot = None
+        surface = getattr(window, "_theme_surface", None)
         if cover:
             if new_shot is None or new_shot.isNull():
                 return
             overlay = cover
             overlay._reveal = {"new": new_shot, "cx": origin.x(), "cy": origin.y(),
                                "r": 0.0, "drawn_radius": 0.0}
+            layer = cover.background._video_layer
+            if (qt_gpu.enabled("ANIMATION") and qt_gpu.active(layer)
+                    and layer.size() == window.size()):
+                cover.video.start(layer)
+        elif (surface is not None and qt_gpu.active(surface.canvas)
+              and new_shot is not None and not new_shot.isNull()):
+            overlay = surface
+            overlay.setGeometry(window.rect())
+            overlay._reveal = {"old": shot, "new": new_shot, "cx": origin.x(),
+                               "cy": origin.y(), "r": 0.0}
         else:
+            # 栅格后备需要带 alpha 的工作副本，否则 DestinationOut 会擦出黑色。
+            base = shot.toImage().convertToFormat(QtGui.QImage.Format_ARGB32_Premultiplied)
+            if base.isNull():
+                return False
+            work = base.copy()
             overlay = QtWidgets.QWidget(window)
             overlay.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
             if new_shot is not None and not new_shot.isNull():
@@ -221,7 +288,7 @@ def play(window, shot, cover=None):
             p.drawImage(QtCore.QRectF(rect), st["work"], dev)
             p.end()
 
-        if cover is None:
+        if cover is None and overlay is not surface:
             overlay.paintEvent = paint
         overlay.show()
         overlay.raise_()
@@ -239,6 +306,9 @@ def play(window, shot, cover=None):
                 st = overlay._reveal
                 new_r = max(1.0, radius_max * float(value))
                 st["r"] = new_r
+                if cover and cover.video.layer is not None:
+                    cover.video.layer.request_frame()
+                    return
                 if cover and cover.background._video_layer is None:
                     overlay.update()
                     return

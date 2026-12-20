@@ -89,6 +89,9 @@ class MigrationGUI(
         # 读了配置先按「特效强度」派生一遍 splash / float_edge_fx：
         # 老配置里没有 fx_level 时 fx.from_config() 原样返回，行为跟以前完全一致。
         self.config = fx.from_config(self.load_config())
+        # Qt 界面的渲染偏好，Tk 只透传，不加载 Qt。
+        from core.config_schema import normalize_ui_gpu
+        self.ui_gpu = normalize_ui_gpu(self.config.get("ui_gpu"))
         # 上次停在三份清单的哪一页（0 模组 / 1 config / 2 其它）。
         # **必须在这儿读**：界面建完之后、正式配置段之前，别处可能已经调过
         # save_config()，那时这个键还不存在，会把用户上次的位置写成 0。
@@ -752,6 +755,7 @@ class MigrationGUI(
             # 派生出去的 splash / float_edge_fx 两个键也照旧写，
             # 老版本或别的分支读它们时行为不变
             "fx_level": str(getattr(self, "fx_level", fx.DEFAULT)),
+            "ui_gpu": getattr(self, "ui_gpu", "auto"),
             "confirm_migrate": self.confirm_migrate.get(),
             "theme": self.current_theme,
             "theme_accent": self.config.get("theme_accent", ""),

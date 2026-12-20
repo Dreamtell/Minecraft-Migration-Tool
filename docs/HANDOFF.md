@@ -10,6 +10,13 @@
 
 ## 先读这里：Qt 主界面（v5 之后的主线）
 
+### 2026-12-20 Qt 界面的 GPU 加速
+
+- Qt「设置 → 外观与启动 → GPU 加速」可选自动、优先 GPU、关闭，重启生效。默认自动。
+  `ui/qt_gpu.py` 在每个 Qt 进程单独选取绘制方式。Tk 主窗仍然使用 Tk，在设置读写时保留偏好。
+- 范围、驱动回退、排查开关和桌面验收见 [Qt 分册](HANDOFF-qt-main.md) 开头。文件迁移、校验、
+  地图数据读取等工作仍走原业务代码。
+
 ### 2026-12-20 Qt 与 Tk 窗口插画
 
 - `ui/window_art.py` 用 Pillow 绘制并缓存 9 组昼夜像素风景。两端共用 `fit_scene`，宽度不足先裁两翼，
@@ -96,11 +103,9 @@ v5 之后**开发主线是 Qt 主界面**（`Minecraft迁移工具/ui/qt_main/`�
 - 目录结构、换机器时怎么装依赖（含 `_qt`），见仓库根 `AGENTS.md`；
 - 新增配置键**必须同时出现在 `ui/main_window.py` 的 `save_config()` 里**，
   否则用户下次改任何设置都会把它抹掉（`save_config()` 是整体重建字典）。
-- **Qt 侧还有第二条**：`ui/qt_main/window.py` 的 `save_config()` 走 `dict(self.config)` 合并，
-  只更新它自己编辑的那十几项、**不清理键**；`self.config` 是启动时的快照，所以外部手删的键
-  会被它下一次保存复活。要让新键在 Qt 侧落地，得同时进 `qt_main/settings.py` 与
-  `qt_main/window.py` 的键清单（`utils/config.py` 的 `save_raw_config()` 是读-改-写，会保留
-  没列出的键）。
+- **Qt 侧还要登记写入范围**。`ui/qt_main/window.py` 的 `save_config()` 使用
+  `core/config_schema.py` 的 `qt_write_plan()` 筛选控件值和内存值。
+  `utils/config.py` 的 `save_raw_config()` 会保留写入范围以外的磁盘键。
 
 ---
 
@@ -421,7 +426,10 @@ Qt 和 Tk 共用 `ui/migration_notice.py`。任务启动时记录模拟运行和
 
 `history_limit` · `pack_warning_collapsed` · `float_edge_fx` · `start_btn_feel` ·
 `scroll_speed` · `start_countdown` · `list_tab` · `toast_on` ·
-`net_float_on` / `_x` / `_y` / `_size` / `_shadow` / `_dock` · `fx_level` · `main_bg_image` · `main_bg_offset`
+`net_float_on` / `_x` / `_y` / `_size` / `_shadow` / `_dock` · `fx_level` · `ui_gpu` · `main_bg_image` · `main_bg_offset`
+
+`ui_gpu` 可取 `auto`、`on`、`off`，缺失或无效时按 `auto` 处理。它同时属于
+`TK_SAVE_KEYS` 和 `QT_MEMORY_KEYS`，不影响 `fx_level` 或主界面后端选择。
 
 其中四个是 2026-11 之后加的：`scroll_speed` 是滚轮五档（1~5，默认 3 = 原速）、
 `start_countdown` 是开始前倒计时秒数（1~10）、`list_tab` 是上次停在三份清单的哪一页

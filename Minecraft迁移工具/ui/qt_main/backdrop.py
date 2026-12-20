@@ -27,6 +27,7 @@ from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ui import qt_gpu
 from utils import fx
 from utils.config import load_raw_config, save_raw_config
 
@@ -900,14 +901,12 @@ class Backdrop(QtWidgets.QWidget):
             self._prec_held = False
 
     def _start_video_layer(self, worker):
-        if (QtGui.QGuiApplication.platformName() != "windows"
-                or os.environ.get("MCTOOL_VIDEO_GPU") == "0"):
+        if not qt_gpu.enabled("VIDEO"):
             return
         try:
             from ui.qt_main.video_gl import VideoLayer, VideoPlanes
             # 不支持桌面 OpenGL 时不要让 Qt 把整个主窗切换到不可用的合成后端。
-            probe = QtGui.QOpenGLContext()
-            if not probe.create() or probe.isOpenGLES() or probe.format().version() < (3, 3):
+            if not qt_gpu._supported():
                 return
             self._video_layer = VideoLayer(self)
             self._video_layer.show()
@@ -920,6 +919,7 @@ class Backdrop(QtWidgets.QWidget):
         if layer is None:
             return
         self._video_layer = None
+        layer.clear_overlays()
         if self._video_worker is not None:
             self._video_worker.plane_reader = None
         layer.hide()
@@ -1439,6 +1439,18 @@ class Backdrop(QtWidgets.QWidget):
             if layer is not None:
                 layer.show()
         return shot
+
+    def draw_static(self, painter, widget):
+        """用与原窗口相同的取景、主题纱绘制局部背景，供不透明 GL 画布使用。"""
+        delta = self.mapTo(self.window(), QtCore.QPoint()) - widget.mapTo(self.window(), QtCore.QPoint())
+        painter.save()
+        painter.translate(delta)
+        rect = widget.rect().adjusted(0, 0, 1, 1).translated(-delta)
+        if self.draw_media(painter, rect):
+            veil = self._bg_color()
+            veil.setAlpha(VEIL_ALPHA)
+            painter.fillRect(rect, veil)
+        painter.restore()
 
     def paintEvent(self, ev):
         if self._video_layer is not None and not self._capturing_foreground:

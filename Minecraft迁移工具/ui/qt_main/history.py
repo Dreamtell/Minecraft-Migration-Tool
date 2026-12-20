@@ -10,6 +10,7 @@
   do_restore(parts=...) 执行;成功后 mark_rollback(target, record_id) 标记。
 """
 import sys
+from collections import OrderedDict
 from pathlib import Path
 
 _QT_DIR = Path(__file__).resolve().parent.parent.parent / "_qt"
@@ -20,6 +21,7 @@ from PySide6 import QtGui, QtWidgets, QtCore  # noqa: E402
 
 from ui.qt_win import fit_window
 from ui.qt_scenery import Scenery
+from ui import qt_card_surface, qt_gpu
 from utils.i18n import tr, trp  # noqa: E402
 from utils import fx, history_store  # noqa: E402
 from ui.qt_frame_anim import FrameAnim, TransitionInput, draw_slide  # noqa: E402
@@ -241,7 +243,7 @@ class HistoryCardDelegate(QtWidgets.QStyledItemDelegate):
         super().__init__(parent)
         self._theme = theme_getter
         self._tile_theme = {}
-        self._tiles = {}
+        self._tiles = OrderedDict()
         self._records = ()
         self.hover_row = -1
         # 字体与 FontMetrics 只建一次：平滑滚动时 240Hz 触发 paint，每卡 4 次 new QFontMetrics 会拖掉一半帧率
@@ -272,32 +274,38 @@ class HistoryCardDelegate(QtWidgets.QStyledItemDelegate):
         painter.drawText(line, int(align | QtCore.Qt.AlignVCenter), text)
 
     def paint(self, painter, option, index):
-        row = index.row()
+        tile = self.row_tile(index.row(), option.rect.width(), painter.device().devicePixelRatioF(),
+                             bool(option.state & QtWidgets.QStyle.State_Selected))
+        if tile is not None:
+            painter.drawPixmap(option.rect.topLeft(), tile)
+
+    def row_tile(self, row, row_width, scale, selected):
+        """常规视口和 Quick 共用整行，透明边缘包含卡片间距。"""
         theme = self._theme() or {}
         if self._tile_theme != theme:
             self._tile_theme = dict(theme)
             self._tiles.clear()
-        width = option.rect.width() - 7
-        height = min(option.rect.height(), CARD_H)
-        if width < 60 or height <= 0:
+        width = row_width - 7
+        if width < 60:
             return
-        selected = bool(option.state & QtWidgets.QStyle.State_Selected)
         hovered = not selected and row == self.hover_row
         # 分数缩放时 Qt 可能重画整个视口。每行只缓存当前状态，移动时复用文字和圆角。
-        scale = painter.device().devicePixelRatioF()
-        key = (width, height, scale, selected, hovered)
+        key = (width, scale, selected, hovered)
         cached = self._tiles.get(row)
         if cached is None or cached[0] != key:
             rec = self._records[row] if 0 <= row < len(self._records) else {}
-            tile = QtGui.QPixmap(QtCore.QSize(width, height) * scale)
+            tile = QtGui.QPixmap(QtCore.QSize(row_width, CARD_H + CARD_GAP) * scale)
             tile.setDevicePixelRatio(scale)
             tile.fill(QtCore.Qt.transparent)
             with QtGui.QPainter(tile) as p:
-                self._draw_card(p, QtCore.QRect(0, 0, width, height), rec, theme, selected, hovered)
+                self._draw_card(p, QtCore.QRect(0, 0, width, CARD_H), rec, theme, selected, hovered)
             self._tiles[row] = key, tile
         else:
             tile = cached[1]
-        painter.drawPixmap(option.rect.topLeft(), tile)
+        self._tiles.move_to_end(row)
+        if len(self._tiles) > 40:
+            self._tiles.popitem(last=False)
+        return tile
 
     def _draw_card(self, painter, card, rec, theme, selected, hovered):
         colors = _palette(theme)
@@ -342,6 +350,32 @@ class HistoryCardDelegate(QtWidgets.QStyledItemDelegate):
         self._draw_line(painter, inner, 72, duration, self._f_body, muted, QtCore.Qt.AlignRight)
 
 
+class _ArchiveSurface(qt_card_surface.Surface):
+    """Quick 只移动已缓存的档案行，滚轮曲线、选择和索引仍由列表维护。"""
+
+    def _background(self):
+        return self.view.viewport().palette().base().color()
+
+    def _display_offset(self, offset):
+        if getattr(self.view, "_sw_active", False) and round(self.view._sw_cur) == offset:
+            return self.view._sw_cur
+        return offset
+
+    def _rows(self, rows, delegate, width, offset, dpr):
+        model, selection = self.view.model(), self.view.selectionModel()
+        alive = {}
+        for row in rows:
+            tile = delegate.row_tile(row, width, dpr, selection.isSelected(model.index(row, 0)))
+            if tile is None:
+                continue
+            cached = self.keys.get(row)
+            if cached is None or cached[0] != tile.cacheKey():
+                self.serial += 1
+                cached = tile.cacheKey(), str(self.serial), tile
+            alive[row] = cached
+        return alive
+
+
 class ArchiveListWidget(_SolidListView, QtWidgets.QListWidget):
     """档案卡列表:默认的列表行为(selectedRow / 键盘 / 滚轮)之外,只多记一个悬停行。
 
@@ -358,6 +392,36 @@ class ArchiveListWidget(_SolidListView, QtWidgets.QListWidget):
         self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
         # Tk 版是逐像素平滑滚动;按行跳在 92px 的卡片上看得出"跳格"
         self.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
+        self.surface = None
+
+    def enable_card_surface(self):
+        if qt_gpu.enabled("HISTORY"):
+            self.surface = qt_card_surface.attach(self, CARD_H + CARD_GAP, surface_type=_ArchiveSurface)
+
+    def paintEvent(self, event):
+        if self.surface is not None and not self.surface.widget.isHidden():
+            self.surface.sync()
+        else:
+            super().paintEvent(event)
+
+    def _sw_ensure_timer(self):
+        if self.surface is not None and self.surface.widget.isVisible() and self.surface.scene.isExposed():
+            self.surface.root.setProperty("moving", True)
+        else:
+            super()._sw_ensure_timer()
+
+    def _sw_stop_timer(self):
+        if self.surface is not None:
+            self.surface.root.setProperty("moving", False)
+            self.surface.root.setProperty("offset", self.verticalScrollBar().value())
+        super()._sw_stop_timer()
+
+    def tick_scroll(self, now=None):
+        before = self.verticalScrollBar().value()
+        running = super().tick_scroll(now)
+        if running and self.surface is not None and before == self.verticalScrollBar().value():
+            self.surface.set_offset(before)
+        return running
 
     def wheel_px(self) -> float:
         return CARD_H + CARD_GAP
@@ -385,9 +449,15 @@ class ArchiveListWidget(_SolidListView, QtWidgets.QListWidget):
         super().keyPressEvent(event)
 
     def scrollContentsBy(self, dx, dy):
-        super().scrollContentsBy(dx, dy)
+        surface = getattr(self, "surface", None)
+        if surface is not None and not surface.widget.isHidden():
+            surface.set_offset(self.verticalScrollBar().value())
+        else:
+            super().scrollContentsBy(dx, dy)
         viewport = self.viewport()
-        if viewport.underMouse():
+        if surface is not None and surface.pointer is not None:
+            self._sync_hover(surface.pointer)
+        elif viewport.underMouse():
             self._sync_hover(viewport.mapFromGlobal(QtGui.QCursor.pos()))
 
     def _sync_hover(self, pos):
@@ -439,7 +509,7 @@ class _RoundPanel(QtWidgets.QWidget):
         p.end()
 
 
-class _SlideSnapshot(QtWidgets.QWidget):
+class _SlideSnapshot(qt_gpu.PaintWidget):
     """右栏滑入期间盖在顶上的位图快照（不藏掉真正的 _child，而是用不透明窗口底色盖住，
     让 _child 留在原地不动、既避免每帧重绘几千行 QTextEdit，又保持子控件 isVisible() 语义不变）。"""
 
@@ -464,16 +534,14 @@ class _SlideSnapshot(QtWidgets.QWidget):
         if previous != self._dx:
             self.update()
 
-    def paintEvent(self, _e):
-        p = QtGui.QPainter(self)
+    def draw_content(self, p):
         # 整块先铺对话框底色遮住底下静止的 _child，再在偏移 _dx 处画快照（滑出的空白边就是底色）
-        p.fillRect(self.rect(), self._bg)
+        p.fillRect(self.rect().adjusted(0, 0, 1, 1), self._bg)
         if self._pix is not None and not self._pix.isNull():
             draw_slide(p, self._pix, QtCore.QPointF(self._dx, 0.))
-        p.end()
 
 
-class _ZoomTransition(QtWidgets.QWidget):
+class _ZoomTransition(qt_gpu.PaintWidget):
     """覆盖两栏，用首尾快照移动日志边界，避免逐帧重排长文档。"""
 
     def __init__(self, dialog):
@@ -647,11 +715,13 @@ class _ZoomTransition(QtWidgets.QWidget):
         self._restore_position()
         self.hide()
         self.normal = self.large = None
+        surface = self.parentWidget().list_widget.surface
+        if surface is not None and surface.suspended:
+            surface.resume()
         if resume:
             self.parentWidget()._resume_log()
 
-    def paintEvent(self, event):
-        p = QtGui.QPainter(self)
+    def draw_content(self, p):
         t = self.fraction
         x = round(self.inset * (1 - t))
         y = round((self.normal_top - self.large_top) * (1 - t))
@@ -660,7 +730,7 @@ class _ZoomTransition(QtWidgets.QWidget):
         width, height = self.width(), self.height()
         top = self.large_top + y
         bar = top - self.bar_gap
-        p.fillRect(self.rect(), QtGui.QColor(colors["bg"]))
+        p.fillRect(self.rect().adjusted(0, 0, 1, 1), QtGui.QColor(colors["bg"]))
         p.setClipRect(0, 0, x, height)
         p.drawPixmap(x - self.inset, 0, self.normal)
         p.setClipRect(self.rect())
@@ -700,7 +770,6 @@ class _ZoomTransition(QtWidgets.QWidget):
         p.drawPixmap(x - self.inset, top - self.normal_top, self.normal)
         p.setClipRect(large)
         p.drawPixmap(x, y, self.large)
-        p.end()
 
 
 class _SlideHost(QtWidgets.QWidget):
@@ -892,6 +961,7 @@ class HistoryDialog(QtWidgets.QDialog):
         self.list_widget.setStyleSheet(self._list_qss())
         self.list_widget.currentRowChanged.connect(self._on_select)
         split.addWidget(self.list_widget)
+        self.list_widget.enable_card_surface()
 
         # 右:上面是概览(标题 / 源 / 目标 / 统计 / 耗时 / 失败),下面是按级别上色的完整日志
         self.right_panel = _RoundPanel()
@@ -1308,6 +1378,9 @@ class HistoryDialog(QtWidgets.QDialog):
         scale = fx.anim_scale() if self.isVisible() else 0
         reverse = zoom.isVisible()
         if scale > 0 and not reverse:
+            # 原生 Quick 子窗不在 QWidget.grab 中，动画期间两张快照都由原委托绘制。
+            if self.list_widget.surface is not None:
+                self.list_widget.surface.suspend()
             self.layout().activate()
             bounds = self.right_host.geometry()
             if on:

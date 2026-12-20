@@ -6,6 +6,7 @@ from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 from shiboken6 import isValid
 
 from ui.qt_frame_anim import FrameAnim, TransitionInput, draw_slide
+from ui.qt_gpu import PaintWidget
 from utils import fx
 
 Qt = C.Qt
@@ -141,7 +142,7 @@ class Landscape(W.QWidget):
             p.drawPath(clip)
 
 
-class PageEntrance(W.QWidget):
+class PageEntrance(PaintWidget):
     """实底承托一张新页快照，淡入时不会透出旧表格。输入始终交给真实控件。"""
 
     def __init__(self, tabs):
@@ -217,13 +218,12 @@ class PageEntrance(W.QWidget):
         self.progress = value
         self.update()
 
-    def paintEvent(self, event):
-        with G.QPainter(self) as p:
-            p.fillRect(self.rect(), self.background)
-            if self.snapshot is not None:
-                # 首帧即显示目标页，避免快速连点时整块内容闪空。
-                p.setOpacity(.55 + .45 * self.progress)
-                draw_slide(p, self.snapshot, self.offset * (1. - self.progress))
+    def draw_content(self, p):
+        p.fillRect(self.rect().adjusted(0, 0, 1, 1), self.background)
+        if self.snapshot is not None:
+            # 首帧即显示目标页，避免快速连点时整块内容闪空。
+            p.setOpacity(.55 + .45 * self.progress)
+            draw_slide(p, self.snapshot, self.offset * (1. - self.progress))
 
 
 class ReleaseDelegate(W.QStyledItemDelegate):

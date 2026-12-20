@@ -207,6 +207,11 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
 
     # ---------- 设置：分区与页面 ----------
     "🎨 外观与启动": "🎨 Appearance",
+    "GPU 加速": "GPU acceleration",
+    "自动": "Auto",
+    "优先 GPU": "Prefer GPU",
+    "重启后生效。自动加速地图、视频背景和卡片，优先 GPU 还会加速日志、切换动画和设置窗背景。":
+        "After restart, Auto accelerates maps, videos and cards. Prefer GPU adds logs, transitions and the settings background.",
     # 设置 → 外观与启动 → 主窗口背景图
     "主窗口背景图：": "Window background:",
     "选择图片…": "Choose image…",

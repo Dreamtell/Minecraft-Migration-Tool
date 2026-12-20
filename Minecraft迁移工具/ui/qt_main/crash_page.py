@@ -47,6 +47,7 @@ if _QT_DIR.is_dir() and str(_QT_DIR) not in sys.path:
 from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
 from ui.qt_frame_anim import FrameAnim, draw_slide  # noqa: E402
+from ui import qt_gpu
 from ui.qt_button_icons import IconButton  # noqa: E402
 from ui import qt_button_icons as icons
 from ui.qt_main import fonts, look  # noqa: E402
@@ -625,7 +626,7 @@ class _ReportScroll(SmoothScrollArea):
         super().wheelEvent(event)
 
 
-class _ResultTransition(QtWidgets.QWidget):
+class _ResultTransition(qt_gpu.PaintWidget):
     """切换时揭开内容；分析回包时等首屏排好，再逐卡入场。"""
 
     def __init__(self, scroll):
@@ -661,6 +662,9 @@ class _ResultTransition(QtWidgets.QWidget):
         self.departure = 0.0
         self.slices.clear()
         self.setAttribute(QtCore.Qt.WA_OpaquePaintEvent, preparing)
+        if qt_gpu.active(self.canvas):
+            # 逐卡动画有实底，普通切换的柔边下方要露出实时内容。
+            self.canvas.setVisible(preparing)
         self.progress = 0.0
         self.raise_()
         self.show()
@@ -727,9 +731,7 @@ class _ResultTransition(QtWidgets.QWidget):
 
     def paintEvent(self, event):
         if self.preparing or self.slices:
-            with QtGui.QPainter(self) as painter:
-                self._paint_results(painter)
-            return
+            return super().paintEvent(event)
         # 旧内容轻轻上移，柔边遮罩在两段文字之间隔开一小段，避免叠字。
         band = min(64.0, self.height() * .22)
         edge = (self.height() + band) * self.progress
@@ -745,8 +747,8 @@ class _ResultTransition(QtWidgets.QWidget):
                 p.setOpacity(1 - self.progress)
                 draw_slide(p, self.before, -10 * self.progress)
 
-    def _paint_results(self, painter):
-        painter.fillRect(self.rect(), self.background)
+    def draw_content(self, painter):
+        painter.fillRect(self.rect().adjusted(0, 0, 1, 1), self.background)
         t = self.progress
         if self.before is not None and t < .24:
             exit_progress = self.departure + (1 - self.departure) * t / .24

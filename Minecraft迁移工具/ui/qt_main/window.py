@@ -37,6 +37,7 @@ from ui.qt_main.settings_widgets import SegmentedControl, _c, _mix, _fg_on
 from ui.qt_main.main_tabs import MainTabs, _Bar as _TabBarTypes
 from ui.qt_main.bottom_bar import BottomBar
 from ui.qt_main.list_progress import ListProgress
+from ui.qt_main.log_motion import LogMotion
 from ui.qt_big_view import _SmoothWheel
 from utils import i18n
 from utils import fx
@@ -220,7 +221,9 @@ class LogEdit(_SmoothWheel, QtWidgets.QTextEdit):
         super().__init__(parent)
         self._on_dbl = on_double_click
         self.paint_toggles = None
+        self.motion_allowed = None
         self.arrivals = {}  # FrameAnim → 已按最终颜色、行高写入文档的文本块
+        self.motion = LogMotion(self)
         self.selectionChanged.connect(self.finish_arrivals)
         self._target_height = None
 
@@ -239,6 +242,7 @@ class LogEdit(_SmoothWheel, QtWidgets.QTextEdit):
         return size
 
     def finish_arrivals(self):
+        self.motion.stop()
         if self.arrivals:
             self.arrivals.clear()
             self.viewport().update()
@@ -246,6 +250,8 @@ class LogEdit(_SmoothWheel, QtWidgets.QTextEdit):
     def update_arrival(self, anim):
         block = self.arrivals.get(anim)
         if block is None or not block.isValid():
+            return
+        if self.motion.canvas is not None and self.motion.refresh():
             return
         # 固定行高、字体回退和分数缩放都可能让字形越过段落边界。
         # 上下各多刷新一行，覆盖上浮距离和错误行底色。
@@ -285,10 +291,29 @@ class LogEdit(_SmoothWheel, QtWidgets.QTextEdit):
         return True
 
     def paintEvent(self, event):
+        if self.motion.paint_event():
+            return
         if not self.arrivals or not self._paint_arrivals(event):
             super().paintEvent(event)
         if self.paint_toggles:
             self.paint_toggles()
+
+    def tick_scroll(self, now=None):
+        running = super().tick_scroll(now)
+        if running and self.motion.canvas is not None:
+            self.motion.refresh()
+        return running
+
+    def _sw_stop(self):
+        super()._sw_stop()
+        self.motion.stop()
+
+    def scrollContentsBy(self, dx, dy):
+        # QTextEdit 的位置来自滚动条。运动时避免 viewport.scroll 同时搬动浮动按钮和画布。
+        if getattr(self, "motion", None) is not None and self.motion.active():
+            self.motion.refresh()
+        else:
+            super().scrollContentsBy(dx, dy)
 
     def wheel_px(self) -> float:
         try:
@@ -321,6 +346,11 @@ class LogEdit(_SmoothWheel, QtWidgets.QTextEdit):
     def viewportEvent(self, event):
         # QTextEdit receives mouse events through its viewport child.  Handling
         # this here keeps QTest and real clicks on the same path.
+        if event.type() in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonDblClick,
+                            QtCore.QEvent.Hide, QtCore.QEvent.Resize, QtCore.QEvent.PaletteChange,
+                            QtCore.QEvent.StyleChange, QtCore.QEvent.FontChange,
+                            QtCore.QEvent.DevicePixelRatioChange) and getattr(self, "motion", None) is not None:
+            self.motion.stop()
         if event.type() == QtCore.QEvent.MouseButtonDblClick and \
                 event.button() == QtCore.Qt.LeftButton and \
                 self._dispatch_double_click(event.position().toPoint()):
@@ -670,6 +700,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
 
         # UI构建
         self._build_ui()
+        self._theme_surface = theme_transition._RevealSurface(self)
 
         # 从配置载入清单
         self._load_lists_from_config()
@@ -774,6 +805,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
     def _switch_theme(self, theme, reveal=False):
         """顶栏和设置页共用换肤流程。动态背景在同步换肤期间也能显示最新帧。"""
         self._flush_log_fades()
+        self.log_text.motion.stop()
         old_shot, cover = theme_transition.capture(self, reveal)
         previous = self.theme
         self.theme = theme
@@ -1027,6 +1059,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
         from ui.qt_button_icons import sync_effects
         sync_effects()
         self.config["fx_level"] = level
+        if "ui_gpu" in vals:
+            self.config["ui_gpu"] = config_schema.normalize_ui_gpu(vals["ui_gpu"])
         for fx_btn in (self._scan_button(), getattr(self, "crash_btn", None)):
             if fx_btn is not None and hasattr(fx_btn, "sync_fx"):
                 fx_btn.sync_fx()
@@ -4760,6 +4794,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
         for box in anim.editors:
             box.update_arrival(anim)
             box.arrivals.pop(anim, None)
+            if not box.arrivals and not getattr(box, "_sw_active", False):
+                box.motion.stop()
         self._log_fade_anims.remove(anim)
         anim.deleteLater()
 
@@ -4849,7 +4885,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         """滚动条一动就重判一次(滚轮、拖滑块、键盘、总览条跳转都会走到这里)。"""
         if getattr(self, "_log_scroll_guard", False):
             return
-        if not self._log_at_bottom():
+        if self.log_text.arrivals and not self._log_at_bottom():
             self.log_text.finish_arrivals()
         self._refresh_log_jump()
 
@@ -4865,7 +4901,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
     def _on_big_log_scrolled(self, _value=None):
         if getattr(self, "_log_big_scroll_guard", False):
             return
-        if not self._editor_at_bottom(self._log_big_text, 4):
+        if self._log_big_text.arrivals and not self._editor_at_bottom(self._log_big_text, 4):
             self._log_big_text.finish_arrivals()
         self._refresh_big_log_jump()
 

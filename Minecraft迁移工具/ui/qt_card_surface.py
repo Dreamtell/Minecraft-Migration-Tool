@@ -1,6 +1,5 @@
 """正式卡片视口。沿用 QListView 的命中、滚动条和委托，Qt Quick 只合成可见行。"""
 import math
-import os
 from pathlib import Path
 import time
 import weakref
@@ -8,6 +7,7 @@ import weakref
 from PySide6 import QtCore, QtGui, QtWidgets
 from shiboken6 import isValid
 
+from ui import qt_gpu
 from utils import anim
 from utils.helpers import trace_exc
 
@@ -105,11 +105,9 @@ class CardMotion:
         return bool(self.pulses)
 
 
-def attach(view, pitch):
+def attach(view, pitch, *, surface_type=None):
     """在顶层窗显示前建好合成层。缺 Quick、离屏测试或显式禁用时沿用栅格绘制。"""
-    if (os.getenv("MCTOOL_CARD_GPU") == "0"
-            or QtGui.QGuiApplication.platformName() in ("offscreen", "minimal")
-            or os.getenv("QT_QUICK_BACKEND") == "software"):
+    if not qt_gpu.enabled("CARD"):
         return None
     widget = None
     try:
@@ -144,7 +142,7 @@ def attach(view, pitch):
         # 下面会让 Qt 为整条祖先链及沿途的兄弟控件创建原生窗口。
         widget = QtWidgets.QWidget.createWindowContainer(scene, view.parentWidget())
         widget.setFocusPolicy(QtCore.Qt.NoFocus)
-        return Surface(view, widget, scene, images, pitch)
+        return (surface_type or Surface)(view, widget, scene, images, pitch)
     except Exception:
         trace_exc("qt_card_surface", "attach")
         if widget is not None:
@@ -174,7 +172,10 @@ class Surface(QtCore.QObject):
         view.installEventFilter(self)
         view.viewport().installEventFilter(self)
         widget.hide()
-        scene.setColor(QtGui.QColor(view.itemDelegate().theme["bg"]))
+        scene.setColor(self._background())
+
+    def _background(self):
+        return QtGui.QColor(self.view.itemDelegate().theme["bg"])
 
     def failed(self, *_):
         if isValid(self.widget) and self.view.surface is self:
@@ -198,7 +199,7 @@ class Surface(QtCore.QObject):
             # 原生窗口和视口坐标一致，交给原来的点击、双击和菜单过滤器。
             if t in (QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonPress,
                      QtCore.QEvent.MouseButtonRelease, QtCore.QEvent.MouseButtonDblClick,
-                     QtCore.QEvent.Wheel, QtCore.QEvent.ContextMenu, QtCore.QEvent.Leave):
+                     QtCore.QEvent.Wheel, QtCore.QEvent.ContextMenu, QtCore.QEvent.Leave, QtCore.QEvent.ToolTip):
                 vp = self.view.viewport()
                 QtCore.QCoreApplication.sendEvent(vp, event)
                 if t == QtCore.QEvent.MouseMove:
@@ -268,29 +269,34 @@ class Surface(QtCore.QObject):
         count = vp.height() // self.pitch + 2
         first = offset // self.pitch
         self._first = first
-        self.root.setProperty("background", QtGui.QColor(delegate.theme["bg"]))
+        self.root.setProperty("background", self._background())
         self.root.setProperty("slotsCount", count)
         self.root.setProperty("offset", self._display_offset(offset))
-        self.root.setProperty("intro", delegate._intro_t)
+        self.root.setProperty("intro", getattr(delegate, "_intro_t", 1.0))
+        rows = range(first, min(first + count, model.rowCount()))
+        alive = self._rows(rows, delegate, vp.width(), offset, dpr)
+        self.images.tiles = {serial: tile for _, serial, tile in alive.values()}
+        if alive != self.keys or self.root.property("rowsCount") != model.rowCount():
+            self.root.setProperty("rowsCount", model.rowCount())
+            self.root.setProperty("sources", {str(i): data[1] for i, data in alive.items()})
+        self.keys = alive
+
+    def _rows(self, rows, delegate, width, offset, dpr):
         alive = {}
-        for row in range(first, min(first + count, model.rowCount())):
+        for row in rows:
             item = delegate.store.at(row)
             lift = delegate._hover_amount(row)
             action = delegate.hover_action if row == delegate.hover_row else None
-            key = (vp.width(), dpr, delegate.theme, item, item.sel_t, item.pop_t,
+            key = (width, dpr, delegate.theme, item, item.sel_t, item.pop_t,
                    item.failed, item.title, item.subtitle, item.name, item.version, item.desc,
                    item.status, tuple(item.tags or ()), item.icon_path, getattr(item, 'type', None),
                    lift, action)
             cached = self.keys.get(row)
             if cached is None or cached[0] != key or action:
                 option = QtWidgets.QStyleOptionViewItem()
-                option.rect = QtCore.QRect(0, row * self.pitch - offset, vp.width(), self.pitch)
+                option.rect = QtCore.QRect(0, row * self.pitch - offset, width, self.pitch)
                 tile = delegate.row_tile(option, item, row, dpr, lift, item.sel_t, item.pop_t)
                 self.serial += 1
                 cached = key, str(self.serial), tile
             alive[row] = cached
-        self.images.tiles = {serial: tile for _, serial, tile in alive.values()}
-        if alive != self.keys or self.root.property("rowsCount") != model.rowCount():
-            self.root.setProperty("rowsCount", model.rowCount())
-            self.root.setProperty("sources", {str(i): data[1] for i, data in alive.items()})
-        self.keys = alive
+        return alive

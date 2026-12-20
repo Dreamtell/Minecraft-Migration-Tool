@@ -33,6 +33,7 @@ TK_SAVE_KEYS = frozenset({
     "overwrite",
     "start_btn_feel",
     "fx_level",
+    "ui_gpu",
     "confirm_migrate",
     "theme",
     "theme_accent",
@@ -113,6 +114,7 @@ QT_MEMORY_KEYS = frozenset({
     "start_countdown",
     "start_btn_feel",
     "fx_level",
+    "ui_gpu",
     "language",
     "close_action",
     "msg_click_outside_close",
@@ -148,6 +150,11 @@ DROPPABLE = frozenset({"extra_defaults"})
 
 # 配置文件的完整键空间。
 ALL_KEYS = TK_SAVE_KEYS | QT_WRITE_KEYS | DROPPABLE
+
+
+def normalize_ui_gpu(value):
+    """仅 Qt 窗口使用。旧配置和无效值沿用自动选择。"""
+    return value if value in ("auto", "on", "off") else "auto"
 
 
 def unknown_keys(mapping):
