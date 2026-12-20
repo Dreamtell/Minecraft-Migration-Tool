@@ -10,6 +10,13 @@
 
 ## 先读这里：Qt 主界面（v5 之后的主线）
 
+### 2026-12-20 主程序单实例
+
+Windows 账户 SID 决定主窗口的单实例范围。源码版与打包版、Qt 与 Tk 使用同一个互斥量和唤起事件。
+入口在 `app.py`，实现见 `utils/single_instance.py`。二次启动在选择后端之前通知原窗口。
+切换语言、管理员重启和回落 Tk 时由新进程等待旧进程退出。无需在临时目录查找或删除锁文件。
+升级后先退出使用旧文件锁的程序，并用更新后的代码重新打包。详见 Qt 分册 §1.4 和 §1.5。
+
 ### 2026-12-16 Qt 交互动效
 
 - `ui/qt_main/app_qt.py` 和独立 Qt 宿主 `ui/qt_host.py` 在创建应用后调用一次
@@ -29,7 +36,7 @@ v5 之后**开发主线是 Qt 主界面**（`Minecraft迁移工具/ui/qt_main/`�
 缺省仍是 Tk 后端**；Tk 版仍在，做修复与打磨。两套界面共用同一份 `core/` 与 `utils/`，也共用
 同一份配置 JSON。
 
-- **入口分流**：`app.py:320-324` → `ui/qt_main/app_qt.run()`。`MCTOOL_MAIN=tk|qt` 强制覆盖，
+- **入口分流**由 `app.py` 的 `_运行主界面()` 调用 `ui/qt_main/app_qt.run()`。`MCTOOL_MAIN=tk|qt` 强制覆盖，
   否则看配置 `main_window_backend`（**缺省仍是 `"tk"`**）。PySide6 缺失或被关掉时静默回落 Tk。
 - **进程模型**：Qt 主界面跑在**主进程**里（`app_qt.run` 起 QApplication + 托盘 + 事件循环）；
   Tk 主进程需要 Qt 时（放大查看、差异扫描）才起 `python app.py --qt-host` **子进程**。
@@ -48,7 +55,7 @@ v5 之后**开发主线是 Qt 主界面**（`Minecraft迁移工具/ui/qt_main/`�
 | 源码根 | `Minecraft迁移工具\`（两套主界面共用 `core/` / `utils/`，进程模型见下方「架构」） |
 | Python | 3.12（`python -V` 自行确认；作者机器 3.12.4） |
 | 远端 | `https://github.com/Dreamtell/Minecraft-Migration-Tool.git` |
-| 依赖 | `pip install -r requirements.txt`（13 个包：必需 Pillow · tendo · winotify · comtypes；可选 tkinterdnd2 · matplotlib · numpy · pywin32 · pywinstyles；`core/mca` 另需 nbtlib · lz4 · xxhash；打包用 PyInstaller）；**PySide6 6.11.2 在 site-packages 或仓库根 `_qt\`（约 213 MB，不进 git）都行**，走 `_qt\` 要 `pip install "PySide6==6.11.2" --target _qt`（`requirements.txt` 注释里写的 6.12.0 没在本机验证过，按 6.11.2 装） |
+| 依赖 | `pip install -r requirements.txt`（必需 Pillow · winotify · comtypes；可选 tkinterdnd2 · matplotlib · numpy · pywin32 · pywinstyles；`core/mca` 另需 nbtlib · lz4 · xxhash；打包用 PyInstaller）；**PySide6 6.11.2 在 site-packages 或仓库根 `_qt\`（约 213 MB，不进 git）都行**，走 `_qt\` 要 `pip install "PySide6==6.11.2" --target _qt`（`requirements.txt` 注释里写的 6.12.0 没在本机验证过，按 6.11.2 装） |
 | 配置 | `~/.minecraft_migrate_config.json`；测试可用环境变量 `MCTOOL_CONFIG` 指向临时文件 |
 | 密钥 | `~/.minecraft_migrate_secret.json`（CurseForge Key，**永不提交**） |
 | 档案目录 | **`~/migration_history`**（= `Path(CONFIG_FILE).parent / "migration_history"`，见 `utils/history_store.py:_root()`） |

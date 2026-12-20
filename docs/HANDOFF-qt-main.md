@@ -68,11 +68,10 @@ Ctrl+H 配置当前窗口的热图，N 切换指标或关闭，O 切换配色。
   - 否则看 `qt_enabled`（缺省 True，`app.py:233`）。
   - 再看 `main_window_backend`，**缺省是 `"tk"`**（`app.py:235`）——即老用户升级后仍是 Tk 界面，
     要主动切 Qt。
-- Qt 分支（`app.py:320-333`）：`from ui.qt_main.app_qt import run as _run_qt, qt_available as _qt_ok`，
-  `if _qt_ok(): sys.exit(_run_qt(icon_path=get_icon_path()))`。**必须在 `Tk()` 之前分流**，
-  否则两库共享主线程（`app.py:316-319` 的注释）。
-- 回落（`app.py:238-261`）：万一 PySide6 已经进了 `sys.modules` 却又要用 Tk，就地建 `Tk()` 会崩，
-  所以 `_重启为纯Tk进程()`：放锁 → `MCTOOL_MAIN=tk` → `os._exit(1)`。
+- `app.main()` 先拿单实例锁，持有者才进入 `_运行主界面(instance)`。Qt 可用时把
+  `instance` 和重启回调传给 `app_qt.run()`，返回后关闭句柄。
+- 若 Qt 已加载又必须回落，`_重启为纯Tk进程()` 以 `MCTOOL_MAIN=tk` 启动新进程后退出。
+  避免在加载了 PySide6 的主线程创建 Tk 窗口。
 
 ### 1.2 导入期就发生的三件事（改 `app.py` 前必读）
 
@@ -87,8 +86,7 @@ Ctrl+H 配置当前窗口的热图，N 切换指标或关闭，O 切换配色。
 
 1. `QApplication.instance() or QApplication(sys.argv[:1])`（`:109`）。
 2. `fonts.install(app)`（`:111`）→ 应用图标（`:112-113`）。
-3. **先挂单实例服务端** `InstanceServer()`（`:116-117`）：`tendo` 锁保证只有第一个实例能走到这，
-   见 `:115` 的注释。
+3. 导入 `QtTray` 和 `watch_show_requests`。主窗口建好前的唤起请求由 Windows 事件保留。
 4. 首次启动问语言（判据 = 配置里**没有** `language` 键，`:120`）：`_ask_language_qt`（`:82-102`，
    QDialog + 中文/English 两个按钮 + `dlg.exec()`）；成功后 `i18n.set_language_qt` +
    `save_raw_config({"language": lang})`（`:126-127`）；失败退 `"zh"`（`:124`）。
@@ -105,25 +103,32 @@ Ctrl+H 配置当前窗口的热图，N 切换指标或关闭，O 切换配色。
 8. `QtMainWindow()`（`:149`）+ `win.restart_app = restart_app`（`:152`，设置页按名字找这个属性）。
 9. 托盘：`QtTray.available()` 为真才建，并 `attach_tray(notify_cb=lambda t, m: _send_toast(t, m) or tray.notify(t, m))`
    （`:156-162`）；有托盘 `setQuitOnLastWindowClosed(False)`，没有则 True（`:163-166`）。
-10. `server.show_requested.connect(win.show_from_tray)`（`:168`）→ `show/raise_/activateWindow`（`:172-174`）
-    → `app.exec()`（`:177`）→ `finally` 里 `server.close()` + `tray.hide()`（`:178-181`）。
+10. 显示主窗口后调用 `watch_show_requests(instance, win)`，进入 `app.exec()`。
+    退出事件循环时先禁用监听器、隐藏托盘，再由外层关闭事件句柄。
 
 ### 1.4 单实例与「再点一次图标」
 
-- `SERVER_NAME = "MinecraftMigrationTool-QtMain"`（`ui/qt_main/tray.py:24`）。
-- 新实例：`app.py:285-304` 撞到 singletons 错误 → `AllowSetForegroundWindow(-1)`（`:291`）→
-  若 `_想用Qt主界面()` 则 `from ui.qt_main.tray import request_show_existing`，成功即 `sys.exit(0)`（`:295-300`）；
-  失败回落 `ui.tray.request_show_existing()`，最后按标题 `FindWindowW` + `force_foreground`（`:305-314`）。
-- `request_show_existing`（`tray.py:27-37`）：`connectToServer` + 写 `b"show"` + 回车。
-- `InstanceServer`（`tray.py:40-69`）：监听前先 `removeServer` 清掉上次异常退出的同名管道（`:50`）——
-  不这么做，崩过一次之后新实例永远连不上；读到 `b"show"` 就 `show_requested.emit`（`:60-63`）。
-- `tray.py` **顶层就 `from PySide6 import ...`**（`:19`），所以 `app.py` 必须先判 `_想用Qt主界面()` 再 import（`:297` 注释）。
+- 正式入口的源码版与打包版共用 `utils/single_instance.py`。Windows 内核对象的名称由
+  固定前缀和当前进程令牌中的账户 SID 组成，独立于程序路径、临时目录、配置文件和后端。
+  闪屏、Qt 宿主和崩溃分析子进程仍在拿锁前分流。
+- 只给当前账户授予互斥量的等待权限和两个事件的等待、置位和复位权限。三个对象使用低完整性标签，
+  让同一账户下完整性级别不同的进程也能唤起窗口。它们不传递路径和命令，不改变文件或目录权限。
+- 普通启动同时等互斥量与 `Accepting` 事件。互斥量可用或持有线程异常退出时接管，
+  原进程可接收请求时发送 `Show` 事件并退出。自动复位的 `Show` 事件可以保留主窗口创建前的请求。
+- Qt 的 `request_quit()` 确认退出后先发 `shutdown_started`，再保存配置和等待后台线程。
+  Qt 的 `aboutToQuit` 也会处理无托盘等退出路径。Tk 在 `mainloop()` 返回时开始交接。
+  `begin_shutdown()` 先重置 `Accepting`，收尾后再放锁。此时再次启动会等待交接。
+  等待超时（10 秒）或系统调用失败时显示错误并停止本次启动。
+- Qt 的 `QWinEventNotifier` 经 `shiboken6.VoidPtr` 接收事件句柄，通知 `show_from_tray()`。
+  Tk 的 `tray_poll()` 每 80 ms 检查同一事件，缺少 pywin32 时照常运行。第二个进程无需加载 GUI 后端。
+- `tools/test_qt_single_instance.py` 使用随机对象名前缀，避免测试给真实主窗口发送信号。
+  临时配置只能隔离数据，无法隔离同一账户的单实例锁。
 
-### 1.5 `restart_app` / 托盘通知 / 闪屏细节
+### 1.5 重启、托盘通知与闪屏
 
-- `restart_app`（`app_qt.py:52-79`）：把 `__main__._LOCK_HOLDER` 置 None + `gc.collect()` 触发析构放锁（`:63-66`）
-  → `subprocess.Popen` 重起自身并过滤 `--qt-host`（`:69-76`）→ `os._exit(0)`（`:79`）。
-  **不放锁就重起，新进程会被单实例锁挡住**。
+- `app.py` 的 `_启动替换进程()` 给接替进程传 `--wait-for-instance`，最多等 10 秒。
+  原进程在启动成功后收尾，正常关闭时显式释放互斥量，强制退出后由系统回收。
+  若取消 UAC 或新进程启动失败，原主窗口继续持锁并保留托盘。
 - `_send_toast`（`app_qt.py:41-49`）：`winotify`，`app_id="迁移工坊"`、`duration="short"`、`audio.Default`；
   返回 True 表示已弹，好让 `attach_tray` 的 `or` 短路掉托盘气泡。
 - 闪屏（`ui/splash_qt.py`）：冻结态 `sys.executable --splash-child`、源码态 `python app.py --splash-child`，
@@ -136,7 +141,7 @@ Ctrl+H 配置当前窗口的热图，N 切换指标或关闭，O 切换配色。
 定位：「不碰 Tk 版启动流程、不开托盘/闪屏/单实例锁，纯粹把 Qt 主窗口画出来验证布局与 core 调用」
 （`ui/qt_main/__main__.py:2-10`；「不开闪屏」这句已经过期，见下）。相同：插 `_qt` 路径（`:18-22`）、
 `QApplication.instance() or ...`（`:39`）、`fonts.install`（`:43`）、`QtMainWindow` + `show` + `exec`（`:49-52`）。
-不同：无 `InstanceServer`、无语言安装、无 `fx.bootstrap`、无 `_SmoothWheel.set_speed`、无托盘、
+预览入口跳过单实例锁和唤起监听，也不安装语言层、调用 `fx.bootstrap`、设置滚动速度或挂托盘。
 `setQuitOnLastWindowClosed(True)`（`:40`）、不挂 `restart_app`、不设 `app.setWindowIcon`；
 **闪屏和正式入口是同一套**（`:25` 导入、`:48` `boot_splash.start()`、`:50` `finish()`、`:51` `show()`，见 §15）——
 从 `python -m ui.qt_main` 起来的窗口现在也有启动动画。
@@ -180,7 +185,7 @@ PySide6 缺失时打印安装提示返回 1（`:32-34`）；正式入口则是**
 | `smooth.py` | 滚轮缓动控件族（组合 `qt_big_view` 的混入） | `SmoothScroller` |
 | `net_float.py` | 网络浮标 + 延迟曲线窗（`NetFloat`/`NetChartDialog`） | `ui/net_float.py` |
 | `toast.py` | 右下角吐司卡片（`ToastHost`） | `ui/toast.py` |
-| `tray.py` | 托盘图标 + 单实例服务端 | `ui/tray.py` |
+| `tray.py` | 托盘图标和主窗口唤起监听 | `ui/tray.py` |
 | `winstyle.py` | 原生标题栏（DWM）+ 图标路径 | `utils/helpers.get_icon_path`（但不能 import 它） |
 | `buttons.py` | 按钮显隐/顺序（键 `buttons_hidden`/`button_order`） | `ui/mw_common` |
 | `dialog_style.py` | 弹窗统一样式 | `ui/dialog_style` 那套 |
@@ -467,9 +472,10 @@ net_float_x/y（`:2600`）、net_float_on（`:2616`）；另有启动时写语�
   `QApplication` 单例统一 `QtWidgets.QApplication.instance() or QtWidgets.QApplication([])`（如 `tools/test_qt_frames_and_scroll.py:35`、`tools/test_qt_win.py:27`）。
 - 配置必须隔离：`MCTOOL_CONFIG` 指向临时目录 + `_testcfg.use_config`（`tools/test_qt_fallback.py:9-21`），历史目录也指临时目录。
 
-### 12.1 29 个 `test_qt_*` 按用途分组
+### 12.1 `test_qt_*` 按用途分组
 
-- **平台 / 宿主契约**：`test_qt_fallback`（PySide6 载入后绝不在同进程建 `Tk()`；`_重启为纯Tk进程` 要放锁、`MCTOOL_MAIN=tk` 压过后端）、
+- **平台 / 宿主契约**含 `test_qt_single_instance`（多进程竞争、异常退出和唤起）、
+  `test_qt_fallback`（Qt 回落、启动失败、提权取消、重启交接、强制 Tk）、
   `test_qt_win`（`fit_window` 尺寸钳制，离屏跑）、`test_qt_scroll_regressions`（Qt 必须绝不被 import 进 Tk 应用进程）。
 - **主界面 parity**：`test_qt_main_parity`、`test_qt_main_lists_parity`、`test_qt_main_input_parity`、`test_qt_main_links_buttons`、
   `test_qt_main_settings_parity`、`test_qt_main_history_parity`、`test_qt_main_completion`、`test_qt_main_pack_warning`、

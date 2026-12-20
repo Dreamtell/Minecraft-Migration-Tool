@@ -272,6 +272,8 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     # ---------- 弹窗 / 提示 ----------
     "提示": "Notice",
     "错误": "Error",
+    "无法检查迁移工具是否已打开。为避免重复运行，本次启动已停止。\n\n{0}":
+        "Could not check whether the migration tool is open. Startup stopped to avoid running two copies.\n\n{0}",
     "警告": "Warning",
     "确定": "OK",
     "取消": "Cancel",
@@ -3248,6 +3250,12 @@ def language():
                 值 = ""
         _语言 = 值 if 值 in (ZH, EN) else ZH
     return _语言
+
+
+def 单实例错误(error):
+    """单实例检查发生在选定 GUI 后端和安装翻译钩子之前。"""
+    模板 = "无法检查迁移工具是否已打开。为避免重复运行，本次启动已停止。\n\n{0}"
+    return (表[模板] if language() == EN else 模板).format(error)
 
 
 def active():

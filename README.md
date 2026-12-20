@@ -66,7 +66,9 @@ have tuned for months.
 - Dark / light themes, applied consistently — including the Qt windows (see *Architecture*
   below for how they are hosted).
 - Customisable toolbar: hide the buttons you never use and reorder the rest.
-- System tray: closing the window can keep a running task alive in the background.
+- Closing the window can keep a running task in the system tray.
+- Each Windows account can run one main window. Starting another copy from source or from the
+  packaged app restores that window, even when it is minimized or in the tray.
 - Animated splash screen that stays smooth (60 fps) while the main window is being built.
 - **Optional Qt main window** — *Settings → Main window implementation*: keep the classic Tk
   window (default) or switch to the PySide6 build (includes custom main-window background image &
@@ -153,7 +155,7 @@ Download the released `.exe` and run it. No Python installation required.
 
 ```bash
 cd Minecraft迁移工具
-pip install tendo winotify comtypes tkinterdnd2 pillow pywin32 pywinstyles matplotlib numpy
+pip install winotify comtypes tkinterdnd2 pillow pywin32 pywinstyles matplotlib numpy
 python app.py
 ```
 

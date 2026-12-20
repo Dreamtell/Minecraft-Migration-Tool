@@ -582,6 +582,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
     # invokeMethod 的 Q_ARG(object, ...) 在 PySide6 里不行(没有 QMetaType)。
     _scan_done = QtCore.Signal(object)
     _scan_failed = QtCore.Signal(str)
+    shutdown_started = QtCore.Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -5327,6 +5328,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
     def request_quit(self):
         """真正退出:存盘 → 收崩溃分析线程 → 撤托盘 → 关会话日志 → 退出事件循环。"""
         self._quitting = True
+        # 等待后台线程可能耗时数秒，在此之前就要让下次启动改为等待交接。
+        self.shutdown_started.emit()
         stopped = True
         try:
             self.save_config()

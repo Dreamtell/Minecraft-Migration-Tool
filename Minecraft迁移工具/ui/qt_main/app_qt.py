@@ -2,7 +2,7 @@
 """Qt 主界面的正式启动入口(app.py 在 main_window_backend == "qt" 时调这里)。
 
 和 Tk 版 app.main() 的分工对应:
-  - 单实例:app.py 已经用 tendo 拿过锁了;第二实例唤起走 QLocalServer(见 tray.py)
+  - 单实例:app.py 已经持锁，QWinEventNotifier 等待同一用户的唤起请求（见 tray.py）
   - 语言:首次启动(配置里没有 language 键)用 Qt 小窗问一次,再 i18n.install_qt()
     (⚠ 不能用 set_language/install:那两个会往进程里装 Tk 控件钩子)
   - 闪屏:复用 ui/splash_qt 的独立进程闪屏(launch → wait_ready → close)
@@ -13,9 +13,7 @@
   里那个 GIL 致命错误的根源。app.py 走到这里之前只 import 了 tkinter 模块本身
   (没建 Tk()),不会起 Tcl 解释器,不冲突。
 """
-import os
 import sys
-import time
 from pathlib import Path
 
 from utils import fx
@@ -49,36 +47,6 @@ def _send_toast(title, msg):
         return False
 
 
-def restart_app():
-    """重启自己（切语言后用，对应 Tk 版的 app.restart_app）。
-
-    Qt 主界面**就是主进程**（app.py 走 _run_qt 分支），所以这里起一个新进程、自己退出。
-    顺序和 Tk 版一致，关键是先放掉单实例锁：不放的话新进程一启动就被 tendo 判成
-    "已经在跑"，会自己退出。锁对象挂在 app.py 的全局 `_LOCK_HOLDER` 上，置 None 并
-    gc 一下，对象析构时才会真正释放文件锁。
-    """
-    try:
-        import gc
-        main = sys.modules.get("__main__")
-        if main is not None and getattr(main, "_LOCK_HOLDER", None) is not None:
-            main._LOCK_HOLDER = None
-            gc.collect()
-    except Exception:
-        pass
-    try:
-        import subprocess
-        参数 = [a for a in sys.argv[1:] if not a.startswith("--qt-host")]
-        if getattr(sys, "frozen", False):
-            # 打包后 sys.executable 就是 exe 本身，别再拼 app.py
-            命令 = [sys.executable] + 参数
-        else:
-            命令 = [sys.executable, os.path.abspath(sys.argv[0])] + 参数
-        subprocess.Popen(命令, close_fds=True)
-    except Exception:
-        pass
-    os._exit(0)
-
-
 def _ask_language_qt(QtWidgets, icon_path):
     """首次启动选语言(Qt 版的 ui/lang_picker.ask_language)。返回 "zh" / "en"。"""
     from PySide6 import QtGui
@@ -100,7 +68,7 @@ def _ask_language_qt(QtWidgets, icon_path):
     return pick["v"]
 
 
-def run(icon_path=None):
+def run(icon_path=None, *, instance=None, restart_app=None):
     """建 QApplication + 主窗口 + 托盘,跑事件循环。返回退出码。"""
     from PySide6 import QtWidgets, QtGui
     from utils.config import load_raw_config, save_raw_config
@@ -117,9 +85,7 @@ def run(icon_path=None):
     if icon_path:
         app.setWindowIcon(QtGui.QIcon(icon_path))
 
-    # 第二实例唤起:先挂上服务端(tendo 锁保证这里只有第一个实例能走到)
-    from ui.qt_main.tray import InstanceServer, QtTray
-    server = InstanceServer()
+    from ui.qt_main.tray import QtTray, watch_show_requests
 
     # 首次启动先问语言 —— 必须在 install() 和界面模块 import 之前
     if "language" not in load_raw_config():
@@ -175,18 +141,25 @@ def run(icon_path=None):
     else:
         app.setQuitOnLastWindowClosed(True)
 
-    server.show_requested.connect(win.show_from_tray)
-
     # 凑够闪屏最短时长,再收闪屏、显示主窗口
     boot_splash.finish(splash, splash_t0, window=win)
     win.show()
     win.raise_()
     win.activateWindow()
 
+    # 事件在拿锁前就已创建，闪屏期间的二次启动也能在主窗就绪后送达。
+    watcher = watch_show_requests(instance, win) if instance is not None else None
+    if watcher is not None:
+        win.shutdown_started.connect(instance.begin_shutdown)
+        # 无托盘时关闭最后一个窗口也能直接结束事件循环。
+        app.aboutToQuit.connect(instance.begin_shutdown)
     try:
         code = app.exec()
     finally:
-        server.close()
+        if watcher is not None:
+            win.shutdown_started.disconnect(instance.begin_shutdown)
+            app.aboutToQuit.disconnect(instance.begin_shutdown)
+            watcher.setEnabled(False)
         if tray is not None:
             tray.hide()
     return code

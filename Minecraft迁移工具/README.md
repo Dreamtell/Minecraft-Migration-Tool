@@ -299,7 +299,7 @@
   改成攒起来每 200ms 只刷可见行，其余的行滚过去时直接从数据读最新状态
 - **路径安全校验**：源/目标路径有效性检测，config 清单自动拦截 `..` 越界与绝对路径
 - **文件拖拽**：直接把 `.jar` / 配置文件拖进窗口即可添加
-- **单实例运行**：重复启动会把已有窗口叫回来（挂在托盘里也能叫），避免多开冲突
+- **同一 Windows 账户只开一个主窗口**。源码版和打包版共用单实例锁。再次启动可恢复已最小化或收进托盘的窗口。
 - **编辑模式开关做成卡片式**：清单区上方一张圆角卡片 —— 左边是自绘的 iOS 式开关
   （44×22 轨道 + 滑动动画），右边标题 + 副标题。开启时整张卡片染成强调色、开关变橙，
   副标题换成**鲜红**警示语（浅色 `#e53935` / 深色 `#ff6b6b`）；关闭时中性灰。
@@ -338,7 +338,7 @@
 2. 安装依赖：
 
    ```bash
-   pip install tendo winotify comtypes tkinterdnd2 pillow pywin32 pywinstyles matplotlib numpy
+   pip install winotify comtypes tkinterdnd2 pillow pywin32 pywinstyles matplotlib numpy
    ```
 
 3. 运行：
@@ -609,7 +609,6 @@ Minecraft迁移工具/
 |------|------|------|
 | `tkinter` | 图形界面 | ✅（Python 自带） |
 | `tkinterdnd2` | 文件拖拽进窗口 | ✅（打包需附带） |
-| `tendo` | 单实例运行 | ✅ |
 | `winotify` | Windows 通知（任务完成、收进托盘提示） | ✅（建议） |
 | `comtypes` | 原生文件对话框（多选文件夹 / IFileOpenDialog） | ✅（`utils/native_dialog.py` 顶层 import，缺了起不来） |
 | `pillow` | 主题切换的圆形过渡、闪屏立方体渲染 | ✅（打包会被 PyInstaller 自动收集） |

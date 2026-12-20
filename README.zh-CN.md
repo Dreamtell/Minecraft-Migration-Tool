@@ -120,7 +120,7 @@ Python 实现，默认 Tk 主界面、可切换 PySide6 Qt 主界面；**完全�
   （**模拟运行同样拦**）
 - **路径安全校验**：源/目标路径有效性检测，config 清单自动拦截 `..` 越界与绝对路径
 - **文件拖拽**：直接把 `.jar` / 配置文件拖进窗口即可添加
-- **单实例运行**：重复启动会把已有窗口叫回来（挂在托盘里也能叫），避免多开冲突
+- **同一 Windows 账户只开一个主窗口**。源码版和打包版共用单实例锁。再次启动可恢复已最小化或收进托盘的窗口。
 - **后台运行**：关窗口可选收进系统托盘继续跑，任务结束弹 Windows 通知
 - **可选 Qt 主界面**：设置 →「主界面用哪个实现（重启后生效）」——默认经典 Tk，也可切到
   PySide6 版主界面（含本地主窗口背景图 / 取景调节、设置窗动态星空背景、物理像素自绘圆角输入框与
@@ -141,7 +141,7 @@ Python 实现，默认 Tk 主界面、可切换 PySide6 Qt 主界面；**完全�
 2. 安装依赖：
 
    ```bash
-   pip install tendo winotify comtypes tkinterdnd2 pillow pywin32 pywinstyles matplotlib numpy
+   pip install winotify comtypes tkinterdnd2 pillow pywin32 pywinstyles matplotlib numpy
    ```
 
    仓库根的 `requirements.txt` 是权威清单（也可以直接用 `pip install -r requirements.txt`）。
@@ -341,7 +341,6 @@ cmd //c 打包_命令行.bat nopause   :: 打包，结束不暂停（脚本用�
 |------|------|------|
 | `tkinter` | 图形界面 | ✅（Python 自带） |
 | `tkinterdnd2` | 文件拖拽进窗口 | ✅（打包需附带） |
-| `tendo` | 单实例运行 | ✅ |
 | `winotify` | Windows 通知（任务完成、收进托盘提示） | ✅（建议） |
 | `comtypes` | 原生「多选文件夹」对话框（COM 接口） | ✅（缺了起不来） |
 | `pillow` | 主题切换的圆形过渡、闪屏立方体渲染 | ✅（打包会被 PyInstaller 自动收集） |
