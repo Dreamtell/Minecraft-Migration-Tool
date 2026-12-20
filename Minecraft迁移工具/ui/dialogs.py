@@ -20,6 +20,7 @@ from core.mod_search import (search_modrinth, fetch_project_latest,
 from utils.theme import LIGHT_THEME, apply_theme_to_widget_tree  # 新增导入
 # 文案模板：trp 按位置填值（中文模式下与原拼接结果逐字一致）
 from utils.i18n import tr, trp
+from ui.tk_scenery import pack_scene
 
 
 class ProgressWindow:
@@ -77,11 +78,14 @@ class ProgressWindow:
                                     fg=theme.get("muted_fg", theme.get("fg", "#222")))
         self.stats_label.pack(fill="x", padx=10, pady=5)
 
-        self.cancel_btn = create_gradient_button(self.win, "取消迁移", self.on_cancel,
+        actions = tk.Frame(self.win, bg=self.win.cget("bg"))
+        actions.pack(fill="x", padx=10, pady=10)
+        self.cancel_btn = create_gradient_button(actions, "取消迁移", self.on_cancel,
                                                  colors=("#e53935", "#ef5350"),
                                                  width=104, height=30,
                                                  font=("微软雅黑", 9, "bold"))
-        self.cancel_btn.pack(pady=10)
+        self.cancel_btn.pack(side="right")
+        pack_scene(actions, "railway")
 
         self.hint_label = tk.Label(
             self.win,
@@ -956,6 +960,7 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
     open_btn.pack(side="right", padx=4)
     copy_link_btn.pack(side="right", padx=4)
     copy_proj_btn.pack(side="right", padx=4)
+    pack_scene(act, "observatory")
 
     create_gradient_button(win, "✕ 关闭", win.destroy,
                            colors=("#e53935", "#c62828"),

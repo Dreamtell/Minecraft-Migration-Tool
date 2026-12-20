@@ -12,6 +12,7 @@ from core.migrator import _is_safe_path, match_mod
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from ui.mw_common import _EXTRA_PRESETS, _center_window, _file_task_lock, _grad_width
+from ui.tk_scenery import pack_scene
 from utils import i18n
 from utils.helpers import (
     DataText, RoundedTextArea, create_gradient_button, focus_window, set_window_icon,
@@ -700,6 +701,7 @@ class ListsMixin:
 
         mk_button(btnbar, trp("确定添加"), confirm).pack(side="right", padx=4)
         mk_button(btnbar, "取消", cancel).pack(side="right", padx=4)
+        pack_scene(btnbar, "harbour", 44)
 
         populate("", src_config)
         update_count()

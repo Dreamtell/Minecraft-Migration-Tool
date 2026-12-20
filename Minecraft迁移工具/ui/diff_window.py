@@ -9,6 +9,7 @@ from utils.helpers import (DataText, set_window_icon, create_gradient_button,
 from utils.i18n import tr, trp
 from ui.dialogs import show_mod_detail, update_mod_detail_theme
 from ui.virtual_table import VirtualTable
+from ui.tk_scenery import Scenery, pack_scene
 
 
 def show_diff_window(parent, data: list, theme, current_theme, apply_callback, cards=False,
@@ -57,6 +58,7 @@ def show_diff_window(parent, data: list, theme, current_theme, apply_callback, c
         colors=("#7e57c2", "#9575cd"),
         width=118, height=28, font=("微软雅黑", 9, "bold"))
     btn_view.pack(side="right")
+    pack_scene(head_bar, "towers", 44)
 
     # 要让 ttk 的 Combobox（搜索范围/排序依据）跟着主题走，得先在 clam 主题下
     # 配置样式 —— 原来这里还配了 Diff.Treeview / TScrollbar，换成自绘表格后不需要了
@@ -623,7 +625,9 @@ def update_diff_theme(diff_win, theme, current_theme):
 
     def update_widgets(widget):
         try:
-            if isinstance(widget, ModCardList):
+            if isinstance(widget, Scenery):
+                widget.set_corner_bg(theme["bg"])
+            elif isinstance(widget, ModCardList):
                 # 卡片列表也是自绘的（Frame 子类，必须排在 tk.Frame 前面）
                 widget.apply_theme(theme)
             elif isinstance(widget, VirtualTable):

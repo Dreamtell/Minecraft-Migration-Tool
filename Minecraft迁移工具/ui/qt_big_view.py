@@ -64,6 +64,7 @@ from ui.qt_frame_anim import FrameAnim, TransitionInput, translate_slide  # noqa
 from ui.qt_project_art import PageEntrance                 # noqa: E402
 from ui import qt_button_icons                             # noqa: E402
 from ui import qt_mod_style as mod_style                   # noqa: E402
+from ui.qt_scenery import Scenery                          # noqa: E402
 from utils import fx                                        # noqa: E402
 # 滚轮缓动的帧节奏：跟随显示器刷新率（本机 4ms），动画期间把系统定时器精度提到 1ms。
 # 只 import 模块、不 from ... import frame_ms：测试里要 monkeypatch 它做 12ms/4ms 对照。
@@ -3829,7 +3830,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         关.setFixedWidth(96)
         关.clicked.connect(dlg.accept)
         底 = QtWidgets.QHBoxLayout()
-        底.addStretch(1)
+        底.addWidget(Scenery("lighthouse", self.theme, 40), 1)
         底.addWidget(关)
         布局.addLayout(底)
         dlg.exec()
@@ -4277,7 +4278,8 @@ class QtBigView(QtWidgets.QWidget):
         f.setBold(True)
         self.title_label.setFont(f)
         bar.addWidget(self.title_label)
-        bar.addStretch(1)
+        self.scene = Scenery("harbour", th)
+        bar.addWidget(self.scene, 1)
         lay.addLayout(bar)
 
         # ---- 工具条 ----
@@ -4485,6 +4487,7 @@ class QtBigView(QtWidgets.QWidget):
         """所有 QSS 集中在这里，主题切换时重跑一遍即可（自绘控件读 self.theme）。"""
         th = self.theme
         self.frame.setStyleSheet("#root{background:%s;}" % th.get("bg", "#ffffff"))
+        self.scene.set_theme(th)
         self.title_label.setStyleSheet("color:%s;" % th.get("fg"))
         for button in self.frame.findChildren(AnimButton):
             button.theme = th

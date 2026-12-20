@@ -19,6 +19,7 @@ if _QT_DIR.is_dir() and str(_QT_DIR) not in sys.path:
 from PySide6 import QtGui, QtWidgets, QtCore  # noqa: E402
 
 from ui.qt_win import fit_window
+from ui.qt_scenery import Scenery
 from utils.i18n import tr, trp  # noqa: E402
 from utils import fx, history_store  # noqa: E402
 from ui.qt_frame_anim import FrameAnim, TransitionInput, draw_slide  # noqa: E402
@@ -968,7 +969,7 @@ class HistoryDialog(QtWidgets.QDialog):
 
         self.delete_btn = action("删除这份档案", self._delete_current, "histDelete", "danger")
         self.clear_btn = action("清空全部", self._clear_all, "histClear", "danger")
-        btn_row.addStretch()
+        btn_row.addWidget(Scenery("archive", self._theme()), 1)
         self.rollback_btn = action("↩ 回滚到迁移前", self._do_rollback, "histRollback", "danger")
         self.close_btn = action("关闭窗口", self.reject, "histClose")
         self.apply_btn = action("应用到主界面", self._apply_current, "histApply")

@@ -7,6 +7,7 @@ from math import sin, tau
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ui.qt_frame_anim import FrameAnim
+from ui.qt_scenery import Scenery
 from utils import fx
 
 Qt = QtCore.Qt
@@ -176,10 +177,13 @@ class SearchPlaceholder(QtWidgets.QWidget):
         self.message.setTextFormat(Qt.PlainText)
         self.message.setWordWrap(True)
         layout.addWidget(self.message)
+        self.scene = Scenery("observatory", theme, 112)
+        layout.addWidget(self.scene)
         layout.addStretch()
         self.set_theme(theme)
 
     def set_theme(self, theme):
+        self.scene.set_theme(theme)
         self.message.setStyleSheet("color:%s; font-size:10pt;" % theme["muted_fg"])
         self.icon.color = QtGui.QColor(theme["card_sel_bar"])
         self.icon.update()

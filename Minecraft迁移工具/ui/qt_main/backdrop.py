@@ -1853,6 +1853,10 @@ def _refresh_active():
     want = any(bd.has_image() for _w, bd, _f in _INSTALLED)
     # 图片和视频互换时 want 不变，日志仍须按各自窗口的媒体类型刷新。
     for win, bd, _f in _INSTALLED:
+        # 自选图片或视频生效时隐藏主窗插图。只在媒体状态变化时处理，不跟帧。
+        scene = getattr(win, "_main_scene", None)
+        if scene is not None:
+            scene.setHidden(bd.has_image())
         if hasattr(win, "_set_log_video"):
             win._set_log_video(bd.is_video())
     if want != _ACTIVE:
@@ -1939,6 +1943,9 @@ def uninstall(win):
             bd.setParent(None)
             bd.deleteLater()
             _INSTALLED.pop(i)
+            scene = getattr(win, "_main_scene", None)
+            if scene is not None:
+                scene.setHidden(False)
             if hasattr(win, "_set_log_video"):
                 win._set_log_video(False)
             _set_panels(win, False)

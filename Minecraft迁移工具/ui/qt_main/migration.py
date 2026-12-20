@@ -15,6 +15,7 @@ from pathlib import Path
 
 from PySide6 import QtWidgets, QtCore, QtGui
 from ui.qt_win import fit_window
+from ui.qt_scenery import Scenery
 from utils.i18n import tr, trp
 
 
@@ -293,7 +294,7 @@ class ProgressDialog(QtWidgets.QDialog):
         layout.addWidget(self.hint_label)
 
         btn_row = QtWidgets.QHBoxLayout()
-        btn_row.addStretch()
+        btn_row.addWidget(Scenery("railway", self.theme, 60), 1)
         self.cancel_btn = QtWidgets.QPushButton(tr("取消迁移"))
         self.cancel_btn.clicked.connect(self._on_cancel)
         btn_row.addWidget(self.cancel_btn)

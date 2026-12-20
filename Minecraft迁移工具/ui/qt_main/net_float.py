@@ -27,6 +27,7 @@ from PySide6 import QtWidgets, QtCore, QtGui  # noqa: E402
 from utils import fx  # noqa: E402
 from ui.qt_main.dialog_style import set_muted_label
 from ui.qt_win import fit_window
+from ui.qt_scenery import Scenery
 from utils.i18n import tr, trp  # noqa: E402
 
 # 状态 → (底色, 环色, 悬停环色);取自 Tk 版 ui/net_float.py 的 _GOOD_* / _BAD_*
@@ -985,10 +986,16 @@ class NetChartDialog(QtWidgets.QDialog):
         v = QtWidgets.QVBoxLayout(self)
         self.chart = _Chart(theme, parent=self)
         v.addWidget(self.chart, 1)
+        footer = QtWidgets.QHBoxLayout()
+        labels = QtWidgets.QVBoxLayout()
         self.stats = QtWidgets.QLabel("")
-        v.addWidget(self.stats)
+        labels.addWidget(self.stats)
         self.note = QtWidgets.QLabel(tr("只测 TCP 443 连通耗时,不调用任何 API、不消耗配额"))
-        v.addWidget(self.note)
+        labels.addWidget(self.note)
+        footer.addLayout(labels)
+        self.scene = Scenery("lighthouse", theme)
+        footer.addWidget(self.scene, 1)
+        v.addLayout(footer)
         self.set_theme(theme)
         self._timer = QtCore.QTimer(self)
         self._timer.timeout.connect(self._tick)
@@ -1017,5 +1024,6 @@ class NetChartDialog(QtWidgets.QDialog):
 
     def set_theme(self, theme):
         self.chart.set_theme(theme)
+        self.scene.set_theme(theme)
         for label in (self.stats, self.note):
             set_muted_label(label, theme)

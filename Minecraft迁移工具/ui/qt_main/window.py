@@ -31,6 +31,7 @@ from ui.qt_big_view import SmoothTextEdit
 from ui.qt_frame_anim import FrameAnim, FrameTimer
 from ui.migration_notice import migration_notice
 from ui.qt_palette import apply_palette
+from ui.qt_scenery import Scenery
 from ui.qt_main.switch_row import SwitchRow
 from ui.qt_main.settings_widgets import SegmentedControl, _c, _mix, _fg_on
 from ui.qt_main.main_tabs import MainTabs, _Bar as _TabBarTypes
@@ -715,6 +716,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
             self._style_titlebar()
         for sec in self.findChildren(look.SectionFrame):
             sec.set_theme(self.theme)
+        for scene in self.findChildren(Scenery):
+            scene.set_theme(self.theme)
         # 自绘渐变按钮的圆角底色/禁用面色都取自创建时的主题,换主题要一起刷新
         for _gb in self.findChildren(GradientButton):
             _gb.set_theme(self.theme)
@@ -1115,7 +1118,9 @@ class QtMainWindow(QtWidgets.QMainWindow):
         topbar = QtWidgets.QHBoxLayout()
         topbar.setContentsMargins(0, 0, 0, 0)
         topbar.setSpacing(6)
-        topbar.addStretch()
+        topbar.addStretch()  # 自选背景隐藏插图时，按钮仍靠右
+        self._main_scene = Scenery("railway", self.theme, 64)
+        topbar.addWidget(self._main_scene, 1)
         # 🩺 崩溃诊断：独立窗口（非模态、单例），挨着 ⚙ / 🌗（采用方案 A 雷达激光扫描仪按钮）
         self.crash_btn = RadarGradientButton(tr("🩺 崩溃诊断"), kind="tool", theme=self.theme,
                                              height=34)
@@ -2642,7 +2647,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         box.setAcceptRichText(False)   # 只收纯文本;下面用的是 toPlainText()
         v.addWidget(box, 1)
         row = QtWidgets.QHBoxLayout()
-        row.addStretch()
+        row.addWidget(Scenery("camp", self.theme), 1)
         go = QtWidgets.QPushButton(tr("提取并应用"))
         cancel = QtWidgets.QPushButton(tr("取消"))
         row.addWidget(go)
@@ -4069,7 +4074,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
             self._big_next.clicked.connect(lambda: self._page_big_log(1))
             toolbar.addWidget(self._big_prev)
             toolbar.addWidget(self._big_next)
-            toolbar.addStretch()
+            toolbar.addWidget(Scenery("camp", self.theme), 1)
             refresh_btn = GradientButton(tr("🔄 刷新"), kind="theme", theme=self.theme)
             refresh_btn.clicked.connect(self._refresh_big_log)
             toolbar.addWidget(refresh_btn)

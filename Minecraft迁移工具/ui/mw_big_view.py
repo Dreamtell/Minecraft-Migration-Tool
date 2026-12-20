@@ -16,6 +16,7 @@ from tkinter import filedialog, messagebox
 from ui.dialogs import show_mod_detail
 from ui.mw_common import _center_window, _close_popup, _grad_width
 from ui.virtual_table import VirtualTable
+from ui.tk_scenery import pack_scene
 from utils.helpers import (
     DataText, RoundedEntry, RoundedTextArea, begin_bulk_scan, create_gradient_button,
     end_bulk_scan, focus_window, is_dark_theme, log_font, mark_overlay,
@@ -136,6 +137,7 @@ class BigViewMixin:
         self._log_big_full_button = create_log_button(
             toolbar, trp("打开完整日志"), self.open_full_log)
         self._log_big_full_button.pack(side="right", padx=4)
+        pack_scene(toolbar, "camp", 44)
 
         win.protocol("WM_DELETE_WINDOW", on_close)
         btn_close.set_command(on_close)
@@ -1459,6 +1461,7 @@ class BigViewMixin:
                                 ("bv_sort", btn_sort if is_mod else None),
                                 ("bv_close", btn_close_big)],
                                side="right", padx=_PAD)
+        pack_scene(row_btns, "harbour", 44)
         # 标题栏的 × 同样走原生关闭
         try:
             win.protocol("WM_DELETE_WINDOW", lambda: _close_popup(win))

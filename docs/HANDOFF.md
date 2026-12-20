@@ -10,6 +10,16 @@
 
 ## 先读这里：Qt 主界面（v5 之后的主线）
 
+### 2026-12-20 Qt 与 Tk 窗口插画
+
+- `ui/window_art.py` 用 Pillow 绘制并缓存 9 组昼夜像素风景。两端共用 `fit_scene`，宽度不足先裁两翼，
+  宽小于 100 或高小于 26 时不画。只占工具条留白或空状态，不给日志、搜索结果、实际地图叠图。
+- Qt 用 `ui/qt_scenery.py`。主窗口和子窗换肤时同步更新。主窗口的自选图片、动图或视频生效时，
+  `ui/qt_main/backdrop.py` 隐藏顶栏列车，清除或加载失败后恢复。媒体每帧刷新时无需处理插画。
+- Tk 用 `ui/tk_scenery.py`，同排操作控件先布局，最后调用 `pack_scene`。顶栏换序动画依赖独立按钮容器，
+  场景放在它旁边。切换主题沿用 `set_corner_bg`。两端均无新增计时器、配置键或外部素材。
+- 回归用 `python tools/run_all.py scenery`，让 Qt 和 Tk 分进程运行。
+
 ### 2026-12-20 主程序单实例
 
 Windows 账户 SID 决定主窗口的单实例范围。源码版与打包版、Qt 与 Tk 使用同一个互斥量和唤起事件。
@@ -424,8 +434,8 @@ Qt 和 Tk 共用 `ui/migration_notice.py`。任务启动时记录模拟运行和
 `utils/fx.py` 是唯一真理表（`PRESETS`），Qt 与 Tk 共用。注意读配置要走
 `fx.from_config(cfg)`（没有 `fx_level` 时原样返回），否则手改过的档位不会生效
 
-`main_bg_image` 是 Qt 主窗口的背景图路径（空串 = 纯色底），2026-12-06 加，只在设置里选本地图片。
-**Tk 侧不认也不画**，只在 `ui/main_window.py` 的 `save_config()` 里原样带走 —— 它若不在那份全量列表里，
+`main_bg_image` 是 Qt 主窗口的图片、动图或视频路径。留空时使用主题底色和顶栏风景。
+**Tk 侧只画内置风景**，在 `ui/main_window.py` 的 `save_config()` 里原样带走这个路径。它若不在那份全量列表里，
 用户下一次在 Tk 界面改任何设置都会把这个键抹掉。Qt 侧写它时要同时改 `win.config` 快照（合并保存，见
 `docs/HANDOFF-qt-main.md` §11.1 / §17）。
 `main_bg_offset` 是背景图的取景位置 `[水平, 垂直]`，各 -100~100 的百分比，0 = 居中；

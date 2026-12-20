@@ -23,6 +23,7 @@ from utils import i18n
 from utils import secrets
 from utils.dpi import px
 from ui.slider_row import SliderRow
+from ui.tk_scenery import pack_scene
 
 # Treeview 里渲染不了彩色 emoji（会变成小方块），这里把图标从文字里剥掉
 _图标正则 = re.compile(
@@ -675,6 +676,7 @@ class SettingsMixin:
                                colors=("#e53935", "#c62828"),
                                width=90, height=30,
                                font=("微软雅黑", 9, "bold")).pack(side="right")
+        pack_scene(row, "workshop", px(44))
 
         self._refresh_button_tree()
         self._theme_settings_tree()

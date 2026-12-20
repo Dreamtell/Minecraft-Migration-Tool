@@ -18,6 +18,7 @@ from shiboken6 import isValid
 
 from ui import qt_big_view as Q
 from ui.qt_win import fit_window
+from ui.qt_scenery import Scenery
 from ui.qt_big_view import (AnimButton, CardDelegate, CardModel,
                             Entry, OverviewBar, ScrollProgress, SmoothCards,
                             SmoothTable, TableDelegate, _header_qss, _mix,
@@ -349,7 +350,8 @@ class QtDiffView(QtWidgets.QWidget):
         bar.addWidget(self.title_label)
         self.tag_label = QtWidgets.QLabel("PySide6")
         bar.addWidget(self.tag_label)
-        bar.addStretch(1)
+        self.scene = Scenery("towers", th)
+        bar.addWidget(self.scene, 1)
         self.hint_tag = QtWidgets.QLabel(tr("🪟 系统原生窗口"))
         bar.addWidget(self.hint_tag)
         lay.addLayout(bar)
@@ -538,6 +540,7 @@ class QtDiffView(QtWidgets.QWidget):
     def _apply_style(self):
         th = self.theme
         self.frame.setStyleSheet("#root{background:%s;}" % th.get("bg", "#ffffff"))
+        self.scene.set_theme(th)
         for button in self.frame.findChildren(AnimButton):
             button.theme = th
             button.update()

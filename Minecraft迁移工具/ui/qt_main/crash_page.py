@@ -54,6 +54,7 @@ from ui.qt_main.dialog_style import theme_for  # noqa: E402
 from ui.qt_main.grad_button import GradientButton, tk  # noqa: E402
 from ui.qt_main.smooth import SmoothList, SmoothScrollArea  # noqa: E402
 from ui.qt_win import fit_window  # noqa: E402
+from ui.qt_scenery import Scenery  # noqa: E402
 from utils import fx, i18n  # noqa: E402
 from utils.i18n import tr, trf, trp  # noqa: E402
 
@@ -478,6 +479,8 @@ class InfoCard(_CardBase):
         self.title_label.setStyleSheet("color: %s; background: transparent;" % c["fg"])
         self.body_label.setStyleSheet(
             "color: %s; background: transparent; font-size: 9pt;" % c["muted"])
+        for scene in self.findChildren(Scenery):
+            scene.set_theme(self._theme)
 
 
 # ======================================================================
@@ -973,10 +976,10 @@ class CrashWindow(QtWidgets.QDialog):
                        tr("支持 latest.log、debug.log、崩溃报告和 hs_err 文件。"))
         empty = self.cards[0]
         empty.layout().insertStretch(0)
-        symbol = QtWidgets.QLabel(empty)
-        symbol.setPixmap(QtGui.QIcon(icons._sprite("📄", 128, "#ffffff")).pixmap(
-            QtCore.QSize(60, 60), self.devicePixelRatioF()))
-        empty.layout().insertWidget(1, symbol, 0, QtCore.Qt.AlignCenter)
+        # 滚动区按卡片的 heightForWidth 决定是否滚动。先排提示，再把余高给插画。
+        scene = Scenery("workshop", self._theme, 144)
+        scene.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Ignored)
+        empty.layout().insertWidget(1, scene, 1)
         empty.layout().addStretch()
         self.cards_layout.setStretch(0, 1)
         self.cards_layout.setStretch(1, 0)

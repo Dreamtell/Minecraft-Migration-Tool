@@ -24,6 +24,7 @@ from pathlib import Path
 from tkinter import messagebox
 from ui.dialogs import ProgressWindow, ScanProgressWindow, ask_migrate_confirm
 from ui.migration_notice import migration_notice
+from ui.tk_scenery import pack_scene
 from ui.mw_common import (
     _SCAN_DONE, _UI_PUMP_BUDGET_MS, _UI_PUMP_MAX_ITEMS, _UI_PUMP_MS,
     _center_window, _file_task_lock, _grad_width,
@@ -883,6 +884,7 @@ class MigrationMixin:
         删钮 = create_gradient_button(底, trp("删除这份档案"), 删当前, colors=("#e53935", "#b71c1c"))
         删钮.pack(side="left")
         create_gradient_button(底, "✕ 关闭", lambda: 顶.destroy()).pack(side="right")
+        pack_scene(底, "archive", px(48))
 
         if 记录:
             选中(0)

@@ -37,6 +37,7 @@ if _QT_DIR.is_dir() and str(_QT_DIR) not in sys.path:
 from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
 from ui.qt_main import look  # noqa: E402
+from ui.qt_scenery import draw_scenery  # noqa: E402
 from ui.qt_main.chunk_tools import ChunkTools  # noqa: E402
 from ui.qt_main.chunk_motion import MotionButton, MotionMenu, PulseLabel, ToolDialog  # noqa: E402
 from ui.qt_main.dialog_style import theme_for  # noqa: E402
@@ -1340,6 +1341,10 @@ class ChunkPreview(QtWidgets.QWidget):
         painter.drawText(-self.width() // 2, 74, self.width(), 24, QtCore.Qt.AlignCenter,
                          tr(self.EMPTY_TEXT))
         painter.restore()
+        # 只装饰打开存档前的留白。缩小时优先保留操作提示。
+        height = min(130, self.height() // 2 - 126)
+        area = QtCore.QRect(0, self.height() - height - 16, self.width(), height)
+        draw_scenery(painter, area, "falls", look.is_dark(self._theme))
 
     def _visible_pixels(self, coord, pixmap):
         """放大后，区域有方块不代表落在视野里的部分也有方块。"""
