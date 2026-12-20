@@ -112,6 +112,80 @@ class SettingsBgTests(unittest.TestCase):
             d._bg_on_screen()
             self.assertFalse(d._bg_timer.isActive())
 
+    def test_only_own_playing_video_splits_raster_work_across_ticks(self):
+        from unittest.mock import Mock, patch
+        from ui.qt_main import backdrop
+        d = self.d
+        d.show()
+        pump(60)
+        video = Mock()
+        video.is_video.return_value = True
+        video.is_playing.return_value = True
+        installed = [(self.host, video, None)]
+        with patch.object(backdrop, "_INSTALLED", installed), \
+                patch("ui.qt_gpu.active", return_value=False), \
+                patch.object(d._bg, "paint", wraps=d._bg.paint) as paint, \
+                patch.object(d, "update") as update:
+            d._bg_tick()
+            self.assertTrue(d._bg_frame_ready)
+            self.assertIsNotNone(d._bg_frame_pm)
+            update.assert_not_called()
+            d._bg_tick()
+            d._raster_background()
+            update.assert_called_once()
+            self.assertEqual(paint.call_count, 1)
+            video.is_playing.return_value = False
+            d._bg_tick()
+            self.assertFalse(d._bg_frame_ready)
+            installed[0] = (object(), video, None)
+            video.is_playing.return_value = True
+            d._bg_tick()
+            self.assertFalse(d._bg_frame_ready)
+
+    def test_moving_freezes_starfield_until_last_move_settles(self):
+        d = self.d
+        d.show()
+        pump(50)
+        before = d._bg._t
+        for x in (12, 31, 57):
+            d.move(x, 50)
+            self.assertFalse(d._bg_timer.isActive())
+            self.assertTrue(d._move_settled.isActive())
+            d._bg_on_screen()
+            d._bg_tick()
+            self.assertEqual(d._bg._t, before)
+        pump(200)
+        self.assertTrue(d._bg_timer.isActive())
+        self.assertFalse(d._move_settled.isActive())
+        self.assertGreater(d._bg._t, before)
+
+    def test_move_resume_does_not_restart_hidden_or_disabled_background(self):
+        d = self.d
+        d.show()
+        d.move(40, 50)
+        self.assertTrue(d._move_settled.isActive())
+        d.hide()
+        self.assertFalse(d._move_settled.isActive())
+        d.show()
+        d.move(80, 50)
+        self.assertTrue(d._move_settled.isActive())
+        d._live({"fx_level": "off"})
+        pump(150)
+        self.assertFalse(d._move_settled.isActive())
+        self.assertFalse(d._bg_timer.isActive())
+
+    def test_restore_after_move_resumes_only_visible_background(self):
+        d = self.d
+        d.show()
+        d.move(33, 77)
+        d.showMinimized()
+        pump(150)
+        self.assertFalse(d._bg_timer.isActive())
+        self.assertFalse(d._move_settled.isActive())
+        d.showNormal()
+        pump(200)
+        self.assertTrue(d._bg_timer.isActive())
+
     def test_tab_slide_yields_background_and_releases_stale_snapshot(self):
         from unittest.mock import patch
         d = self.d
@@ -140,7 +214,6 @@ class SettingsBgTests(unittest.TestCase):
             self.assertTrue(d._bg_timer.isActive())
 
     def test_pixel_wheel_dismisses_slide_before_background_tick(self):
-        from PySide6.QtTest import QTest
         from unittest.mock import patch
         d = self.d
         d.show()
@@ -150,7 +223,12 @@ class SettingsBgTests(unittest.TestCase):
             slide = d._page_slide
             self.assertTrue(slide.isVisible())
             pos = slide.mapTo(d, QtCore.QPoint(10, 35))
-            QTest.wheelEvent(d.windowHandle(), pos, QtCore.QPoint(), QtCore.QPoint(0, -9))
+            # QTest.wheelEvent 对窗口坐标又做一次 DPI 换算，150% 时会落到快照之外。
+            # 直接把逻辑坐标的像素滚轮送到同一个窗口句柄，保留正常命中和分发。
+            APP.sendEvent(d.windowHandle(), QtGui.QWheelEvent(
+                QtCore.QPointF(pos), QtCore.QPointF(d.mapToGlobal(pos)),
+                QtCore.QPoint(0, -9), QtCore.QPoint(), QtCore.Qt.NoButton,
+                QtCore.Qt.NoModifier, QtCore.Qt.NoScrollPhase, False))
             self.assertFalse(slide.isVisible())
             self.assertIsNone(slide.pix)
             self.assertEqual(slide.anim.state(), QtCore.QAbstractAnimation.Stopped)
@@ -191,6 +269,18 @@ class SettingsBgTests(unittest.TestCase):
         self.assertEqual(len(self.d._bg._segs), 60)
 
     # ---------------------------------------------------------------- 鼠标
+    def test_neighbor_cells_match_pair_distance_and_retention_rules(self):
+        from ui.qt_main.settings_bg import SettingsBg
+        bg = SettingsBg(DARK_THEME, "full", 1.)
+        # 跨格、负位置、等距及恰好到保留距离的边界。每点最多连两条。
+        bg._segs = [dict(x=x / 100, y=0.) for x in (-1, 1, 3, 69, 71, 130, 200)]
+        bg._pairs = {(4, 5): 50., (5, 6): 50.}
+        bg._update_pairs(100, 100)
+        self.assertEqual(set(bg._pairs), {(0, 1), (1, 2), (0, 2), (3, 4), (4, 5)})
+        bg._pairs.clear()
+        bg._update_pairs(100, 100)
+        self.assertNotIn((4, 5), bg._pairs)
+
     def test_mouse_attracts_lines(self):
         """鼠标停在中间若干帧后，应当有几条线被牵住（demo 的核心手感）。"""
         bg = self.d._bg

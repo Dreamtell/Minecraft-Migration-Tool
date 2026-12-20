@@ -416,6 +416,11 @@ def gpu_video_for(win) -> bool:
     return any(w is win and bd._video_layer is not None for w, bd, _ in _INSTALLED)
 
 
+def video_playing_for(win) -> bool:
+    """只有实际播放的视频才需要其他动画让路，包括硬件不可用时的普通绘制。"""
+    return any(w is win and bd.is_video() and bd.is_playing() for w, bd, _ in _INSTALLED)
+
+
 def is_active_for(win) -> bool:
     """这个窗口自己有没有背景图。
 
@@ -512,6 +517,39 @@ def _cover_crop(pm, tw, th):
         ch = max(1, min(h, int(round(w / want * _MAX_OVERFLOW))))
         return pm.copy(0, (h - ch) // 2, w, ch)
     return pm
+
+
+# 只在 GUI 线程上由正在播放的壁纸持有。Windows 的定时器策略是进程级的。
+_precise_videos = 0
+_owns_timer_policy = False
+
+
+def _respect_timer_resolution(enable: bool) -> bool:
+    """让 Windows 11 在窗口失去前台时仍遵守已有的 timeBeginPeriod 请求。"""
+    if os.name != "nt":
+        return False
+    import ctypes
+    try:
+        kernel = ctypes.WinDLL("kernel32")
+        process = ctypes.c_void_p(-1)  # GetCurrentProcess() 伪句柄
+        power_throttling = 4  # ProcessPowerThrottling
+        ignore_timers = 0x4  # PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+        # PROCESS_POWER_THROTTLING_STATE: Version, ControlMask, StateMask。
+        state = (ctypes.c_uint32 * 3)(1, 0, 0)
+        args = (process, power_throttling, ctypes.byref(state), ctypes.sizeof(state))
+        if not kernel.GetProcessInformation(*args):
+            return False
+        # IGNORE 位在 ControlMask 中置位、StateMask 中清零才是“遵守精度请求”。
+        # 不接管已有的显式策略，也不改执行速度等其他电源设置。
+        if state[2] & ignore_timers or bool(state[1] & ignore_timers) == enable:
+            return False
+        if enable:
+            state[1] |= ignore_timers
+        else:
+            state[1] &= ~ignore_timers
+        return bool(kernel.SetProcessInformation(*args))
+    except (AttributeError, OSError):
+        return False  # 旧版 Windows 仍使用普通的 1ms 定时器请求。
 
 
 class _VideoWorker(QtCore.QObject):
@@ -887,18 +925,22 @@ class Backdrop(QtWidgets.QWidget):
 
     def _hold_timer_prec(self, on: bool):
         """动态壁纸正在播放时抬高系统定时器精度到 1ms，避免 Windows 15.6ms 调度抖动。"""
-        on = bool(on)
+        global _precise_videos, _owns_timer_policy
         if on == self._prec_held:
             return
+        from utils import anim
+        if on:
+            if not _precise_videos:
+                _owns_timer_policy = _respect_timer_resolution(True)
+            _precise_videos += 1
+            anim.hold()
+        else:
+            anim.release()
+            _precise_videos -= 1
+            if not _precise_videos and _owns_timer_policy:
+                _respect_timer_resolution(False)
+                _owns_timer_policy = False
         self._prec_held = on
-        try:
-            from utils import anim as _anim
-            if on:
-                _anim.hold()
-            else:
-                _anim.release()
-        except Exception:
-            self._prec_held = False
 
     def _start_video_layer(self, worker):
         if not qt_gpu.enabled("VIDEO"):
@@ -1275,7 +1317,7 @@ class Backdrop(QtWidgets.QWidget):
                 pass
 
     def sync_playback(self):
-        """按窗口可见/激活状态与特效档位同步播放/暂停。"""
+        """按窗口可见性与特效档位同步播放/暂停，失焦不降视频帧率。"""
         if not self.is_animated():
             return
         want = self._should_play()
@@ -1310,6 +1352,7 @@ class Backdrop(QtWidgets.QWidget):
             try:
                 if want:
                     self._player.play()
+                    self._hold_timer_prec(True)
                     self._playing = True
                 elif self._want_first_frame and self._video_img.isNull():
                     # 刚切视频时窗口可能未激活或 fx=off：先解码出一帧静态首帧再立刻暂停

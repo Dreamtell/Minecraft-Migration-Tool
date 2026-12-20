@@ -58,6 +58,81 @@ def _pump(ms=50):
 
 
 @unittest.skipUnless(mm, "未安装 QtMultimedia 或 QtOpenGL")
+class VideoTimingTests(unittest.TestCase):
+    def test_windows_policy_only_claims_an_unmanaged_timer_bit(self):
+        import ctypes
+        kernel = mock.Mock()
+        masks = [1, 1]  # 已有执行速度策略
+
+        def read(_proc, _kind, state, _size):
+            state._obj[1:] = masks
+            return 1
+
+        def write(_proc, _kind, state, _size):
+            masks[:] = state._obj[1:]
+            return 1
+
+        kernel.GetProcessInformation.side_effect = read
+        kernel.SetProcessInformation.side_effect = write
+        with mock.patch.object(backdrop, "os") as system, \
+                mock.patch.object(ctypes, "WinDLL", return_value=kernel, create=True):
+            system.name = "nt"
+            self.assertTrue(backdrop._respect_timer_resolution(True))
+            self.assertEqual(masks, [5, 1])  # 控制 IGNORE，但不启用 IGNORE
+            self.assertFalse(backdrop._respect_timer_resolution(True))
+            self.assertTrue(backdrop._respect_timer_resolution(False))
+            self.assertEqual(masks, [1, 1])
+            masks[:] = [4, 4]
+            self.assertFalse(backdrop._respect_timer_resolution(True))
+            kernel.GetProcessInformation.side_effect = OSError()
+            self.assertFalse(backdrop._respect_timer_resolution(True))
+            self.assertEqual(kernel.SetProcessInformation.call_count, 2)
+
+    def test_visible_videos_share_policy_until_last_pause(self):
+        from utils import anim
+        a, b = backdrop.Backdrop(), backdrop.Backdrop()
+        for bg in (a, b):
+            self.addCleanup(bg.deleteLater)
+        with mock.patch.object(backdrop, "_respect_timer_resolution", return_value=True) as policy, \
+                mock.patch.object(anim, "hold") as hold, mock.patch.object(anim, "release") as release:
+            try:
+                for bg in (a, b):
+                    bg._video_active = True
+                    bg._player = mock.Mock()
+                    with mock.patch.object(bg, "_should_play", return_value=True):
+                        bg.sync_playback()
+                        bg.sync_playback()
+                a._pause_media()
+                a.stop_media()
+                policy.assert_called_once_with(True)
+                b.stop_media()
+                self.assertEqual(policy.call_args_list, [mock.call(True), mock.call(False)])
+                self.assertEqual(hold.call_count, 2)
+                self.assertEqual(release.call_count, 2)
+            finally:
+                a.stop_media()
+                b.stop_media()
+
+    def test_inactive_decorations_yield_but_hover_and_focus_still_respond(self):
+        from ui.qt_main.grad_button import GradientButton
+        win = W.QWidget()
+        self.addCleanup(win.deleteLater)
+        btn = GradientButton(parent=win)
+        with mock.patch.object(win, "isVisible", return_value=True), \
+                mock.patch.object(win, "isActiveWindow", return_value=False) as active, \
+                mock.patch.object(btn, "underMouse", return_value=False) as hover, \
+                mock.patch.object(btn, "update") as update:
+            btn._update_decoration(1.)
+            btn._update_decoration(1.004)
+            self.assertEqual(update.call_count, 1)
+            hover.return_value = True
+            btn._update_decoration(1.008)
+            active.return_value = True
+            hover.return_value = False
+            btn._update_decoration(1.012)
+            self.assertEqual(update.call_count, 3)
+
+
 class PlaneTests(unittest.TestCase):
     def test_copy_unmaps_and_preserves_stride_and_chroma(self):
         for planar in (False, True):

@@ -65,8 +65,12 @@ class GpuTests(unittest.TestCase):
                 self.assertEqual(config_schema.normalize_ui_gpu(invalid), "auto")
             CFG.write_text("{}", encoding="utf-8")
             self.assertEqual({k for k in FEATURES if gpu.enabled(k)}, set(FEATURES[:4]))
+            self.assertTrue(gpu.enabled("ANIMATION", allow_auto=True))
+            with patch.dict(os.environ, MCTOOL_ANIMATION_GPU="0"):
+                self.assertFalse(gpu.enabled("ANIMATION", allow_auto=True))
             os.environ["MCTOOL_UI_GPU"] = "0"
             self.assertFalse(any(map(gpu.enabled, FEATURES)))
+            self.assertFalse(gpu.enabled("ANIMATION", allow_auto=True))
             os.environ["MCTOOL_UI_GPU"] = "1"
             self.assertTrue(all(map(gpu.enabled, FEATURES)))
             for key in FEATURES:
@@ -140,6 +144,25 @@ class GpuTests(unittest.TestCase):
         self.assertNotEqual(last.cacheKey(), delegate.row_tile(59, 300, 1.25, True).cacheKey())
         delegate.set_records([])
         self.assertFalse(delegate._tiles)
+
+    @unittest.skipUnless(DESKTOP, "需要 Windows 桌面 OpenGL")
+    def test_auto_settings_use_canvas_with_hardware_video_only(self):
+        win = self.own(W.QWidget())
+        with patch.object(gpu, "_startup_mode", return_value="auto"), \
+                patch.object(settings.backdrop, "gpu_video_for", return_value=False) as video:
+            cfg = {"theme": "dark", "fx_level": "full"}
+            plain = self.own(settings.SettingsDialog(win, cfg))
+            self.assertIsNone(plain._bg_canvas)
+            video.return_value = True
+            dialog = self.own(settings.SettingsDialog(win, cfg))
+            dialog.show()
+            pump(100)
+            self.assertTrue(gpu.active(dialog._bg_canvas))
+            dialog.move(50, 70)
+            self.assertFalse(dialog._bg_timer.isActive())
+            pump(200)
+            self.assertTrue(dialog._bg_timer.isActive())
+            self.assertFalse(dialog._bg_canvas.grabFramebuffer().isNull())
 
     @unittest.skipUnless(DESKTOP, "需要 Windows 桌面 OpenGL")
     def test_settings_uses_one_canvas_and_can_fall_back_during_slide(self):

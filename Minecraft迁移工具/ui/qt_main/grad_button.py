@@ -335,13 +335,15 @@ class GradientButton(QtWidgets.QPushButton):
         self.update()
 
     def _update_decoration(self, now):
-        # 即使没有视频，三个空闲按钮也会占用滚动帧预算。相位照常推进，
-        # 清单和日志滚动时仅限制装饰重绘，交互和忙态不降频。
+        # 失焦后也不要让三个高刷装饰反复触发全窗合成，给视频和子窗口留时间。
+        # 相位照常推进，悬停、按压、扫描忙态不降频。
         win = self.window()
-        if (not self.underMouse() and not self.isDown()
-                and not getattr(self, "_holo_scanning", False)
-                and not getattr(self, "_radar_scanning", False)
-                and main_list_scrolling(win)):
+        inactive = win.isVisible() and not win.isActiveWindow()
+        scanning = (getattr(self, "_holo_scanning", False)
+                    or getattr(self, "_radar_scanning", False))
+        if (not self.isDown() and not scanning
+                and (inactive or not self.underMouse())
+                and (inactive or main_list_scrolling(win))):
             if now - getattr(self, "_last_decoration", 0.0) < 1 / 30:
                 return
         self._last_decoration = now
@@ -741,6 +743,7 @@ class HoloGradientButton(GradientButton):
         self._holo_star_phase = 0.0     # 连续积分的星芒相位（切换扫描态不跳相）
         self._holo_scanning = False
         self._holo_last = time.perf_counter()
+        self._holo_window_active = None
         self._holo_prec = _HoloPrecGuard()
         self._holo_timer = QtCore.QTimer(self)
         self._holo_timer.setTimerType(QtCore.Qt.PreciseTimer)
@@ -778,12 +781,17 @@ class HoloGradientButton(GradientButton):
             self._holo_prec.release()
             return
         # 悬停或扫描忙态时加 anim.hold() 跑满屏刷新率；待机也用平滑帧率不卡顿
-        fast = bool(self._holo_scanning or self._t > 0.01 or self.underMouse())
+        active = bool(self.window().isActiveWindow())
+        self._holo_window_active = active
+        fast = bool(self._holo_scanning
+                    or (active and (self._t > 0.01 or self.underMouse())))
         try:
             from utils import anim
             ms = max(1, int(anim.frame_ms(self.window())))
         except Exception:
             ms = 8
+        if not active and not self._holo_scanning:
+            ms = max(33, ms)
         if fast:
             self._holo_prec.acquire()
         else:
@@ -798,6 +806,8 @@ class HoloGradientButton(GradientButton):
         if not self.isVisible():
             self.sync_fx()
             return
+        if bool(self.window().isActiveWindow()) != self._holo_window_active:
+            self.sync_fx()
         now = time.perf_counter()
         dt = min(0.05, max(1e-4, now - self._holo_last))
         self._holo_last = now
@@ -979,6 +989,7 @@ class RadarGradientButton(GradientButton):
         self._radar_cycle = 0.0         # 0..1 连续积分的雷达扫描周期（两端完全出界，零跳变）
         self._radar_scanning = False
         self._radar_last = time.perf_counter()
+        self._radar_window_active = None
         self._radar_prec = _HoloPrecGuard()
         self._radar_timer = QtCore.QTimer(self)
         self._radar_timer.setTimerType(QtCore.Qt.PreciseTimer)
@@ -1014,12 +1025,17 @@ class RadarGradientButton(GradientButton):
                 self._radar_timer.stop()
             self._radar_prec.release()
             return
-        fast = bool(self._radar_scanning or self._t > 0.01 or self.underMouse())
+        active = bool(self.window().isActiveWindow())
+        self._radar_window_active = active
+        fast = bool(self._radar_scanning
+                    or (active and (self._t > 0.01 or self.underMouse())))
         try:
             from utils import anim
             ms = max(1, int(anim.frame_ms(self.window())))
         except Exception:
             ms = 8
+        if not active and not self._radar_scanning:
+            ms = max(33, ms)
         if fast:
             self._radar_prec.acquire()
         else:
@@ -1034,6 +1050,8 @@ class RadarGradientButton(GradientButton):
         if not self.isVisible():
             self.sync_fx()
             return
+        if bool(self.window().isActiveWindow()) != self._radar_window_active:
+            self.sync_fx()
         now = time.perf_counter()
         dt = min(0.05, max(1e-4, now - self._radar_last))
         self._radar_last = now

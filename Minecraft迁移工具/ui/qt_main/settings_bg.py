@@ -330,15 +330,18 @@ class SettingsBg:
         pos = [(sg["x"] * w, sg["y"] * h) for sg in self._segs]
         R_ADD, R_KEEP = self._u(52.0), self._u(70.0)
         cand = []
-        for i in range(n):
-            xi, yi = pos[i]
-            for j in range(i + 1, n):
-                dx = pos[j][0] - xi
-                dy = pos[j][1] - yi
-                d = math.hypot(dx, dy)
-                if d < R_KEEP:
-                    cand.append((d, i, j))
-        cand.sort(key=lambda t: t[0])
+        # 格宽取最大保留半径，跨两格的点一定不会连线。满档不再每次算近两万对距离。
+        cells = {}
+        for j, (x, y) in enumerate(pos):
+            cx, cy = math.floor(x / R_KEEP), math.floor(y / R_KEEP)
+            for col in (cx - 1, cx, cx + 1):
+                for row in (cy - 1, cy, cy + 1):
+                    for i in cells.get((col, row), ()):
+                        d = math.hypot(x - pos[i][0], y - pos[i][1])
+                        if d < R_KEEP:
+                            cand.append((d, i, j))
+            cells.setdefault((cx, cy), []).append(j)
+        cand.sort()  # 等距仍按原来的 (i, j) 顺序挑选，避免连接对象闪变
         deg = [0] * n
         pairs = {}
         for d, i, j in cand:
@@ -483,17 +486,17 @@ class SettingsBg:
         lc = QtGui.QColor(base)
         lc.setAlphaF(min(1.0, 0.22 * k))
         max_pair = self._u(80.0)
-        pair_path = QtGui.QPainterPath()
+        # 用批量直线而不是跨全窗的描边路径，避免软件绘制为大量离散短线做路径求交。
+        links = []
         for (i, j), d in self._pairs.items():
             if d > max_pair:
                 continue          # 超过阈值一律不画，避免横穿半个窗口的怪线
-            pair_path.moveTo(QtCore.QPointF(self._segs[i]["x"] * w,
-                                            self._segs[i]["y"] * h))
-            pair_path.lineTo(QtCore.QPointF(self._segs[j]["x"] * w,
-                                            self._segs[j]["y"] * h))
+            a, b = self._segs[i], self._segs[j]
+            links.append(QtCore.QLineF(a["x"] * w, a["y"] * h, b["x"] * w, b["y"] * h))
         p.setPen(QtGui.QPen(lc, 0.8))
         p.setBrush(QtCore.Qt.NoBrush)
-        p.drawPath(pair_path)
+        if links:
+            p.drawLines(links)
 
         # 拖尾（只有被鼠标牵住的才有）
         for sg in self._segs:
@@ -513,8 +516,8 @@ class SettingsBg:
                 p.drawLine(QtCore.QPointF(tr[j - 1][0] * w, tr[j - 1][1] * h),
                            QtCore.QPointF(tr[j][0] * w, tr[j][1] * h))
 
-        # 线段本体：没被吸住的合并成一条 QPainterPath 一次画完
-        cold = QtGui.QPainterPath()
+        # 线段本体：没被吸住的一次画完
+        cold = []
         hot = []
         for i, sg in enumerate(self._segs):
             x, y = sg["x"] * w, sg["y"] * h
@@ -524,8 +527,7 @@ class SettingsBg:
             if pull > 0.02 or i in self._mouse_links:
                 hot.append((i, sg, x, y, dx, dy, pull))
             else:
-                cold.moveTo(x - dx, y - dy)
-                cold.lineTo(x + dx, y + dy)
+                cold.append(QtCore.QLineF(x - dx, y - dy, x + dx, y + dy))
 
         pc = QtGui.QColor(base)
         pc.setAlphaF(min(1.0, 0.34 * k))
@@ -534,7 +536,8 @@ class SettingsBg:
         ppen.setCapStyle(QtCore.Qt.RoundCap)
         p.setPen(ppen)
         p.setBrush(QtCore.Qt.NoBrush)
-        p.drawPath(cold)
+        if cold:
+            p.drawLines(cold)
 
         for i, sg, x, y, dx, dy, pull in hot:
             linked = i in self._mouse_links
