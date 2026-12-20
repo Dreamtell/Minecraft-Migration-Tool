@@ -214,9 +214,8 @@ class _WinBase(unittest.TestCase):
 
     def dialog(self):
         from ui.qt_main.history import HistoryDialog
-        d = HistoryDialog(self.w)
-        self.addCleanup(d.deleteLater)
-        return d
+        # 已关闭的对话框由 Qt 释放，仍打开的随 tearDown 里的父窗口一起销毁。
+        return HistoryDialog(self.w)
 
 
 class HistoryDialogViewTests(_WinBase):
@@ -305,6 +304,11 @@ class HistoryDialogViewTests(_WinBase):
             self.assertFalse(d.close_btn.isEnabled())
             d.reject()
             self.assertTrue(d.isVisible())
+            with mock.patch.object(QtWidgets.QMessageBox, "warning") as warning:
+                self.assertFalse(d.close())
+                warning.assert_called_once()
+            self.assertTrue(d.isVisible())
+            self.assertTrue(self.w._rollback_busy())
         finally:
             d._rb_thread = None
         d.reject()
@@ -615,6 +619,14 @@ class HistoryDialogScrollResetTests(_WinBase):
         view._sw_target = float(target)
         view._sw_ensure_timer()
 
+    def _pixel_wheel(self, view, dy):
+        from PySide6.QtTest import QTest
+        dialog = view.window()
+        viewport = view.viewport()
+        # QTest 向原生窗口发送物理坐标。高 DPI 下直接传逻辑坐标会命中相邻控件。
+        point = viewport.mapTo(dialog, viewport.rect().center()) * dialog.devicePixelRatioF()
+        QTest.wheelEvent(dialog.windowHandle(), point, QtCore.QPoint(), QtCore.QPoint(0, dy))
+
     def test_switching_records_stops_the_log_scroll(self):
         long = [["INFO", "第 %d 行" % i] for i in range(300)]
         history_store.save_record(rec(id="a", epoch=1.0, log_lines=long))
@@ -637,6 +649,60 @@ class HistoryDialogScrollResetTests(_WinBase):
         pump(80)
         self.assertFalse(getattr(d.list_widget, "_sw_active", False), "刷新后缓动还在跑")
         self.assertEqual(d.list_widget.verticalScrollBar().value(), 0, "刷新后列表跳回旧位置")
+
+    def test_card_paint_reuses_rows_without_copying_logs_through_qt(self):
+        lines = [["INFO", f"row-{i}"] for i in range(2000)]
+        records = [rec(id=str(i), source=f"D:/source-{i}", log_lines=lines) for i in range(12)]
+        with mock.patch.object(history_store, "list_records", return_value=records):
+            d = self._shown_dialog()
+        view = d.list_widget
+        vp = view.viewport()
+        self.assertTrue(vp.autoFillBackground())
+        self.assertIs(d._current(), records[0])
+        self.assertIsNone(view.item(0).data(QtCore.Qt.UserRole + 1))
+        delegate = d.card_delegate
+        vp.grab()
+        with mock.patch.object(delegate, "_draw_card", wraps=delegate._draw_card) as draw:
+            # 强制整屏重画，模拟非整数缩放。只允许为新露出的行排版。
+            for offset in range(1, 16):
+                view.verticalScrollBar().setValue(offset)
+                vp.grab()
+            self.assertLessEqual(draw.call_count, 1)
+            draw.reset_mock()
+            d.search.setText("source-8")
+            vp.grab()
+            self.assertIs(d._current(), records[8])
+            self.assertIs(draw.call_args.args[2], records[8])
+            self.assertEqual(len(d._log_lines), 2000)
+            d.search.clear()
+            self.assertIs(d._current(), records[8])
+            self.assertEqual(view.currentRow(), 8)
+
+    def test_archive_wheel_interrupts_zoom_restore_on_the_first_pixel(self):
+        records = [rec(id=str(i)) for i in range(12)]
+        with mock.patch.object(history_store, "list_records", return_value=records):
+            d = self._shown_dialog()
+        zoom = d._zoom_transition
+        with mock.patch("ui.qt_main.history.fx.anim_scale", return_value=1):
+            d.zoom_btn.click()
+            zoom.anim.setCurrentTime(zoom.anim.duration())
+            d.zoom_btn.click()
+        self.assertTrue(zoom.isVisible())
+        self._pixel_wheel(d.list_widget, -11)
+        self.assertFalse(zoom.isVisible())
+        self.assertIsNone(zoom.normal)
+        self.assertEqual(d.list_widget.verticalScrollBar().value(), 11)
+        self.assertFalse(d.list_widget._sw_busy())
+
+    def test_closing_modal_history_releases_cached_cards_and_busy_hook(self):
+        from ui.qt_main.history import HistoryDialog
+        history_store.save_record(rec())
+        for method in ("close", "reject"):
+            d = HistoryDialog(self.w)
+            QtCore.QTimer.singleShot(0, getattr(d, method))
+            d.exec()
+            self.assertIsNone(self.w._rollback_busy)
+            self.assertFalse(self.w.findChildren(HistoryDialog))
 
     def test_slide_finish_yields_and_pending_batches_follow_selection(self):
         lines = [["INFO", f"row-{i}"] for i in range(2000)]
@@ -662,16 +728,13 @@ class HistoryDialogScrollResetTests(_WinBase):
         self.assertFalse(d._log_timer.isActive())
 
     def test_touchpad_takes_over_history_slide_and_resumes_log_once(self):
-        from PySide6.QtTest import QTest
         lines = [["INFO", f"line-{i}"] for i in range(480)]
         history_store.save_record(rec(id="a", epoch=1, log_lines=lines))
         history_store.save_record(rec(id="b", epoch=2))
         d = self._shown_dialog()
         d.list_widget.setCurrentRow(1)
         self.assertTrue(d.right_host._sliding)
-        viewport = d.log_view.viewport()
-        pos = viewport.mapTo(d, viewport.rect().center())
-        QTest.wheelEvent(d.windowHandle(), pos, QtCore.QPoint(), QtCore.QPoint(0, -11))
+        self._pixel_wheel(d.log_view, -11)
         self.assertEqual(d.log_view.verticalScrollBar().value(), 11)
         self.assertFalse(d.right_host._sliding)
         self.assertIsNone(d.right_host._snap._pix)
@@ -728,11 +791,18 @@ class HistoryDialogScrollResetTests(_WinBase):
 
 
 class HistoryDialogZoomTests(_WinBase):
+    def dialog(self):
+        # 离屏屏幕默认只有 800×800 物理像素，200% 下自动限宽会让右栏宽度为零。
+        d = super().dialog()
+        d.resize(900, 700)
+        return d
+
     def test_zoom_survives_layout_and_reverses_from_visible_frame(self):
         history_store.save_record(rec())
         d = self.dialog()
         d.show()
         pump(200)
+        self.assertGreater(d.log_view.viewport().width(), 0)
         zoom = d._zoom_transition
         with mock.patch("ui.qt_main.history.fx.anim_scale", return_value=1):
             d.zoom_btn.click()

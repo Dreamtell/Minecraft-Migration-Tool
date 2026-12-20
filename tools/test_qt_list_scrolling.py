@@ -216,6 +216,36 @@ class ListScrollingTests(unittest.TestCase):
         self.assertLess(bar.value(), position)
         self.assertEqual(view._sw_target, position - view.wheel_px())
 
+    def test_archive_press_and_keyboard_stop_inertia_before_selecting(self):
+        from ui.qt_main.history import ArchiveListWidget, HistoryCardDelegate
+        view = ArchiveListWidget()
+        self.addCleanup(view.deleteLater)
+        self.addCleanup(view.hide)
+        view.setItemDelegate(HistoryCardDelegate(dict, view))
+        view.addItems([str(i) for i in range(12)])
+        view.resize(340, 430)
+        view.show()
+        APP.processEvents()
+        bar = view.verticalScrollBar()
+        for action in ('press', 'key'):
+            with self.subTest(action=action):
+                view.setCurrentRow(0)
+                bar.setValue(0)
+                wheel(view, angle=-360)
+                view.tick_scroll(view._sw_last + .016)
+                self.assertTrue(view._sw_busy())
+                before = bar.value()
+                point = view.visualItemRect(view.item(1)).center()
+                if action == 'press':
+                    QTest.mousePress(view.viewport(), QtCore.Qt.LeftButton, pos=point)
+                    self.assertFalse(view._sw_busy())
+                    QTest.mouseRelease(view.viewport(), QtCore.Qt.LeftButton, pos=point)
+                else:
+                    QTest.keyClick(view, QtCore.Qt.Key_Down)
+                self.assertEqual(view.currentRow(), 1)
+                self.assertFalse(view.tick_scroll(view._sw_last + .016))
+                self.assertEqual(bar.value(), before)
+
     def test_card_frame_stall_is_smoothed_at_display_rate(self):
         from ui.qt_big_view import SmoothCards
         view = SmoothCards()

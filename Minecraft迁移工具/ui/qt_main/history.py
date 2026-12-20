@@ -24,7 +24,7 @@ from utils import fx, history_store  # noqa: E402
 from ui.qt_frame_anim import FrameAnim, TransitionInput, draw_slide  # noqa: E402
 from ui.qt_button_icons import IconButton  # noqa: E402
 from ui.qt_main.dialog_style import apply_button_styles, set_button_kind, theme_for  # noqa: E402
-from ui.qt_big_view import SmoothTextEdit, _SmoothWheel  # noqa: E402
+from ui.qt_big_view import SmoothTextEdit, _SolidListView  # noqa: E402
 
 # 回滚类别的中文标签(键见 core.migrator._RESTORE_PARTS)
 _PART_LABELS = {
@@ -236,11 +236,12 @@ def _card_name(path):
 class HistoryCardDelegate(QtWidgets.QStyledItemDelegate):
     """时间与模式置顶，第二行展示路径，末行展示结果和耗时。"""
 
-    RECORD_ROLE = QtCore.Qt.UserRole + 1
-
     def __init__(self, theme_getter, parent=None):
         super().__init__(parent)
         self._theme = theme_getter
+        self._tile_theme = {}
+        self._tiles = {}
+        self._records = ()
         self.hover_row = -1
         # 字体与 FontMetrics 只建一次：平滑滚动时 240Hz 触发 paint，每卡 4 次 new QFontMetrics 会拖掉一半帧率
         self._f_time = QtGui.QFont("Microsoft YaHei", 10)
@@ -250,6 +251,13 @@ class HistoryCardDelegate(QtWidgets.QStyledItemDelegate):
         self._fm_time = QtGui.QFontMetrics(self._f_time)
         self._fm_body = QtGui.QFontMetrics(self._f_body)
         self._fm_small = QtGui.QFontMetrics(self._f_small)
+
+    def set_records(self, records):
+        # 与 HistoryDialog 共用筛选后的行序。整份档案放进 Qt 的 item role 会让
+        # 每次取值都把几千行 log_lines 和清单转回 Python，即使只画一条边。
+        self._records = records
+        self.hover_row = -1
+        self._tiles.clear()
 
     def sizeHint(self, option, index):
         # 行高 = 卡片 92 + 卡缝 8(list.setSpacing(0),缝隙在行内,同 Tk 的 y 步进 CARD_H+GAP)
@@ -263,20 +271,37 @@ class HistoryCardDelegate(QtWidgets.QStyledItemDelegate):
         painter.drawText(line, int(align | QtCore.Qt.AlignVCenter), text)
 
     def paint(self, painter, option, index):
-        rec = index.data(self.RECORD_ROLE)
-        if not isinstance(rec, dict):
-            rec = {}
+        row = index.row()
         theme = self._theme() or {}
-        colors = _palette(theme)
-        card = option.rect.adjusted(0, 0, -7, 0)
-        card.setHeight(min(card.height(), CARD_H))
-        if card.width() < 60:
+        if self._tile_theme != theme:
+            self._tile_theme = dict(theme)
+            self._tiles.clear()
+        width = option.rect.width() - 7
+        height = min(option.rect.height(), CARD_H)
+        if width < 60 or height <= 0:
             return
         selected = bool(option.state & QtWidgets.QStyle.State_Selected)
-        hovered = index.row() == self.hover_row
+        hovered = not selected and row == self.hover_row
+        # 分数缩放时 Qt 可能重画整个视口。每行只缓存当前状态，移动时复用文字和圆角。
+        scale = painter.device().devicePixelRatioF()
+        key = (width, height, scale, selected, hovered)
+        cached = self._tiles.get(row)
+        if cached is None or cached[0] != key:
+            rec = self._records[row] if 0 <= row < len(self._records) else {}
+            tile = QtGui.QPixmap(QtCore.QSize(width, height) * scale)
+            tile.setDevicePixelRatio(scale)
+            tile.fill(QtCore.Qt.transparent)
+            with QtGui.QPainter(tile) as p:
+                self._draw_card(p, QtCore.QRect(0, 0, width, height), rec, theme, selected, hovered)
+            self._tiles[row] = key, tile
+        else:
+            tile = cached[1]
+        painter.drawPixmap(option.rect.topLeft(), tile)
+
+    def _draw_card(self, painter, card, rec, theme, selected, hovered):
+        colors = _palette(theme)
         fill = colors["tint" if selected else "hover" if hovered else "panel"]
         edge = colors["accent" if selected else "rail" if hovered else "edge"]
-        painter.save()
         painter.setRenderHint(QtGui.QPainter.Antialiasing)
         painter.setBrush(QtGui.QColor(fill))
         painter.setPen(QtGui.QPen(QtGui.QColor(edge), 1.5 if selected else 1))
@@ -314,11 +339,9 @@ class HistoryCardDelegate(QtWidgets.QStyledItemDelegate):
                                           inner.width() - self._fm_body.horizontalAdvance(duration) - 24)
         self._draw_line(painter, inner.adjusted(13, 0, 0, 0), 72, status, self._f_body, color)
         self._draw_line(painter, inner, 72, duration, self._f_body, muted, QtCore.Qt.AlignRight)
-        painter.restore()
 
 
-
-class ArchiveListWidget(_SmoothWheel, QtWidgets.QListWidget):
+class ArchiveListWidget(_SolidListView, QtWidgets.QListWidget):
     """档案卡列表:默认的列表行为(selectedRow / 键盘 / 滚轮)之外,只多记一个悬停行。
 
     悬停不靠 QSS(`::item:hover` 只能换整块底色,画不出圆角卡),改成把行号交给
@@ -329,6 +352,7 @@ class ArchiveListWidget(_SmoothWheel, QtWidgets.QListWidget):
         super().__init__(parent)
         # 卡片已有完整的圆角选中框，通用竖线会穿过卡片下方的间隙。
         self.setProperty("customRowHighlight", True)
+        self.setUniformItemSizes(True)
         self.setMouseTracking(True)          # 不跟踪就只能等按键才收到 mouseMove
         self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
         # Tk 版是逐像素平滑滚动;按行跳在 92px 的卡片上看得出"跳格"
@@ -345,6 +369,20 @@ class ArchiveListWidget(_SmoothWheel, QtWidgets.QListWidget):
                 self._sw_cancel()
         super().wheelEvent(event)
 
+    def mousePressEvent(self, event):
+        # 按下时就固定指针下的卡片，防止松手时惯性已把下一张滑到指针下。
+        if self._sw_busy():
+            self._sw_cancel()
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event):
+        # 方向键选中相邻的可见行时，Qt 不一定移动滚动条，旧目标仍会把它带出视口。
+        if self._sw_busy() and event.key() in (
+                QtCore.Qt.Key_Up, QtCore.Qt.Key_Down, QtCore.Qt.Key_Home, QtCore.Qt.Key_End,
+                QtCore.Qt.Key_PageUp, QtCore.Qt.Key_PageDown):
+            self._sw_cancel()
+        super().keyPressEvent(event)
+
     def scrollContentsBy(self, dx, dy):
         super().scrollContentsBy(dx, dy)
         viewport = self.viewport()
@@ -354,9 +392,13 @@ class ArchiveListWidget(_SmoothWheel, QtWidgets.QListWidget):
     def _sync_hover(self, pos):
         row = self.indexAt(pos).row() if pos.x() >= 0 else -1
         delegate = self.itemDelegate()
-        if delegate is not None and getattr(delegate, "hover_row", -2) != row:
-            delegate.hover_row = row
-            self.viewport().update()
+        previous = getattr(delegate, "hover_row", -1)
+        if previous == row or delegate is None:
+            return
+        delegate.hover_row = row
+        for changed in (previous, row):
+            if 0 <= changed < self.count():
+                self.update(self.model().index(changed, 0))
 
     def mouseMoveEvent(self, event):
         super().mouseMoveEvent(event)
@@ -556,6 +598,14 @@ class _ZoomTransition(QtWidgets.QWidget):
             self.normal_top = top
             self.inset = dialog.right_host.x() - self.x()
 
+    def _scroll_targets(self):
+        # 还原时快照还盖着左栏和概览。只监听滚动控件，放大按钮仍可中途反向。
+        dialog = self.parentWidget()
+        for view in (dialog.list_widget, dialog.detail, dialog.log_view):
+            yield view
+            yield view.viewport()
+            yield view.verticalScrollBar()
+
     def play(self, scale):
         dialog = self.parentWidget()
         start = self.fraction if self.isVisible() else float(not dialog._zoomed)
@@ -566,7 +616,8 @@ class _ZoomTransition(QtWidgets.QWidget):
         self.anim.setEndValue(end)
         self.fraction = start
         dialog.log_view.document().documentLayout().installEventFilter(self)
-        dialog.log_view.viewport().installEventFilter(self)
+        for target in self._scroll_targets():
+            target.installEventFilter(self)
         self.show()
         self.raise_()
         self.anim.start()
@@ -579,7 +630,8 @@ class _ZoomTransition(QtWidgets.QWidget):
 
     def eventFilter(self, watched, event):
         if isinstance(watched, QtWidgets.QWidget):
-            if event.type() in (QtCore.QEvent.Wheel, QtCore.QEvent.MouseButtonPress):
+            if event.type() in (QtCore.QEvent.Wheel, QtCore.QEvent.MouseButtonPress,
+                                QtCore.QEvent.KeyPress, QtCore.QEvent.TouchBegin):
                 self.finish()
             return False
         # QTextDocument 改宽后用重复定时器分批排版。首屏已截取，剩余批次等快照撤下后继续。
@@ -589,7 +641,8 @@ class _ZoomTransition(QtWidgets.QWidget):
         self.anim.stop()
         if self.normal is not None:
             self.parentWidget().log_view.document().documentLayout().removeEventFilter(self)
-            self.parentWidget().log_view.viewport().removeEventFilter(self)
+            for target in self._scroll_targets():
+                target.removeEventFilter(self)
         self._restore_position()
         self.hide()
         self.normal = self.large = None
@@ -783,6 +836,8 @@ class HistoryDialog(QtWidgets.QDialog):
 
     def __init__(self, window):
         super().__init__(window)
+        # 主窗口每次打开都创建新对话框，关闭后释放档案、日志文档和卡片缓存。
+        self.setAttribute(QtCore.Qt.WA_DeleteOnClose)
         self._main_window = window
         self.records = []
         self._rb_thread = None
@@ -1028,17 +1083,16 @@ class HistoryDialog(QtWidgets.QDialog):
         if keep_row is None:
             keep_row = self.records.index(previous) if previous in self.records else 0
 
-        self.card_delegate.hover_row = -1        # 重建后旧行号已经没意义
         # 先停掉滚轮缓动：否则 clear() 把 value 归零之后，还在跑的那段动画
         # 会把旧目标值重新 setValue 回去，用户点「删除」后列表自己跳回刚才的位置。
         self.list_widget._sw_cancel()
         self.list_widget.blockSignals(True)
         self.list_widget.clear()
+        self.card_delegate.set_records(self.records)
         for rec in self.records:
             item = QtWidgets.QListWidgetItem(str(rec.get("time") or "?"))
             item.setData(QtCore.Qt.AccessibleDescriptionRole, self._record_hint(rec))
             item.setToolTip(item.data(QtCore.Qt.AccessibleDescriptionRole))
-            item.setData(self.card_delegate.RECORD_ROLE, rec)
             self.list_widget.addItem(item)
         self.list_widget.blockSignals(False)
         self._update_header()
@@ -1606,4 +1660,4 @@ class HistoryDialog(QtWidgets.QDialog):
                 self, tr("请稍候"), tr("回滚正在进行,完成后再关闭。"))
             event.ignore()
             return
-        event.accept()
+        super().closeEvent(event)

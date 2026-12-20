@@ -1,5 +1,15 @@
 # Qt 主界面分册（Hand-off · Qt）
 
+### 2026-12-20 迁移档案滚动
+
+`history.py` 的 `HistoryCardDelegate.set_records()` 与窗口共用筛选后的 `records`。
+每次重建列表都要同步行序并清空行图。请勿把整份记录放进 Qt 的 item role，
+否则每次绘制都会把 `log_lines` 和文件清单从 Qt 转回 Python。
+`ArchiveListWidget` 使用实色视口，每格 100 逻辑像素。每行只缓存当前状态的卡片，
+宽度、缩放、主题、选中或悬停变化时重画。点选和键盘导航会停止滚轮惯性。
+还原日志时，左栏、概览和日志收到滚轮即可结束快照。关闭对话框会释放行图和日志文档，
+单纯隐藏仍能重新显示。回归见 `tools/test_qt_main_history_parity.py` 和 `tools/test_qt_list_scrolling.py`。
+
 ### 2026-12-16 迁移历史
 
 `ui/qt_main/history.py` 的 `HistoryDialog` 按窗口主题选择深浅色。Ctrl+F 聚焦档案搜索。
