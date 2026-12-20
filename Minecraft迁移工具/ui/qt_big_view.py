@@ -4,11 +4,8 @@
 （card_list.py 里那一堆 rounded_image / _corner_photo 就是为此存在的），
 Qt 里是原生能力。
 
-运行方式（关键）：
-- 主窗口仍然是 Tk，QApplication 与 Tk mainloop 同进程共存；
-- Tk 用 root.after 定时调用本窗口的 pump()，里面只做 QApplication.processEvents()；
-- 所以 Qt 的所有回调（按钮点击、动画、绘制）都是在 Tk 的 after 回调里被调用的，
-  也就是说它们跑在主线程、且不处于 Tk 的绘制过程中 —— 从这些回调里改 Tk 控件是安全的。
+Qt 主界面直接建窗，Tk 主界面通过 --qt-host 子进程建窗。
+两种入口都使用 Qt 事件循环，批量 JAR 解析交给独立工作进程。
 
 不依赖 Tk：本文件只通过 hooks 里的 write_back 与主窗口交互。
 """
@@ -19,8 +16,10 @@ import difflib
 import importlib.util
 import re
 import sys
+import threading
 import time
 import webbrowser
+from functools import lru_cache
 from pathlib import Path
 
 # 开发期兜底：项目目录或仓库根目录下解压的 PySide6（正式使用应当 pip install PySide6）
@@ -37,7 +36,7 @@ if not _HAS_PYSIDE:                          # pragma: no cover
 
 from PySide6 import QtCore, QtGui, QtWidgets   # noqa: E402
 
-from core.scanner import (get_full_mod_metadata, get_mod_icon,   # noqa: E402
+from core.scanner import (iter_mod_details,                      # noqa: E402
                           guess_tags, split_cn_name,
                           compare_versions, detect_instance_env)
 from core.migrator import _is_safe_path                          # noqa: E402
@@ -53,31 +52,36 @@ try:
     from utils import netmeter  # noqa: F401
 except Exception:
     pass
-from utils.helpers import (begin_bulk_scan, end_bulk_scan,          # noqa: E402
-                           get_icon_path, style_window_hwnd, text_delta,
+from utils.helpers import (get_icon_path, style_window_hwnd, text_delta,  # noqa: E402
                            trace_exc, trace_line)
 # 滚动速度档位表只此一份（Tk 版 SmoothScroller 的 1~5 档），Qt 滚轮缓动直接读它
 from utils.helpers import SmoothScroller as _TkSmoothScroller      # noqa: E402
 # 界面语言：Qt 侧没法包 Tk 那套，靠"包住会显示文字的 Qt API" + 这里显式的 tr()。
 # 中文（默认）时 tr() 原样返回，行为不变；英文时由 ui/qt_host.py 里的 install_qt() 激活。
-from utils.i18n import tr, trf                                      # noqa: E402
+from utils.i18n import tr, trf, trp                                 # noqa: E402
 from ui.qt_win import fit_window                          # noqa: E402
+from ui.qt_frame_anim import FrameAnim, TransitionInput, translate_slide  # noqa: E402
+from ui.qt_project_art import PageEntrance                 # noqa: E402
+from ui import qt_button_icons                             # noqa: E402
+from ui import qt_mod_style as mod_style                   # noqa: E402
+from ui.qt_scenery import Scenery                          # noqa: E402
+from utils import fx                                        # noqa: E402
 # 滚轮缓动的帧节奏：跟随显示器刷新率（本机 4ms），动画期间把系统定时器精度提到 1ms。
 # 只 import 模块、不 from ... import frame_ms：测试里要 monkeypatch 它做 12ms/4ms 对照。
 from utils import anim                                              # noqa: E402
 # 页签：设置窗口那套圆角药丸的 Qt 版（两边长得一样，才是同一套控件）
 
 ROLE_ITEM = QtCore.Qt.UserRole + 1     # 让委托直接拿到 Entry 对象
-CARD_H = 104                            # 卡片高度（固定，才能开启 uniformItemSizes）
+# 高度固定才开得齐 uniformItemSizes（不等高的话滚动范围要逐行问 sizeHint）。
+CARD_H = 78
+CARD_GLIDE_S = 0.120  # 每格三分之二张，兼顾连续翻阅和单帧位移
 CARD_MARGIN = 5
-ICON_PX = 44
-RADIUS = 9
+ICON_PX = 48
+RADIUS = 12
 
-# 双击间隔：直接用 Qt 自己的双击事件（clicked / doubleClicked），不再手写判定。
-# 唯一要调的就是这个数（用户在手感上一点点试出来的，改一个数即可）。
-# 现在的值：两次单击绝不会被并成双击，只有"哒哒"很快的两下才算双击；
-# 慢一点的双击认不出来，那种情况走右键菜单「ℹ 详情」（表格/卡片视图都有）。
+# Qt 主界面直接建窗时可能沿用系统双击间隔。卡片单独使用项目设定的上限。
 DOUBLE_CLICK_MS = 175
+DOUBLE_CLICK_SLOP = 6       # 两次点击的位移阈值（px），超过就不算同一次双击
 
 
 # ---- 关于拖入：Qt 窗口上做不了（三种接法都实测会偶发崩解释器） ----
@@ -117,6 +121,13 @@ def available() -> bool:
     return True
 
 
+def _set_window_icon(window):
+    """Qt 主界面可以直接构造子窗，绕过独立宿主的 ensure_app。"""
+    path = get_icon_path()
+    if path:
+        window.setWindowIcon(QtGui.QIcon(path))
+
+
 # --------------------------------------------------------------------------- #
 # 颜色工具
 # --------------------------------------------------------------------------- #
@@ -130,6 +141,7 @@ def _hex(rgb) -> str:
     return "#%02x%02x%02x" % (r, g, b)
 
 
+@lru_cache(maxsize=512)
 def _mix(c1, c2, t: float) -> str:
     """把 c2 按比例 t 混进 c1（t=0 全是 c1，t=1 全是 c2）。"""
     a, b = _rgb(c1), _rgb(c2)
@@ -203,90 +215,129 @@ def resolve_entry(entry: str, is_mod: bool, mods_dir, config_dir):
     return None
 
 
-def scan_entry(entry: str, is_mod: bool, mods_dir, config_dir, online_tags: bool,
-               source_path: str) -> dict:
-    """扫描单条目，返回元数据 dict（字段与 Tk 版一致）。"""
-    base = {"status": tr("❌ 缺失"), "name": Path(entry).name or entry, "path": str(entry),
+def _inspect_entry(entry, is_mod, mods_dir, config_dir, source_path):
+    """只检查路径和文件大小。缺失条目也要清掉上次扫描的详情。"""
+    base = {"status": "❌ 缺失", "name": Path(entry).name or entry, "path": str(entry),
             "type": "?", "modid": "?", "version": "?", "size": "?", "cn": "", "desc": "",
             "disp": "", "tags": [], "tags_online": False, "icon_path": None}
+    if is_mod:
+        base["cn"], _ = split_cn_name(base["name"])
+    elif source_path:
+        base["path"] = str(Path(source_path) / "config" / entry)
     try:
         obj = resolve_entry(entry, is_mod, mods_dir, config_dir)
-    except Exception:
-        obj = None
-    if obj is None:
-        if is_mod:
-            cn, _en = split_cn_name(Path(entry).name or entry)
-            base["cn"] = cn
-        elif not is_mod and source_path:
-            # config 条目不存在时也给个可信的相对路径
-            base["path"] = str(Path(source_path) / "config" / entry)
-        return base
-    try:
-        if is_mod:
-            info = get_full_mod_metadata(str(obj))
-            cn, _en = split_cn_name(obj.name)
-            desc = str(info.get("description", "") or "").replace("\n", " ").strip()
-            base_tags = ([info.get("mod_type", "")]
-                         if info.get("mod_type") in ("Fabric", "Forge") else []) \
-                        + ([info["env"]] if info.get("env") else [])
-            tags = base_tags + guess_tags(desc, info.get("name", ""), info.get("modid", ""))
-            online = False
-            if online_tags:
-                try:
-                    from core.mod_search import fetch_categories_cached
-                    cats = fetch_categories_cached(info.get("modid") or obj.stem,
-                                                   modid=info.get("modid", ""),
-                                                   name=info.get("name", ""))
-                    if cats:
-                        tags, online = base_tags + cats, True
-                except Exception:
-                    pass
-            try:
-                icon_path = get_mod_icon(str(obj))
-            except Exception:
-                icon_path = None
-            base.update({"status": tr("✅ 存在"), "name": obj.name, "path": str(obj),
-                         "type": info.get("mod_type", "?"), "modid": info.get("modid", "?"),
-                         "version": info.get("version", "?"),
-                         "size": round(obj.stat().st_size / 1024, 1),
-                         "cn": cn, "disp": str(info.get("name") or "").strip(),
-                         "desc": "" if desc in ("无", "未知") else tr(desc),
-                         "tags": tags, "tags_online": online, "icon_path": icon_path})
-        else:
+        if obj is not None:
             size = round(obj.stat().st_size / 1024, 1) if obj.is_file() else ""
-            base.update({"status": tr("✅ 存在"), "name": obj.name, "path": str(obj),
-                         "type": tr("文件夹") if obj.is_dir() else tr("文件"), "modid": "",
-                         "version": "", "size": size, "cn": "", "desc": "",
-                         "icon_path": None})
-    except Exception:
+            base.update(status="✅ 存在", name=obj.name, path=str(obj), size=size)
+            if not is_mod:
+                base.update(type=tr("文件夹") if obj.is_dir() else tr("文件"), modid="", version="")
+    except (OSError, ValueError):
         pass
     return base
 
 
+def _mod_details(info, icon_path):
+    desc = str(info.get("description", "") or "").replace("\n", " ").strip()
+    base_tags = ([info["mod_type"]] if info.get("mod_type") in ("Fabric", "Forge") else [])
+    if info.get("env"):
+        base_tags.append(info["env"])
+    tags = guess_tags(desc, info.get("name", ""), info.get("modid", ""))
+    return {"type": info.get("mod_type", "?"), "modid": info.get("modid", "?"),
+            "version": info.get("version", "?"), "disp": str(info.get("name") or "").strip(),
+            "desc": "" if desc in ("无", "未知") else tr(desc), "tags": base_tags + tags,
+            "tags_online": False, "icon_path": icon_path}, base_tags
+
+
 class _ScanSignals(QtCore.QObject):
-    """QRunnable 不是 QObject，用一个信号载体把结果送回主线程。"""
-    done = QtCore.Signal(object, dict)     # (Entry, meta)
+    batch = QtCore.Signal(object, object)  # 本轮取消标记、[(Entry, 数据, 是否完成)]
+    environment = QtCore.Signal(object, object)
 
 
 class _ScanTask(QtCore.QRunnable):
-    def __init__(self, item, ctx: dict, signals: _ScanSignals):
+    def __init__(self, items, ctx, signals, cancel, detect_env):
         super().__init__()
-        self.item = item
+        self.items = list(items)
         self.ctx = ctx
         self.signals = signals
-        self.setAutoDelete(True)
+        self.cancel = cancel
+        self.detect_env = detect_env
 
-    def run(self):                          # 在 QThreadPool 的工作线程里执行
+    def run(self):
         try:
-            meta = scan_entry(self.item.entry, self.ctx["is_mod"], self.ctx["mods_dir"],
-                              self.ctx["config_dir"], self.ctx["online_tags"],
-                              self.ctx["source_path"])
+            self._scan()
         except Exception:
-            meta = {"status": tr("❌ 缺失")}
+            # 意外 I/O 或解析故障也要让本批退出“检测中”，保留已收到的结果。
+            if not self.cancel.is_set():
+                trace_exc("qt_big_view", "scan")
+                self.signals.batch.emit(self.cancel, [(it, {}, True) for it in self.items])
+
+    def _scan(self):
+        # 先让整份清单的存在性落定，读 JAR 和可选的联网查标签都排在后面。
+        ctx = self.ctx
+        mods = []
+        batch = []
+        for item in self.items:
+            if self.cancel.is_set():
+                return
+            data = _inspect_entry(item.entry, ctx["is_mod"], ctx["mods_dir"],
+                                  ctx["config_dir"], ctx["source_path"])
+            needs_details = ctx["is_mod"] and data["status"] == "✅ 存在"
+            if needs_details:
+                mods.append((item, data["path"]))
+            batch.append((item, data, not needs_details))
+            if len(batch) == 32:
+                self.signals.batch.emit(self.cancel, batch)
+                batch = []
+        if batch:
+            self.signals.batch.emit(self.cancel, batch)
+
+        if self.detect_env and not self.cancel.is_set():
+            try:
+                env = detect_instance_env(ctx["source_path"])
+            except Exception:
+                trace_exc("qt_big_view", "detect_instance_env")
+            else:
+                self.signals.environment.emit(self.cancel, env)
+        if not mods or self.cancel.is_set():
+            return
+        details = iter_mod_details(path for _, path in mods)
+        online = []
+        batch = []
+        for (item, path), (info, icon) in zip(mods, details):
+            if self.cancel.is_set():
+                return
+            data, base_tags = _mod_details(info, icon)
+            if ctx["online_tags"]:
+                online.append((item, path, info, base_tags))
+            batch.append((item, data, not ctx["online_tags"]))
+            if len(batch) == 8:
+                self.signals.batch.emit(self.cancel, batch)
+                batch = []
+        if batch:
+            self.signals.batch.emit(self.cancel, batch)
+        if online and not self.cancel.is_set():
+            # 沿用两路并发。联网慢时，其余卡片仍能先显示本地名称和图标。
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                for _ in pool.map(self._online_tags, online):
+                    if self.cancel.is_set():
+                        break
+
+    def _online_tags(self, request):
+        if self.cancel.is_set():
+            return
+        item, path, info, base_tags = request
+        data = {}
         try:
-            self.signals.done.emit(self.item, meta)
-        except RuntimeError:
+            from core.mod_search import fetch_categories_cached
+            cats = fetch_categories_cached(info.get("modid") or Path(path).stem,
+                                           modid=info.get("modid", ""), name=info.get("name", ""))
+            if cats:
+                data = {"tags": base_tags + cats, "tags_online": True}
+        except Exception:
             pass
+        if not self.cancel.is_set():
+            self.signals.batch.emit(self.cancel, [(item, data, True)])
 
 
 # --------------------------------------------------------------------------- #
@@ -321,13 +372,13 @@ class Entry:
         self.icon_path = None
         self.scanned = False
 
-    def apply(self, meta: dict):
+    def apply(self, meta: dict, complete=True):
         for k, v in meta.items():
             if k in Entry.__slots__ or k in ("status", "name", "path", "type", "modid",
                                               "version", "size", "cn", "disp", "desc",
                                               "tags", "tags_online", "icon_path"):
                 setattr(self, k, v)
-        self.scanned = True
+        self.scanned = complete
 
     # ---- 卡片显示用的派生字段 ----
     @property
@@ -367,18 +418,11 @@ class Store(QtCore.QObject):
         sp = Path(self.source_path) if self.source_path else None
         self.mods_dir = (sp / "mods") if (sp and is_mod) else None
         self.config_dir = (sp / "config") if (sp and not is_mod) else None
-        self._pool = QtCore.QThreadPool()
-        # 6 个并发在 SSD 上换不来多少速度，却让界面线程在 GIL 上排到第 7 位；
-        # 3 个线程总耗时差不多（扫描大部分时间在等磁盘），界面明显更跟手
-        # 2 个线程：jar 元数据解析大量时间在 GIL 里做 Python 层循环，
-        # 并发再高也只是跟界面线程抢 GIL（实测 3 线程比 2 线程更卡）。
-        self._pool.setMaxThreadCount(2)
         self._signals = _ScanSignals()
-        self._signals.done.connect(self._on_scanned)
+        self._signals.batch.connect(self._on_scanned)
+        self._cancel = threading.Event()
         self._pending = set()
-        # 扫描结果先攒着，由窗口按「可见行」节流刷新（见 BigView._flush_rows）
         self._dirty = set()
-        self._gil_lent = False          # 是否已经把 GIL 切换间隔调细（配对 end_bulk_scan）
 
     # ---- 查询 ----
     def ctx(self) -> dict:
@@ -431,37 +475,33 @@ class Store(QtCore.QObject):
         self.rebuild()
 
     # ---- 扫描 ----
-    def _start_scan(self, item):
-        """起一条扫描任务，并保证"有一批在扫"期间 GIL 是让出来的。"""
-        self._pending.add(id(item))
-        if not self._gil_lent:
-            self._gil_lent = True
-            begin_bulk_scan()
-        self._pool.start(_ScanTask(item, self.ctx(), self._signals))
+    def _start_scan(self, items, *, detect_env=False):
+        if not items:
+            return
+        self._pending.update(id(it) for it in items)
+        task = _ScanTask(items, self.ctx(), self._signals, self._cancel, detect_env)
+        QtCore.QThreadPool.globalInstance().start(task)
+
+    def cancel_scan(self):
+        self._cancel.set()
+        self._pending.clear()
+        self._dirty.clear()
 
     def scan_all(self):
+        self.cancel_scan()
+        self._cancel = threading.Event()
         for it in self.items:
             it.scanned = False
-        self._pending = {id(it) for it in self.items}
-        self._dirty.clear()
-        if not self.items:
-            return
-        if not self._gil_lent:
-            self._gil_lent = True
-            begin_bulk_scan()
-        for it in self.items:
-            self._pool.start(_ScanTask(it, self.ctx(), self._signals))
+        self._start_scan(self.items, detect_env=bool(self.source_path))
 
-    def _on_scanned(self, item, meta):
-        item.apply(meta)
-        self._pending.discard(id(item))
-        if not self._pending and self._gil_lent:
-            self._gil_lent = False
-            end_bulk_scan()
-        # 这里**不**直接发 dataChanged：一千条就是一千次重绘请求，扫描还没跑完时
-        # 这些请求全叠在滚动/搜索上，用户感觉就是"检测没完之前窗口特别卡"。
-        # 先按 id 攒着（行号会被排序/搜索改掉），由窗口每 200ms 只刷看得见的那几行。
-        self._dirty.add(id(item))
+    def _on_scanned(self, cancel, batch):
+        if cancel.is_set():
+            return
+        for item, meta, complete in batch:
+            item.apply(meta, complete)
+            if complete:
+                self._pending.discard(id(item))
+            self._dirty.add(id(item))
 
     def take_dirty(self) -> set:
         """取走这轮攒下的"数据变了"的条目 id（取完即清空）。"""
@@ -515,7 +555,7 @@ class Store(QtCore.QObject):
         """右侧总览条的配色：**每个当前显示的行**一个颜色（顺序 = 屏幕上的顺序）。
 
         "正常"的行给 `(色, 半透明)` 淡下去（存在 → 绿、未检测 → 灰），
-        需要一眼看到的给原色：勾选蓝、缺失红、新加橙。
+        原色按优先级显示：缺失或失败红、勾选蓝、新加橙。
         """
         th = dict(theme or {})
         选 = th.get("card_sel_bar", "#2f7fd1")
@@ -527,10 +567,10 @@ class Store(QtCore.QObject):
         出 = []
         for i in self.order:
             it = self.items[i]
-            if it.checked:
-                出.append(选)
-            elif it.status == "❌ 缺失" or it.failed:
+            if it.status == "❌ 缺失" or it.failed:
                 出.append(缺)
+            elif it.checked:
+                出.append(选)
             elif it.is_new:
                 出.append(新)
             elif it.status == "✅ 存在":
@@ -561,8 +601,7 @@ class Store(QtCore.QObject):
             return 0
         self.items.extend(Entry(p, is_new=True) for p in new)
         self.entries_changed()
-        for it in self.items[-len(new):]:
-            self._start_scan(it)
+        self._start_scan(self.items[-len(new):])
         return len(new)
 
     def entries_changed(self):
@@ -625,8 +664,7 @@ class Store(QtCore.QObject):
                         self.rows_removed.emit(前, 前 + 删数 - 1)
                     if 增数:
                         self.rows_inserted.emit(前, 前 + 增数 - 1)
-                for it in 待扫:
-                    self._start_scan(it)
+                self._start_scan(待扫)
                 return len(self.items), True
         # 其余情况（中间改/重排/有过滤）：整份重建
         旧 = {}
@@ -646,8 +684,7 @@ class Store(QtCore.QObject):
             items.append(it)
         self.items = items
         self.entries_changed()
-        for it in 待扫:
-            self._start_scan(it)
+        self._start_scan(待扫)
         return len(items), True
 
     def entry_texts(self) -> list:
@@ -769,6 +806,8 @@ def _combo_qss(th):
 
         "QComboBox:hover { border: 1px solid %s; }"
 
+        "QComboBox::drop-down { width:22px; border:none; }"
+
         "QComboBox QAbstractItemView {"
 
         "  background: %s; color: %s; outline: 0;"
@@ -799,6 +838,27 @@ def _header_qss(th: dict) -> str:
             "QHeaderView::section:hover{background:%s;}"
             % (th.get("ttk_bg", "#eaeaea"), th.get("fg"), th.get("muted_fg"),
                th.get("hover_bg")))
+
+
+def _apply_table_fonts(view):
+    """表格字号对齐 Tk 版 VirtualTable：正文 12pt、表头 12pt 粗、表头高 32、行高 26。
+
+    Tk 建表时是 font=("微软雅黑", 12)、row_height=26、header_height=32，表头用同尺寸
+    粗体（mw_big_view.py:361、ui/virtual_table.py:143/305）。Qt 这边不显式设的话
+    吃的是全局 9pt，和 Tk 一比明显小一圈。
+    """
+    view.setFont(QtGui.QFont("Microsoft YaHei", 12))
+    hh = view.horizontalHeader()
+    hf = QtGui.QFont("Microsoft YaHei", 12)
+    hf.setBold(True)
+    hh.setFont(hf)
+    hh.setFixedHeight(32)
+    vh = view.verticalHeader()
+    # 12pt 的单元格 sizeHint 是 28（文字高 20 + 默认上下各 4 的边距），只设
+    # defaultSectionSize 会被它顶到 28；先封顶 26、再把默认行高压回 26，才和
+    # Tk 的 row_height=26 一致（顺序不能反：封顶前已经排好版的行不会被回头改小）
+    vh.setMaximumSectionSize(26)
+    vh.setDefaultSectionSize(26)                        # 行高保持 Tk 的 26
 
 
 class NetUsageChart(QtWidgets.QWidget):
@@ -834,7 +894,7 @@ class NetUsageChart(QtWidgets.QWidget):
             y = 上边 + 图高 * k / 4.0
             p.drawLine(左, int(y), 左 + 图宽, int(y))
         p.setPen(QtGui.QColor(self.theme.get("muted_fg", "#9a9a9a")))
-        p.setFont(QtGui.QFont("微软雅黑", 8))
+        p.setFont(QtGui.QFont("Microsoft YaHei", 8))
         p.drawText(QtCore.QRectF(0, 上边 - 6, 左 - 4, 14),
                    int(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter),
                    netmeter.format_bytes(最大))
@@ -858,7 +918,7 @@ class NetUsageChart(QtWidgets.QWidget):
             p.setPen(QtGui.QPen(QtGui.QColor(色), 2))
             p.drawPath(路径)
         # 图例
-        p.setFont(QtGui.QFont("微软雅黑", 8))
+        p.setFont(QtGui.QFont("Microsoft YaHei", 8))
         p.setPen(QtGui.QColor("#66bb6a"))
         p.drawText(QtCore.QRectF(左, 上边 - 2, 60, 14),
                    int(QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter), tr("↓ 下行"))
@@ -868,12 +928,7 @@ class NetUsageChart(QtWidgets.QWidget):
 
 
 class BusyBar(QtWidgets.QWidget):
-    """一条自己画的"不确定进度"细条。
-
-    为什么不用 QProgressBar(range 0,0)：Fusion 风格的不确定态是**按固定步进**在跳
-    （约 10 步/秒），看着就是一格一格挪。这里用 QTimer 16ms + 真实经过时间算位置，
-    60fps 连续平移，块宽 28%、一趟 1.1 秒、走到右端从左边接上。
-    """
+    """搜索进度条与放大镜共用窗口帧时钟，切到其他页就暂停。"""
 
     def __init__(self, color="#ff9800", height=4, parent=None):
         super().__init__(parent)
@@ -881,47 +936,38 @@ class BusyBar(QtWidgets.QWidget):
         self._h = height
         self.setFixedHeight(height)
         self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
-        self._t0 = time.perf_counter()
-        self._timer = QtCore.QTimer(self)
-        self._timer.setInterval(self._帧毫秒())
-        self._timer.timeout.connect(self._tick)
-        self._paints = 0
-
-    @staticmethod
-    def _帧毫秒():
-        """按显示器刷新率给间隔（写死 16ms 在 144Hz 上大概是 62fps，比桌面其它动画慢一半）。"""
-        try:
-            from PySide6 import QtGui as _QG
-            屏 = _QG.QGuiApplication.primaryScreen()
-            率 = float(屏.refreshRate()) if 屏 is not None else 0.0
-            if 率 >= 30:
-                return max(1, int(round(1000.0 / 率)))
-        except Exception:
-            pass
-        return 16
+        self._busy = False
+        self._flow = FrameAnim(self)
+        self._flow.setDuration(1100)
+        self._flow.setStartValue(0.)
+        self._flow.setEndValue(1.)
+        self._flow.valueChanged.connect(self.update)
+        self._flow.finished.connect(self._sync)
 
     def start(self):
-        # 每次开始重新问一次：窗口被拖到另一块刷新率不同的屏上也能跟上
-        try:
-            self._timer.setInterval(self._帧毫秒())
-        except Exception:
-            pass
-        self._t0 = time.perf_counter()
-        self._timer.start()
+        self._busy = True
+        self._sync()
+
+    def _sync(self):
+        if self._busy and self.isVisible() and fx.anim_scale():
+            self._flow.start()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync()
+
+    def hideEvent(self, event):
+        self._flow.stop()
+        super().hideEvent(event)
 
     def stop(self):
-        self._timer.stop()
+        self._busy = False
+        self._flow.stop()
 
     def shown(self):
-        return self._timer.isActive()
-
-    def _tick(self):
-        if not self.isVisible():
-            return
-        self.update()
+        return self._flow.state() == QtCore.QAbstractAnimation.Running
 
     def paintEvent(self, _ev):
-        self._paints += 1
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
         w, h = self.width(), self.height()
@@ -934,8 +980,7 @@ class BusyBar(QtWidgets.QWidget):
         p.drawRoundedRect(QtCore.QRectF(0, 0, w, h), 半径, 半径)
         # 走动的块：宽度 28%，位置 = 经过时间 / 1.1 秒 取余
         块宽 = max(24.0, w * 0.28)
-        周期 = 1.1
-        相位 = ((time.perf_counter() - self._t0) % 周期) / 周期
+        相位 = self._flow.currentValue()
         左 = -块宽 + 相位 * (w + 块宽)
         矩形 = QtCore.QRectF(左, 0, 块宽, h)
         p.setBrush(self._color)
@@ -946,10 +991,10 @@ class BusyBar(QtWidgets.QWidget):
 class AnimButton(QtWidgets.QPushButton):
     """自绘渐变按钮：悬停会浮起来 + 扫过一道光，按下会沉下去、松手弹回来。
 
-    QSS 的 `:hover` 是瞬变、没有惯性，这里用三个 QVariantAnimation 驱动自绘：
+    QSS 的 `:hover` 是瞬变、没有惯性，这里用三个 FrameAnim（跟随刷新率）驱动自绘：
     - _a  悬停进度：190ms OutBack（末端带过冲，就是"灵动"的来源）
-    - _sweep 扫光：进悬停时从左到右扫一次（320ms），只在自绘里画一条渐变亮带
-    - _press 按下：80ms 沉下去，松开 200ms OutBack 弹回来
+    - _sweep 扫光：进悬停时从左到右扫一次（340ms），只在自绘里画一条渐变亮带
+    - _press 按下：90ms 沉下去，松开 200ms OutBack 弹回来
     全程只重绘这一个按钮（30×~90 px），实测单帧 0.1ms 级。
     """
 
@@ -964,19 +1009,20 @@ class AnimButton(QtWidgets.QPushButton):
         self._soft_disable = False   # 临时禁用时用"压暗的品牌色"而不是系统灰
         self.setFixedHeight(30)
         self.setCursor(QtCore.Qt.PointingHandCursor)
-        self.setFont(QtGui.QFont("Microsoft YaHei UI", 9))
-        self._a = QtCore.QVariantAnimation(self)
-        self._a.setDuration(190)
-        self._a.setEasingCurve(QtCore.QEasingCurve.OutBack)
+        self.setFont(QtGui.QFont("Microsoft YaHei", 9))
+        self._a = FrameAnim(self)
         self._a.valueChanged.connect(self._on_val)
-        self._sw = QtCore.QVariantAnimation(self)
-        self._sw.setDuration(340)
-        self._sw.setEasingCurve(QtCore.QEasingCurve.OutCubic)
+        self._sw = FrameAnim(self)
+        self._sw.setEasingCurve(QtCore.QEasingCurve.InOutSine)
         self._sw.valueChanged.connect(self._on_sweep)
         self._sw.finished.connect(self._sweep_done)
-        self._pa = QtCore.QVariantAnimation(self)
-        self._pa.setDuration(90)
+        self._pa = FrameAnim(self)
         self._pa.valueChanged.connect(self._on_press)
+
+    @classmethod
+    def secondary(cls, text, theme):
+        """次要操作使用随主题变化的中性底色。"""
+        return cls(text, None, None, theme)
 
     # ---- 动画进度 ----
     def _on_val(self, v):
@@ -995,21 +1041,30 @@ class AnimButton(QtWidgets.QPushButton):
         self._press = float(v)
         self.update()
 
-    def _animate(self, anim, target, duration=None, curve=None):
-        if duration is not None:
-            anim.setDuration(duration)
-        if curve is not None:
-            anim.setEasingCurve(curve)
-        cur = anim.currentValue()
+    def _animate(self, anim, target, duration, curve=None):
+        # 和主窗口一致，按压、回弹和悬停按固定时长反馈。
         anim.stop()
-        anim.setStartValue(0.0 if cur is None else float(cur))
-        anim.setEndValue(float(target))
+        # 改时长或曲线会重新计算当前值，快速反向时先记住屏幕上的位置。
+        cur = self._t if anim is self._a else self._press if anim is self._pa else 0.
+        with QtCore.QSignalBlocker(anim):
+            anim.setDuration(duration)
+            if curve is not None:
+                anim.setEasingCurve(curve)
+            anim.setStartValue(cur)
+            anim.setEndValue(float(target))
         anim.start()
+
+    def hideEvent(self, event):
+        for motion in (self._a, self._pa, self._sw):
+            motion.stop()
+        self._t = self._press = 0.
+        self._sweep = -1.
+        super().hideEvent(event)
 
     def enterEvent(self, ev):
         if self.isEnabled():
-            self._animate(self._a, 1.0)
-            self._animate(self._sw, 1.0)          # 扫光每次进入都重来一遍
+            self._animate(self._a, 1.0, 190, QtCore.QEasingCurve.OutBack)
+            self._animate(self._sw, 1.0, 340)          # 扫光每次进入都重来一遍
         super().enterEvent(ev)
 
     def leaveEvent(self, ev):
@@ -1017,7 +1072,7 @@ class AnimButton(QtWidgets.QPushButton):
         super().leaveEvent(ev)
 
     def mousePressEvent(self, ev):
-        self._animate(self._pa, 1.0)
+        self._animate(self._pa, 1.0, 90, QtCore.QEasingCurve.OutCubic)
         super().mousePressEvent(ev)
 
     def mouseReleaseEvent(self, ev):
@@ -1030,9 +1085,16 @@ class AnimButton(QtWidgets.QPushButton):
         t = self._t
         press = self._press
         # 悬停浮起 1.6px、按下沉 1.4px（按下时浮起量收掉一半，像真的被按下去）
-        lift = -1.6 * min(1.0, max(0.0, t)) * (1.0 - press * 0.5) + 1.4 * press
-        r = QtCore.QRectF(1.5, 2.0 + lift, self.width() - 3, self.height() - 4)
-        if not self.isEnabled():
+        lift = -1.6 * t * (1.0 - press * 0.5) + 1.4 * press
+        inset = 1.5 + 1.4 * press - .6 * t
+        r = QtCore.QRectF(inset, 2.0 + lift, self.width() - 2 * inset, self.height() - 4)
+        if self.c1 is None:
+            bg = self.theme["bg"]
+            ink = self.theme["fg"]
+            over = max(0.0, min(1.0, t)) if self.isEnabled() else 0.0
+            c1 = c2 = _mix(bg, ink, .085 + .075 * over)
+            fg = ink if self.isEnabled() else self.theme["muted_fg"]
+        elif not self.isEnabled():
             if getattr(self, "_soft_disable", False):
                 # "搜索中"这种临时禁用：保持品牌色，只压暗，不要变成系统灰
                 bg = (self.theme or {}).get("bg", "#2e2e2e")
@@ -1040,7 +1102,8 @@ class AnimButton(QtWidgets.QPushButton):
                 c2 = _mix(self.c2, bg, 0.55)
                 fg = _mix("#ffffff", bg, 0.30)
             else:
-                c1, c2, fg = "#9e9e9e", "#bdbdbd", "#f0f0f0"
+                c1 = c2 = _mix(self.theme["bg"], self.theme["fg"], .06)
+                fg = self.theme["muted_fg"]
         else:
             over = min(1.18, max(0.0, t))          # OutBack 过冲削顶
             c1 = _mix(self.c1, _mix(self.c1, "#ffffff", 0.30), over)
@@ -1051,7 +1114,7 @@ class AnimButton(QtWidgets.QPushButton):
         g.setColorAt(1.0, QtGui.QColor(c2))
         p.setPen(QtCore.Qt.NoPen)
         # 阴影：悬停变大变深、按下收窄（浮起来/按下去的空间感全靠它）
-        if self.isEnabled():
+        if self.isEnabled() and self.c1:
             for dy, a in ((3.6, 20), (2.4, 30), (1.2, 42)):
                 k = (0.4 + 0.6 * min(1.0, max(0.0, t))) * (1.0 - 0.55 * press)
                 p.setBrush(_qcolor("#000000", int(a * k)))
@@ -1063,17 +1126,17 @@ class AnimButton(QtWidgets.QPushButton):
             path = QtGui.QPainterPath()
             path.addRoundedRect(r, 8, 8)
             p.setClipPath(path)
-            x = r.left() - r.width() * 1.1 + self._sweep * (r.width() * 2.2)
-            band = QtGui.QLinearGradient(x, r.top(), x + r.width() * 0.55, r.bottom())
+            x = r.left() - r.width() * .65 + self._sweep * (r.width() * 1.75)
+            band = QtGui.QLinearGradient(x, r.top(), x + r.width() * .55, r.top() + 12)
             band.setColorAt(0.0, _qcolor("#ffffff", 0))
-            band.setColorAt(0.5, _qcolor("#ffffff", 44))
+            band.setColorAt(0.5, _qcolor("#ffffff", 85))
             band.setColorAt(1.0, _qcolor("#ffffff", 0))
             p.setBrush(QtGui.QBrush(band))
             p.drawRect(r)
             p.setClipping(False)
         p.setPen(QtGui.QColor(fg))
         p.setFont(self.font())
-        p.drawText(r, QtCore.Qt.AlignCenter, self.text())
+        qt_button_icons.paint_label(self, p, r, self.text())
         p.end()
 
 
@@ -1221,17 +1284,16 @@ class TableModel(QtCore.QAbstractTableModel):
         return None
 
 
-# 滚轮动画定时器的类型。实测（大视图连续滚 1.4s，真 app.exec()，本机 240Hz）：
-#   CoarseTimer  381 帧 244fps  p50 4.01  p90 5.00  max 9.16ms
-#   PreciseTimer 378 帧 244fps  p50 4.01  p90 4.97  max 9.31ms
-# 结论：4ms 两种类型都排得出来 —— Qt 在 Windows 上不吃 GetMessage 那 15.6ms 粒度
-# （和 Tk 的 after 完全不同，见 utils/anim.py），所以"4ms 排不出来"这条不用 Precise 也能过。
-# 选 Precise 只是不想让 CoarseTimer 那 5% 容差/整数对齐在大视图"边滚边重绘"时冒出来。
-SW_TIMER_TYPE = QtCore.Qt.PreciseTimer
+_ACTIVE_SCROLL_COUNT = 0
+
+
+def active_scroll_count() -> int:
+    """当前正在进行平滑滚动动画的控件数量（供动态壁纸在滚动瞬间暂缓全窗重绘）。"""
+    return _ACTIVE_SCROLL_COUNT
 
 
 class _PrecHold:
-    """一次 anim.hold() 的占用。
+    """一次 anim.hold() 的占用（同时维护全局活跃平滑滚动计数）。
 
     为什么单独一个对象、而不是在控件上放个标志位：控件销毁时的 `destroyed` 信号
     **只会调用 lambda / 模块级函数，绑定方法（self.method）不会被调用**（本机实测：
@@ -1244,37 +1306,35 @@ class _PrecHold:
         self.held = False
 
     def acquire(self):
+        global _ACTIVE_SCROLL_COUNT
         if not self.held:
             self.held = True
+            _ACTIVE_SCROLL_COUNT += 1
             anim.hold()
 
     def release(self):
+        global _ACTIVE_SCROLL_COUNT
         if self.held:
             self.held = False
+            _ACTIVE_SCROLL_COUNT = max(0, _ACTIVE_SCROLL_COUNT - 1)
             anim.release()
 
 
 class _SmoothWheel:
-    """滚轮缓动混入：自己起一个跟随刷新率的 QTimer 逐帧推进，和 Tk 版 SmoothScroller 同手感。
+    """Qt 主窗口与独立 Qt 宿主共用的滚轮缓动。由控件自己的 ScrollClock 驱动。
 
-    Qt 的 `ScrollPerPixel` 只是"滚动单位是像素"，滚轮本身还是一次跳到位。
+    Qt 的 `ScrollPerPixel` 只指定滚动单位，滚轮本身还是一次跳到位。
 
-    **为什么自驱动**：Qt 窗口只跑在 `app.py --qt-host` 派生的子进程里（`app.exec()`
-    正常跑事件循环），没有外部泵每帧来推 —— 早先靠 Tk 的 after 里 `pump()` 推，搬进
-    子进程后就成了"滚轮收到了、`_sw_active` 也置了、画面不动"（用户实测）。控件自带
-    驱动就与谁在跑无关了；这里**不依赖外部每帧调 `tick_scroll()`**。外部泵仍然可以
-    调，但只算补充，不会改变速度（缓动按真实 dt 算，见下）。
-
-    **帧间隔跟随显示器刷新率**：`anim.frame_ms(self)`（本机 240Hz -> 4ms，约 228fps），
-    原来是写死的 12ms。缓动系数按**真实经过时间**换算（`1-(1-WHEEL_EASE)^(dt/12ms)`），
-    所以换帧率只改变切分密度，不改变滚动速度和收敛时间（12ms 与 4ms 实测总耗时差 < 10%）。
+    帧间隔跟随显示器刷新率，位移按实际时间算。每格用三次 Hermite 曲线滑到目标，
+    连滚时沿用当前速度，不会每格都重新急冲、减速；触控板像素事件仍然直接跟手。
 
     **定时器精度**：动画期间 `anim.hold()` 把系统定时器精度提到 1ms，走完/让位/隐藏/
     销毁就 `anim.release()`（引用计数在 anim 里；`_PrecHold` 保证一次动画只 hold
     一次，绝不是每帧一进一出）。
     """
-    WHEEL_FRAME_S = 0.012      # 仅作时间标定基准，实际排帧跟随刷新率
-    WHEEL_EASE = 0.44         # 缩短松手后的拖尾，每格距离仍由 wheel_px 决定
+    CARD_SCROLL = False
+    WHEEL_DURATION_S = 0.112   # 默认档单格约 7 帧 @ 60Hz，连滚从最后一次输入算收尾
+    WHEEL_MAX_DT_S = 0.024     # 重绘偶尔阻塞时不在一帧里补完所有积压的时间
     WHEEL_SNAP_PX = 0.6        # 离目标不足这么多像素就吸附收工
     # 手感速度旋钮（同 Tk 版 SmoothScroller.GLIDE_SCALE）：1.0 = 原速，>1 滑得更久更慢。
     # 由设置里的 scroll_speed 档位决定；整个进程共用一份，所以只在 _SmoothWheel 上改。
@@ -1304,21 +1364,23 @@ class _SmoothWheel:
         return cls.set_speed(level)
 
     def wheel_px(self) -> float:
-        """一格滚轮滚多少像素（子类覆盖）。"""
-        return 78.0
+        """一格滚轮滚多少像素（子类覆盖）。
+
+        默认取 Tk `SmoothScroller.for_canvas` 的 48px。原来的 78 是个没人用的死值
+        ——现有的派生类全都覆盖了它——但新加控件时忘了覆盖就会一格跳太远。
+        """
+        return 48.0
 
     # ---- 状态（懒初始化，免得跟 Shiboken 的多继承 MRO 打架）----
     def _sw_setup(self):
         if not _SmoothWheel._speed_loaded:      # 本进程第一次用滚轮缓动：读一次设置里的档位
             self.apply_config_speed()
-        self._sw_active = False
         self._sw_prec = _PrecHold()        # anim.hold() 的持有标记（与控件解耦）
-        self._sw_cur = float(self.verticalScrollBar().value())
-        self._sw_target = self._sw_cur
+        self._sw_cancel()
         self._sw_last = time.perf_counter()
         bar = self.verticalScrollBar()
         bar.sliderPressed.connect(self._sw_cancel)
-        bar.actionTriggered.connect(lambda *_: self._sw_cancel())
+        bar.actionTriggered.connect(self._sw_cancel)
         # 销毁是最后一道出口；这里必须用 lambda（destroyed 不调绑定方法，见 _PrecHold）
         self.destroyed.connect(lambda *_, _st=self._sw_prec: _st.release())
 
@@ -1348,64 +1410,97 @@ class _SmoothWheel:
             except Exception:              # 控件正在销毁时 QTimer 可能已经没了
                 pass
 
-    def _sw_cancel(self, *_a):
-        """用户自己拖了滚动条/翻页：动画让位，重新对齐位置。"""
+    def _sw_stop(self):
+        """自然结束时保留浮点位置，避免高精度滚轮每次不足一像素的位移被舍掉。"""
         self._sw_active = False
+        self._sw_velocity = 0.0
+        self._sw_remaining = 0.0
         self._sw_stop_timer()
         self._sw_release()
-        self._sw_cur = float(self.verticalScrollBar().value())
-        self._sw_target = self._sw_cur
+
+    def _sw_cancel(self, *_a):
+        """拖动、翻页或切换内容时让位，丢弃旧目标和小数余量。"""
+        self._sw_stop()
+        bar = self.verticalScrollBar()
+        self._sw_cur = self._sw_target = float(bar.value())
+        self._sw_maximum = bar.maximum()
+
+    def _sw_sync(self, bar):
+        # 日志追加时 setTextCursor 会先滚到底再恢复原位。只在下一帧/下次输入
+        # 检查最终位置，不能在 valueChanged 里因中途经过的值取消动画。
+        value = bar.value()
+        if value == round(self._sw_cur):
+            # 缩短列表或放大窗口时，当前位置可能没变，旧目标却已经越界。
+            # 及时收回目标和斜率，避免滚到底后仍空转，下一格反向也不必先抵消余量。
+            target = max(bar.minimum(), min(bar.maximum(), self._sw_target))
+            if target != self._sw_target:
+                self._sw_target = float(target)
+                self._sw_limit_velocity()
+            return
+        if (self._sw_active and self._sw_target < self._sw_cur
+                and value == bar.maximum() > self._sw_maximum):
+            return  # 刚开始向上翻就有新日志跟尾：保留用户正在看的内容
+        self._sw_cancel()
 
     def tick_scroll(self, now=None) -> bool:
         """推进一步。返回是否还在动（用于省 CPU）。"""
         if not getattr(self, "_sw_active", False):
             return False
+        timed = now is None
         now = time.perf_counter() if now is None else now
-        dt = min(0.10, max(0.0, now - self._sw_last))     # 卡顿再久也只按 100ms 算
-        self._sw_last = now
-        bar = self.verticalScrollBar()
-        left = self._sw_target - self._sw_cur
-        if abs(left) < self.WHEEL_SNAP_PX:
-            self._sw_cur = self._sw_target
-            bar.setValue(int(round(self._sw_cur)))
-            self._sw_active = False
-            self._sw_release()                            # 收工就把定时器精度还回去
-            return False
+        dt = min(self.WHEEL_MAX_DT_S, now - self._sw_last)
+        if timed and dt > 0:
+            # 以当前显示周期吸收定时器早晚抖动；丢帧后不把几帧位移挤在一帧里。
+            hz = anim.refresh_hz(QtWidgets.QWidget.window(self)) or 60
+            period = 1 / (min(hz, anim.FPS_CAP) if anim.FPS_CAP > 0 else hz)
+            dt = max(period * .75, min(period * 1.25, dt * .35 + period * .65))
         if dt <= 0.0:
             return True
-        k = 1.0 - (1.0 - self.WHEEL_EASE) ** (dt / (self.WHEEL_FRAME_S * self.GLIDE_SCALE))
-        self._sw_cur += left * k
-        bar.setValue(int(round(self._sw_cur)))
-        return True
+        self._sw_last = now
+        bar = self.verticalScrollBar()
+        self._sw_sync(bar)
+        if not self._sw_active:
+            return False
+        self._sw_maximum = bar.maximum()
+        left = self._sw_target - self._sw_cur
+        span = self._sw_remaining
+        if dt >= span or abs(left) < self.WHEEL_SNAP_PX:
+            self._sw_cur = self._sw_target
+            self._sw_stop()
+            bar.setValue(round(self._sw_cur))
+            return self._sw_active
+
+        # 在剩余曲线上前进 dt。起点斜率是当前速度 × 剩余时间，终点速度为零。
+        # 同时求出下一帧的速度，便于新滚轮事件接续，而不是重启一条静止曲线。
+        t = dt / span
+        slope = self._sw_velocity * span
+        self._sw_cur += left * t * t * (3 - 2 * t) + slope * t * (1 - t) ** 2
+        self._sw_velocity = (1 - t) * (6 * t * left + (1 - 3 * t) * slope) / span
+        self._sw_remaining -= dt
+        bar.setValue(round(self._sw_cur))
+        return self._sw_active
 
     def _sw_ensure_timer(self):
-        """滚轮动画**自驱动**：收到滚轮就起一个跟随刷新率的 QTimer，走完自己停。
-
-        间隔每次启动都重新问 `anim.frame_ms(self)`：窗口被拖到另一块屏就不一样了。
-        """
+        """每次起滚按当前屏幕重新排帧。只查顶层窗口，避免把子控件升级为原生 HWND。"""
         timer = getattr(self, "_sw_timer", None)
         if timer is None:
-            timer = QtCore.QTimer(self)
-            timer.setTimerType(SW_TIMER_TYPE)
+            from ui.qt_scroll_clock import ScrollClock
+            timer = ScrollClock(self)
             timer.timeout.connect(self._sw_step)
             self._sw_timer = timer
-        ms = anim.frame_ms(self)          # 本机 4ms（240Hz -> 约 228fps）
-        if timer.interval() != ms:
-            timer.setInterval(ms)
         self._sw_hold()                   # 只有动画期间才占高精度定时器
-        if not timer.isActive():
-            timer.start()
+        timer.follow(QtWidgets.QWidget.window(self))
 
     def _sw_step(self):
         if not self.isVisible():          # 窗口已经藏了：动画没人看，收掉并还精度
             self._sw_cancel()
             return
-        if not self.tick_scroll(time.perf_counter()):
-            self._sw_stop_timer()
-            self._sw_release()
+        if self.tick_scroll():
+            self._sw_timer.follow(QtWidgets.QWidget.window(self))
 
     def wheelEvent(self, ev):
-        if not hasattr(self, "_sw_active"):
+        # 历史窗在第一次滚动前就可能调用 _sw_cancel，不能用 _sw_active 判断初始化。
+        if not hasattr(self, "_sw_prec"):
             self._sw_setup()
         bar = self.verticalScrollBar()
         pix = ev.pixelDelta()
@@ -1413,10 +1508,12 @@ class _SmoothWheel:
         if not pix.isNull() and pix.y():          # 触控板：本身就是连续小步，直接跟手
             delta = -float(pix.y())
             self._sw_cancel()
-            self._sw_target = max(float(bar.minimum()),
-                                  min(float(bar.maximum()), bar.value() + delta))
-            bar.setValue(int(round(self._sw_target)))
-            self._sw_cur = self._sw_target
+            target = max(bar.minimum(), min(bar.maximum(), bar.value() + delta))
+            if target == bar.value():
+                ev.ignore()  # 嵌套列表到边界后交给外层页面
+                return
+            self._sw_cur = self._sw_target = float(target)
+            bar.setValue(round(target))
             ev.accept()
             return
         if not ang.y():
@@ -1424,15 +1521,39 @@ class _SmoothWheel:
             return
         notches = ang.y() / 120.0                 # 一格 = 120
         delta = -notches * self.wheel_px()        # 滚轮向上 = 内容往上 = value 变小
-        if not self._sw_active:
-            self._sw_cur = float(bar.value())
-            self._sw_target = self._sw_cur
-            self._sw_last = time.perf_counter()
-        self._sw_target = max(float(bar.minimum()),
-                              min(float(bar.maximum()), self._sw_target + delta))
-        self._sw_active = True
-        self._sw_ensure_timer()                   # 自己驱动，不等外部泵
+        self._sw_sync(bar)
+        target = self._sw_target + delta
+        if (target - self._sw_cur) * delta < 0:
+            # 轻轻反滚也要立即转向。反滚幅度已足以越过当前位置时保留净位移。
+            target = self._sw_cur + delta
+        target = max(float(bar.minimum()), min(float(bar.maximum()), target))
+        if target == self._sw_target:
+            # 尚在滑向边界时不让内外层一起动；真正到头才放行给外层。
+            if self._sw_active:
+                ev.accept()
+            else:
+                ev.ignore()
+            return
         ev.accept()
+        self._sw_target = target
+        self._sw_remaining = self.WHEEL_DURATION_S * self.GLIDE_SCALE
+        if self.CARD_SCROLL and self._sw_active and self._sw_velocity * delta > 0:
+            # 连滚脉冲重叠时放缓减速，避免每格之间出现明显的速度低谷。
+            self._sw_remaining *= 1.4
+        self._sw_limit_velocity()
+        if not self._sw_active:
+            self._sw_active = True
+            self._sw_maximum = bar.maximum()
+            self._sw_last = time.perf_counter()
+            self._sw_ensure_timer()               # 连滚只改目标，不重启时钟和定时器
+
+    def _sw_limit_velocity(self):
+        # 反向时立即消掉旧速度；新目标很近时限斜率，保证曲线单调、不过冲。
+        left = self._sw_target - self._sw_cur
+        if self._sw_velocity * left <= 0:
+            self._sw_velocity = 0.0
+        elif abs(self._sw_velocity) * self._sw_remaining > 3 * abs(left):
+            self._sw_velocity = 3 * left / self._sw_remaining
 
     def hideEvent(self, ev):
         """窗口一藏起来就收掉动画：否则定时器精度会被一直占着。"""
@@ -1447,7 +1568,37 @@ class _SmoothWheel:
         super().closeEvent(ev)
 
 
-class SmoothTable(_SmoothWheel, QtWidgets.QTableView):
+class _SolidListView(_SmoothWheel):
+    """表格与卡片使用纯色底。恢复被样式表关闭的视口填充，让 Qt 只补画新露出的行。"""
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.viewport().setAutoFillBackground(True)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QtCore.QEvent.StyleChange:
+            self.viewport().setAutoFillBackground(True)
+
+    def scrollContentsBy(self, dx, dy):
+        # 动态样式重新 polish 时也会关闭视口填充，不一定发送 StyleChange。
+        if not self.viewport().autoFillBackground():
+            self.viewport().setAutoFillBackground(True)
+        super().scrollContentsBy(dx, dy)
+
+
+class FilterList(_SolidListView, QtWidgets.QListView):
+    """筛选下拉列表。每格滑动三项，不改变已确认的选项。"""
+
+    def __init__(self):
+        super().__init__()
+        self.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
+
+    def wheel_px(self):
+        return 3 * max(20, self.sizeHintForRow(0))
+
+
+class SmoothTable(_SolidListView, QtWidgets.QTableView):
     def wheel_px(self) -> float:
         try:
             return max(18, self.verticalHeader().defaultSectionSize()) * 3.0
@@ -1455,9 +1606,83 @@ class SmoothTable(_SmoothWheel, QtWidgets.QTableView):
             return 78.0
 
 
-class SmoothCards(_SmoothWheel, QtWidgets.QListView):
+class SmoothCards(_SolidListView, QtWidgets.QListView):
+    CARD_SCROLL = True
+    WHEEL_DURATION_S = CARD_GLIDE_S
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        # 卡片自身已有选中描边和勾标，跳过通用列表的左侧竖线。
+        self.setProperty("customRowHighlight", True)
+        self.surface = self.motion = None
+
+    def enable_card_surface(self):
+        from ui.qt_card_surface import CardMotion, attach
+        self.motion = CardMotion(self, CARD_H)
+        self.WHEEL_DURATION_S = self.motion.duration
+        self.surface = attach(self, CARD_H)
+        self.model().modelAboutToBeReset.connect(self._sw_cancel)
+        self.verticalScrollBar().rangeChanged.connect(self._sw_cancel)
+
     def wheel_px(self) -> float:
-        return float(CARD_H)      # 一格滚一张卡（Tk 版卡片列表也是这么定的）
+        return self.motion.step if self.motion else CARD_H * 2 / 3
+
+    def wheelEvent(self, event):
+        if self.motion is None or event.pixelDelta().y() or not event.angleDelta().y():
+            return super().wheelEvent(event)
+        if not hasattr(self, "_sw_prec"):
+            self._sw_setup()
+        self.motion.wheel(event)
+
+    def mousePressEvent(self, event):
+        # 按下时固定指针下的卡片，避免惯性把另一行滑到松手位置。
+        if self._sw_busy():
+            self._sw_cancel()
+        super().mousePressEvent(event)
+
+    def _sw_ensure_timer(self):
+        if (self.surface is not None and self.surface.widget.isVisible()
+                and self.surface.scene.isExposed()):
+            self.surface.root.setProperty("moving", True)
+        else:
+            super()._sw_ensure_timer()
+
+    def _sw_stop_timer(self):
+        if self.surface is not None:
+            self.surface.root.setProperty("moving", False)
+            self.surface.root.setProperty("offset", self.verticalScrollBar().value())
+        super()._sw_stop_timer()
+
+    def _sw_cancel(self, *_):
+        super()._sw_cancel()
+        if self.motion is not None:
+            self.motion.clear()
+
+    def tick_scroll(self, now=None):
+        if self.motion is not None:
+            return self.motion.tick(now)
+        return super().tick_scroll(now)
+
+    def scrollContentsBy(self, dx, dy):
+        motion = getattr(self, "motion", None)
+        if motion is not None and self.verticalScrollBar().value() != round(motion.position):
+            self._sw_cancel()  # 进度条、键盘或总览条跳转
+        if getattr(self, "surface", None) is None or self.surface.widget.isHidden():
+            return super().scrollContentsBy(dx, dy)
+        # 由场景图直接合成新位置，不再让 QWidget 移动原生子窗口。
+        self.surface.set_offset(self.verticalScrollBar().value())
+
+    def paintEvent(self, event):
+        if self.surface is not None and not self.surface.widget.isHidden():
+            self.surface.sync()
+            return
+        super().paintEvent(event)
+
+    def hideEvent(self, event):
+        delegate = self.itemDelegate()
+        if isinstance(delegate, CardDelegate):
+            delegate.settle()
+        super().hideEvent(event)
 
 
 class SmoothTextEdit(_SmoothWheel, QtWidgets.QTextEdit):
@@ -1471,6 +1696,17 @@ class SmoothTextEdit(_SmoothWheel, QtWidgets.QTextEdit):
             return max(16.0, float(self.fontMetrics().lineSpacing())) * 3.0
         except Exception:
             return 48.0
+
+
+class _DescEdit(SmoothTextEdit):
+    """模组详情的描述框：一格只走约一行。
+
+    Tk 那边特意降档（ui/dialogs.py:700-701 的注释）：描述面板一般就几行，
+    一格 3 行会"一滑到底"，这里按 px_per_notch=22 来。
+    """
+
+    def wheel_px(self) -> float:
+        return 22.0
 
 
 class CardModel(QtCore.QAbstractListModel):
@@ -1668,6 +1904,7 @@ class OverviewBar(QtWidgets.QWidget):
         super().__init__(parent)
         self.theme = dict(theme)
         self._colors = []
+        self._track = None
         self._v0, self._v1 = 0.0, 1.0
         self._hover = False
         self._dragging = False
@@ -1683,7 +1920,11 @@ class OverviewBar(QtWidgets.QWidget):
         需要"淡下去"的行由调用方给成元组（正常状态）；异常状态给纯色就行 ——
         这样"哪些该安静、哪些该醒目"由语义决定，控件只管画。
         """
-        self._colors = list(colors or [])
+        colors = list(colors or [])
+        if self._colors == colors:
+            return
+        self._colors = colors
+        self._track = None
         self.update()
 
     def set_viewport(self, first, last):
@@ -1693,6 +1934,7 @@ class OverviewBar(QtWidgets.QWidget):
 
     def set_theme(self, theme):
         self.theme = dict(theme)
+        self._track = None
         self.update()
 
     # ---- 画 ----
@@ -1711,14 +1953,11 @@ class OverviewBar(QtWidgets.QWidget):
         画色.setAlpha(max(0, min(255, 透明)))
         return 画色
 
-    def paintEvent(self, _ev):
-        p = QtGui.QPainter(self)
+    def _draw_track(self, p, r):
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
-        r = QtCore.QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        th = self.theme
         高 = r.height()
         p.setPen(QtCore.Qt.NoPen)
-        p.setBrush(QtGui.QColor(th.get("entry_bg", "#e8e8e8")))
+        p.setBrush(QtGui.QColor(self.theme.get("entry_bg", "#e8e8e8")))
         p.drawRoundedRect(r, 3.0, 3.0)
         n = len(self._colors)
         if n and 高 > 2.0:
@@ -1747,22 +1986,37 @@ class OverviewBar(QtWidgets.QWidget):
                 #    该淡下去的绿会叠到 0.76，整条反而比稀疏时更艳。
                 # 一个像素行取一次色：颜色保持原样、也不会露白缝。
                 p.setRenderHint(QtGui.QPainter.Antialiasing, False)
-                画色表 = [self._color_of(x) for x in self._colors]
                 上 = max(0, int(r.top()))
                 下 = min(self.height(), int(r.top() + 高) + 1)
                 for y in range(上, 下):
                     i = int((y + 0.5 - r.top()) / 每行)
                     if not (0 <= i < n):
                         continue
-                    画色 = 画色表[i]
+                    画色 = self._color_of(self._colors[i])
                     if 画色 is None:
                         continue
                     p.setBrush(画色)
                     p.drawRect(QtCore.QRectF(r.left() + 1.0, float(y),
                                              r.width() - 2.0, 1.0))
-        # ---- 视口框：现在看得见的那一段 ----
-        p.setRenderHint(QtGui.QPainter.Antialiasing, True)      # 上面可能为了平口关掉了
-        基色 = QtGui.QColor(th.get("card_sel_bar", "#2f7fd1"))
+
+    def paintEvent(self, _ev):
+        # 滚动只移视口框。颜色、主题、尺寸或屏幕缩放变化时重建底图。
+        r = QtCore.QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        dpr = self.devicePixelRatioF()
+        size = self.size() * dpr
+        if (self._track is None or self._track.size() != size
+                or self._track.devicePixelRatioF() != dpr):
+            track = QtGui.QPixmap(size)
+            track.setDevicePixelRatio(dpr)
+            track.fill(QtCore.Qt.transparent)
+            with QtGui.QPainter(track) as painter:
+                self._draw_track(painter, r)
+            self._track = track
+        p = QtGui.QPainter(self)
+        p.drawPixmap(0, 0, self._track)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        高 = r.height()
+        基色 = QtGui.QColor(self.theme.get("card_sel_bar", "#2f7fd1"))
         y0 = r.top() + 高 * self._v0
         y1 = r.top() + 高 * self._v1
         框 = QtCore.QRectF(r.left(), y0, r.width(), max(6.0, y1 - y0))
@@ -1828,9 +2082,9 @@ class TableDelegate(QtWidgets.QStyledItemDelegate):
 
 
 class CardDelegate(QtWidgets.QStyledItemDelegate):
-    """自绘卡片：圆角 + 伪阴影 + 选中蓝底 + 左侧高亮条 + 悬停操作图标。"""
-    ACTIONS = (("info", "ℹ"), ("reveal", "📂"), ("remove", "🗑"))
-    ACTION_W = 26
+    """放大查看、联网搜索和差异扫描共享。动画只影响绘制，不移动命中区域。"""
+    ACTIONS = (("info", "ℹ️"), ("reveal", "📂"), ("remove", "🗑"))
+    ACTION_W = 30
 
     def __init__(self, store, theme, parent=None):
         super().__init__(parent)
@@ -1844,17 +2098,171 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
         else:
             self.actions = (CardDelegate.ACTIONS if store.is_mod
                             else tuple(a for a in CardDelegate.ACTIONS if a[0] != "info"))
-        self.hover_row = -1
-        self.hover_action = None
+        self._hover_row = self._leaving = -1
+        self._enter_start = self._leave_start = 0.0
+        self._hover_t = self._intro_t = 1.0
+        self._spring = QtCore.QEasingCurve(QtCore.QEasingCurve.OutBack)
+        self._spring.setOvershoot(2.2)
+        self._hover_anim = FrameAnim(parent)
+        self._hover_anim.valueChanged.connect(self._hover_frame)
+        self._intro = FrameAnim(parent)
+        self._intro.valueChanged.connect(self._intro_frame)
+        self._hover_action = None
+        if parent is not None:
+            self._rehit = QtCore.QTimer(self)
+            self._rehit.setSingleShot(True)
+            self._rehit.timeout.connect(self._refresh_hover)
+            parent.verticalScrollBar().valueChanged.connect(self._on_scroll)
         self._pix = {}
-        self._f_title = QtGui.QFont("Microsoft YaHei UI", 10)
+        self._row_tiles = {}
+        # 字号对齐 Tk 卡片（ui/card_list.py：标题 11pt 粗，副标题/描述/chip 都是 9pt）
+        self._f_title = QtGui.QFont("Microsoft YaHei", 11)
         self._f_title.setBold(True)
-        self._f_small = QtGui.QFont("Microsoft YaHei UI", 8)
-        self._f_tiny = QtGui.QFont("Microsoft YaHei UI", 8)
-        self._f_icon = QtGui.QFont("Microsoft YaHei UI", 10)
+        self._f_small = QtGui.QFont("Microsoft YaHei", 9)
+
+    def _get_hover_row(self):
+        return self._hover_row
+
+    def _hover_amount(self, row):
+        if row < 0:
+            return 0.0
+        if row == self._hover_row:
+            spring = self._spring.valueForProgress(self._hover_t)
+            return self._enter_start + (1 - self._enter_start) * spring
+        if row == self._leaving:
+            return self._leave_start * (1 - self._hover_t) ** 3
+        return 0.0
+
+    def _set_hover_row(self, row):
+        if self._hover_row == row:
+            return
+        self._hover_anim.stop()
+        view = self.parent()
+        if view is not None:
+            qt_button_icons.forget(view.viewport())
+        if view is not None and self._leaving >= 0 and self._hover_t < 1:
+            view.update(view.model().index(self._leaving, 0))
+        # 快速划回上一行时，两张卡都从当前画面续播。
+        entering = self._hover_amount(row)
+        self._leave_start = self._hover_amount(self._hover_row)
+        self._enter_start = entering
+        self._leaving, self._hover_row = self._hover_row, row
+        duration = fx.ms(215 if row >= 0 else 150, floor=0)
+        if view is None:
+            return
+        if not duration:
+            self._hover_frame(1.0)
+            return
+        self._hover_anim.setDuration(duration)
+        self._hover_anim.setStartValue(0.0)
+        self._hover_anim.setEndValue(1.0)
+        # 同一帧内再次反向时，Qt 可能因插值器仍在零点而跳过首帧信号。
+        self._hover_frame(0.0)
+        self._hover_anim.start()
+
+    hover_row = property(_get_hover_row, _set_hover_row)
+
+    def _get_hover_action(self):
+        return self._hover_action
+
+    def _set_hover_action(self, action):
+        if self._hover_action != action:
+            self._hover_action = action
+            # 放大查看与差异窗口都从新命中按钮的静止帧开始。
+            if self.parent() is not None:
+                qt_button_icons.forget(self.parent().viewport())
+
+    hover_action = property(_get_hover_action, _set_hover_action)
+
+    def _hover_frame(self, value):
+        self._hover_t = value
+        view = self.parent()
+        for row in (self._hover_row, self._leaving):
+            if row >= 0:
+                view.update(view.model().index(row, 0))
+
+    def reveal(self):
+        """只为首屏开一条时间线，滚到后面的条目始终可读。"""
+        self._intro.stop()
+        duration = min(290, fx.ms(270, floor=0))
+        if not duration or not self.parent().isVisible():
+            self._intro_frame(1.0)
+            return
+        self._intro.setDuration(duration)
+        self._intro.setStartValue(0.0)
+        self._intro.setEndValue(1.0)
+        # 同一帧收到第二批结果时，插值器还在零点，不会再发一次初始值。
+        self._intro_frame(0.)
+        self._intro.start()
+
+    def _intro_frame(self, value):
+        self._intro_t = value
+        view = self.parent()
+        surface = getattr(view, "surface", None)
+        if surface is not None and not surface.widget.isHidden():
+            surface.root.setProperty("intro", value)
+        else:
+            view.viewport().update()
+
+    def settle(self):
+        self._finish_intro()
+        self._hover_anim.stop()
+        self._rehit.stop()
+        self._hover_row = self._leaving = -1
+        self._hover_t = 1.
+        self.hover_action = None
+        self.parent().setCursor(QtCore.Qt.ArrowCursor)
+
+    def _finish_intro(self):
+        if self._intro_t < 1.0:
+            self._intro.stop()
+            self._intro_frame(1.0)
 
     def sizeHint(self, option, index):
         return QtCore.QSize(200, CARD_H)
+
+    def _on_scroll(self):
+        self._finish_intro()
+        surface = getattr(self.parent(), "surface", None)
+        # 滚动时旧按钮已离开指针；等滚动停止后只重新命中一次。
+        if self.hover_action is not None:
+            self.hover_action = None
+            self.parent().setCursor(QtCore.Qt.ArrowCursor)
+        if surface is not None and surface.pointer is not None:
+            surface.scene.setCursor(QtCore.Qt.ArrowCursor)
+            self._rehit.start(70)
+        elif self.parent().viewport().underMouse():
+            self._rehit.start(70)
+
+    def _refresh_hover(self):
+        viewport = self.parent().viewport()
+        surface = getattr(self.parent(), "surface", None)
+        if surface is not None:
+            if surface.pointer is not None and surface.scene.isExposed():
+                self.hover_at(surface.pointer)
+                surface.scene.setCursor(self.parent().cursor())
+        elif viewport.isVisible() and viewport.underMouse():
+            self.hover_at(viewport.mapFromGlobal(QtGui.QCursor.pos()))
+
+    def target_at(self, pos):
+        view = self.parent()
+        idx = view.indexAt(pos)
+        if idx.isValid():
+            rect = view.visualRect(idx)
+            for i, (name, _) in enumerate(self.actions):
+                if self.action_rect(rect, i).contains(pos):
+                    return idx.row(), name
+        return idx.row(), None
+
+    def hover_at(self, pos):
+        view = self.parent()
+        row, action = self.target_at(pos)
+        if (row, action) != (self.hover_row, self.hover_action):
+            self.hover_row = row
+            self.hover_action = action
+            if row >= 0:
+                view.update(view.model().index(row, 0))
+        view.setCursor(QtCore.Qt.PointingHandCursor if action else QtCore.Qt.ArrowCursor)
 
     def action_rect(self, rect, i) -> QtCore.QRect:
         """第 i 个操作图标的矩形（从右往左排）。"""
@@ -1871,7 +2279,7 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
         if pm.isNull():
             self._pix[key] = None
             return None
-        pm = pm.scaled(ICON_PX, ICON_PX, QtCore.Qt.KeepAspectRatio,
+        pm = pm.scaled(ICON_PX * 2, ICON_PX * 2, QtCore.Qt.KeepAspectRatio,
                        QtCore.Qt.SmoothTransformation)
         # 上限抬到 800 并且只清一次就够：以前是「超过 200 全清」，一屏 30 行来回滚
         # 就能把缓存打穿、每次都重新读盘 + SmoothTransformation 缩放，滚动时明显掉帧。
@@ -1881,10 +2289,10 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
         return pm
 
     def _status_color(self, it):
-        """状态圆点色：调用方可以给 store 挂一个 `status_color(it)` 钩子。
+        """状态色：调用方可以给 store 挂一个 `status_color(it)` 钩子。
 
-        放大窗口的状态是"✅ 存在 / ❌ 缺失"，差异窗口是"新增 / 更新 / 目标独有" ——
-        后者通过钩子给色，没挂钩子就走原来的默认判据。
+        卡片上的状态现在是第二行的文字 chip（存在/缺失），这个颜色就拿来当它的底色；
+        放大窗口默认走"✅ 存在 / ❌ 缺失"那套判据，联网搜索/差异窗口通过钩子自己给色。
         """
         fn = getattr(self.store, "status_color", None)
         if fn is not None:
@@ -1897,6 +2305,24 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
         return {"✅ 存在": self.theme.get("ok_fg", "#2e7d32"),
                 "❌ 缺失": _fail_red(self.theme)}.get(
                     it.status, self.theme.get("muted_fg", "#999999"))
+
+    def _status_chip(self, it):
+        """先按原文取状态基色，再翻译显示文字。空状态不占用卡片空间。"""
+        raw = str(getattr(it, "status", "") or "").strip()
+        if raw in ("", "…"):
+            # 放大查看刚建表时状态是"…"，Tk 把它显示成灰色的"检测中"；
+            # 搜索列表的空状态则根本不画 chip
+            if raw == "…":
+                return tr("检测中"), "#546e7a"
+            return "", ""
+        label = raw.replace("✅", "").replace("❌", "").strip()
+        hit = {"存在": ("#2e7d32", "#ffffff"),
+               "缺失": ("#c62828", "#ffffff")}.get(label)
+        if hit is None:
+            hit = TAG_COLORS.get(raw) or TAG_COLORS.get(label)
+        if hit is None:
+            hit = (self._status_color(it), "#ffffff")
+        return tr(label), hit[0]
 
     def _config_icon(self, it):
         """config 清单的卡片图标：文件夹 / 文件（带扩展名角标），区分一眼就看得出。
@@ -1928,159 +2354,204 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
         self._pix[key] = pm
         return pm
 
-    def _fallback_icon(self):
-        """没图标时画的兜底方块：模组是 M，config 清单是 C。
-
-        （config 里那些是配置文件/文件夹，"M" 会让人以为是模组）
-        """
-        letter = "M" if self.store.is_mod else "C"
-        key = ("fb", letter)
-        hit = self._pix.get(key)
-        if hit is not None:
-            return hit
-        pm = QtGui.QPixmap(ICON_PX, ICON_PX)
-        pm.fill(QtCore.Qt.transparent)
-        p = QtGui.QPainter(pm)
-        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
-        p.setPen(QtCore.Qt.NoPen)
-        p.setBrush(QtGui.QColor(self.theme.get("muted_fg", "#7a7a7a")))
-        p.drawRoundedRect(0, 0, ICON_PX, ICON_PX, 8, 8)
-        p.setPen(QtGui.QColor("#ffffff"))
-        f = QtGui.QFont("Microsoft YaHei UI", 14)
-        f.setBold(True)
-        p.setFont(f)
-        p.drawText(pm.rect(), QtCore.Qt.AlignCenter, letter)
-        p.end()
-        # 和图标的缓存放一起（换主题时 _pix.clear() 会把兜底图一起丢掉重画）
-        self._pix[key] = pm
-        self._fb = pm
-        return pm
+    def _fallback_icon(self, title):
+        key = ("fb", title)
+        if key not in self._pix:
+            if len(self._pix) > 800:
+                self._pix.clear()
+            self._pix[key] = mod_style.fallback_icon(title)
+        return self._pix[key]
 
     def paint(self, painter, option, index):
         it = index.data(ROLE_ITEM)
         if it is None:
             return
-        th = self.theme
         row = index.row()
+        # 首屏只改变整行的位置和透明度。Qt Quick 在 CardSurface.qml 中合成同一效果，
+        # 不把时间线画进纹理，否则每一帧都要重排、栅格化、上传全部可见行。
+        if row < 10 and self._intro_t < 1:
+            progress = min(1., max(0., (self._intro_t - row * .04) / .64))
+            remaining = (1. - progress) ** 3
+            painter.save()
+            painter.setOpacity(1. - .82 * remaining)
+            translate_slide(painter, QtCore.QPointF(0., 5. * remaining))
+            self.paint_row(painter, option, it, row)
+            painter.restore()
+        else:
+            self.paint_row(painter, option, it, row)
+
+    def paint_row(self, painter, option, it, row):
+        lift = self._hover_amount(row)
+        sel = min(1.0, max(0.0, float(it.sel_t)))
+        pop = float(getattr(it, "pop_t", 1.0))
+        # 整数缩放下逐像素滚动也会多次补画同一行。视口复用静态行位图，
+        # 离屏绘制沿用原来的分数缩放缓存策略，动画中的行仍逐帧实画。
+        view = self.parent()
+        if (view is not None and not lift and sel in (0., 1.) and pop == 1.
+                and option.rect.isValid()):
+            device = painter.device()
+            dpr = device.devicePixelRatioF()
+            if not dpr.is_integer() or device is view.viewport():
+                tile = self.row_tile(option, it, row, dpr, lift, sel, pop)
+                painter.drawPixmap(option.rect.topLeft(), tile)
+                return
+        self._paint_card(painter, option, it, row, lift, sel, pop)
+
+    def row_tile(self, option, it, row, dpr, lift, sel, pop):
+        """Qt Quick 与视口快照复用同一张静态行图，动态行不覆盖静态缓存。"""
+        rect = option.rect
+        sel = min(1., max(0., float(sel)))
+        static = not lift and sel in (0., 1.) and pop == 1.
+        if static:
+            key = (rect.size(), dpr, self.theme, it, sel, it.failed, it.title, it.subtitle,
+                   it.name, it.version, it.desc, it.status, tuple(it.tags or ()), it.icon_path,
+                   getattr(it, "type", None))
+            cached = self._row_tiles.get(row)
+            if cached is not None and cached[0] == key:
+                return cached[1]
+            # 只留视口附近的行，避免长列表滚动时缓存随条目数增长。
+            rows = self.parent().viewport().height() // rect.height() + 2
+            if len(self._row_tiles) >= rows * 2:
+                self._row_tiles = {i: tile for i, tile in self._row_tiles.items()
+                                   if abs(i - row) < rows}
+        tile = QtGui.QPixmap(rect.size() * dpr)
+        tile.setDevicePixelRatio(dpr)
+        tile.fill(QtCore.Qt.transparent)
+        with QtGui.QPainter(tile) as local:
+            local.translate(-rect.topLeft())
+            self._paint_card(local, option, it, row, lift, sel, pop)
+        if static:
+            self._row_tiles[row] = (key, tile)
+        return tile
+
+    def _paint_card(self, painter, option, it, row, lift, sel, pop):
+        hover = min(1.0, lift)
         painter.save()
-        painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
-        rect = QtCore.QRectF(option.rect).adjusted(CARD_MARGIN, CARD_MARGIN // 2 + 1,
-                                                   -CARD_MARGIN, -CARD_MARGIN // 2 - 1)
-        sel = float(it.sel_t or 0.0)
-        # 进场/退场：半透明 + 从左边滑进来（pop_t 到 1 时这两步都是零成本）
-        pop = float(getattr(it, "pop_t", 1.0) or 1.0)
-        if pop < 0.999:
-            painter.setOpacity(0.10 + 0.90 * pop)
-            painter.translate(-(1.0 - pop) * 16, 0)
-        hovered = (row == self.hover_row)
-        card_bg = th.get("entry_bg", "#f7f7f7")
-        fill = card_bg
-        if hovered:
-            fill = _mix(card_bg, th.get("hover_bg", "#eef3f8"), 0.75)
-        if sel > 0.0:
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        if pop < 1:
+            painter.setOpacity(painter.opacity() * pop)
+            painter.translate(-(1 - pop) * 16, 0)
+        rect = QtCore.QRectF(option.rect).adjusted(CARD_MARGIN, 4, -CARD_MARGIN, -4)
+        th = self.theme
+        accent = th.get("card_sel_bar", "#3286df")
+        fill = _mix(th.get("entry_bg", "#ffffff"), accent, .07 * hover)
+        if sel:
             fill = _mix(fill, th.get("card_sel_bg", "#d4e6f8"), sel)
-        # 伪阴影：3 层递减 alpha，比 QGraphicsDropShadowEffect 便宜得多（每帧少一次模糊）
-        if hovered or sel > 0.0:
-            painter.setPen(QtCore.Qt.NoPen)
-            for i, (dy, a) in enumerate(((3, 26), (2, 34), (1, 44))):
-                painter.setBrush(_qcolor("#000000", int(a * max(sel, 0.45 if hovered else 0))))
-                painter.drawRoundedRect(rect.adjusted(-1 + i, dy, 1 - i, dy), RADIUS, RADIUS)
-        painter.setPen(QtGui.QPen(QtGui.QColor(_mix(fill, "#000000", 0.10)), 1))
+        fg = th.get("fg", "#222222")
+        muted = _mix(fill, fg, .69)
+        edge = _mix(fill, fg, .10)
+        painter.setPen(QtCore.Qt.NoPen)
+        painter.setBrush(_qcolor("#000000", int(12 + 22 * hover)))
+        painter.drawRoundedRect(rect.translated(0, 1 + hover), RADIUS, RADIUS)
+        # 底板和内容一起浮起，对齐物理像素。过冲留给图标，避免文字回落时抖一格。
+        if hover:
+            dpr = painter.device().devicePixelRatioF()
+            painter.translate(0, -round(2 * hover * dpr) / dpr)
+        border = _mix(edge, accent, max(.55 * hover, sel))
+        painter.setPen(QtGui.QPen(QtGui.QColor(border), 1 + sel * .6))
         painter.setBrush(QtGui.QColor(fill))
         painter.drawRoundedRect(rect, RADIUS, RADIUS)
-        # 左侧高亮条：选中时"长出来"
-        if sel > 0.01:
-            bar = QtCore.QRectF(rect.left() + 1, rect.top() + 5 + (1 - sel) * 8, 3.5,
-                                (rect.height() - 10) * sel)
-            painter.setPen(QtCore.Qt.NoPen)
-            painter.setBrush(QtGui.QColor(th.get("card_sel_bar", "#2f7fd1")))
-            painter.drawRoundedRect(bar, 1.7, 1.7)
 
-        fg = QtGui.QColor(th.get("card_sel_fg" if sel > 0.5 else "fg", "#222222"))
-        if it.failed and sel <= 0.5:
-            fg = QtGui.QColor(_fail_red(th))       # 出错条目：卡片标题也标红
-        muted = QtGui.QColor(th.get("card_sel_fg" if sel > 0.5 else "muted_fg", "#777777"))
+        icon = QtCore.QRectF(rect.left() + 13, rect.center().y() - ICON_PX / 2,
+                             ICON_PX, ICON_PX)
+        pm = self._icon(it) if self.store.is_mod else self._config_icon(it)
+        grow = 2 * lift
+        artwork = icon.adjusted(-grow, -grow, grow, grow)
+        artwork.translate(0, -lift)
+        mod_style.draw_icon(painter, artwork, pm or self._fallback_icon(it.title))
+        if sel > .01:
+            painter.save()
+            painter.translate(artwork.bottomRight() - QtCore.QPointF(3, 3))
+            # 选中底色沿用原进度，勾标单独弹出再收回到原尺寸。
+            badge = sel + 2 * sel * (1 - sel)
+            painter.scale(badge, badge)
+            painter.setPen(QtGui.QPen(QtGui.QColor(fill), 2))
+            painter.setBrush(QtGui.QColor(th.get("accent_fill", "#236aca")))
+            painter.drawEllipse(QtCore.QPointF(), 10, 10)
+            painter.setPen(QtGui.QPen(QtGui.QColor(th.get("accent_ink", "#ffffff")), 2, QtCore.Qt.SolidLine,
+                                      QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+            painter.drawPolyline([QtCore.QPointF(-4, 0), QtCore.QPointF(-1, 3),
+                                  QtCore.QPointF(5, -3)])
+            painter.restore()
 
-        # ---- 状态圆点 + 图标 ----
-        # 放大窗口认的是 ✅ 存在 / ❌ 缺失；差异窗口的状态是"新增/更新/目标独有"，
-        # 所以让它通过 store.status_color(it) 自己给色（没有这个钩子就走默认那套）
-        dot_c = self._status_color(it)
-        painter.setPen(QtCore.Qt.NoPen)
-        painter.setBrush(QtGui.QColor(dot_c))
-        painter.drawEllipse(QtCore.QPointF(rect.left() + 11, rect.top() + 11), 3.5, 3.5)
-
-        ix = rect.left() + 14
-        iy = rect.center().y() - ICON_PX / 2
-        pm = (self._icon(it) if self.store.is_mod else self._config_icon(it)) \
-            or self._fallback_icon()
-        # config 图标是 2 倍尺寸画好的，缩到 ICON_PX 要平滑采样，否则角标字和描边发糙
-        painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
-        painter.drawPixmap(QtCore.QRectF(ix, iy, ICON_PX, ICON_PX), pm,
-                           QtCore.QRectF(pm.rect()))
-        tx = ix + ICON_PX + 12
-        right_reserved = 8 + len(self.actions) * self.ACTION_W + 8
-        tw = rect.right() - tx - right_reserved
-
-        # ---- 标题 / 副标题 ----
-        painter.setFont(self._f_title)
-        painter.setPen(fg)
-        title = self._elide(painter, it.title, tw)
-        painter.drawText(QtCore.QRectF(tx, rect.top() + 8, tw, 20),
-                         int(QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter), title)
+        left = icon.right() + 15
+        right = rect.right() - 16
+        if self.actions:
+            right -= len(self.actions) * self.ACTION_W
+        top = rect.top() + 9
+        align = QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter
         painter.setFont(self._f_small)
-        painter.setPen(muted)
-        # 标题/副标题是**数据**（模组自己的名字），但里面可能夹着我们产的占位词
-        # （"未知" / "无" 这类）—— 按段过一遍 tr，查不到就原样，模组名不受影响
-        sub_parts = [tr(p) for p in (it.subtitle, it.name if it.subtitle != it.name else "")
-                     if p]
-        sub = " · ".join(dict.fromkeys(sub_parts))
-        if it.version and it.version != "?":
-            sub = (sub + "  " if sub else "") + "v" + str(it.version)
-        painter.drawText(QtCore.QRectF(tx, rect.top() + 27, tw, 16),
-                         int(QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter),
-                         self._elide(painter, sub, tw))
+        painter.setPen(QtGui.QColor(muted))
+        if it.version and it.version not in ("?", "未知", tr("未知")):
+            version = str(it.version)
+            if not version.lower().startswith("v"):
+                version = "v" + version
+            version = self._elide(painter, version, (right - left) * .32)
+            width = painter.fontMetrics().horizontalAdvance(version) + 2
+            right -= width
+            painter.drawText(QtCore.QRectF(right, top, width, 24), align, version)
+            right -= 14
 
-        # ---- 标签 chip ----
-        chip_x = tx
-        chip_y = rect.top() + 48
-        painter.setFont(self._f_tiny)
-        fm = painter.fontMetrics()
-        for tag in list(it.tags or [])[:5]:
-            # 标签是**数据**（"科技" / "Fabric" 之类，查配色表用的就是原文），
-            # 只有画到卡片上这一刻才翻 —— 颜色仍按原文查（见 _tag_color）
-            原 = str(tag)
-            label = tr(原)
-            w = fm.horizontalAdvance(label) + 12
-            if chip_x + w > tx + tw:
+        painter.setFont(self._f_title)
+        painter.setPen(QtGui.QColor(_fail_red(th) if it.failed else fg))
+        title = self._elide(painter, it.title, right - left)
+        painter.drawText(QtCore.QRectF(left, top, right - left, 24), align, title)
+        sx = left + painter.fontMetrics().horizontalAdvance(title) + 12
+        painter.setFont(self._f_small)
+        sub = it.subtitle or it.name
+        if sub and sub != it.title and right - sx > 45:
+            painter.setPen(QtGui.QColor(muted))
+            painter.drawText(QtCore.QRectF(sx, top, right - sx, 24), align,
+                             self._elide(painter, tr(sub), right - sx))
+
+        right = rect.right() - 16 - len(self.actions) * self.ACTION_W
+        status, color = self._status_chip(it)
+        if status and isinstance(it, SearchCardItem):
+            status = ("★ " if it._r.get("is_match") else "⬆ ") + status
+        chips = [(status, color)] if status else []
+        for tag in it.tags or []:
+            if tag and tag != it.status:
+                chips.append((tr(str(tag)), _tag_color(str(tag))[0]))
+        x = left
+        for label, color in chips[:4]:
+            width = painter.fontMetrics().horizontalAdvance(label) + 16
+            if x + width > right - (82 if it.desc else 0):
                 break
-            bgc, fgc = _tag_color(原)
+            chip = QtCore.QRectF(x, top + 28, width, 21)
             painter.setPen(QtCore.Qt.NoPen)
-            painter.setBrush(QtGui.QColor(bgc))
-            painter.drawRoundedRect(QtCore.QRectF(chip_x, chip_y, w, 15), 7.5, 7.5)
-            painter.setPen(QtGui.QColor(fgc))
-            painter.drawText(QtCore.QRectF(chip_x, chip_y, w, 15),
-                             int(QtCore.Qt.AlignCenter), label)
-            chip_x += w + 4
+            painter.setBrush(QtGui.QColor(_mix(fill, color, .18)))
+            painter.drawRoundedRect(chip, 6, 6)
+            painter.setPen(QtGui.QColor(_mix(color, fg, .56)))
+            painter.drawText(chip, QtCore.Qt.AlignCenter, label)
+            x += width + 6
+        if it.desc and right - x > 30:
+            if x > left:
+                x += 5
+            painter.setPen(QtGui.QColor(muted))
+            painter.drawText(QtCore.QRectF(x, top + 28, right - x, 21), align,
+                             self._elide(painter, it.desc, right - x))
 
-        # ---- 描述 ----
-        if it.desc:
-            painter.setPen(muted)
-            painter.drawText(QtCore.QRectF(tx, rect.top() + 68, tw, 16),
-                             int(QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter),
-                             self._elide(painter, it.desc, tw))
-
-        # ---- 悬停操作图标 ----
-        if hovered:
-            painter.setFont(self._f_icon)
+        if hover and self.actions:
+            painter.setOpacity(painter.opacity() * hover)
+            viewport = self.parent().viewport() if self.parent() is not None else None
+            area = QtCore.QRect()
             for i, (name, glyph) in enumerate(self.actions):
                 r = self.action_rect(option.rect, i)
-                active = (name == self.hover_action)
+                active = row == self.hover_row and name == self.hover_action
+                painter.setPen(QtCore.Qt.NoPen)
+                painter.setBrush(_qcolor(fg, 38 if active else 12))
+                painter.drawRoundedRect(QtCore.QRectF(r.adjusted(2, 0, -2, 0)), 6, 6)
+                # 浮起整张卡时仍只让鼠标命中的操作图标动。
                 if active:
-                    painter.setPen(QtCore.Qt.NoPen)
-                    painter.setBrush(QtGui.QColor(_mix(fill, "#000000", 0.12)))
-                    painter.drawRoundedRect(QtCore.QRectF(r), 6, 6)
-                painter.setPen(fg if active else muted)
-                painter.drawText(QtCore.QRectF(r), int(QtCore.Qt.AlignCenter), glyph)
+                    area = r
+                slot = QtCore.QRectF(r.adjusted(5, 2, -5, -2))
+                qt_button_icons.draw(viewport, painter, glyph.rstrip("\ufe0f"), slot,
+                                     fg, schedule=False, hovered=active)
+            if viewport is not None and row == self.hover_row and viewport.isVisible():
+                if area.isEmpty() or not viewport.isEnabled():
+                    qt_button_icons.forget(viewport)
+                else:
+                    qt_button_icons.schedule_area(viewport, area.adjusted(0, -3, 0, 0))
         painter.restore()
 
     @staticmethod
@@ -2092,6 +2563,300 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
 # --------------------------------------------------------------------------- #
 # 详情窗口（Qt 版）
 # --------------------------------------------------------------------------- #
+class _CardReveal(QtWidgets.QWidget):
+    """让卡片里的标题升到详情横幅，沿途展开正文。只截取离开的页面。"""
+
+    def __init__(self, stack):
+        super().__init__(stack)
+        self.hide()
+        self.cards = self.detail = None
+        self.progress = 0.
+        self._input = TransitionInput(self, stack.finish)
+        self.anim = FrameAnim(self, smooth_long_frames=True)
+        self.anim.valueChanged.connect(self._step)
+        self.anim.finished.connect(stack.finish)
+
+    def play(self, opening):
+        start = self.progress
+        self.anim.stop()
+        stack = self.parentWidget()
+        if opening or self.isHidden():
+            banner = stack.detail.banner
+            self.banner_y = banner.mapTo(stack.detail, banner.rect().center()).y()
+        self.setGeometry(stack.rect())
+        self.show()
+        self.raise_()
+        # 中途返回时沿原轨迹收回，切换端点时不能发出旧时间线上的插值。
+        with QtCore.QSignalBlocker(self.anim):
+            self.anim.setCurrentTime(0)
+            self.anim.setDuration(max(1, round(fx.ms(230 if opening else 170)
+                                               * (1 - start if opening else start))))
+            self.anim.setStartValue(start)
+            self.anim.setEndValue(1. if opening else 0.)
+        self._step(start)
+        self.anim.start()
+
+    def _offset(self, t):
+        # 前 3/4 段带着整页滑向横幅，越过落点 6px 后柔和回弹。
+        distance = self.origin.center().y() - self.banner_y
+        if t < .75:
+            u = t / .75
+            return round((distance + 6) * (1 - u) ** 3 * (1 + 3 * u) - 6)
+        u = (1 - t) * 4
+        return round(-6 * u * u * (3 - 2 * u))
+
+    def _step(self, progress):
+        old = self._bounds(self.progress)
+        self.progress = progress
+        new = self._bounds(progress)
+        if self.cards is not None:
+            page = self.parentWidget().detail
+            page.move(0, self._offset(progress))
+            # 目标页仍然实时绘制，只排除被列表盖住的部分，给圆角抗锯齿留两像素。
+            visible = new.translated(0, -page.y()).toAlignedRect().adjusted(-2, -2, 2, 2)
+            page.setMask(QtGui.QRegion(visible))
+        self.update(old.united(new).toAlignedRect().adjusted(-10, -10, 10, 10))
+
+    def _bounds(self, t):
+        # 先露出卡片高度的横幅，正文稍后向下展开。只裁剪，不缩放文字。
+        y = self.origin.center().y()
+        # 滚动到视口边缘时，起点跟随可见部分，展开高度仍按完整卡片算。
+        half = CARD_H * .5 * (1 - (1 - t) ** 14)
+        u = max(0., (t - .08) / .92)
+        folded = (1 - u) ** 3 * (1 + 3 * u)
+        dy = self._offset(t)
+        top = max(0, dy, dy + (self.banner_y - half) * folded)
+        bottom = min(self.height(), self.height() + dy,
+                     self.height() - (self.height() - y - half) * folded)
+        inset = 32 * t * (1 - t)
+        left = self.origin.x() * folded + inset
+        right = (self.width() - self.origin.right() - 1) * folded + inset
+        return QtCore.QRectF(left, top, self.width() - left - right, bottom - top)
+
+    def paintEvent(self, event):
+        t = self.progress
+        rect = self._bounds(t)
+        path = QtGui.QPainterPath()
+        radius = 18 * (1 - t * t)
+        path.addRoundedRect(rect, radius, radius)
+        with QtGui.QPainter(self) as p:
+            p.setRenderHint(QtGui.QPainter.Antialiasing)
+            outside = QtGui.QPainterPath(path)
+            outside.addRect(QtCore.QRectF(self.rect()))
+            p.setClipPath(outside)
+            if self.cards is not None:
+                p.drawPixmap(0, 0, self.cards)
+            strength = min(1., t * 6, (1 - t) * 6)
+            if strength > 0:
+                self._shadow(p, rect, radius, strength)
+            if self.detail is not None:
+                p.setClipPath(path)
+                p.drawPixmap(0, self._offset(t), self.detail)
+
+    @staticmethod
+    def _shadow(p, rect, radius, strength):
+        # 只画边缘的 9px 渐变和四角。分数缩放时三次描整条路径占用约 1.3ms/帧。
+        p.save()
+        p.setOpacity(strength)
+        radius = min(radius, rect.height() / 2)
+        side = QtGui.QLinearGradient(0, 0, 9, 0)
+        corner = QtGui.QRadialGradient(0, 0, radius + 9)
+        for dx, alpha in ((0., 56), (2., 28), (5., 13), (9., 0)):
+            color = QtGui.QColor(7, 17, 36, alpha)
+            side.setColorAt(dx / 9, color)
+            corner.setColorAt((radius + dx) / (radius + 9), color)
+        p.translate(rect.center())
+        w, h = rect.width() / 2, rect.height() / 2
+        for _ in range(4):
+            p.save()
+            p.translate(w, 0.)
+            p.fillRect(QtCore.QRectF(0, radius - h, 9, 2 * (h - radius)), side)
+            p.translate(-radius, h - radius)
+            p.fillRect(QtCore.QRectF(0, 0, radius + 9, radius + 9), corner)
+            p.restore()
+            p.rotate(90)
+            w, h = h, w
+        p.restore()
+
+
+class DetailStack(QtWidgets.QStackedWidget):
+    """卡片与详情共用顶层窗口，列表和过滤条件在详情期间留在原页。"""
+
+    _detail_warmed = False
+
+    def __init__(self, host, frame):
+        super().__init__(host)
+        self.host = host
+        self.addWidget(frame)
+        self.detail = None
+        self._entering_cards = None
+        self.reveal = _CardReveal(self)
+        self.back_key = QtGui.QShortcut(QtGui.QKeySequence("Esc"), self)
+        self.back_key.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
+        self.back_key.setEnabled(False)
+        self.back_key.activated.connect(self._escape)
+
+    def _escape(self):
+        search = getattr(self.detail, "_search_panel", None)
+        if search is not None and search.isVisible() and search._project is not None:
+            search._project.close()
+        else:
+            self.back()
+
+    def bind_cards(self, cards, callback):
+        self.open_row = callback
+        cards.viewport().installEventFilter(self)
+
+    def _warm_detail(self):
+        # 字体和样式缓存由同进程的放大窗口、差异窗口共用，只离屏绘制一次。
+        if (DetailStack._detail_warmed or not self.host.cards.isVisible()
+                or self.detail is not None or fx.anim_scale() <= 0):
+            return
+        if self.host.cards._sw_busy() or QtWidgets.QApplication.mouseButtons():
+            QtCore.QTimer.singleShot(300, self, self._warm_detail)
+            return
+        page = DetailDialog(Entry(""), self.host.theme, None, self, back=self.back)
+        try:
+            page.resize(self.size().boundedTo(QtCore.QSize(880, 600)))
+            page.grab()
+            DetailStack._detail_warmed = True
+        finally:
+            page.deleteLater()
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QtCore.QEvent.Show and not DetailStack._detail_warmed:
+            QtCore.QTimer.singleShot(400, self, self._warm_detail)
+        # 吃掉按下和系统随后生成的菜单事件，避免勾选或重复打开。
+        if ev.type() == QtCore.QEvent.ContextMenu:
+            return True
+        if ev.type() in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonDblClick,
+                         QtCore.QEvent.MouseButtonRelease) and ev.button() == QtCore.Qt.RightButton:
+            if ev.type() == QtCore.QEvent.MouseButtonRelease:
+                index = self.host.cards.indexAt(ev.position().toPoint())
+                if index.isValid() and self.detail is None:
+                    self.open_row(index.row())
+            return True
+        return super().eventFilter(obj, ev)
+
+    def open_item(self, row, on_reveal, *, display_item=None, online=False):
+        host = self.host
+        if not host._alive or not 0 <= row < len(host.store.order):
+            return None
+        if self.detail is not None:
+            if online:
+                self.detail.tabs.setCurrentIndex(1)
+            return self.detail
+        cards = host.cards
+        if cards._sw_busy():
+            cards._sw_cancel()
+        item = host.store.at(row)
+        page = DetailDialog(display_item or item, host.theme, on_reveal, self,
+                            env=host.env, back=self.back)
+        if online:
+            # 工具栏直达搜索时先在隐藏状态构造目标页。展开后再切页会占用前几帧，
+            # 还会在整页移动的同时额外合成一层透明度动画。
+            page.tabs.setCurrentIndex(1)
+        DetailStack._detail_warmed = True
+        self.detail = page
+        self.item = item
+        self.addWidget(page)
+        self.back_key.setEnabled(True)
+        if fx.anim_scale() > 0 and self.isVisible():
+            host.card_delegate._finish_intro()
+            self._prepare_cards(cards)
+            self.reveal.cards = self.widget(0).grab()
+            # 直达搜索时若缓存结果先于展开结束到达，原生子窗会穿透圆角遮罩。
+            # 让活动页先用同一套行图绘制，展开结束后再交给 Qt Quick。
+            panel = getattr(page, "_search_panel", None)
+            if panel is not None and panel.cards.surface is not None:
+                self._entering_cards = panel.cards
+                panel.cards.surface.suspend()
+            self.setCurrentWidget(page)
+            # 首次显示的 LayoutRequest 会把移动中的详情拉回原点。只暂停外层
+            # 堆叠布局，详情内部仍可正常排版，收尾或中途返回时恢复。
+            self.layout().setEnabled(False)
+            self.reveal.progress = 0.
+            self.reveal.play(True)
+        else:
+            self.setCurrentWidget(page)
+        page.close_btn.setFocus()
+        return page
+
+    def _prepare_cards(self, cards):
+        row = self.host.store.row_of(self.item)
+        rect = cards.visualRect(cards.model().index(row, 0)).intersected(cards.viewport().rect())
+        if rect.isEmpty():
+            rect = QtCore.QRect(0, cards.viewport().height() // 2, cards.width(), 1)
+        rect.moveTopLeft(cards.viewport().mapTo(self, rect.topLeft()))
+        self.reveal.origin = rect
+        if cards.surface is not None:
+            cards.surface.suspend()
+
+    def back(self):
+        if self.detail is None or self.currentIndex() == 0:
+            return
+        self.detail.entrance.finish()
+        self.detail.clearMask()
+        animate = self.isVisible() and fx.anim_scale() > 0
+        layer = self.reveal
+        if animate:
+            search = getattr(self.detail, "_search_panel", None)
+            if search is not None and search.cards.isVisible() and search.cards.surface is not None:
+                search.cards.surface.suspend()
+            layer.detail = self.detail.grab()
+            layer.cards = None
+            if layer.isHidden():
+                layer.progress = 1.
+        self._restore_layout()
+        self.setCurrentIndex(0)
+        self.host.cards.setFocus(QtCore.Qt.OtherFocusReason)
+        if animate:
+            self._prepare_cards(self.host.cards)
+            layer.play(False)
+        else:
+            self.finish()
+
+    def _restore_layout(self):
+        layout = self.layout()
+        if not layout.isEnabled():
+            layout.setEnabled(True)
+            layout.activate()
+
+    def finish(self):
+        self.reveal.anim.stop()
+        self.reveal.hide()
+        self.reveal.cards = self.reveal.detail = None
+        self._restore_layout()
+        entering, self._entering_cards = self._entering_cards, None
+        if self.currentIndex() == 1 and self.detail is not None:
+            self.detail.clearMask()
+            self.detail.move(0, 0)
+            if entering is not None and entering.surface is not None:
+                entering.surface.resume()
+        if self.currentIndex() == 0 and self.detail is not None:
+            surface = self.host.cards.surface
+            if surface is not None and surface.widget.isHidden():
+                surface.resume()
+            self.back_key.setEnabled(False)
+            self.removeWidget(self.detail)
+            self.detail.deleteLater()
+            self.detail = self.item = None
+
+    def set_theme(self, theme):
+        self.finish()
+        if self.detail is not None:
+            self.detail.set_theme(theme)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "reveal") and not self.reveal.isHidden():
+            self.finish()
+
+    def hideEvent(self, event):
+        self.finish()
+        super().hideEvent(event)
+
+
 class DetailDialog(QtWidgets.QDialog):
     """模组详情：两个标签页 —— 「📋 详情」和「🌐 联网搜索」。
 
@@ -2101,136 +2866,229 @@ class DetailDialog(QtWidgets.QDialog):
     「🌐 联网搜索」完全一样。
     """
 
-    def __init__(self, it: Entry, theme: dict, on_reveal, parent=None, env=None):
+    def __init__(self, it: Entry, theme: dict, on_reveal, parent=None, env=None, back=None):
         super().__init__(parent)
         self.theme = theme
         self.env = dict(env or {})
         self.setWindowTitle(tr("模组详情"))
-        # 尺寸统一走 ui/qt_win.fit_window：最小 720x520（再小联网搜索页会被挤成一条缝），
-        # 打开时 940x700 —— 之前按屏幕 72% 算出来 1120x820，用户嫌太大
-        fit_window(self, 720, 520, 940, 700)
-        self.setStyleSheet("QDialog{background:%s;} QLabel{color:%s;}"
-                           % (theme.get("bg"), theme.get("fg")))
-        外层 = QtWidgets.QVBoxLayout(self)
-        外层.setContentsMargins(10, 8, 10, 10)
-        self.tabs = QtWidgets.QTabWidget()
-        self.tabs.setDocumentMode(True)
-        外层.addWidget(self.tabs)
-        页 = QtWidgets.QWidget()
-        self.tabs.addTab(页, tr("📋 详情"))
-        lay = QtWidgets.QVBoxLayout(页)
-        lay.setContentsMargins(8, 10, 8, 6)
+        if back is None:
+            _set_window_icon(self)
+            fit_window(self, 720, 520, 940, 700)
+        else:
+            self.setWindowFlags(QtCore.Qt.Widget)
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(16, 10, 16, 12)
+        self.tabs = mod_style.ModTabs()
+        self.entrance = PageEntrance(self)
+        outer.addWidget(self.tabs)
+        page = QtWidgets.QWidget()
+        self.tabs.addTab(page, tr("📋 详情"))
+        lay = QtWidgets.QVBoxLayout(page)
+        lay.setContentsMargins(0, 10, 0, 0)
         lay.setSpacing(10)
-        head = QtWidgets.QHBoxLayout()
-        pm = QtGui.QPixmap(it.icon_path) if it.icon_path else QtGui.QPixmap()
-        icon = QtWidgets.QLabel()
-        icon.setFixedSize(56, 56)
-        if not pm.isNull():
-            icon.setPixmap(pm.scaled(56, 56, QtCore.Qt.KeepAspectRatio,
-                                     QtCore.Qt.SmoothTransformation))
-        head.addWidget(icon)
-        box = QtWidgets.QVBoxLayout()
-        t = QtWidgets.QLabel(it.title)
-        f = t.font()
-        f.setPointSize(13)
-        f.setBold(True)
-        t.setFont(f)
-        box.addWidget(t)
-        sub = QtWidgets.QLabel(it.name)
-        sub.setStyleSheet("color:%s" % theme.get("muted_fg"))
-        self._sub_lbl = sub
-        box.addWidget(sub)
-        head.addLayout(box, 1)
-        lay.addLayout(head)
-        info = QtWidgets.QLabel(
-            tr("Mod ID：%s\n版本：%s\n类型：%s\n大小：%s KB\n状态：%s\n路径：%s")
-            % (it.modid, it.version, it.type, it.size, it.status, it.path))
-        info.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
-        info.setWordWrap(True)
+        self.banner = mod_style.ModBanner(it, _is_dark(theme))
+        lay.addWidget(self.banner)
+
+        info = QtWidgets.QFrame()
+        info.setObjectName("modInfo")
+        grid = QtWidgets.QGridLayout(info)
+        grid.setContentsMargins(14, 10, 14, 10)
+        grid.setHorizontalSpacing(15)
+        grid.setVerticalSpacing(3)
+        fields = (("Mod ID", it.modid), (tr("版本"), it.version),
+                  (tr("类型"), it.type), (tr("大小(KB)"), it.size),
+                  (tr("状态"), tr(it.status)))
+        for column, (title, value) in enumerate(fields):
+            label = QtWidgets.QLabel(title)
+            label.setObjectName("meta")
+            grid.addWidget(label, 0, column)
+            grid.addWidget(self._field(title, value), 1, column)
+            grid.setColumnStretch(column, 3 if column < 2 else 2)
         lay.addWidget(info)
-        if it.tags:
-            tag_row = QtWidgets.QHBoxLayout()
-            tag_row.addWidget(QtWidgets.QLabel(tr("分类：")))
-            for tag in it.tags[:8]:
-                lb = QtWidgets.QLabel(str(tag))
-                bgc, fgc = _tag_color(str(tag))
-                lb.setStyleSheet("background:%s;color:%s;border-radius:7px;padding:1px 8px;"
-                                 % (bgc, fgc))
-                tag_row.addWidget(lb)
-            tag_row.addStretch(1)
-            lay.addLayout(tag_row)
-        desc = SmoothTextEdit()           # 滚轮缓动，和别的列表一个手感
-        desc.setReadOnly(True)
-        desc.setPlainText(it.desc or tr("（该模组未提供描述）"))
-        desc.setStyleSheet("QTextEdit{background:%s;color:%s;border:1px solid %s;"
-                           "border-radius:8px;padding:6px;}"
-                           % (theme.get("entry_bg"), theme.get("fg"),
-                              theme.get("muted_fg")))
-        self._desc = desc
-        lay.addWidget(desc, 1)
+
+        path = QtWidgets.QHBoxLayout()
+        path.addWidget(QtWidgets.QLabel(tr("📁 完整路径")))
+        self.path_field = self._field(tr("📁 完整路径"), it.path)
+        self.path_field.setObjectName("modPath")
+        self.path_field.setFixedHeight(32)
+        path.addWidget(self.path_field, 1)
+        lay.addLayout(path)
+
+        heading = QtWidgets.QHBoxLayout()
+        heading.addWidget(QtWidgets.QLabel(tr("📝 描述")))
+        heading.addStretch(1)
+        self._tags = []
+        for tag in (it.tags or [])[:8]:
+            label = QtWidgets.QLabel(tr(str(tag)))
+            label.setTextFormat(QtCore.Qt.PlainText)
+            label.setToolTip(label.text())
+            label.setAlignment(QtCore.Qt.AlignCenter)
+            label.setMinimumWidth(0)
+            label.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Fixed)
+            heading.addWidget(label)
+            self._tags.append((label, _tag_color(str(tag))[0]))
+        lay.addLayout(heading)
+        self._desc = _DescEdit()
+        self._desc.setReadOnly(True)
+        self._desc.setPlainText(it.desc or tr("（该模组未提供描述）"))
+        lay.addWidget(self._desc, 1)
         btns = QtWidgets.QHBoxLayout()
         btns.addStretch(1)
-        reveal = QtWidgets.QPushButton(tr("📂 打开所在位置"))
-        reveal.clicked.connect(lambda: on_reveal(it.path))
-        close = QtWidgets.QPushButton(tr("关闭"))
-        close.setStyleSheet("QPushButton{background:#e53935;color:#ffffff;border:none;"
-                            "border-radius:6px;padding:6px 18px;}"
-                            "QPushButton:hover{background:#c62828;}")
-        close.clicked.connect(self.accept)
-        btns.addWidget(reveal)
-        btns.addWidget(close)
+        self.reveal = AnimButton(tr("📂 打开所在位置"), "#277ad9", "#335ec5", theme)
+        self.reveal.setEnabled(bool(it.path))
+        self.reveal.clicked.connect(lambda: on_reveal(it.path))
+        self.close_btn = AnimButton.secondary(tr("← 返回列表") if back else tr("关闭"), theme)
+        self.close_btn.clicked.connect(back or self.accept)
+        for button in (self.reveal, self.close_btn):
+            button.setFixedHeight(36)
+            button.setMinimumWidth(button.sizeHint().width() + 20)
+        btns.addWidget(self.reveal)
+        if back:
+            # QTabWidget 按 sizeHint 给角落留位，直接放带最小宽度的按钮会裁掉右边。
+            self.close_btn.setFixedHeight(30)
+            corner = QtWidgets.QWidget()
+            layout = QtWidgets.QHBoxLayout(corner)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.addWidget(self.close_btn)
+            self.tabs.setCornerWidget(corner)
+        else:
+            btns.addWidget(self.close_btn)
         lay.addLayout(btns)
-        # ---- 第二个标签页：联网搜索（和工具栏那颗按钮同一套面板） ----
+        self._back = back
+        self._style_detail(theme)
+        self._item = it
+        if back:
+            # 初次展开只构造可见内容。联网控件等用户切到第二页时再初始化。
+            self._search_tab = QtWidgets.QWidget()
+            self.tabs.addTab(self._search_tab, tr("🌐 联网搜索"))
+            self.tabs.currentChanged.connect(self._load_search)
+        else:
+            self._load_search(1)
+        # 先构造懒加载的联网页，再截取可见内容，避免首帧是一块空白。
+        self.tabs.currentChanged.connect(self._tab_changed)
+
+    def _tab_changed(self, index):
+        self.entrance.finish()
+        panel = getattr(self, "_search_panel", None)
+        if panel is not None:
+            self._sync_navigation()
+        if index < 0 or self.tabs.tabBar().keyboard_select:
+            return
+        surface = panel.cards.surface if index == 1 and panel is not None else None
+        self.entrance.play(self.tabs.currentWidget(), 1 if index else -1, self.theme["bg"],
+                           surface=surface)
+
+    def _load_search(self, index):
+        if index != 1 or hasattr(self, "_search_panel"):
+            return
+        it = self._item
         try:
             panel = OnlineSearchDialog(it.title, guess_query(it), str(it.version or ""),
-                                       str(it.modid or ""), theme, self, env=self.env)
-            try:
-                panel.btn_close.hide()          # 做成标签页就不需要里面那个"关闭"
-            except Exception:
-                pass
-            panel.setAttribute(QtCore.Qt.WA_DeleteOnClose, False)
-            self.tabs.addTab(panel, tr("🌐 联网搜索"))
+                                       str(it.modid or ""), self.theme,
+                                       self._search_tab if self._back else self, env=self.env, host=self)
+            panel.btn_close.hide()
+            if self._back:
+                panel.installEventFilter(self)
+                layout = QtWidgets.QVBoxLayout(self._search_tab)
+                layout.setContentsMargins(0, 0, 0, 0)
+                layout.addWidget(panel)
+                # 给已显示的标签页动态加子控件，Qt 默认要到下一轮才 show。
+                # 在截取首帧前就完成显示和排版，避免只有背景的空快照。
+                panel.show()
+                layout.activate()
+            else:
+                self.tabs.addTab(panel, tr("🌐 联网搜索"))
             self._search_panel = panel
+            panel.pages.currentChanged.connect(self._sync_navigation)
         except Exception as e:
             trace_exc(tr("DetailDialog/联网搜索标签"), e)
 
+    def _sync_navigation(self):
+        # 阅读项目时只保留一层导航，返回搜索后再显示宿主标签和返回列表按钮。
+        reading = self.tabs.currentIndex() == 1 and self._search_panel._project is not None
+        self.tabs.tabBar().setVisible(not reading)
+        if self.tabs.cornerWidget() is not None:
+            self.tabs.cornerWidget().setVisible(not reading)
+        # 页签栏的显隐会异步改变内容区域高度。只交付这一处布局请求，
+        # 让返回快照和落地后的结果列表对齐，不在这里重入整个事件循环。
+        QtCore.QCoreApplication.sendPostedEvents(self.tabs, QtCore.QEvent.LayoutRequest)
+
+    def eventFilter(self, obj, ev):
+        # 嵌套的 QDialog 默认自行吞掉 Esc，宿主未激活时快捷键也收不到。
+        if (ev.type() == QtCore.QEvent.KeyPress and ev.key() == QtCore.Qt.Key_Escape
+                and obj is getattr(self, "_search_panel", None)):
+            self._back()
+            return True
+        return super().eventFilter(obj, ev)
+
+    def reject(self):
+        if self._back:
+            self._back()
+        else:
+            super().reject()
+
+    @staticmethod
+    def _field(title, value):
+        text = str(value) if value is not None and value != "" else "—"
+        field = QtWidgets.QLineEdit(text)
+        field.setReadOnly(True)
+        field.setCursorPosition(0)
+        field.setAccessibleName(title)
+        field.setToolTip(text)
+        field.setMinimumWidth(0)
+        field.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
+        return field
+
+    def _style_detail(self, theme):
+        bg, fg, surface = theme["bg"], theme["fg"], theme["entry_bg"]
+        edge = _mix(surface, fg, .14)
+        muted = theme["muted_fg"]
+        accent = theme["card_sel_bar"]
+        self.banner.dark = _is_dark(theme)
+        self.banner.update()
+        self.tabs.tabBar().set_color(theme["card_sel_bg"])
+        self.reveal.theme = self.close_btn.theme = theme
+        tab_padding = 12 if self._back else 8
+        self.setStyleSheet(f"""
+            QDialog {{ background:{bg}; }}
+            QLabel {{ color:{fg}; }}
+            QLabel#meta {{ color:{muted}; }}
+            QTabWidget::pane {{ border:0; }}
+            QTabBar::tab {{ padding:{tab_padding}px 20px; color:{muted}; margin-right:6px;
+                            font-weight:bold; border:none; background:transparent; }}
+            QTabBar::tab:hover {{ color:{fg}; }}
+            QTabBar::tab:selected {{ color:{theme['card_sel_fg']}; }}
+            QFrame#modInfo, QTextEdit {{ background:{surface}; border:1px solid {edge};
+                                        border-radius:12px; }}
+            QFrame#modInfo QLineEdit {{ color:{fg}; background:transparent;
+                                        font-weight:bold; border:0; padding:0; }}
+            QLineEdit#modPath {{ color:{fg}; background:{surface}; border:1px solid {edge};
+                                 border-radius:8px; padding:0 10px; }}
+            QLineEdit#modPath:focus {{ border-color:{accent}; }}
+            QTextEdit {{ padding:12px; color:{fg}; font-size:10pt; }}
+        """)
+        for label, color in self._tags:
+            label.setStyleSheet("background:%s;color:%s;border-radius:6px;padding:3px 8px;"
+                                % (_mix(bg, color, .17), _mix(color, fg, .58)))
+
+    def resizeEvent(self, event):
+        self.entrance.finish()
+        super().resizeEvent(event)
+
     def set_theme(self, theme: dict):
-        """换主题：本窗和里面的「联网搜索」页一起重刷（主界面切主题时由大视图推过来）。"""
-        th = dict(theme or {})
-        self.theme = th
-        try:
-            self.setStyleSheet("QDialog{background:%s;} QLabel{color:%s;}"
-                               % (th.get("bg"), th.get("fg")))
-        except Exception:
-            pass
-        try:
-            self._sub_lbl.setStyleSheet("color:%s" % th.get("muted_fg"))
-        except Exception:
-            pass
-        try:
-            self._desc.setStyleSheet(
-                "QTextEdit{background:%s;color:%s;border:1px solid %s;"
-                "border-radius:8px;padding:6px;}"
-                % (th.get("entry_bg"), th.get("fg"), th.get("muted_fg")))
-        except Exception:
-            pass
-        try:
-            self._search_panel.set_theme(th)
-        except Exception:
-            pass
-        try:
-            style_window_hwnd(int(self.winId()), _is_dark(th))
-        except Exception:
-            pass
-        try:
-            self.update()
-        except Exception:
-            pass
+        self.entrance.finish()
+        self.theme = dict(theme)
+        self._style_detail(self.theme)
+        if hasattr(self, "_search_panel"):
+            self._search_panel.set_theme(self.theme)
+        if getattr(self, "_native_styled", False):
+            style_window_hwnd(int(self.winId()), _is_dark(self.theme))
+        self.update()
 
     def showEvent(self, ev):
         """详情窗也上原生深色标题栏（和 Tk 版详情窗一致）。"""
         super().showEvent(ev)
-        if not getattr(self, "_native_styled", False):
+        if self.isWindow() and not getattr(self, "_native_styled", False):
             self._native_styled = True
             style_window_hwnd(int(self.winId()), _is_dark(self.theme))
 
@@ -2315,7 +3173,7 @@ class _SearchSignals(QtCore.QObject):
     results = QtCore.Signal(object, str, str)      # 结果列表, modid, 名称（用于打分）
     error = QtCore.Signal(str)
     info = QtCore.Signal(str)                      # 非致命的提示（某个源没查成）
-    version = QtCore.Signal(int, str, str, str)    # 行号, 最新版本, 下载链接, 状态
+    version = QtCore.Signal(int, int, str, str, str)  # 批次, 行号, 最新版本, 下载链接, 状态
 
 
 class _SearchTask(QtCore.QRunnable):
@@ -2330,11 +3188,13 @@ class _SearchTask(QtCore.QRunnable):
 
     def run(self):                                  # 工作线程：只做网络，不碰界面
         res = []
+        responded = False
         错误 = []
         # 先搜 Modrinth（不需要 Key）
         try:
             res.extend(search_modrinth(self.query, limit=self.limit,
                                        mc_version=self.mc_version, loader=self.loader))
+            responded = True
         except Exception as e:
             错误.append("Modrinth：%s" % e)
         # 再搜 CurseForge（配了 Key 才搜；没 Key 记一条提示，让用户知道为什么少了半边）
@@ -2345,12 +3205,14 @@ class _SearchTask(QtCore.QRunnable):
                 res.extend(search_curseforge(self.query, limit=self.limit,
                                              mc_version=self.mc_version,
                                              loader=self.loader))
+                responded = True
             else:
                 错误.append("CurseForge：没配置 API Key（可在设置里填）")
         except Exception as e:
             错误.append("CurseForge：%s" % e)
-        if not res:
-            self.signals.error.emit("；".join(错误) or "没搜到结果")
+        # 至少一方成功返回空列表时，走空结果页以及放宽版本的逻辑。
+        if not responded:
+            self.signals.error.emit("；".join(错误))
             return
         try:
             self.signals.results.emit(res, self.modid, self.name)
@@ -2366,8 +3228,9 @@ class _SearchTask(QtCore.QRunnable):
 
 class _VersionTask(QtCore.QRunnable):
     def __init__(self, row: int, project_id: str, signals: _SearchSignals,
-                 mc_version="", loader="", source=None, slug="", website=""):
+                 mc_version="", loader="", source=None, slug="", website="", generation=0):
         super().__init__()
+        self.generation = generation
         self.row, self.pid, self.signals = row, project_id, signals
         self.mc_version, self.loader = mc_version, loader
         self.source, self.slug, self.website = source, slug, website
@@ -2388,7 +3251,7 @@ class _VersionTask(QtCore.QRunnable):
         except Exception:
             d = {"latest_version": "", "download_url": "", "status": "error"}
         try:
-            self.signals.version.emit(self.row, d.get("latest_version", ""),
+            self.signals.version.emit(self.generation, self.row, d.get("latest_version", ""),
                                       d.get("download_url", ""),
                                       d.get("status", "ok"))
         except RuntimeError:
@@ -2556,11 +3419,11 @@ class SearchCardItem:
 
     卡片委托要的字段：title / subtitle / name / version / desc / tags / status /
     icon_path / checked / failed / sel_t / pop_t。搜索结果没有本地图标，
-    icon_path 留空就行（委托会画那个"M"兜底方块）。
+    icon_path 留空，图标到达前使用首字母方块。
     """
 
     def __init__(self, r: dict, theme: dict):
-        self.sel_t = 0.0            # 选中进度（卡片委托用它画选中蓝底 + 左侧竖条）
+        self.sel_t = 0.0            # 选中进度（卡片委托用它画选中底色和勾标）
         self.pop_t = 1.0            # 进场动画进度；搜索结果不需要，直接到位
         self.checked = False        # 搜索列表没有勾选语义
         self.failed = False
@@ -2594,9 +3457,9 @@ class SearchCardItem:
 
     def dot_color(self, theme: dict) -> str:
         """左边那个状态圆点的颜色。"""
-        if self.status == "最相似":
+        if self.status == tr("最相似"):
             return theme.get("card_sel_bar", "#2f7fd1")
-        if self.status == "可更新":
+        if self.status == tr("可更新"):
             return theme.get("warn_fg", "#e65100")
         return theme.get("muted_fg", "#999999")
 
@@ -2647,142 +3510,106 @@ class SearchCardStore(QtCore.QObject):
 
 
 class OnlineSearchDialog(QtWidgets.QDialog):
-    """联网搜索窗口（非模态）：搜 Modrinth、最相似置顶、双击打开项目页。
+    """联网搜索窗口（非模态）：双击 Modrinth 结果查看详情，其他来源打开项目页。
 
     非模态是硬要求：本窗口的 Qt 事件由 Tk 的 after 泵推着跑，一旦 exec() 开嵌套事件循环，
     Tk 主界面会整块冻住（详情窗踩过这个坑，实测 549ms 里 Tk 心跳 0 次）。
     """
 
     def __init__(self, title: str, query: str, local_version: str, modid: str,
-                 theme: dict, parent=None, env=None):
+                 theme: dict, parent=None, env=None, *, host=None):
         super().__init__(parent)
         self.theme = dict(theme)
+        self.entrance = host.entrance if host is not None else PageEntrance(self)
+        self._navigation = host.tabs if host is not None else None
         self.modid = modid
         # env = {"mc": "1.20.1", "loader": "fabric", "src": "…"}，来自实例环境探测；
         # 没有就不过滤（认不出来宁可不猜，猜错会把本该搜到的模组挡掉）
         self.env = dict(env or {})
         self._widen_note = ""       # "自动放宽过滤"的说明，下一次结果里带出来
-        self._widen_tried = False   # 同一次搜索只自动放宽一次，别来回弹
-        self.setWindowTitle(tr("联网搜索 - %s") % title)
-        self.resize(880, 520)
-        self.setAttribute(QtCore.Qt.WA_DeleteOnClose, True)
+        if host is not None:
+            # 先确定嵌入方式，避免建好全部控件后再改窗口属性和重排样式。
+            self.setWindowFlags(QtCore.Qt.Widget)
+        else:
+            self.setWindowTitle(tr("联网搜索 - %s") % title)
+            _set_window_icon(self)
+            self.resize(880, 520)
+            self.setAttribute(QtCore.Qt.WA_DeleteOnClose, True)
         self._signals = _SearchSignals()
         self._signals.results.connect(self._on_results)
         self._signals.error.connect(self._on_error)
-        self._signals.info.connect(lambda m: self.status.setText(m))
+        self._search_gen = 0
+        self._searching = False
+        self._filter_pending = False
         self._signals.version.connect(self._on_version)
         # 图标任务是"每条结果各抓一次"，用单独的信号对象，别和搜索/版本混在一起
         self._icon_signals = _IconSignals(self)
         self._icon_signals.done.connect(self._on_icon)
         self._build(title, query, local_version)
+        self.cards.verticalScrollBar().valueChanged.connect(self._scroll_started)
+        self._signals.info.connect(self.status.setText)
+        self.set_theme(self.theme)
 
     # ---------------- UI ----------------
     def _build(self, title, query, local_version):
         th = self.theme
-        lay = QtWidgets.QVBoxLayout(self)
+        self.pages = QtWidgets.QStackedLayout(self)
+        self.results_page = QtWidgets.QWidget()
+        self.pages.addWidget(self.results_page)
+        lay = QtWidgets.QVBoxLayout(self.results_page)
         lay.setContentsMargins(12, 10, 12, 10)
         lay.setSpacing(8)
 
-        head = QtWidgets.QLabel(tr("🌐 联网搜索"))
-        f = head.font()
-        f.setPointSize(14)
-        f.setBold(True)
-        head.setFont(f)
-        head.setStyleSheet("color:%s; background:transparent;" % th.get("fg"))
-        self.head = head
-        lay.addWidget(head)
-        # 副标题：原来那行「联网搜索（Modrinth + CurseForge）· 模组名」又长又挤，
-        # 12 号字里塞了三件事；拆成"标题说干什么、副标题说搜的是谁"。
-        self.sub = QtWidgets.QLabel(tr("Modrinth + CurseForge · 正在搜：%s") % title)
-        self.sub.setStyleSheet("color:%s; background:transparent;" % th.get("muted_fg"))
-        lay.addWidget(self.sub)
+        # 搜索页的来源标记随结果更新；标题由窗口或标签页提供。
+        self.sources = {}
+        self._project = None
+        self._result_filters = ("", "")
+        sources = QtWidgets.QHBoxLayout()
+        context = title
+        if local_version and local_version != "?":
+            context += "   ·   " + trp("本地版本 {0}", local_version)
+        self.context_label = mod_style.SingleLineLabel(context)
+        sources.addWidget(self.context_label, 1)
+        self.btn_detail = AnimButton.secondary(tr("项目详情"), th)
+        self.btn_detail.setFixedHeight(32)
+        self.btn_detail.setMinimumWidth(self.btn_detail.sizeHint().width() + 20)
+        self.btn_detail.clicked.connect(lambda: self._open_detail())
+        sources.addWidget(self.btn_detail)
+        for source in ("Modrinth", "CurseForge"):
+            label = QtWidgets.QLabel(source)
+            self.sources[source] = label
+            sources.addWidget(label)
+        lay.addLayout(sources)
 
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(8)
         self.entry = QtWidgets.QLineEdit(query)
         # 占位文字直接顶替原来那个"搜索词:"标签 —— 少一个控件，输入框还能宽 60 像素
         self.entry.setPlaceholderText(tr("搜模组名、Mod ID，或者 jar 文件名"))
-        self.entry.setFixedHeight(34)
+        self.entry.setFixedHeight(38)
         self.entry.setClearButtonEnabled(True)
         self.entry.setMinimumWidth(320)
-        self.entry.setStyleSheet(_entry_qss(th))
-        self.btn = AnimButton(tr("🔍 联网搜索"), "#00bcd4", "#0097a7", th)
-        self.btn.setFixedWidth(132)
-        self.btn.setFixedHeight(34)
+        self.btn = AnimButton(tr("🔍 联网搜索"), "#138886", "#106f86", th)
+        self.btn.setFixedWidth(max(132, self.btn.sizeHint().width() + 16))
+        self.btn.setFixedHeight(42)
         row.addWidget(self.entry, 1)
         row.addWidget(self.btn)
         lay.addLayout(row)
 
         self._build_filter_row(lay, th)
 
-        self.status = QtWidgets.QLabel("回车或点「联网搜索」开始；最相似的会置顶并标 ★。"
-                                       "双击一行打开项目主页。")
-        self.status.setStyleSheet("color:%s;" % th.get("muted_fg"))
+        self.status = mod_style.SingleLineLabel()
+        self.status.setFixedHeight(self.status.fontMetrics().height() + 4)
         lay.addWidget(self.status)
-
-        # 搜索中的"动画"：状态行下面一条 3px 的不确定进度条（QProgressBar 自己会走），
-        # 外加状态行开头的转圈字符。以前是用一块橙色大字盖在结果区正中，
-        # 二次搜索时会糊在列表上 —— 现在搜索期间列表照常可见、也能继续滚。
-        # 自己画的细条（QProgressBar 的不确定态是 10 步/秒地跳，看着帧数很低）
-        self.search_bar = BusyBar("#ff9800", 4)
+        self.search_bar = BusyBar(th["card_sel_bar"], 3)
+        policy = self.search_bar.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.search_bar.setSizePolicy(policy)
+        self.search_bar.hide()
         lay.addWidget(self.search_bar)
 
-        self._spin_frames = "◐◓◑◒"
-        self._spin_i = 0
-        self._spin_text = ""
-        self._spin_timer = QtCore.QTimer(self)
-        self._spin_timer.setInterval(100)
-        self._spin_timer.timeout.connect(self._转一圈)
-
-        # 联网搜索只保留卡片视图（表格那套已经删掉）：以前这里有一对
-        # 「表格 / 卡片」药丸，用户觉得表格那列数据没卡片直观，只留卡片。
+        # 排序、版本和下载状态仍由 SearchModel 管理。无需在首开时构造隐藏表格。
         self.model = SearchModel(th, local_version, self)
-        self.table = SmoothTable()
-        self.table.setModel(self.model)
-        self.table.setShowGrid(False)
-        self.table.setFrameShape(QtWidgets.QFrame.NoFrame)
-        self.table.setFocusPolicy(QtCore.Qt.NoFocus)
-        # 以前这里是 NoSelection（照抄放大查看的表格）：点一行**一点反馈都没有**，
-        # 用户以为"这个列表根本选不了"，也就不知道右边那几个按钮拿哪一行开刀。
-        # 现在可选中，整行高亮；下面那几个按钮作用的就是选中的这一行。
-        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
-        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
-        self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
-        self.table.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
-        # 不按键也要收到 mouseMoveEvent，行悬停才有反应
-        self.table.setMouseTracking(True)
-        self.table.viewport().setMouseTracking(True)
-        # 用事件过滤器盯住 viewport，而不是替换视图的 mouseMoveEvent：过滤器是 Qt 原生
-        # 机制，滚动区内部的转交也拦得到，行为确定
-        self.table.viewport().installEventFilter(self)
-        self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(26)
-        self.table.verticalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Fixed)
-        _style_view_palette(self.table, th)
-        # 这张表 NoFocus，选中态吃的是调色板的 Inactive 组：不补这一组，点中的行会退回
-        # 系统灰，跟主题里那支选中蓝对不上（看起来像"没选中"）
-        pal = self.table.palette()
-        for _grp in (QtGui.QPalette.Active, QtGui.QPalette.Inactive):
-            # 选中用**品牌蓝实心**（不是 card_sel_bg 那个近灰的淡色）：三套状态里
-            # 它最亮最实，才对得起「我点的是这一行」。白字保证对比度。
-            pal.setColor(_grp, QtGui.QPalette.Highlight,
-                         QtGui.QColor(th.get("card_sel_bar", "#2f7fd1")))
-            pal.setColor(_grp, QtGui.QPalette.HighlightedText, QtGui.QColor("#ffffff"))
-        self.table.setPalette(pal)
-        hh = self.table.horizontalHeader()
-        hh.setStyleSheet(_header_qss(th))
-        hh.setFixedHeight(30)
-        hh.setHighlightSections(False)
-        for i, (_k, _t, w) in enumerate(SearchModel.COLS):
-            self.table.setColumnWidth(i, w)
-            hh.setSectionResizeMode(i, QtWidgets.QHeaderView.Interactive)
-        hh.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
-        self.table.doubleClicked.connect(self._open_project_page)
-        # 再点一次同一行 = 取消选中（用户要求：选中的高亮要能再点一下点掉）
-        self.table.clicked.connect(self._on_row_clicked)
-
-        # ---- 卡片视图：和放大查看/差异窗口同一套自绘卡片 ----
-        # 数据源是同一个 SearchModel.rows，所以两个视图永远一致（不会各存一份）
         self.card_store = SearchCardStore(th, self.model, self)
         self.card_model = CardModel(self.card_store, self)
         self.cards = SmoothCards()
@@ -2795,49 +3622,34 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         self.card_delegate = CardDelegate(self.card_store, th, self.cards)
         self.cards.setItemDelegate(self.card_delegate)
         self.cards.clicked.connect(self._on_card_click)
-        self.cards.doubleClicked.connect(lambda *_a: self._open_project_page())
+        self.cards.doubleClicked.connect(self._open_detail)
         self.cards.viewport().setMouseTracking(True)
         self.cards.viewport().installEventFilter(self)
-        self._sel_row = -1                  # 卡片视图里选中的那一行（表格用 Qt 自己的选中）
+        self._sel_row = -1
 
         self.stack = QtWidgets.QStackedWidget()
-        self.stack.addWidget(self.table)       # 模型/排序还用得到它，只是不再显示
         self.stack.addWidget(self.cards)
-        self.stack.setCurrentIndex(1)          # 只显示卡片
+        self.cards.enable_card_surface()
         lay.addWidget(self.stack, 1)
 
-        # 结果区**正中间**的"搜索中"大字：搜索时显示、结果回来就隐藏。
-        # 放在这里而不是状态栏：用户视线在结果区，中间一大块橙色字最不容易错过。
-        # ⚠ 父控件用**对话框自己**、坐标从 stack 映射过来：父设成 QStackedWidget 的话，
-        # 这个标签可能被当成"另一页"，切换表格/卡片时跟着消失。
-        self.busy = QtWidgets.QLabel(tr("⟳ 正在搜索…"), self)
-        self.busy.setAlignment(QtCore.Qt.AlignCenter)
-        self.busy.setStyleSheet(
-            "font-size: 22px; font-weight: bold; color: #ff9800;"
-            " background: rgba(0, 0, 0, 0);")
-        self.busy.hide()
-
-        def _fit_busy(_e=None):
-            try:
-                tl = self.stack.mapTo(self, QtCore.QPoint(0, 0))
-                self.busy.setGeometry(QtCore.QRect(tl, self.stack.size()))
-            except Exception:
-                pass
-
-        _fit_busy()
-        self._fit_busy = _fit_busy
+        self.placeholder = mod_style.SearchPlaceholder(th)
+        self.placeholder.message.setText(
+            tr("回车开始搜索。双击 Modrinth 结果查看详情，双击 CurseForge 结果打开主页。"))
+        self.stack.addWidget(self.placeholder)
+        self.stack.setCurrentWidget(self.placeholder)
 
         act = QtWidgets.QHBoxLayout()
         act.setSpacing(6)
-        self.btn_page = AnimButton(tr("🌍 打开项目页"), "#43a047", "#2e7d32", th)
+        self.btn_page = AnimButton.secondary(tr("🌍 打开项目页"), th)
         self.btn_dl = AnimButton(tr("⬇️ 打开下载页"), "#3f8ae0", "#2f6fd0", th)
-        self.btn_copy = AnimButton(tr("📋 复制下载链接"), "#6b7280", "#4b5563", th)
-        self.btn_close = AnimButton(tr("关闭"), "#e53935", "#c62828", th)
+        self.btn_copy = AnimButton.secondary(tr("📋 复制下载链接"), th)
+        self.btn_close = AnimButton.secondary(tr("关闭"), th)
         for b in (self.btn_page, self.btn_dl, self.btn_copy):
-            b.setFixedHeight(32)
+            b.setFixedHeight(36)
+            b.setMinimumWidth(b.sizeHint().width() + 16)
             act.addWidget(b)
         act.addStretch(1)
-        self.btn_close.setFixedHeight(32)
+        self.btn_close.setFixedHeight(36)
         act.addWidget(self.btn_close)
         lay.addLayout(act)
 
@@ -2847,12 +3659,6 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         self.btn_dl.clicked.connect(self._open_download_page)
         self.btn_copy.clicked.connect(self._copy_download)
         self.btn_close.clicked.connect(self.close)
-        # 表格的选中态一变就重算那三个按钮的亮/灰（刚打开、没结果时是灰的）
-        try:
-            self.table.selectionModel().selectionChanged.connect(
-                lambda *_a: self._update_row_buttons())
-        except Exception:
-            pass
         self._update_row_buttons()
 
     # ---------------- 版本 / 加载器过滤 ----------------
@@ -2870,7 +3676,8 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         self.lbl_prefix = 提示
         行.addWidget(提示)
 
-        self.cb_mc = QtWidgets.QComboBox()
+        self.cb_mc = mod_style.FilterCombo()
+        self.cb_mc.setView(FilterList())
         self.cb_mc.setEditable(True)            # 探测不到 / 探测错了，自己敲一个
         self.cb_mc.setFixedHeight(26)
         self.cb_mc.setMinimumWidth(120)
@@ -2887,7 +3694,8 @@ class OnlineSearchDialog(QtWidgets.QDialog):
             self.cb_mc.setCurrentIndex(0)
         行.addWidget(self.cb_mc)
 
-        self.cb_loader = QtWidgets.QComboBox()
+        self.cb_loader = mod_style.FilterCombo()
+        self.cb_loader.setView(FilterList())
         self.cb_loader.setFixedHeight(26)
         self.cb_loader.setToolTip(tr("只搜这个加载器的项目"))
         for 显示, 值 in ((tr("不限加载器"), ""), ("Fabric", "fabric"), ("Forge", "forge"),
@@ -2899,33 +3707,23 @@ class OnlineSearchDialog(QtWidgets.QDialog):
             _cb.setFixedHeight(30)
             _cb.setStyleSheet(_combo_qss(th))
         行.addWidget(self.cb_loader)
-        行.addStretch(1)
-
-        self.lbl_filter = QtWidgets.QLabel()
+        self.lbl_filter = mod_style.SingleLineLabel()
+        self.lbl_filter.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
         self.lbl_filter.setStyleSheet("color:%s;" % th.get("muted_fg"))
         if 探测_mc or 探测_loader:
             self.lbl_filter.setText(tr("自动识别自 %s") % (self.env.get("src") or tr("实例")))
         else:
             self.lbl_filter.setText(tr("没认出你的实例版本，可手动选"))
-        行.addWidget(self.lbl_filter)
+        行.addWidget(self.lbl_filter, 1)
         # 表格 / 卡片改成页签（放在结果区正上方，和设置窗口同一套药丸），
         # 这一行只留过滤条件和用量图。
         # 本工具的网络用量折线图（只统计我们自己的请求，数据在 utils/netmeter 里）
-        self.btn_net = AnimButton(tr("📈 用量"), "#8e6bd8", "#6f4fbd", th)
+        self.btn_net = AnimButton.secondary(tr("📈 用量"), th)
         self.btn_net.setFixedWidth(84)
         self.btn_net.setToolTip(tr("本工具的网络用量（最近 60 秒折线图）"))
         self.btn_net.clicked.connect(self._show_net_usage)
         行.addWidget(self.btn_net)
 
-        # 搜索中的醒目标记：过滤行右端一枚橙色胶囊（不盖结果区，但一直在视线里）
-        self.busy_pill = QtWidgets.QLabel(tr("⟳ 正在搜索…"))
-        self.busy_pill.setAlignment(QtCore.Qt.AlignCenter)
-        self.busy_pill.setFixedHeight(24)
-        self.busy_pill.setStyleSheet(
-            "QLabel { background: #ff9800; color: #ffffff; border-radius: 12px;"
-            " padding: 0 12px; font-weight: bold; }")
-        self.busy_pill.hide()
-        行.addWidget(self.busy_pill)
         lay.addLayout(行)
 
         # 连接放在最后：上面 setCurrentIndex 会触发 currentIndexChanged，
@@ -2938,77 +3736,38 @@ class OnlineSearchDialog(QtWidgets.QDialog):
             pass
 
     def set_theme(self, theme: dict):
-        """换主题：把这一页里**手工上色**的控件重刷一遍。
-
-        Qt 的 setStyleSheet 是把颜色写死在控件上的，主题一换不会自己重算。
-        主界面切主题时如果这一页还开着（详情窗的非模态页），不重刷就会留下
-        "深色窗口里一块浅色表头"这种花脸。这里按建窗顺序再走一遍，幂等。
-        """
-        th = dict(theme or {})
-        self.theme = th
-        try:
-            self.setStyleSheet("QDialog{background:%s;}" % th.get("bg"))
-        except Exception:
-            pass
-        for w, key in ((getattr(self, "head", None), "fg"),
-                       (getattr(self, "sub", None), "muted_fg"),
-                       (getattr(self, "status", None), "muted_fg"),
-                       (getattr(self, "lbl_prefix", None), "muted_fg"),
-                       (getattr(self, "lbl_filter", None), "muted_fg")):
-            if w is not None:
-                try:
-                    w.setStyleSheet("color:%s;background:transparent;" % th.get(key))
-                except Exception:
-                    pass
-        try:
-            self.entry.setStyleSheet(_entry_qss(th))
-        except Exception:
-            pass
-        for cb in (getattr(self, "cb_mc", None), getattr(self, "cb_loader", None)):
-            if cb is not None:
-                try:
-                    cb.setStyleSheet(_combo_qss(th))
-                except Exception:
-                    pass
-        try:                                   # 结果区：模型
-            self.model.theme = th
-            self.model.layoutChanged.emit()
-        except Exception:
-            pass
-        try:                                   # 结果区：卡片
-            self.card_store.theme = th
-            self.card_delegate.theme = th
-            self.card_delegate._pix.clear()
-            self.card_delegate._fb = None
-            self.cards.viewport().update()
-            self.card_model.layoutChanged.emit()
-        except Exception:
-            pass
-        try:                                   # 结果区：表格本体 + 表头 + 选中色
-            _style_view_palette(self.table, th)
-            hh = self.table.horizontalHeader()
-            hh.setStyleSheet(_header_qss(th))
-            pal = self.table.palette()
-            for _grp in (QtGui.QPalette.Active, QtGui.QPalette.Inactive):
-                pal.setColor(_grp, QtGui.QPalette.Highlight,
-                             QtGui.QColor(th.get("card_sel_bar", "#2f7fd1")))
-                pal.setColor(_grp, QtGui.QPalette.HighlightedText,
-                             QtGui.QColor("#ffffff"))
-            self.table.setPalette(pal)
-        except Exception:
-            pass
-        for _b in (getattr(self, "btn_page", None), getattr(self, "btn_dl", None),
-                   getattr(self, "btn_copy", None)):
-            if _b is not None:                 # AnimButton 自绘，主题在实例上
-                try:
-                    _b.theme = th
-                    _b.update()
-                except Exception:
-                    pass
-        try:
-            self.update()
-        except Exception:
-            pass
+        self.entrance.finish()
+        th = self.theme = dict(theme)
+        self.setStyleSheet("QDialog{background:%s;}" % th["bg"])
+        self.context_label.setStyleSheet("color:%s;font-size:13pt;font-weight:bold;" % th["fg"])
+        for source, label in self.sources.items():
+            color = _tag_color(source)[0]
+            label.setStyleSheet("background:%s;color:%s;border-radius:7px;"
+                                "padding:4px 10px;font-weight:bold;"
+                                % (_mix(th["bg"], color, .16), _mix(color, th["fg"], .57)))
+        self._style_search_status()
+        for w in (self.lbl_prefix, self.lbl_filter):
+            w.setStyleSheet("color:%s;" % th["muted_fg"])
+        self.entry.setStyleSheet(_entry_qss(th) + "QLineEdit { font-size:11pt; }")
+        for cb in (self.cb_mc, self.cb_loader):
+            cb.setStyleSheet(_combo_qss(th))
+        self.search_bar._color = QtGui.QColor(th["card_sel_bar"])
+        self.placeholder.set_theme(th)
+        self.model.theme = th
+        self.model.layoutChanged.emit()
+        self.card_store.theme = self.card_delegate.theme = th
+        self.card_delegate._pix.clear()
+        self.cards.setStyleSheet(mod_style.cards_qss(th, _mix(th["bg"], th["fg"], .3)))
+        self.cards.viewport().update()
+        if self._project is not None:
+            self._project.set_theme(th)
+        for button in (self.btn, self.btn_detail, self.btn_page, self.btn_dl, self.btn_copy,
+                       self.btn_close, self.btn_net):
+            button.theme = th
+            button.update()
+        if self.isWindow() and getattr(self, "_native_styled", False):
+            style_window_hwnd(int(self.winId()), _is_dark(th))
+        self.update()
 
     def _filters(self):
         """当前过滤条件 (MC 版本, 加载器)；空串表示不过滤。"""
@@ -3029,47 +3788,25 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         """改了过滤条件就重搜 —— 候选池都不一样了，留着旧结果会误导。"""
         if not getattr(self, "model", None) or not getattr(self, "btn", None):
             return                          # 还在建窗口
-        mc, loader = self._filters()
-        self.model.filters = (mc, loader)
+        if self._searching:
+            # 不能把正在查询的旧结果标成新版本。连续修改只补搜最后一组。
+            self._filter_pending = self._filters() != self.model.filters
+            return
         self.search()
 
-    # ---------------- 行悬停（表格 / 卡片） ----------------
     def eventFilter(self, obj, ev):
-        """鼠标在 viewport 上移动 → 亮起所在行；离开 → 复位。不消耗事件。"""
-        try:
-            t = ev.type()
-            if obj is self.table.viewport():
-                if t == QtCore.QEvent.MouseMove:
-                    idx = self.table.indexAt(ev.pos())
-                    self._set_hover(idx.row() if idx.isValid() else -1)
-                elif t == QtCore.QEvent.MouseButtonPress:
-                    # 按下去的这一瞬间 Qt 还没改选中态，正好用来记"这行原来选中没有"；
-                    # 松手后 clicked 里据此判断"是不是第二次点同一行"。
-                    idx = self.table.indexAt(ev.pos())
-                    self._按下前行 = idx.row() if idx.isValid() else -1
-                    _选择 = self.table.selectionModel()
-                    self._按下前已选 = bool(
-                        idx.isValid() and _选择 is not None
-                        and _选择.isRowSelected(idx.row(), QtCore.QModelIndex()))
-                elif t == QtCore.QEvent.Leave:
-                    self._set_hover(-1)
-            elif obj is self.cards.viewport():
-                if t == QtCore.QEvent.MouseMove:
-                    idx = self.cards.indexAt(ev.pos())
-                    self._card_hover(idx.row() if idx.isValid() else -1)
-                elif t == QtCore.QEvent.Leave:
-                    self._card_hover(-1)
-        except Exception:
-            pass
+        if obj is self.cards.viewport():
+            if ev.type() == QtCore.QEvent.MouseMove:
+                self._card_hover(self.cards.indexAt(ev.position().toPoint()).row())
+            elif ev.type() == QtCore.QEvent.Leave:
+                self._card_hover(-1)
         return super().eventFilter(obj, ev)
 
     def _card_hover(self, row):
         if row == self.card_delegate.hover_row:
             return
         self.card_delegate.hover_row = row
-        self.cards.viewport().update()
 
-    # ---------------- 表格 / 卡片切换 ----------------
     def _show_net_usage(self):
         """弹一个「网络用量」窗口：最近 60 秒的上下行折线图。"""
         try:
@@ -3078,6 +3815,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
             return
         dlg = QtWidgets.QDialog(self)
         dlg.setWindowTitle(tr("📈 网络用量（本工具）"))
+        _set_window_icon(dlg)
         dlg.resize(620, 300)
         布局 = QtWidgets.QVBoxLayout(dlg)
         图 = NetUsageChart(self.theme, dlg)
@@ -3092,7 +3830,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         关.setFixedWidth(96)
         关.clicked.connect(dlg.accept)
         底 = QtWidgets.QHBoxLayout()
-        底.addStretch(1)
+        底.addWidget(Scenery("lighthouse", self.theme, 40), 1)
         底.addWidget(关)
         布局.addLayout(底)
         dlg.exec()
@@ -3100,35 +3838,46 @@ class OnlineSearchDialog(QtWidgets.QDialog):
     def _select_card(self, row, animate=False):
         """卡片视图里"选中哪一行" —— 底部那几个按钮作用在它上面。
 
-        `animate`：点卡片时用 160ms 缓动把 sel_t 推过去（选中蓝底 + 左侧竖条一起长出来），
+        `animate`：点卡片时用 160ms 缓动把 sel_t 推过去（选中底色、描边和勾标），
         不像以前那样瞬间跳变；切页签/程序里换行时直接到位，免得一开页就看见动画。
         """
-        if row == self._sel_row and not animate:
-            return
+        if not animate or not fx.anim_scale():
+            self._settle_selection()
+            if row == self._sel_row:
+                return
         old, self._sel_row = self._sel_row, row
         for r in (old, row):
             if 0 <= r < len(self.card_store.items):
                 it = self.card_store.items[r]
                 target = 1.0 if r == row else 0.0
-                if animate:
+                if animate and fx.anim_scale():
                     self._animate_card_sel(it, target)
                 else:
                     it.sel_t = target
         if hasattr(self, "cards"):
             self.cards.viewport().update()
 
+    def _settle_selection(self):
+        animations = getattr(self, "_card_sel_anims", {})
+        if animations:
+            for motion in animations.values():
+                motion.stop()
+                motion.deleteLater()
+            animations.clear()
+            for row, item in enumerate(self.card_store.items):
+                item.sel_t = float(row == self._sel_row)
+            self.cards.viewport().update()
+
     def _animate_card_sel(self, it, target):
-        """单张卡片的选中进度动画（QVariantAnimation，只重画这一张）。"""
+        """单张卡片的选中进度动画（FrameAnim，只重画这一张）。"""
         anims = self.__dict__.setdefault("_card_sel_anims", {})
         key = id(it)
         old = anims.pop(key, None)
         if old is not None:
-            try:
-                old.stop()
-            except Exception:
-                pass
-        a = QtCore.QVariantAnimation(self)
-        a.setDuration(160)
+            old.stop()
+            old.deleteLater()
+        a = FrameAnim(self)
+        a.setDuration(fx.ms(160))
         a.setEasingCurve(QtCore.QEasingCurve.OutCubic)
         a.setStartValue(float(it.sel_t or 0.0))
         a.setEndValue(float(target))
@@ -3144,52 +3893,21 @@ class OnlineSearchDialog(QtWidgets.QDialog):
 
         a.valueChanged.connect(_frame)
         a.finished.connect(lambda k=key: anims.pop(k, None))
+        a.finished.connect(a.deleteLater)
         anims[key] = a
         a.start()
-
-    def _on_row_clicked(self, index):
-        """表格里点一下选中、再点同一下取消。"""
-        if not index.isValid():
-            return
-        row = index.row()
-        if row == getattr(self, "_按下前行", -1) and getattr(self, "_按下前已选", False):
-            self.table.clearSelection()
-            # currentIndex 也得清：不清的话它仍指着那一行，_current() 会继续把它
-            # 当"选中的"，底部按钮就还能拿它开刀。
-            self.table.setCurrentIndex(QtCore.QModelIndex())
-            self._按下前已选 = False
-            self._update_row_buttons()
 
     def _on_card_click(self, index):
         if not index.isValid():
             return
-        # 再点一次已经选中的卡片 = 取消选中（和表格那边一致）
+        # 再点一次选中的卡片取消选中。
         row = index.row()
         self._select_card(-1 if row == self._sel_row else row, animate=True)
         self._update_row_buttons()
 
-    def _set_hover(self, row):
-        """只重绘换过的那两行（划出去的和划进来的），整表刷一帧太亏。"""
-        old = self.model.hover_row
-        if old == row:
-            return
-        self.model.hover_row = row
-        # 划在某一行上就给手型光标：这一行能点（仓库里"可点"的统一提示，别处用 hand2）
-        try:
-            self.table.viewport().setCursor(
-                QtCore.Qt.PointingHandCursor if row >= 0 else QtCore.Qt.ArrowCursor)
-        except Exception:
-            pass
-        self._repaint(old, row)
-
-    def _repaint(self, *rows):
-        for r in filter(lambda x: x >= 0, rows):
-            self.model.dataChanged.emit(self.model.index(r, 0),
-                                        self.model.index(r, self.model.columnCount() - 1))
-
     def showEvent(self, ev):
         super().showEvent(ev)
-        if not getattr(self, "_native_styled", False):
+        if self.isWindow() and not getattr(self, "_native_styled", False):
             self._native_styled = True
             style_window_hwnd(int(self.winId()), _is_dark(self.theme))
         if not getattr(self, "_auto_searched", False):
@@ -3197,86 +3915,37 @@ class OnlineSearchDialog(QtWidgets.QDialog):
             QtCore.QTimer.singleShot(200, self.search)   # 打开就直接搜一次
 
     # ---------------- 搜索 ----------------
-    def _转一圈(self):
-        if not getattr(self, "_searching", False):
-            return
-        self._spin_i = (self._spin_i + 1) % len(self._spin_frames)
-        self._画搜索中文字(self._spin_frames[self._spin_i])
-
-    def _画搜索中文字(self, 转):
-        try:
-            self.status.setText(("%s %s" % (转, self._spin_text)).strip())
-        except Exception:
-            pass
+    def _style_search_status(self):
+        if self._searching:
+            self.status.setStyleSheet("color:%s;font-weight:bold;" % self.theme["fg"])
+        else:
+            self.status.setStyleSheet("color:%s;" % self.theme["muted_fg"])
 
     def _开始搜索动画(self):
-        # 醒目提示：橙色胶囊 + 状态行变橙加粗 + 搜索按钮禁用（保持品牌色压暗）
-        try:
-            self.busy_pill.show()
-        except Exception:
-            pass
-        try:
-            self.status.setStyleSheet("color: #ff9800; font-weight: bold;")
-        except Exception:
-            pass
-        try:
-            self.btn._soft_disable = True
-            self.btn.setText(tr("⟳ 搜索中…"))
-            self.btn.setEnabled(False)
-        except Exception:
-            pass
-        try:
-            _t = self.status.text() or ""
-            # 去掉上一次残留的转圈字符，否则每轮会越堆越多（"◓ ◓ ◓ …"）
-            while _t[:1] in ("◐", "◓", "◑", "◒"):
-                _t = _t[1:].lstrip()
-            self._spin_text = _t or tr("正在搜索…")
-        except Exception:
-            self._spin_text = tr("正在搜索…")
-        try:
+        self.entrance.finish()
+        self._settle_selection()
+        self._style_search_status()
+        self.placeholder.message.setText(tr("正在搜索…"))
+        self.stack.setCurrentWidget(self.placeholder)
+        self.placeholder.icon.set_busy(True)
+        self._update_row_buttons()
+        self.btn._soft_disable = True
+        self.btn.setText(tr("⟳ 搜索中…"))
+        self.btn.setEnabled(False)
+        if fx.anim_scale():
             self.search_bar.show()
             self.search_bar.start()
-            self._spin_i = 0
-            self._画搜索中文字(self._spin_frames[0])
-            self._spin_timer.start()
-        except Exception:
-            pass
 
     def _停止搜索动画(self):
-        try:
-            self.busy_pill.hide()
-        except Exception:
-            pass
-        try:
-            self.status.setStyleSheet(
-                "color: %s;" % (self.theme or {}).get("muted_fg", "#888"))
-        except Exception:
-            pass
-        try:
-            self.btn.setEnabled(True)
-            self.btn._soft_disable = False
-            self.btn.setText(tr("🔍 联网搜索"))
-        except Exception:
-            pass
-        try:
-            self._spin_timer.stop()
-        except Exception:
-            pass
-        try:
-            self.search_bar.stop()
-            self.search_bar.hide()
-        except Exception:
-            pass
-        try:
-            if self._spin_text:
-                self.status.setText(self._spin_text)
-        except Exception:
-            pass
+        self.placeholder.icon.set_busy(False)
+        self._style_search_status()
+        self.btn.setEnabled(True)
+        self.btn._soft_disable = False
+        self.btn.setText(tr("🔍 联网搜索"))
+        self.search_bar.stop()
+        self.search_bar.hide()
 
     def search(self):
-        # 搜索中再点一次直接忽略。**不能靠 setEnabled(False) 防连点**：AnimButton 的
-        # paintEvent 在禁用态会把颜色硬编码成灰色（"#9e9e9e"），橙色"⟳ 搜索中…"根本
-        # 显不出来 —— 用户报"并没有实现"就是这个原因。
         if getattr(self, "_searching", False):
             return
         q = self.entry.text().strip()
@@ -3285,17 +3954,10 @@ class OnlineSearchDialog(QtWidgets.QDialog):
             return
         mc, loader = self._filters()
         self.model.filters = (mc, loader)
-        self._widen_tried = False       # 这次搜索允许自动放宽一次
         过滤 = self.model.filter_text()
         self.status.setText(tr("🔍 正在搜索…（Modrinth + CurseForge%s）")
                             % (tr("，只看 %s") % 过滤 if 过滤 else ""))
-        # 按钮本身也换成醒目的"⟳ 搜索中…"。
-        # ⚠ **不要 setEnabled(False)**：AnimButton.paintEvent 在禁用态会把颜色硬编码成
-        # 灰色，橙色根本显不出来。改用 _searching 标记挡连点。
-        try:
-            self.btn.setText(tr("⟳ 搜索中…"))
-        except Exception:
-            pass
+
         self._searching = True
         self._开始搜索动画()
         # 记下这次搜索开始时的"本进程请求数 / 字节数"，结果出来时算差值显示
@@ -3306,14 +3968,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         except Exception:
             self._net_base = None
             self._net_req_base = 0
-        # 结果区正中显示"⟳ 正在搜索…"（内联，别再定义方法：插在 __init__ 中间会把
-        # 后面的代码吞进去，上次就是这么把 th 弄成未定义的）
-        try:
-            self._fit_busy()
-            # 不再把"正在搜索"盖在结果区正中（会糊在列表上）
-            self.busy.hide()
-        except Exception:
-            pass
+
         # **先把这句话画到屏幕上**再开线程：QRunnable 里的 urllib 请求会抢 GIL，
         # 主线程重绘可能被一路推迟到搜索结束 —— 用户看到的就是"点了没反应，过半天
         # 才蹦出个搜索中"。processEvents 只处理挂起的绘制事件，代价很小。
@@ -3324,46 +3979,62 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         QtCore.QThreadPool.globalInstance().start(
             _SearchTask(q, 8, self._signals, self.modid, q, mc, loader))
 
-    def _on_results(self, results, modid, name):
+    def _finish_search(self):
         self._searching = False
         self._停止搜索动画()
-        try:
-            self.busy.hide()
-        except Exception:
-            pass
-        self.btn.setEnabled(True)
-        try:
-            self.btn.setText(tr("🔍 联网搜索"))
-        except Exception:
-            pass
+        if self._filter_pending:
+            self._filter_pending = False
+            if self.entry.text().strip():
+                self._widen_note = ""
+                self.search()
+                return True
+        return False
+
+    def _on_results(self, results, modid, name):
+        if self._finish_search():
+            return
+        if self.isVisible() and self._project is None:
+            self.entrance.finish()
+        self._settle_selection()
         mc, loader = self.model.filters
         # 带着**版本**过滤一条都没搜到：先自动放宽版本再搜一次。
         # 探测出来的版本偶尔会错（整合包自己的版本号就可能长得像 MC 版本），
         # 与其让人对着空列表发愣，不如自己退一步并说明原因。
         # 加载器不认识就放宽的收益不大（那层是读 jar 元数据认的，比较准），所以只放宽版本。
-        if not results and mc and not self._widen_tried:
-            self._widen_tried = True
+        if not results and mc:
             self._widen_note = tr("按 %s 没搜到东西 —— 可能是版本认错了，已自动放宽版本再搜一次。") % mc
-            self.cb_mc.setCurrentIndex(0)          # 触发 _on_filter_changed → 重搜
+            with QtCore.QSignalBlocker(self.cb_mc):
+                self.cb_mc.setCurrentIndex(0)
+                self.cb_mc.setEditText(self.cb_mc.itemText(0))
+            self.search()
             return
         备注 = self._widen_note
         self._widen_note = ""
-        self._search_gen = getattr(self, "_search_gen", 0) + 1   # 图标批次号
+        self._search_gen += 1  # 图标、版本和下载链接都只更新同批结果
+        self._result_filters = (mc, loader)
         self.model.set_results(results, modid, name)
+        self._versions_done = 0
+        self.card_delegate.settle()
         self.card_store.rebuild()          # 卡片视图看的是同一批 rows
+        for source, label in self.sources.items():
+            count = sum(str(r.get("source") or "modrinth").lower() == source.lower()
+                        for r in self.model.rows)
+            label.setText(f"{source}   {count}")
         self._sel_row = -1
-        # 不再自动选中第一行：两条 ★ 都应该是"实心品牌蓝"这一种样子，
-        # 一旦自动选中，选中那行会被选择色再盖一层（连来源色块都被盖掉），
-        # 看上去就像"同是 ★ 却深浅不同"。要操作时自己点一行即可。
-        self.table.clearSelection()
+        # 由用户选择要操作的项目，避免把相似度标记误当作选中状态。
         self._update_row_buttons()
         n = len(self.model.rows)
         if not n:
             过滤 = self.model.filter_text()
-            self.status.setText(备注 + " " if 备注 else "" +
-                                tr("没有找到相关模组%s，换个关键词试试。")
-                                % (tr("（当前只看 %s）") % 过滤 if 过滤 else ""))
+            self.status.setText(备注)
+            self.placeholder.message.setText(
+                tr("没有找到相关模组%s，换个关键词试试。")
+                % (tr("（当前只看 %s）") % 过滤 if 过滤 else ""))
+            self.stack.setCurrentWidget(self.placeholder)
             return
+        self.stack.setCurrentWidget(self.cards)
+        self.cards.scrollToTop()
+        self.card_delegate.reveal()
         best = self.model.rows[0].get("score", 0)
         extra = (tr("★为各平台各自最相似的那条。") if best >= 20
                  else tr("未找到相似度足够的候选。"))
@@ -3375,12 +4046,11 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         for i, r in enumerate(self.model.rows):
             if r.get("project_id"):
                 pool.start(_VersionTask(i, r["project_id"], self._signals, mc, loader,
-                                    r.get("source"), r.get("slug", ""),
-                                    r.get("project_url", "")))
+                                        r.get("source"), r.get("slug", ""),
+                                        r.get("project_url", ""), self._search_gen))
             # 图标另开一路：搜索结果自带 icon_url，下回来就缓存在本地，第二次 0 请求
             if r.get("icon_url") and i < 24:      # 一屏最多 24 个，别把线程池占满
-                pool.start(_IconTask(i, r["icon_url"], self._icon_signals,
-                                     getattr(self, "_search_gen", 0)))
+                pool.start(_IconTask(i, r["icon_url"], self._icon_signals, self._search_gen))
 
     def _on_icon(self, gen: int, row: int, path: str):
         """某条结果的图标到了：挂到卡片条目上，只重画那一张。
@@ -3397,6 +4067,9 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         if it is None:
             return
         it.icon_path = path
+        if (self._project is not None and it._r.get("source", "modrinth") == "modrinth"
+                and it._r.get("project_id") == self._project.pid):
+            self._project.set_icon(path)
         try:
             idx = self.card_model.index(row, 0)
             self.card_model.dataChanged.emit(idx, idx)
@@ -3404,36 +4077,32 @@ class OnlineSearchDialog(QtWidgets.QDialog):
             pass
 
     def _on_error(self, msg):
-        self._searching = False
-        self._停止搜索动画()
-        try:
-            self.busy.hide()
-        except Exception:
-            pass
-        self.btn.setEnabled(True)
-        try:
-            self.btn.setText(tr("🔍 联网搜索"))
-        except Exception:
-            pass
-        self.status.setText("❌ %s" % msg)
+        if self._finish_search():
+            return
+        if self.isVisible() and self._project is None:
+            self.entrance.finish()
+        self._widen_note = ""
+        if self.model.rows:
+            self.model.filters = self._result_filters
+            self.stack.setCurrentWidget(self.cards)
+            self._update_row_buttons()
+            self.status.setText("❌ %s" % msg)
+        else:
+            self.status.clear()
+            self.placeholder.message.setText("❌ %s" % msg)
+            self.stack.setCurrentWidget(self.placeholder)
 
-    def _on_version(self, row, vnum, url, status="ok"):
+    def _on_version(self, generation, row, vnum, url, status="ok"):
+        if generation != self._search_gen:
+            return
         self.model.apply_version(row, vnum, url, status)
         self.card_store.touch(row)         # 卡片上的版本/标签跟着刷新
-        self._versions_done = getattr(self, "_versions_done", 0) + 1
+        self._versions_done += 1
         total = sum(1 for r in self.model.rows if r.get("project_id"))
-        if total and self._versions_done >= total:
+        if total and self._versions_done >= total and not self._searching:
             过滤 = self.model.filter_text()
-            # 按来源计数：一眼看清两个源各出了几条（用户要"分清哪个是 CurseForge"）
-            计数 = {"curseforge": 0, "modrinth": 0}
-            for r in self.model.rows:
-                k = r.get("source") or "modrinth"
-                if k in 计数:
-                    计数[k] += 1
             self.status.setText(
-                tr("🟧 CurseForge %d 条 · 🟩 Modrinth %d 条 ｜ ") % (
-                    计数["curseforge"], 计数["modrinth"])
-                + tr("找到 %d 个结果。版本/下载链接已全部就绪%s（⬆ = 比本地新）。")
+                tr("找到 %d 个结果。版本/下载链接已全部就绪%s（⬆ = 比本地新）。")
                 % (len(self.model.rows),
                    tr("，按 %s 过滤") % 过滤 if 过滤 else "")
                 + self._net_usage_text())
@@ -3457,34 +4126,16 @@ class OnlineSearchDialog(QtWidgets.QDialog):
             return ""
 
     # ---------------- 动作 ----------------
-    def _card_mode(self) -> bool:
-        """现在是卡片视图吗——联网搜索已经删掉表格页，恒为 True。
-
-        保留这个函数是因为底部的「打开项目页 / 下载页」按 `_current()` 取行，
-        那条路径还走它（以后真把表格删干净了，这里一起删）。
-        """
-        return True
-
     def _current(self) -> dict:
-        """当前选中的那一行（表格看 Qt 选中，卡片看 _sel_row）—— 底部按钮作用在它上面。
-
-        什么都没选中就返回空字典。以前这里 `else 0` 兜底成第 0 行，于是"再点一次
-        取消选中"之后按「打开下载页」还会偷偷去开第一条 —— 高亮没了却还在操作它。
-        """
-        if not self.model.rows:
-            return {}
-        if self._card_mode():
-            row = self._sel_row
-        else:
-            idx = self.table.currentIndex()
-            row = idx.row() if idx.isValid() else -1
-        if row < 0:
-            return {}
-        return self.model.item(max(0, min(row, len(self.model.rows) - 1)))
+        """底部操作只作用于选中的卡片。取消选择或结果已更新时返回空字典。"""
+        return self.model.item(self._sel_row)
 
     def _update_row_buttons(self):
-        """底部三个操作按钮跟着"有没有选中行"亮/灰 —— 没选中就没有操作对象。"""
-        有 = bool(self._current())
+        """保留来源原有的主页操作，详情仅供 Modrinth 结果使用。"""
+        hit = self._current()
+        有 = not getattr(self, "_searching", False) and bool(hit)
+        self.btn_detail.setEnabled(bool(有 and hit.get("project_id")
+                                       and hit.get("source", "modrinth") == "modrinth"))
         for 名 in ("btn_page", "btn_dl", "btn_copy"):
             钮 = getattr(self, 名, None)
             if 钮 is None:
@@ -3493,6 +4144,62 @@ class OnlineSearchDialog(QtWidgets.QDialog):
                 钮.setEnabled(有)
             except Exception:
                 pass
+
+    def _open_detail(self, index=None):
+        if self._searching:
+            return
+        self.entrance.finish()
+        if index is not None and index.isValid():
+            self._select_card(index.row())
+            self._update_row_buttons()
+        hit = self._current()
+        if not hit.get("project_id") or hit.get("source", "modrinth") != "modrinth":
+            return self._open_project_page()
+        from ui.qt_project import ProjectPage
+        self._settle_selection()
+        if self._project is not None:
+            if self._project.pid == hit["project_id"] and self._project.filters == self._result_filters:
+                return
+            self._project.close()
+        item = self.card_store.at(self._sel_row)
+        self._result_position = self.cards.verticalScrollBar().value()
+        self._project = ProjectPage(hit, self._result_filters, item.icon_path, self.theme, self)
+        self._project.back.connect(self._project_closed)
+        self._project.tabs.currentChanged.connect(self.entrance.finish)
+        self._project.body.verticalScrollBar().valueChanged.connect(self._scroll_started)
+        self.pages.addWidget(self._project)
+        self.pages.setCurrentWidget(self._project)
+        self._project.body.setFocus(QtCore.Qt.OtherFocusReason)
+        self._navigate(1)
+
+    def _scroll_started(self):
+        if self.entrance.isVisible() and self.sender().isVisible():
+            self.entrance.finish()
+
+    def _navigate(self, direction):
+        # 内嵌时一并切换外层标签和返回列表按钮。独立窗口只覆盖当前页面。
+        target = self._navigation or self.pages.currentWidget()
+        self.entrance.play(target, direction, self.theme["bg"], surface=self.cards.surface)
+
+    def _project_closed(self):
+        self.entrance.finish()
+        page = self._project
+        self._project = None
+        self.pages.setCurrentWidget(self.results_page)
+        self.pages.removeWidget(page)
+        page.deleteLater()
+        self.cards.setFocus(QtCore.Qt.OtherFocusReason)
+        self.cards.verticalScrollBar().setValue(self._result_position)
+        self._navigate(-1)
+
+    def resizeEvent(self, event):
+        if self._navigation is None:
+            self.entrance.finish()
+        super().resizeEvent(event)
+
+    def hideEvent(self, event):
+        self._settle_selection()
+        super().hideEvent(event)
 
     def _open_project_page(self, *_a):
         r = self._current()
@@ -3523,7 +4230,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
 # 主窗口
 # --------------------------------------------------------------------------- #
 class QtBigView(QtWidgets.QWidget):
-    """放大查看（PySide6 试点）。由 Tk 侧定时调用 pump() 驱动。"""
+    """Qt 主界面与独立 Qt 宿主共用的放大查看窗口。"""
 
     def __init__(self, entries, is_mod, source_path, title, theme, online_tags=True,
                  hooks=None, parent=None, cards=False):
@@ -3535,11 +4242,11 @@ class QtBigView(QtWidgets.QWidget):
         self.store = Store(entries, is_mod, source_path, online_tags, parent=self)
         # 打开那一刻的清单快照：写回时拿它算"这边改了什么"（见 _write_back）
         self._snapshot = [str(x) for x in (entries or [])]
-        # 这个实例是哪个 MC 版本 + 哪个加载器：联网搜索拿去过滤候选池。
-        # 只探一次（建窗口时），拿不准就是空串 = 不过滤。
-        self.env = detect_instance_env(source_path) if source_path else \
-            {"mc": "", "loader": "", "src": ""}
+        # 实例探测可能要抽读多个 JAR，放到扫描线程，首帧无需等它。
+        self.env = {"mc": "", "loader": "", "src": ""}
+        self.store._signals.environment.connect(self._on_environment)
         self.setWindowTitle(tr("放大查看 - %s") % title)
+        _set_window_icon(self)
         fit_window(self, 860, 540, 1000, 660)
         # 放大查看统一使用卡片视图。保留 cards 参数以兼容旧调用方，实际不再允许切回表格。
         self._start_cards = True
@@ -3556,7 +4263,8 @@ class QtBigView(QtWidgets.QWidget):
         frame = QtWidgets.QFrame()
         self.frame = frame
         frame.setObjectName("root")
-        outer.addWidget(frame)
+        self.pages = DetailStack(self, frame)
+        outer.addWidget(self.pages)
         lay = QtWidgets.QVBoxLayout(frame)
         lay.setContentsMargins(12, 8, 12, 10)
         lay.setSpacing(8)
@@ -3566,17 +4274,12 @@ class QtBigView(QtWidgets.QWidget):
         bar.setSpacing(6)
         self.title_label = QtWidgets.QLabel(tr("🗂 放大查看 · %s") % self.title_text)
         f = self.title_label.font()
-        f.setPointSize(11)
+        f.setPointSize(13)
         f.setBold(True)
         self.title_label.setFont(f)
         bar.addWidget(self.title_label)
-        tag = QtWidgets.QLabel(tr("PySide6 试点"))
-        self.tag_label = tag
-        bar.addWidget(tag)
-        bar.addStretch(1)
-        self.hint_tag = QtWidgets.QLabel(tr("🪟 系统原生窗口"))
-        self.hint_tag.setStyleSheet("color:%s;" % th.get("muted_fg"))
-        bar.addWidget(self.hint_tag)
+        self.scene = Scenery("harbour", th)
+        bar.addWidget(self.scene, 1)
         lay.addLayout(bar)
 
         # ---- 工具条 ----
@@ -3615,23 +4318,20 @@ class QtBigView(QtWidgets.QWidget):
             _seq = list(_btns)
         for _k in _seq:
             if _btns.get(_k) is not None:
+                _btns[_k].setFixedHeight(34)
+                _btns[_k].setMinimumWidth(_btns[_k].sizeHint().width() + 10)
                 tools.addWidget(_btns[_k])
         tools.addStretch(1)
         self.search = QtWidgets.QLineEdit()
         self.search.setPlaceholderText(tr("🔍 搜索（文件名 / 完整路径）"))
-        self.search.setFixedHeight(30)
+        self.search.setFixedHeight(34)
         self.search.setClearButtonEnabled(True)
-        self.search.setMinimumWidth(240)
-        tools.addWidget(self.search)
+        self.search.setFixedWidth(310)
+        bar.addWidget(self.search)
         lay.addLayout(tools)
-        # ⚠ 窗口最小宽度按工具栏**实测**来定：英文按钮比中文宽一截，最小宽还停在
-        # 880 的话，窗口一窄搜索框就被挤扁/裁掉（用户报过"搜索框显示不全"）。
-        # 留 12% 余量给以后可能变长的文案；屏幕比这更窄时按屏幕收着点，别开出屏幕外。
+        # 搜索框与标题同行，工具栏宽度按当前语言及可见按钮实测。
         try:
-            可见按钮 = [_btns[k] for k in _seq if _btns.get(k) is not None]
-            需要 = (sum(b.sizeHint().width() for b in 可见按钮)
-                    + 6 * (len(可见按钮) + 2) + self.search.minimumWidth())
-            需要 = int(需要 * 1.12)
+            需要 = max(tools.minimumSize().width(), bar.minimumSize().width()) + 24
             屏幕 = QtWidgets.QApplication.primaryScreen()
             上限 = int(屏幕.availableGeometry().width() * 0.96) if 屏幕 else 需要
             self.setMinimumWidth(max(880, min(需要, 上限)))
@@ -3654,7 +4354,6 @@ class QtBigView(QtWidgets.QWidget):
         # 富文本：每段数字按语义单独上色（见 _update_summary），别再整行一个灰白
         self.summary = QtWidgets.QLabel("")
         self.summary.setTextFormat(QtCore.Qt.RichText)
-        lay.addWidget(self.summary)
 
         # ---- 内容：表格 / 卡片 ----
         self.table_model = TableModel(self.store, th, self)
@@ -3675,11 +4374,11 @@ class QtBigView(QtWidgets.QWidget):
         # 固定行高：不固定的话 QTableView 每次都要逐行问 sizeHintForRow 才能算出滚动范围，
         # 上千行时滚动会一卡一卡
         self.table.verticalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Fixed)
+        _apply_table_fonts(self.table)      # 正文 12pt、表头 12pt 粗、表头高 32（对齐 Tk）
         hh = self.table.horizontalHeader()
         hh.setSectionsClickable(True)
         hh.setSortIndicatorShown(True)
         hh.setHighlightSections(False)
-        hh.setFixedHeight(30)
         for i, (_k, _t, w) in enumerate(self.table_model.cols):
             self.table.setColumnWidth(i, w)
             hh.setSectionResizeMode(i, QtWidgets.QHeaderView.Interactive)
@@ -3707,16 +4406,19 @@ class QtBigView(QtWidgets.QWidget):
         self.cards.setMouseTracking(True)
         self.card_delegate = CardDelegate(self.store, th, self.cards)
         self.cards.setItemDelegate(self.card_delegate)
-        self.cards.clicked.connect(self._on_card_click)
-        self.cards.doubleClicked.connect(self._on_card_double)
-        self.cards.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
-        self.cards.customContextMenuRequested.connect(self._on_card_menu)
+        # 卡片单击和双击统一由 viewport 过滤器处理，避免原生双击吞掉第二次 clicked。
         self.cards.viewport().setMouseTracking(True)
         self.cards.viewport().installEventFilter(self)
+        if self.store.is_mod:
+            self.pages.bind_cards(self.cards, lambda row: self._open_detail(row))
+        else:
+            self.cards.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+            self.cards.customContextMenuRequested.connect(self._on_card_menu)
 
         self.stack = QtWidgets.QStackedWidget()
         self.stack.addWidget(self.table)
         self.stack.addWidget(self.cards)
+        self.cards.enable_card_surface()
         # 列表上方的滚动进度条：从左往右填充，右边跟一个百分比数字
         self.scroll_progress = ScrollProgress(th, self)
         self.scroll_pct = QtWidgets.QLabel("0%")
@@ -3725,6 +4427,7 @@ class QtBigView(QtWidgets.QWidget):
         滚动行 = QtWidgets.QHBoxLayout()
         滚动行.setContentsMargins(2, 0, 2, 0)
         滚动行.setSpacing(8)
+        滚动行.addWidget(self.summary)
         滚动行.addWidget(self.scroll_progress, 1)
         滚动行.addWidget(self.scroll_pct)
         lay.addLayout(滚动行)
@@ -3762,9 +4465,11 @@ class QtBigView(QtWidgets.QWidget):
         self._pending_remove = None     # 退场动画播完要真删的那批条目
         self._remove_left = 0           # 还有几条退场动画没播完
         self._dialogs = []              # 非模态对话框/菜单的引用（防回收）
-        self._card_hit = (-1, None)
-        self._dc_row = None             # 双击后要吃掉一次 clicked 的行号（见 _eat_click）
-        # 摘要常驻 200ms 刷一次：扫描结果是一条一条回来的，如果只在 reset 时统计，
+        self._dc_row = None             # 表格双击后要吃掉一次 clicked
+        self._card_down = None
+        self._last_click = None
+        self.cards.verticalScrollBar().valueChanged.connect(self._cancel_card_click)
+        # 摘要常驻 200ms 刷一次：扫描结果是分批回来的，如果只在 reset 时统计，
         # 扫描期间计数会一直停在 0。200ms 一次全量统计，三千条也只要 0.3ms。
         self._summary_text = ""
         self._sum_timer = QtCore.QTimer(self)
@@ -3782,14 +4487,11 @@ class QtBigView(QtWidgets.QWidget):
         """所有 QSS 集中在这里，主题切换时重跑一遍即可（自绘控件读 self.theme）。"""
         th = self.theme
         self.frame.setStyleSheet("#root{background:%s;}" % th.get("bg", "#ffffff"))
+        self.scene.set_theme(th)
         self.title_label.setStyleSheet("color:%s;" % th.get("fg"))
-        self.tag_label.setStyleSheet("color:%s;background:%s;border-radius:7px;padding:1px 8px;"
-                                     % (th.get("accent_fg"), th.get("accent_bg")))
-        self.search.setStyleSheet(
-            "QLineEdit{background:%s;color:%s;border:1px solid %s;border-radius:8px;"
-            "padding:0 10px;}"
-            "QLineEdit:focus{border:2px solid %s;}"
-            % (th.get("entry_bg"), th.get("fg"), th.get("muted_fg"), th.get("card_sel_bar")))
+        for button in self.frame.findChildren(AnimButton):
+            button.theme = th
+        self.search.setStyleSheet(_entry_qss(th))
         # 摘要行是富文本（每段数字单独染色），这里只管字号和行距，颜色写在 HTML 里
         self.summary.setStyleSheet("color:%s;font-size:10pt;padding:2px 0;"
                                   % th.get("muted_fg"))
@@ -3797,7 +4499,6 @@ class QtBigView(QtWidgets.QWidget):
         if hasattr(self, "_summary_text"):
             self._update_summary()
         self.hint.setStyleSheet("color:%s;" % th.get("muted_fg"))
-        self.hint_tag.setStyleSheet("color:%s;" % th.get("muted_fg"))
         if getattr(self, "scroll_progress", None) is not None:
             self.scroll_progress.set_theme(th)
             self.scroll_pct.setStyleSheet("color:%s;font-size:9pt;" % th.get("muted_fg"))
@@ -3808,29 +4509,29 @@ class QtBigView(QtWidgets.QWidget):
         # 表格配色走调色板，**绝不能**给它设 QSS（见 _style_view_palette 的注释）
         _style_view_palette(self.table, th)
         self.table.horizontalHeader().setStyleSheet(_header_qss(th))
-        self.cards.setStyleSheet("QListView{background:%s;border:none;outline:none;}"
-                                 % th.get("bg"))
+        self.cards.setStyleSheet(mod_style.cards_qss(th, _mix(th["bg"], th["fg"], .3)))
         self.update()
 
     def set_theme(self, theme: dict):
         """主界面切主题时同步配色（窗口不关、选中态不丢）。"""
         self.theme = dict(theme)
+        self.pages.set_theme(self.theme)
         self.table_model.theme = self.theme
+        self.table_model._bg_cache.clear()
+        self.table_model._fg_cache.clear()
         self.card_delegate.theme = self.theme
         self.card_delegate._pix.clear()
-        self.card_delegate._fb = None
         self.table_model._status_cache = {}
-        ensure_app(self.theme)
+        # 全局调色板由主窗口或 qt_host 统一切换，子窗只重绘自身。
         self._apply_style()
-        if self._native_styled:
+        if getattr(self, "_native_styled", False):
             # 标题栏也跟着换深浅（DWM 对第一次的 dark 有粘性，所以每次都显式写一遍）
             style_window_hwnd(int(self.winId()), self._is_dark())
         for w in (self.table.viewport(), self.cards.viewport()):
             w.update()
         self.table_model.layoutChanged.emit()
         self.card_model.layoutChanged.emit()
-        # 已打开的子窗（详情 / 联网搜索）是**独立顶层窗**，不跟着上面这套刷新，
-        # 得把新主题显式推过去 —— 否则会出现"大视图浅色、详情窗还是深色"的花脸。
+        # 其他独立子窗也要同步主题。
         for _w in list(getattr(self, "_dialogs", []) or []):
             _fn = getattr(_w, "set_theme", None)
             if callable(_fn):
@@ -3867,6 +4568,15 @@ class QtBigView(QtWidgets.QWidget):
                     self._card_mouse_move(ev)
                 elif t == QtCore.QEvent.Leave:
                     self._card_leave(ev)
+                elif t in (QtCore.QEvent.Wheel, QtCore.QEvent.WindowDeactivate):
+                    self._cancel_card_click()
+                elif t in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonDblClick):
+                    if ev.button() == QtCore.Qt.LeftButton:
+                        self._card_press(ev)
+                    else:
+                        self._cancel_card_click()
+                elif t == QtCore.QEvent.MouseButtonRelease and ev.button() == QtCore.Qt.LeftButton:
+                    self._card_release(ev)
         return super().eventFilter(obj, ev)
 
     def _table_mouse_move(self, ev):
@@ -3887,14 +4597,7 @@ class QtBigView(QtWidgets.QWidget):
                                               self.table_model.index(
                                                   r, self.table_model.columnCount() - 1))
 
-    # 交互规则就两条，全部交给 Qt 自己的事件：
-    #   单击（clicked）       = 选中/取消选中
-    #   双击（doubleClicked） = 打开详情，且**不改选中态**
-    # Qt 的事件顺序是：单击按下/抬起 → clicked；双击按下 → doubleClicked；双击抬起 → clicked。
-    # 所以双击实际会翻两次选中态（净变化为 0），但中间会闪一下高亮。为了让它"保持原状态"
-    # 干净利落，doubleClicked 里直接把第一下造成的选中变化瞬间撤回，并记下这一行，让紧接着
-    # 那次 clicked 不再翻转（_eat_click）。判定本身没有任何手写逻辑，全是 Qt 原生事件。
-    # 间隔由 ensure_app() 里的 setDoubleClickInterval(DOUBLE_CLICK_MS) 统一设定。
+    # 表格保留原生 doubleClicked，卡片在第二次松手后独立判定。
     def _on_table_click(self, index):
         if not index.isValid():
             return
@@ -3940,60 +4643,78 @@ class QtBigView(QtWidgets.QWidget):
         self.store.rebuild()
 
     # ---------------- 交互：卡片 ----------------
+    def _card_target(self, pos):
+        return self.card_delegate.target_at(pos)
+
     def _card_mouse_move(self, ev):
-        idx = self.cards.indexAt(ev.pos())
-        row = idx.row() if idx.isValid() else -1
-        action = None
-        if row >= 0:
-            rect = self.cards.visualRect(idx)
-            for i, (name, _g) in enumerate(self.card_delegate.actions):
-                if self.card_delegate.action_rect(rect, i).contains(ev.pos()):
-                    action = name
-                    break
-        if (row, action) != (self.card_delegate.hover_row, self.card_delegate.hover_action):
-            self.card_delegate.hover_row = row
-            self.card_delegate.hover_action = action
-            self.cards.viewport().update()
-        self._card_hit = (row, action)      # 点击时直接复用这里算出的命中结果
-        self.cards.setCursor(QtCore.Qt.PointingHandCursor if action else QtCore.Qt.ArrowCursor)
+        pos = ev.position().toPoint()
+        click = self._card_down or self._last_click
+        if click and not self._near_click(pos, click[2]):
+            self._cancel_card_click()
+        self.card_delegate.hover_at(pos)
 
     def _card_leave(self, ev=None):
+        self._cancel_card_click()
         self.card_delegate.hover_row = -1
         self.card_delegate.hover_action = None
-        self._card_hit = (-1, None)
-        self.cards.viewport().update()
 
-    def _on_card_click(self, index):
-        if not index.isValid():
-            return
-        row, act = getattr(self, "_card_hit", (-1, None))
-        if act and row == index.row():
-            self._card_action(row, act)      # 点的是悬停图标：只执行图标动作，不改选中
-            return
-        if self._eat_click(index.row()):
-            return
-        self._toggle_row(index.row())
+    def _cancel_card_click(self):
+        self._card_down = None
+        self._last_click = None
 
-    def _on_card_double(self, index):
-        if not index.isValid():
+    @staticmethod
+    def _near_click(pos, other):
+        delta = pos - other
+        return delta.x() ** 2 + delta.y() ** 2 < DOUBLE_CLICK_SLOP ** 2
+
+    def _card_press(self, ev):
+        pos = ev.position().toPoint()
+        row, action = self._card_target(pos)
+        if row < 0:
+            self._cancel_card_click()
             return
-        row, act = getattr(self, "_card_hit", (-1, None))
-        if act and row == index.row():
-            return                       # 连点悬停图标不算"双击开详情"
-        self._double_row(index.row())
+        # 队列积压时，两个按下事件可能被连续处理，按实际输入时间判定。
+        stamp = ev.timestamp() or time.perf_counter() * 1000
+        self._card_down = (self.store.at(row), stamp, pos, action)
+
+    def _card_release(self, ev):
+        down, last = self._card_down, self._last_click
+        self._cancel_card_click()
+        if down is None:
+            return
+        item, stamp, start, action = down
+        pos = ev.position().toPoint()
+        row, target = self._card_target(pos)
+        if (row < 0 or self.store.at(row) is not item or action != target
+                or not self._near_click(pos, start)):
+            return
+        if action:
+            self._card_action(row, action)
+            return
+        if (self.store.is_mod and last and last[0] is item
+                and 0 <= stamp - last[1] <= DOUBLE_CLICK_MS
+                and self._near_click(start, last[2])):
+            self._restore_row_instant(row)
+            self._open_detail(row)
+            return
+        self._last_click = (item, stamp, start)
+        self._toggle_row(row)
 
     def _on_card_menu(self, pos):
         idx = self.cards.indexAt(pos)
         if not idx.isValid():
             return
+        if self.store.is_mod:
+            return self._open_detail(idx.row())
         self.cards.setCurrentIndex(idx)
         self._row_menu(self.cards, idx.row(), self.cards.viewport().mapToGlobal(pos))
 
     def _on_table_menu(self, pos):
-        """表格视图右键 = 卡片视图同一套菜单（开详情/切换选中不依赖双击，这里全都有）。"""
         idx = self.table.indexAt(pos)
         if not idx.isValid():
             return
+        if self.store.is_mod:
+            return self._open_detail(idx.row())
         self.table.setCurrentIndex(idx)
         self._row_menu(self.table, idx.row(), self.table.viewport().mapToGlobal(pos))
 
@@ -4012,9 +4733,6 @@ class QtBigView(QtWidgets.QWidget):
         it_here = self.store.at(row)
         menu.addSeparator()
         menu.addAction(tr("☐ 取消选中") if it_here.checked else tr("☑ 选中")).setData("toggle")
-        if self.store.is_mod:
-            menu.addSeparator()
-            menu.addAction(tr("🌐 联网搜索（Modrinth + CurseForge）")).setData("online")
 
         def _picked(pick):
             if pick is not None:
@@ -4028,9 +4746,6 @@ class QtBigView(QtWidgets.QWidget):
         it = self.store.at(row)
         if action == "info":
             self._open_detail(row)
-        elif action == "online":
-            self._cur_row = row
-            self._on_online_search()
         elif action == "reveal":
             self._reveal(it.path)
         elif action == "toggle":
@@ -4059,6 +4774,7 @@ class QtBigView(QtWidgets.QWidget):
         anim = self._sel_anims.pop(id(it), None)
         if anim is not None:
             anim.stop()
+            anim.deleteLater()
         want = not it.checked                 # 第一下已经翻过一次，翻回来就是原状态
         self.store.set_checked(row, want)
         self._on_sel_frame(it, 1.0 if want else 0.0)
@@ -4066,16 +4782,21 @@ class QtBigView(QtWidgets.QWidget):
 
     def _animate_sel(self, it, target):
         key = id(it)
-        old = self._sel_anims.get(key)
+        old = self._sel_anims.pop(key, None)
         if old is not None:
             old.stop()
-        anim = QtCore.QVariantAnimation(self)
-        anim.setDuration(170)
+            old.deleteLater()
+        if not fx.anim_scale():
+            self._on_sel_frame(it, target)
+            return
+        anim = FrameAnim(self)
+        anim.setDuration(fx.ms(170))
         anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
         anim.setStartValue(float(it.sel_t or 0.0))
         anim.setEndValue(float(target))
         anim.valueChanged.connect(lambda v, item=it: self._on_sel_frame(item, v))
         anim.finished.connect(lambda k=key: self._sel_anims.pop(k, None))
+        anim.finished.connect(anim.deleteLater)
         self._sel_anims[key] = anim
         anim.start()
 
@@ -4111,7 +4832,8 @@ class QtBigView(QtWidgets.QWidget):
                 cancel(old)
             except Exception:
                 pass
-        if after is None:                   # 没有 after 钩子（独立使用本模块时）：直接到位
+        duration = fx.ms(duration, floor=0)
+        if after is None or not duration:
             it.pop_t = float(target)
             self._on_pop_frame(it, target)
             self._on_pop_done(key, it, float(target))
@@ -4172,6 +4894,10 @@ class QtBigView(QtWidgets.QWidget):
             it.pop_t = 0.0
             self._animate_pop(it, 1.0)
         return n
+
+    def _on_environment(self, cancel, env):
+        if not cancel.is_set():
+            self.env = env
 
     def _on_detect(self):
         self.store.scan_all()
@@ -4420,7 +5146,11 @@ class QtBigView(QtWidgets.QWidget):
         self._hint_temp(tr("📍 第 %d/%d 个出错条目：%s")
                         % (self._fail_cursor + 1, len(命中), it.name))
 
-    _HINT_DEFAULT = tr("单击=选中 · 双击=详情 · 右键=菜单 · Ctrl+V=粘贴文件 · Esc=关闭")
+    @property
+    def _HINT_DEFAULT(self):
+        if self.store.is_mod:
+            return tr("单击=选中 · 右键或双击=详情 · Ctrl+V=粘贴文件 · Esc=关闭")
+        return tr("单击=选中 · 右键=菜单 · Ctrl+V=粘贴文件 · Esc=关闭")
 
     def _hint_temp(self, 文本, 毫秒=3000):
         """底栏临时说一句（不弹窗），到点恢复原来的提示。"""
@@ -4508,81 +5238,20 @@ class QtBigView(QtWidgets.QWidget):
                 pass
         _drop()
 
-    def _open_detail(self, row):
-        """打开详情窗（非模态）：主界面和放大查看窗口都能继续用。
-
-        **窗口的创建/显示要回到 Tk 的 after 里做**（`hooks["defer"]`）：点 ℹ 这个动作
-        本身就跑在 `processEvents` 的回调里，而在 Qt 的事件处理栈上 `show()` 一个新窗口
-        会让 shiboken 重入它的线程状态保存/恢复 —— 表现就是致命的
-        `PyEval_RestoreThread ... the GIL is released`（用户实测反复开关详情时崩）。
-
-        「模组详情」只对模组清单成立 —— config 清单里那行是配置文件，这里直接挡掉；
-        同一个模组只开一个窗（连点两下 ℹ 不该堆窗口）。
-        """
-        if not self.store.is_mod:
-            return None
-        defer = self.hooks.get("defer")
-        if defer is None:
-            return self._open_detail_now(row)
-        结果 = {"v": None}
-        try:
-            defer(lambda: 结果.__setitem__("v", self._open_detail_now(row)))
-        except Exception as e:
-            trace_exc("_open_detail(defer)", e)
-        return 结果["v"]          # 真实 after 是异步的，这里通常是 None（调用方不依赖）
-
-    def _open_detail_now(self, row):
-        """真正建窗并显示 —— 必须在 Tk 的 after 上下文里调。"""
-        try:
-            it = self.store.at(row)
-            key = it.key
-            for d in getattr(self, "_dialogs", []):
-                try:
-                    if getattr(d, "_detail_key", None) == key and d.isVisible():
-                        d.raise_()
-                        d.activateWindow()
-                        trace_line(tr("detail 复用 row=%d key=%s") % (row, key))
-                        return d
-                except RuntimeError:
-                    continue
-            dlg = DetailDialog(it, self.theme, self._reveal, self, env=self.env)
-            dlg._detail_key = key
-            dlg.setAttribute(QtCore.Qt.WA_DeleteOnClose, True)
-            self._track(dlg)
-            dlg.show()
-            dlg.raise_()
-            dlg.activateWindow()
-            trace_line("detail row=%d key=%s visible=%s active=%s geom=%d,%d %dx%d"
-                       % (row, it.entry, dlg.isVisible(), dlg.isActiveWindow(),
-                          dlg.x(), dlg.y(), dlg.width(), dlg.height()))
-            return dlg
-        except Exception as e:                    # 别让它静默变成"点了没反应"
-            trace_exc("_open_detail_now", e)
-            return None
+    def _open_detail(self, row, *, online=False):
+        if self.store.is_mod:
+            self._cancel_card_click()
+            self._cur_row = row
+            return self.pages.open_item(row, self._reveal, online=online)
 
     def _on_online_search(self):
-        """联网搜索当前行（和 Tk 版详情窗口同一套 Modrinth 逻辑）。
-
-        非模态窗口 + Qt 线程池联网，主界面在这期间照常能点、能滚。
-        """
-        if not self.store.items:
+        """与右键详情共用同一页和返回路径，直接选中联网搜索。"""
+        if not self.store.order:
             return
         row = getattr(self, "_cur_row", -1)
         if not (0 <= row < len(self.store.order)):
-            sel = [i for i, it in enumerate(self.store.items) if it.checked]
-            row = self.store.row_of(self.store.items[sel[0]]) if sel else 0
-        it = self.store.at(max(0, row))
-
-        def _show():
-            dlg = OnlineSearchDialog(it.title, guess_query(it), str(it.version or ""),
-                                     str(it.modid or ""), self.theme, self, env=self.env)
-            self._track(dlg)
-            dlg.show()
-            dlg.raise_()
-            dlg.activateWindow()
-            return dlg
-        self._defer(_show)
-        return None
+            row = next((i for i in range(len(self.store.order)) if self.store.at(i).checked), 0)
+        self._open_detail(row, online=True)
 
     def _defer(self, fn):
         """把"建窗 / 显示窗口"这类重操作丢回 Tk 的 after，不在 Qt 的事件栈上做。
@@ -4626,6 +5295,7 @@ class QtBigView(QtWidgets.QWidget):
 
     # ---------------- 状态 ----------------
     def _on_reset_view(self):
+        self._cancel_card_click()
         self._update_summary()
 
     def _active_view(self):
@@ -4638,7 +5308,7 @@ class QtBigView(QtWidgets.QWidget):
             sb = self._active_view().verticalScrollBar()
             try:
                 # 当前**显示**的条数（搜索过滤后）：0 条时进度条必须是空的
-                行数 = int(self.store.counts()[1])
+                行数 = len(self.store.order)
             except Exception:
                 行数 = None
             比例 = self.scroll_progress.set_range(sb.value(), sb.maximum(),
@@ -4701,16 +5371,14 @@ class QtBigView(QtWidgets.QWidget):
             return
         view = self._active_view()
         pos = self.store._pos
-        try:
-            top = view.rowAt(0)
-            bot = view.rowAt(max(0, view.viewport().height() - 1))
-        except Exception:
-            top, bot = 0, len(self.store.order) - 1
-        count = len(self.store.order)
+        # QListView 没有 QTableView.rowAt。两种视图都用视口坐标查可见行。
+        rect = view.viewport().rect()
+        top = view.indexAt(rect.topLeft()).row()
         if top < 0:
-            top = 0
-        if bot < 0:
-            bot = count - 1
+            return
+        bot = view.indexAt(QtCore.QPoint(0, rect.bottom())).row()
+        if bot < 0:  # 列表不足一屏，底部是空白
+            bot = len(self.store.order) - 1
         for i in dirty:
             r = pos.get(i)
             if r is not None and top <= r <= bot:
@@ -4819,11 +5487,14 @@ class QtBigView(QtWidgets.QWidget):
         if not getattr(self, "_native_styled", False):
             self._native_styled = True
             style_window_hwnd(int(self.winId()), self._is_dark())
+            self.card_delegate.reveal()
             # 预热首帧：字体/样式/绘制路径的首次初始化很贵（实测首次滚动单帧 33ms），
             # 开窗时先把两张视图整块画一遍，用户第一次滚轮就不会撞上这一下。
             QtCore.QTimer.singleShot(150, self._warm_paint)
 
     def _warm_paint(self):
+        if self.pages.detail is not None or not self.isVisible():
+            return
         for w in (getattr(self, "table", None), getattr(self, "cards", None)):
             if w is None:
                 continue
@@ -4838,6 +5509,10 @@ class QtBigView(QtWidgets.QWidget):
 
     def keyPressEvent(self, ev):
         k = ev.key()
+        if self.pages.detail is not None:
+            if k == QtCore.Qt.Key_Escape:
+                self.pages._escape()
+            return
         if k == QtCore.Qt.Key_Escape:
             self.close()
         elif k == QtCore.Qt.Key_Delete:
@@ -4868,6 +5543,8 @@ class QtBigView(QtWidgets.QWidget):
 
     def closeEvent(self, ev):
         self._alive = False
+        self.pages.setCurrentIndex(0)
+        self.pages.finish()
         try:
             self.scroll_progress.stop()     # 别让液太高光在窗口没了以后还排 after
         except Exception:
@@ -4898,20 +5575,8 @@ class QtBigView(QtWidgets.QWidget):
                     _drop()
             else:
                 _drop()
-        # 不要在这里阻塞：打开窗口就会把整份清单排进线程池（每个任务要开 jar 读元数据），
-        # 关窗时等它们跑完，就是用户看到的"点关闭卡一下"（m14856，最多 1.5 秒）。
-        # 清掉还没开始的任务、断开回调，正在跑的那两三个让它在后台自己结束。
-        try:
-            self.store._pool.clear()
-        except Exception:
-            pass
-        try:
-            for _名 in ("done", "failed"):
-                _信 = getattr(self.store._signals, _名, None)
-                if _信 is not None:
-                    _信.disconnect()
-        except Exception:
-            pass
+        self._sum_timer.stop()
+        self.store.cancel_scan()
         self._write_back()
         super().closeEvent(ev)
 
@@ -4925,38 +5590,18 @@ def ensure_app(theme: dict = None):
     if app is None:
         app = QtWidgets.QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)      # 关掉 Qt 窗口不能退出进程（Tk 还在跑）
-    app.setFont(QtGui.QFont("Microsoft YaHei UI", 9))
+    app.setFont(QtGui.QFont("Microsoft YaHei", 9))
+    _set_window_icon(app)
     try:
-        # 窗口图标：Qt 不设的话标题栏/任务栏是 Windows 那个通用占位图标
-        # （和主窗口的 1.ico 完全不是一个东西）。设成应用级默认图标，Qt 的所有
-        # 顶层窗口（放大查看、详情、联网搜索…）都跟着用。
-        _ico = get_icon_path()
-        if _ico:
-            app.setWindowIcon(QtGui.QIcon(_ico))
-    except Exception:
-        pass
-    try:
-        # 双击间隔就靠它：显式写死 DOUBLE_CLICK_MS（免得用户改了系统双击速度后
-        # 这个窗口跟着变）。数值含义见模块顶部说明。
+        # 供使用原生双击事件的控件使用。放大查看卡片独立判定。
         app.setDoubleClickInterval(DOUBLE_CLICK_MS)
     except Exception:
         pass
     if theme:
-        try:
+        from ui.qt_palette import apply_palette
+        if app.style().objectName().lower() != "fusion":
             app.setStyle("Fusion")
-            pal = QtGui.QPalette()
-            pal.setColor(QtGui.QPalette.Window, QtGui.QColor(theme.get("bg", "#202020")))
-            pal.setColor(QtGui.QPalette.WindowText, QtGui.QColor(theme.get("fg", "#eeeeee")))
-            pal.setColor(QtGui.QPalette.Base, QtGui.QColor(theme.get("entry_bg", "#2a2a2a")))
-            pal.setColor(QtGui.QPalette.Text, QtGui.QColor(theme.get("fg", "#eeeeee")))
-            pal.setColor(QtGui.QPalette.Button, QtGui.QColor(theme.get("ttk_bg", "#333333")))
-            pal.setColor(QtGui.QPalette.ButtonText, QtGui.QColor(theme.get("fg", "#eeeeee")))
-            pal.setColor(QtGui.QPalette.Highlight, QtGui.QColor(theme.get("card_sel_bar",
-                                                                         "#2f7fd1")))
-            pal.setColor(QtGui.QPalette.HighlightedText, QtGui.QColor("#ffffff"))
-            app.setPalette(pal)
-        except Exception:
-            pass
+        apply_palette(app, theme)
     return app
 
 

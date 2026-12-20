@@ -9,6 +9,7 @@ from utils.helpers import (DataText, set_window_icon, create_gradient_button,
 from utils.i18n import tr, trp
 from ui.dialogs import show_mod_detail, update_mod_detail_theme
 from ui.virtual_table import VirtualTable
+from ui.tk_scenery import Scenery, pack_scene
 
 
 def show_diff_window(parent, data: list, theme, current_theme, apply_callback, cards=False,
@@ -57,6 +58,7 @@ def show_diff_window(parent, data: list, theme, current_theme, apply_callback, c
         colors=("#7e57c2", "#9575cd"),
         width=118, height=28, font=("微软雅黑", 9, "bold"))
     btn_view.pack(side="right")
+    pack_scene(head_bar, "towers", 44)
 
     # 要让 ttk 的 Combobox（搜索范围/排序依据）跟着主题走，得先在 clam 主题下
     # 配置样式 —— 原来这里还配了 Diff.Treeview / TScrollbar，换成自绘表格后不需要了
@@ -360,7 +362,7 @@ def show_diff_window(parent, data: list, theme, current_theme, apply_callback, c
                     break
         return hits
 
-    def refresh_rows():
+    def refresh_rows(keep_view=False):
         """按当前搜索/排序条件重算「表格里显示哪些行」，然后刷新表格。
 
         不动 `_sorted_once`：刚打开时数据保持扫描顺序，表头也不该标个 ▲/▼。
@@ -374,7 +376,7 @@ def show_diff_window(parent, data: list, theme, current_theme, apply_callback, c
         table.refresh()
         # 卡片视图开着的话，卡片也要跟着重算（两种视图共用 visible）
         if view_state["cards"] and card_state["list"] is not None:
-            card_state["list"].set_rows(card_rows())
+            card_state["list"].set_rows(card_rows(), keep_view=keep_view)
         # 底部统计：**按语义分段上色**（和放大查看顶部那行一个规矩）——
         # 整行一个灰白色看不出哪个数字要紧。这里用 DataText，一段一个主题色键。
         try:
@@ -382,6 +384,12 @@ def show_diff_window(parent, data: list, theme, current_theme, apply_callback, c
             if search_var.get().strip():
                 段 += [(" | ", "muted_fg"),
                        (trp("已过滤，显示 {0} 项", len(visible)), "data_num_fg")]
+                shown = set(visible)
+                hidden = sum(checked and i not in shown and all_data[i][1] != "目标独有"
+                             for i, checked in selection_state.items())
+                if hidden:
+                    段 += [(" | ", "muted_fg"),
+                           (trp("另有 {0} 项已选被隐藏", hidden), "log_warning_fg")]
             段 += [(" | ", "muted_fg"), (trp("{0} 新增", new_count), "ok_fg"),
                    (" | ", "muted_fg"),
                    (trp("{0} 更新", update_count), "log_warning_fg")]
@@ -481,30 +489,29 @@ def show_diff_window(parent, data: list, theme, current_theme, apply_callback, c
     btn_frame = tk.Frame(toolbar_frame, bg=theme["bg"])
     btn_frame.pack(side="right", padx=10)
 
+    def set_matching(predicate):
+        for idx in matched_indices():
+            selection_state[idx] = predicate(all_data[idx])
+        refresh_rows(keep_view=True)
+
     def select_by_status(*statuses):
-        """按一个或多个状态组合全选（例如 ("新增","更新") 即排除"目标独有"）。
-        勾选状态记在 selection_state 里，与搜索过滤无关 —— 被过滤掉的行一样会被应用。"""
-        for idx, item in enumerate(all_data):
-            selection_state[idx] = (item[1] in statuses)
-        table.refresh()
+        set_matching(lambda item: item[1] in statuses)
 
     def select_all():
-        for idx in list(selection_state):
-            selection_state[idx] = True
-        table.refresh()
+        set_matching(lambda item: True)
 
     def deselect_all():
-        for idx in list(selection_state):
-            selection_state[idx] = False
-        table.refresh()
+        set_matching(lambda item: False)
 
     def apply_selection():
         """应用所选：直接按 all_data 取值，不依赖表格行——
         这样即使某行正被搜索过滤掉，它仍然会被正确应用。"""
-        selected_files = [all_data[idx][0]
-                          for idx, checked in selection_state.items() if checked]
+        selected_files = [all_data[idx][0] for idx, checked in selection_state.items()
+                          if checked and all_data[idx][1] != "目标独有"]
         if not selected_files:
-            messagebox.showwarning("提示", "没有勾选任何模组")
+            msg = (tr("目标独有的模组不在源目录中，无法加入迁移清单。")
+                   if any(selection_state.values()) else tr("没有勾选任何模组"))
+            messagebox.showwarning(tr("提示"), msg)
             return
         apply_callback(selected_files)
         diff_win.destroy()
@@ -618,7 +625,9 @@ def update_diff_theme(diff_win, theme, current_theme):
 
     def update_widgets(widget):
         try:
-            if isinstance(widget, ModCardList):
+            if isinstance(widget, Scenery):
+                widget.set_corner_bg(theme["bg"])
+            elif isinstance(widget, ModCardList):
                 # 卡片列表也是自绘的（Frame 子类，必须排在 tk.Frame 前面）
                 widget.apply_theme(theme)
             elif isinstance(widget, VirtualTable):

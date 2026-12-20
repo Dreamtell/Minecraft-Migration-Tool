@@ -16,6 +16,9 @@ import time
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ui.qt_main import backdrop
+from ui.qt_button_icons import IconToolButton
+
 HEIGHT = 22
 SPARK_W, SPARK_H = 84, 16
 WINDOW_S = 120.0
@@ -46,14 +49,19 @@ class SparkLine(QtWidgets.QWidget):
     def _history():
         try:
             from ui import mw_net
-            return mw_net.rtt_history()
+            # 先做快照：探测线程会在后台 append 同一个 deque，直接遍历可能抛
+            # RuntimeError: deque mutated during iteration（画一帧就整条降级）。
+            return list(mw_net.rtt_history())
         except Exception:
             return []
 
     def paintEvent(self, e):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
-        p.fillRect(self.rect(), self._bg)
+        # 有背景图时不铺实心底色：底栏自己画半透明圆角底，折线直接叠上去，
+        # 否则会压出一块 84×16 的深色实心补丁。无图时照旧铺 bottom_bg。
+        if not backdrop.is_active_for(self.window()):
+            p.fillRect(self.rect(), self._bg)
         now = time.time()
         raw = [(x[0], x[1]) for x in self._history() if now - x[0] <= WINDOW_S]
         w, h = self.width(), self.height()
@@ -100,7 +108,8 @@ class BottomBar(QtWidgets.QFrame):
         self._theme = dict(theme or {})
         self.setFixedHeight(HEIGHT)
         self.setFrameShape(QtWidgets.QFrame.NoFrame)
-        self.setAutoFillBackground(True)
+        self.setAutoFillBackground(False)
+        self._bg_hex = "#2e2e2e"
         lay = QtWidgets.QHBoxLayout(self)
         lay.setContentsMargins(2, 0, 4, 0)
         lay.setSpacing(0)
@@ -126,7 +135,7 @@ class BottomBar(QtWidgets.QFrame):
         lay.addWidget(self.pin_btn)
         lay.addStretch(1)
 
-        self.bell = QtWidgets.QToolButton()
+        self.bell = IconToolButton()
         self.bell.setAutoRaise(True)
         self.bell.setCursor(QtCore.Qt.PointingHandCursor)
         lay.addWidget(self.bell)
@@ -149,13 +158,22 @@ class BottomBar(QtWidgets.QFrame):
         self._theme = dict(theme or {})
         bg = self._theme.get("bottom_bg", self._theme.get("bg", "#f0f0f0"))
         muted = self._theme.get("muted_fg", "#888888")
-        pal = self.palette()
-        pal.setColor(QtGui.QPalette.Window, QtGui.QColor(bg))
-        self.setPalette(pal)
-        self.setStyleSheet("BottomBar{background:%s;}" % bg)
+        self._bg_hex = bg
+        # 底色改由 paintEvent 画（无图时实色 bottom_bg，有图时全透明直接透出背景图），
+        # 不再设 QSS 不透明背景，这样动态切换背景图时不用改样式表就能立刻生效。
+        self.setStyleSheet("BottomBar{background:transparent;}")
         self.decl.setStyleSheet("color:%s;background:transparent;" % muted)
         self.spark.set_bg(bg)
         self.update()
+
+    def paintEvent(self, e):
+        if backdrop.is_active_for(self.window()):
+            return
+        p = QtGui.QPainter(self)
+        try:
+            p.fillRect(self.rect(), QtGui.QColor(self._bg_hex))
+        finally:
+            p.end()
 
     def resizeEvent(self, e):
         super().resizeEvent(e)

@@ -67,6 +67,37 @@ class ForgeMetadataTests(unittest.TestCase):
         jar = self.jar('neo.jar', entry='META-INF/neoforge.mods.toml')
         self.assertEqual(scanner.get_mod_metadata(jar), ('better_tab', '2.1.4', 'NeoForge'))
 
+    def test_manifest_version_in_details_comparison_and_cached_scan(self):
+        for entry, loader in [('mods.toml', 'Forge'), ('neoforge.mods.toml', 'NeoForge')]:
+            for folder, version in [(self.src, '4.5.6'), (self.tgt, '4.5.7')]:
+                jar = self.jar('demo-1.20.1-' + version + '.jar',
+                               DEPENDENCY_FIRST.replace('2.1.4', '${file.jarVersion}'),
+                               folder, 'META-INF/' + entry)
+                with zipfile.ZipFile(jar, 'a') as z:
+                    z.writestr('META-INF/MANIFEST.MF',
+                               'Manifest-Version: 1.0\r\nimplementation-Version: 4.5.\r\n '
+                               + version[-1] + '\r\n\r\nName: resource\nImplementation-Version: 8')
+                self.assertEqual(scanner.get_mod_metadata(jar), ('better_tab', version, loader))
+                self.assertEqual(scanner.get_full_mod_metadata(jar)['version'], version)
+                st = jar.stat()
+                (folder / 'mods_meta_cache.json').write_text(json.dumps({jar.name: {
+                    'parser_version': 2, 'fingerprint': f'{st.st_mtime_ns}_{st.st_size}',
+                    'modid': 'better_tab', 'mod_type': loader, 'version': '1.20.1'}}))
+            for _ in range(2):
+                rows = scanner.scan_mod_differences(self.src, self.tgt)
+                self.assertEqual([(row[1], row[6]) for row in rows], [('降级', '4.5.6')])
+
+    def test_manifest_does_not_override_explicit_or_use_entry_version(self):
+        jar = self.jar('demo-3.0.jar')
+        with zipfile.ZipFile(jar, 'a') as z:
+            z.writestr('META-INF/MANIFEST.MF', 'Implementation-Version: 9.0\n')
+        self.assertEqual(scanner.get_mod_metadata(jar)[1], '2.1.4')
+        jar = self.jar('demo-3.0.jar', DEPENDENCY_FIRST.replace('2.1.4', '${file.jarVersion}'))
+        with zipfile.ZipFile(jar, 'a') as z:
+            z.writestr('META-INF/MANIFEST.MF',
+                       'Manifest-Version: 1.0\n\nName: foo\nImplementation-Version: 9.0')
+        self.assertEqual(scanner.get_mod_metadata(jar)[1], '3.0')
+
     def test_real_dependency_does_not_block_plan_or_remove_library(self):
         self.jar('better_tab.jar')
         library = '[[mods]]\nmodId="craft_config"\nversion="1.1.2"\n'
@@ -87,6 +118,46 @@ class ForgeMetadataTests(unittest.TestCase):
         self.assertEqual(len(plan['files']), 1)
         for expected in ('one.jar', 'two.jar', 'better_tab'):
             self.assertIn(expected, plan['mod_resolutions'][0]['message'])
+
+    def test_diff_matches_each_loader_separately_even_with_prefixes(self):
+        self.jar('[Forge]demo.jar')
+        self.jar('[Fabric]demo.jar', '{"id":"better_tab","version":"2.1.4"}',
+                 self.tgt, 'fabric.mod.json')
+        rows = scanner.scan_mod_differences(self.src, self.tgt)
+        self.assertEqual([(r[0], r[1]) for r in rows],
+                         [('[Forge]demo.jar', '新增'), ('[Fabric]demo.jar', '目标独有')])
+        self.assertIn('跳过', rows[0][4])
+        self.assertIn('不会移走', rows[1][4])
+        self.jar('old.jar', DEPENDENCY_FIRST.replace('2.1.4', '1.0.0'), self.tgt)
+        rows = scanner.scan_mod_differences(self.src, self.tgt)
+        self.assertEqual([(r[0], r[1]) for r in rows],
+                         [('[Forge]demo.jar', '更新'), ('[Fabric]demo.jar', '目标独有')])
+        self.assertEqual(scanner.scan_mod_differences(self.src, self.tgt), rows)
+
+    def test_diff_reserves_exact_name_and_reports_loader_change(self):
+        self.jar('renamed.jar')
+        self.jar('same.jar')
+        self.jar('same.jar', '{"id":"better_tab","version":"9.0"}',
+                 self.tgt, 'fabric.mod.json')
+        rows = {r[0]: r for r in scanner.scan_mod_differences(self.src, self.tgt)}
+        self.assertEqual(rows['renamed.jar'][1], '新增')
+        self.assertEqual(rows['same.jar'][1], '更新')
+        self.assertIn('Fabric → Forge', rows['same.jar'][4])
+
+    def test_diff_unknown_ids_never_pair_unrelated_files(self):
+        self.jar('alpha-1.0.jar', '', entry='readme')
+        self.jar('beta-1.0.jar', '', self.tgt, 'readme')
+        rows = scanner.scan_mod_differences(self.src, self.tgt)
+        self.assertEqual([(r[0], r[1]) for r in rows],
+                         [('alpha-1.0.jar', '新增'), ('beta-1.0.jar', '目标独有')])
+
+    def test_diff_loader_annotations_and_unmatched_duplicate(self):
+        self.jar('demo-3.0.jar', DEPENDENCY_FIRST.replace('2.1.4', '${file.jarVersion}'))
+        for name in ('first.jar', 'second.jar'):
+            self.jar(name, root=self.tgt)
+        rows = scanner.scan_mod_differences(self.src, self.tgt)
+        self.assertEqual([r[1] for r in rows], ['更新', '目标独有'])
+        self.assertIn('版本', rows[0][4])
 
     def test_legacy_wrong_id_cache_reparsed_once_then_warm(self):
         jar = self.jar('better_tab.jar')

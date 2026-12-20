@@ -35,6 +35,17 @@ except Exception:
     ToastHost = None
 
 
+def _坐标(v):
+    """配置里的浮标坐标：None / 取不到 -> -1（"没记过"）。
+
+    ⚠ 0 是合法坐标（贴左边/上边收纳后就是 0），不能和"没记过"混为一谈。
+    """
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return -1
+
+
 class MigrationGUI(
     LogMixin,
     ThemeMixin,
@@ -75,9 +86,12 @@ class MigrationGUI(
         except Exception:
             pass
 
-        # 读了配置先按「特效强度」派生一遍 splash / float_edge_fx / start_btn_feel：
+        # 读了配置先按「特效强度」派生一遍 splash / float_edge_fx：
         # 老配置里没有 fx_level 时 fx.from_config() 原样返回，行为跟以前完全一致。
         self.config = fx.from_config(self.load_config())
+        # Qt 界面的渲染偏好，Tk 只透传，不加载 Qt。
+        from core.config_schema import normalize_ui_gpu
+        self.ui_gpu = normalize_ui_gpu(self.config.get("ui_gpu"))
         # 上次停在三份清单的哪一页（0 模组 / 1 config / 2 其它）。
         # **必须在这儿读**：界面建完之后、正式配置段之前，别处可能已经调过
         # save_config()，那时这个键还不存在，会把用户上次的位置写成 0。
@@ -125,14 +139,14 @@ class MigrationGUI(
         self.dry_run = tk.BooleanVar(value=self.config.get("dry_run", True))
         self.overwrite_mods = tk.BooleanVar(value=self.config.get("overwrite", False))
         # 「开始迁移」按钮的翻转手感：crisp（干脆）/ standard（标准）/ heavy（沉）。
-        # 参数表在 ui/flip_button.py 的 PRESETS；设置 →「🎨 外观与启动」里能改。
+        # 参数表在 ui/flip_button.py 的 PRESETS；只认这个配置键，**不受「特效强度」影响**。
         self.start_btn_feel = tk.StringVar(
             value=str(self.config.get("start_btn_feel", "standard") or "standard"))
         if self.start_btn_feel.get() not in ("crisp", "standard", "heavy"):
             self.start_btn_feel.set("standard")
-        # 特效强度：off / light / standard / full，统管启动动画、浮标粒子、
-        # 翻转手感、消息卡片动画（见 utils/fx.py）。派生值已经写进上面几个旧键，
-        # 这里只记档位本身，设置窗要拿它回显。
+        # 特效强度：off / light / standard / full，只管启动动画、浮标粒子、
+        # 消息卡片动画（见 utils/fx.py）；按钮翻面等交互反馈不受它影响。
+        # 派生值已经写进 splash / float_edge_fx 两个旧键，这里只记档位本身，设置窗要拿它回显。
         self.fx_level = fx.normalize(self.config.get("fx_level"))
         # 正式迁移前再确认一次（默认开；设置里可以关）
         self.confirm_migrate = tk.BooleanVar(value=self.config.get("confirm_migrate", True))
@@ -188,6 +202,9 @@ class MigrationGUI(
         self.main_window_backend = str(self.config.get("main_window_backend", "tk") or "tk")
         if self.main_window_backend not in ("qt", "tk"):
             self.main_window_backend = "tk"
+        # 主窗口背景图（Qt 侧在用；Tk 不显示，但 save_config 是全量重建，这里不带上就会丢）
+        self.main_bg_image = str(self.config.get("main_bg_image", "") or "")
+        self.main_bg_offset = list(self.config.get("main_bg_offset") or [0, 0])
         # 总开关：关掉后主进程完全不加载/不使用 Qt（排查"Tk 与 Qt 同进程"用）
         self.qt_enabled = bool(self.config.get("qt_enabled", True))
         # 两个列表窗口统一为卡片视图；旧配置键仍读取为兼容字段，但实际固定为 cards。
@@ -523,21 +540,18 @@ class MigrationGUI(
         except Exception:
             return False
 
-    def _notify_task_done(self, name, detail="", force=False):
-        """任务跑完时弹个系统通知。
-
-        force=True：静默模式下即使窗口没挂在托盘里也要通知（否则用户完全收不到反馈）。
-        """
+    def _notify_task_done(self, title, detail="", force=False):
+        """转发完整的结果标题。静默模式下即使窗口在前台也要通知。"""
         if not force and not self._in_tray():
             return
         cb = self._task_done_cb
         if cb is None:
             return
         try:
-            cb(name, detail, force)
+            cb(title, detail, force)
         except TypeError:
             try:
-                cb(name, detail)     # 兼容只有一个参数位的旧回调
+                cb(title, detail)    # 兼容未接收 force 的旧回调
             except Exception:
                 pass
         except Exception:
@@ -737,12 +751,14 @@ class MigrationGUI(
             "dry_run": self.dry_run.get(),
             "overwrite": self.overwrite_mods.get(),
             "start_btn_feel": self.start_btn_feel.get(),
-            # 特效强度档位（4 档，统管启动动画/浮标粒子/翻转手感/消息卡片动画）。
-            # 派生出去的 splash / float_edge_fx / start_btn_feel 三个键也照旧写，
+            # 特效强度档位（4 档，只管启动动画/浮标粒子/消息卡片动画）。
+            # 派生出去的 splash / float_edge_fx 两个键也照旧写，
             # 老版本或别的分支读它们时行为不变
             "fx_level": str(getattr(self, "fx_level", fx.DEFAULT)),
+            "ui_gpu": getattr(self, "ui_gpu", "auto"),
             "confirm_migrate": self.confirm_migrate.get(),
             "theme": self.current_theme,
+            "theme_accent": self.config.get("theme_accent", ""),
             # 界面语言（下次启动生效）。i18n 是"文案入口查表"，打包层不持有语言状态，
             # 所以这里读的是当前生效值。
             # 切语言走"重启"那条路时界面还停在旧语言，得让保存先认待写入的值
@@ -775,6 +791,8 @@ class MigrationGUI(
             "big_view_backend": str(getattr(self, "big_view_backend", "qt")),
             "diff_backend": str(getattr(self, "diff_backend", "qt")),
             "main_window_backend": str(getattr(self, "main_window_backend", "tk")),
+            "main_bg_image": str(getattr(self, "main_bg_image", "") or ""),
+            "main_bg_offset": list(getattr(self, "main_bg_offset", [0, 0]) or [0, 0]),
             "qt_enabled": bool(getattr(self, "qt_enabled", True)),
             "big_view_view": str(getattr(self, "big_view_view", "table")),
             "diff_view": str(getattr(self, "diff_view", "table")),
@@ -783,8 +801,10 @@ class MigrationGUI(
             "double_click_auto": bool(_dc_now()[1]),
             # 桌面浮标：开关 + 上次位置（-1 表示没记过，用默认右下角）
             "net_float_on": bool(getattr(self, "net_float_on", False)),
-            "net_float_x": int(getattr(self, "net_float_x", -1) or -1),
-            "net_float_y": int(getattr(self, "net_float_y", -1) or -1),
+            # ⚠ 不能写 int(x or -1)：x=0 是合法坐标（贴左/上边收纳后就是 0），
+            # `0 or -1` 会变成 -1，于是贴左边收纳后位置记不住、下次启动跳回右下角。
+            "net_float_x": _坐标(getattr(self, "net_float_x", -1)),
+            "net_float_y": _坐标(getattr(self, "net_float_y", -1)),
             # 浮标直径（设计像素，40~96）；界面里按 DPI 再乘一次
             "net_float_size": int(getattr(self, "net_float_size", 56) or 56),
             "history_limit": int(getattr(self, "history_limit", 10) or 10),

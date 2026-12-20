@@ -21,9 +21,9 @@ from ui.mw_common import (
 )
 from utils import i18n
 from utils import secrets
-from utils import fx
 from utils.dpi import px
 from ui.slider_row import SliderRow
+from ui.tk_scenery import pack_scene
 
 # Treeview 里渲染不了彩色 emoji（会变成小方块），这里把图标从文字里剥掉
 _图标正则 = re.compile(
@@ -276,17 +276,14 @@ class SettingsMixin:
              (("light", "浅色"), ("dark", "深色")),
              lambda v: self.choose_theme(v), 名="theme")
 
-        # 特效强度：4 档统管启动动画 / 浮标粒子 / 翻转手感 / 消息卡片动画。
-        # 选完立刻落地（写进 splash / float_edge_fx / start_btn_feel 三个旧键），
-        # 这样 Tk 版和 Qt 版不用各写一套判断。
-        self.settings_fx_var = tk.StringVar(value=fx.current())
-        row_fx = tk.Frame(box1, bg=self.theme["bg"])
-        row_fx.pack(fill="x", pady=(10, 0))
-        tk.Label(row_fx, text="特效强度：", bg=self.theme["bg"],
+        # 「开始迁移」按钮的翻转手感。
+        row_feel = tk.Frame(box1, bg=self.theme["bg"])
+        row_feel.pack(fill="x", pady=(10, 0))
+        tk.Label(row_feel, text=trp("开始迁移按钮手感："), bg=self.theme["bg"],
                  fg=self.theme["fg"], font=("微软雅黑", 9)).pack(side="left")
-        分段(row_fx, self.settings_fx_var,
-             tuple((lv, fx.LABELS[lv]) for lv in fx.LEVELS),
-             lambda v: self._set_fx_level(v), 名="fxlevel")
+        分段(row_feel, self.start_btn_feel,
+             (("crisp", "干脆"), ("standard", "标准"), ("heavy", "沉")),
+             lambda v: self._set_start_btn_feel(v), 名="btnfeel")
 
         # 点「开始迁移」后的倒计时秒数（1~10）。用滑杆：1~10 只有十档，拖到哪就是哪，
         # 比「＋/－」少点很多下；倒计时期间再点一下按钮就是取消（见 mw_migration）。
@@ -645,7 +642,7 @@ class SettingsMixin:
               ("exit", "直接退出程序", ""), ("ask", "每次问我", "")),
              self.set_close_action, 名="close")
         self.settings_silent_var = tk.BooleanVar(value=self.silent_background)
-        开关(box3, "后台静默执行任务（不弹进度/结果窗口，完成后系统通知）",
+        开关(box3, "静默执行任务（隐藏进度和结果窗口，前台也发系统通知）",
              self.settings_silent_var, self._toggle_silent, 名="silent").pack(fill="x", pady=(6, 0))
 
         # ---------- 快捷链接（放"外观与启动"页最下面）----------
@@ -679,6 +676,7 @@ class SettingsMixin:
                                colors=("#e53935", "#c62828"),
                                width=90, height=30,
                                font=("微软雅黑", 9, "bold")).pack(side="right")
+        pack_scene(row, "workshop", px(44))
 
         self._refresh_button_tree()
         self._theme_settings_tree()
@@ -1455,10 +1453,10 @@ class SettingsMixin:
             self.toast(trp("❌ 起不了测试线程，详见日志"), level="warn")
 
     def _toggle_silent(self):
-        """后台静默执行开关。"""
+        """静默执行开关。"""
         self.silent_background = bool(self.settings_silent_var.get())
         self.save_config()
-        self.toast(trp("🤫 后台静默执行已{0}（跑任务时不再弹进度/结果窗口）",
+        self.toast(trp("🤫 静默执行已{0}",
                        i18n.tr('开启' if self.silent_background else '关闭')),
                    level="ok", key="silent_bg")
 
@@ -1540,36 +1538,6 @@ class SettingsMixin:
         self.toast(trp("点外部收回消息中心已{0}",
                        i18n.tr("开启" if self.msg_click_outside_close.get() else "关闭")),
                    level="ok", key="msg_outside")
-
-    def _set_fx_level(self, 级别):
-        """特效强度：4 档统管启动动画 / 浮标粒子 / 翻转手感 / 消息卡片动画。
-
-        落地方式和别的设置一样——先改内存状态、立刻存盘，能当场生效的就当场生效：
-        启动动画要下次启动才看得到（app.py 直接读配置），粒子/按钮手感/卡片动画都是即时的。
-        """
-        级别 = fx.set_level(级别)
-        try:
-            self.settings_fx_var.set(级别)
-        except Exception:
-            pass
-        派生 = fx.derived(级别)
-        self.fx_level = 级别
-        self.splash_enabled = bool(派生["splash"])
-        try:
-            self.set_float_edge_fx(bool(派生["float_edge_fx"]))
-        except Exception:
-            self.float_edge_fx = bool(派生["float_edge_fx"])
-        self.start_btn_feel.set(派生["start_btn_feel"])
-        btn = getattr(self, "start_btn", None)
-        换 = getattr(btn, "set_feel", None)
-        if 换 is not None:
-            try:
-                换(派生["start_btn_feel"])
-            except Exception:
-                pass
-        self.save_config()
-        self.toast(trp("✨ 特效强度已设为「{0}」", i18n.tr(fx.LABELS[级别])),
-                   level="ok", key="fxlevel")
 
     def _set_start_btn_feel(self, 值):
         """「开始迁移」按钮的翻转手感：立即生效 + 立刻存盘（下次启动还是它）。"""

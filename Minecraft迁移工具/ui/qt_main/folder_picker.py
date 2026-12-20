@@ -13,6 +13,9 @@ from pathlib import Path
 from PySide6 import QtCore, QtWidgets
 
 from ui.qt_win import fit_window
+from ui.qt_main.dialog_style import theme_for
+from ui.qt_scenery import Scenery
+from ui.qt_main.smooth import SmoothTree
 from utils.i18n import tr, trp
 
 _REL_ROLE = QtCore.Qt.UserRole
@@ -54,7 +57,7 @@ class FolderPickerDialog(QtWidgets.QDialog):
         hint.setWordWrap(True)
         root.addWidget(hint)
 
-        self.tree = QtWidgets.QTreeWidget()
+        self.tree = SmoothTree()
         self.tree.setColumnCount(2)
         self.tree.setHeaderLabels([tr("📁 文件夹"), tr("📄 完整相对路径")])
         self.tree.setUniformRowHeights(True)
@@ -79,7 +82,7 @@ class FolderPickerDialog(QtWidgets.QDialog):
         self.ok_btn.clicked.connect(self.accept)
         row.addWidget(self.top_btn)
         row.addWidget(self.none_btn)
-        row.addStretch(1)
+        row.addWidget(Scenery("harbour", theme_for(self)), 1)
         row.addWidget(self.cancel_btn)
         row.addWidget(self.ok_btn)
         root.addLayout(row)

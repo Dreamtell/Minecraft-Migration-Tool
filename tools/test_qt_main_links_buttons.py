@@ -19,6 +19,8 @@ os.environ["MCTOOL_LANG"] = "zh"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
 
 from _testcfg import use_config as _use_config   # noqa: E402
+from _testcfg import install_qt_autorelease  # noqa: E402
+install_qt_autorelease()
 _CFG_PATH = os.environ["MCTOOL_CONFIG"]
 
 
@@ -74,26 +76,48 @@ class QuickLinksTests(unittest.TestCase):
         self.assertEqual(list(self.dlg.link_buttons), ["minecraft", "mcmod", "pcl", "github"])
         self.assertEqual(self.dlg.link_buttons["pcl"].text(), "🚀 PCL 启动器")
 
-    def test_click_opens_new_tab_logs_and_toasts(self):
-        from ui.qt_main.settings import LINK_MCMOD
-        with mock.patch("webbrowser.open_new_tab") as opener:
-            self.dlg.link_buttons["mcmod"].click()
-        opener.assert_called_once_with(LINK_MCMOD)
-        self.assertTrue(any(LINK_MCMOD in t for _, t in self.host.logs))
-        self.assertTrue(any(LINK_MCMOD in t for _, t in self.host.toasts))
+    def test_click_opens_the_right_url(self):
+        """原意：点哪个链接就打开哪个地址(不能串台，也不能点了没反应)。
+
+        新设置窗不再往主窗口写日志/弹提示(改动即时生效，没有"操作成功"回执)，
+        所以这里把"给出反馈"那半条断言换成逐个按钮校验它打开的是自己的 URL。
+        """
+        from ui.qt_main import settings as s
+        urls = {"minecraft": s.LINK_MINECRAFT, "mcmod": s.LINK_MCMOD,
+                "pcl": s.LINK_PCL, "github": s.LINK_GITHUB}
+        self.assertEqual(set(urls), set(self.dlg.link_buttons))
+        for key, url in urls.items():
+            with mock.patch("webbrowser.open") as opener:
+                self.dlg.link_buttons[key].click()
+            opener.assert_called_once_with(url)
+            # 按钮 tooltip 写着目标地址，用户点之前看得到要去哪
+            self.assertEqual(self.dlg.link_buttons[key].toolTip(), url)
 
     def test_click_does_not_close_the_dialog(self):
-        with mock.patch("webbrowser.open_new_tab"):
+        with mock.patch("webbrowser.open") as opener:     # 别真的弹出浏览器
             self.dlg.link_buttons["github"].click()
+        opener.assert_called_once()
         self.assertEqual(self.dlg.result(), 0)
 
-    def test_failure_shows_error_and_no_success_toast(self):
-        with mock.patch("webbrowser.open_new_tab", side_effect=OSError("boom")), \
-                mock.patch.object(QtWidgets.QMessageBox, "critical") as crit:
-            self.dlg.link_buttons["minecraft"].click()
-        crit.assert_called_once()
-        self.assertIn("boom", crit.call_args.args[2])
-        self.assertEqual(self.host.toasts, [])
+    def test_failure_is_contained_and_dialog_stays_usable(self):
+        """打不开链接：同 Tk 要弹错误框，但不能把设置窗带崩，也不能装作成功。
+
+        错误框会把测试卡死（无头环境没人点按钮），所以这里 mock 掉它，
+        只验证「弹了、消息里带着原因」。
+        """
+        from ui.qt_main.settings import LINK_GITHUB, LINK_MCMOD
+        with mock.patch("webbrowser.open", side_effect=OSError("boom")), \
+                mock.patch.object(QtWidgets.QMessageBox, "warning") as warn:
+            self.dlg.link_buttons["minecraft"].click()      # 不抛
+        self.assertEqual(warn.call_count, 1)
+        self.assertIn("boom", warn.call_args[0][2])
+        self.assertEqual(self.dlg.result(), 0)              # 没被关掉
+        self.assertEqual(self.host.toasts, [])              # 失败不能报成功
+        self.assertFalse(any("boom" in t for _, t in self.host.logs))
+        with mock.patch("webbrowser.open") as opener:
+            self.dlg.link_buttons["mcmod"].click()
+        opener.assert_called_once_with(LINK_MCMOD)          # 失败没污染后续点击
+        self.assertEqual(self.dlg.link_buttons["github"].toolTip(), LINK_GITHUB)
 
     def test_values_unchanged_by_links(self):
         self.assertFalse(any("link" in k for k in self.dlg.values()))
@@ -311,6 +335,109 @@ class SmallListPageTests(unittest.TestCase):
         self.w._repaint_list_labels()
         for st, chip in self.w._check_legend.items():
             self.assertIn(QtGui.QColor(self.w._check_mark_colors()[st]).name(), chip.styleSheet())
+
+    def test_splash_prewarm_skips_duplicate_after_show(self):
+        from ui.qt_main.main_tabs import MainTabs
+        tabs = MainTabs(self.w.theme)
+        self.addCleanup(tabs.deleteLater)
+        self.addCleanup(tabs.hide)
+        tabs.addTab(QtWidgets.QWidget(), "mods")
+        config = QtWidgets.QWidget()
+        tabs.addTab(config, "config")
+        tabs.resize(500, 280)
+        tabs.grab()
+        pages = tabs.pages
+        with mock.patch.object(pages, "_snapshot", wraps=pages._snapshot) as snapshot:
+            pages.prewarm_before_show()
+            self.assertFalse(tabs.isVisible())
+            tabs.show()
+            snapshot.assert_called_once_with(config)
+            self.assertFalse(pages._prewarm_timer.isActive())
+            self.assertTrue(config.isHidden())
+            self.assertEqual(tabs.currentIndex(), 0)
+
+    def test_first_show_prewarms_hidden_pages_once_without_switching(self):
+        from ui.qt_frame_anim import FrameAnim
+        from ui.qt_main.main_tabs import MainTabs
+        tabs = MainTabs(self.w.theme)
+        self.addCleanup(tabs.deleteLater)
+        self.addCleanup(tabs.hide)
+        tabs.addTab(QtWidgets.QWidget(), "mods")
+        config = QtWidgets.QWidget()
+        tabs.addTab(config, "config")
+        tabs.resize(500, 280)
+        pages = tabs.pages
+        with mock.patch.object(pages, "_snapshot") as snapshot:
+            tabs.show()
+            self.assertTrue(pages._prewarm_timer.isActive())
+            snapshot.assert_not_called()
+            hover = FrameAnim(tabs)
+            hover.setStartValue(0.)
+            hover.setEndValue(1.)
+            hover.start()
+            pages._prewarm_step()
+            self.assertEqual(pages._prewarm_idx, 0)
+            self.assertTrue(pages._prewarm_timer.isActive())
+            hover.stop()
+            for _ in range(tabs.count()):
+                pages._prewarm_step()
+            snapshot.assert_called_once_with(config)
+            self.assertEqual(tabs.currentIndex(), 0)
+            self.assertTrue(config.isHidden())
+            tabs.hide()
+            tabs.show()
+            self.assertFalse(pages._prewarm_timer.isActive())
+
+    def test_config_video_repaints_reuse_legend_but_not_editor(self):
+        # 视频在底层刷新会让整页重画。只复用静态图例，清单视口仍须实时绘制。
+        self.w.resize(1024, 1080)
+        tabs = self.w.tabs
+        tabs.setCurrentIndex(self.w._config_tab_index, animate=False)
+        page = tabs.widget(tabs.currentIndex())
+        viewport = self.w.config_text.viewport()
+        chips = list(self.w._check_legend.values())
+        paints = []
+
+        class Watch(QtCore.QObject):
+            def eventFilter(self, obj, ev):
+                if ev.type() == QtCore.QEvent.Paint:
+                    paints.append(obj)
+                return False
+
+        watch = Watch()
+        for widget in chips + [viewport]:
+            widget.installEventFilter(watch)
+        self.assertIsNotNone(tabs.pages._snapshot(page))
+        paints.clear()
+        for _ in range(4):
+            self.assertIsNotNone(tabs.pages._snapshot(page))
+        self.assertGreaterEqual(paints.count(viewport), 4)
+        self.assertFalse(any(chip in paints for chip in chips))
+        chips[0].setText("✅ 正常")
+        self.assertIsNotNone(tabs.pages._snapshot(page))
+        self.assertIn(chips[0], paints)
+
+    def test_config_legend_refreshes_after_theme_change_while_hidden(self):
+        from ui.qt_main import window as win
+        self.w.resize(1024, 1080)
+        tabs = self.w.tabs
+        tabs.setCurrentIndex(self.w._mod_tab_index, animate=False)
+        page = tabs.widget(self.w._config_tab_index)
+        chip = self.w._check_legend["missing"]
+
+        def image():
+            pix = tabs.pages._snapshot(page)
+            self.assertIsNotNone(pix)
+            self.assertFalse(chip.geometry().isEmpty())
+            scale = QtGui.QTransform.fromScale(pix.devicePixelRatio(), pix.devicePixelRatio())
+            return pix.copy(scale.mapRect(chip.geometry())).toImage()
+
+        dark = image()
+        self.assertEqual(image(), dark)
+        self.w.theme = win.LIGHT_THEME
+        self.w._repaint_list_labels()
+        light = image()
+        self.assertNotEqual(light, dark)
 
     def test_countdown_closes_titled_children_but_not_frameless(self):
         child = QtWidgets.QWidget(self.w, QtCore.Qt.Window)

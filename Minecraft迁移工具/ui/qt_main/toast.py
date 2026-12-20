@@ -10,7 +10,7 @@ Tk 版为了真透明要 PIL 画图 + UpdateLayeredWindow；Qt 控件本身就�
   - 停留时长按字数算（3 秒起，超过 14 字每字 +70ms，最长 8 秒）；error 默认常驻
   - 同 key 的消息原地换文案、重置倒计时，不新增卡片
   - 文案开头和等级图标重复的符号（⚠️ ✅ ❌ …）剥掉
-  - 鼠标停在卡片上时暂停倒计时
+  - 鼠标停在卡片上时暂停倒计时，左键点卡片任意位置收起，不删除消息记录
 
 ⚠ 本模块只 import PySide6 与 utils（无 tkinter），可以放心在 Qt 主进程里用。
 """
@@ -104,12 +104,13 @@ class _Card(QtWidgets.QWidget):
         self.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
         self.setAttribute(QtCore.Qt.WA_NoSystemBackground, True)
         self.setMouseTracking(True)
-        self.setCursor(QtCore.Qt.ArrowCursor)
+        self.setCursor(QtCore.Qt.PointingHandCursor)
         self.opacity = 0.0
         self.target_opacity = 1.0
         self.y_f = None              # 当前浮点 y（动画用）
         self.x_f = None
         self.leaving = False
+        self.exit_opacity = 0.0
         self.hover = False
         self.hover_x = False
         self.set_content(text, level, ms, sticky)
@@ -123,7 +124,7 @@ class _Card(QtWidgets.QWidget):
         self.ms = 停留时长(self.text, ms)
         self.elapsed = 0.0           # 已走过的毫秒（悬停期间不累加）
         f = self.font()
-        f.setPixelSize(max(12, _u(9) + 2))
+        f.setPixelSize(max(10, _u(9)))
         self.setFont(f)
         fm = QtGui.QFontMetrics(f)
         w = min(_u(_MAX_W), max(_u(_MIN_W), fm.horizontalAdvance(self.text) + _u(78)))
@@ -158,16 +159,12 @@ class _Card(QtWidgets.QWidget):
         hx = self._close_rect().adjusted(-4, -4, 4, 4).contains(e.position())
         if hx != self.hover_x:
             self.hover_x = hx
-            self.setCursor(QtCore.Qt.PointingHandCursor if hx else QtCore.Qt.ArrowCursor)
             self.update()
         super().mouseMoveEvent(e)
 
     def mousePressEvent(self, e):
-        if e.button() == QtCore.Qt.LeftButton and \
-                self._close_rect().adjusted(-4, -4, 4, 4).contains(e.position()):
+        if e.button() == QtCore.Qt.LeftButton:
             self.host.dismiss(self)
-            e.accept()
-            return
         e.accept()                   # 点卡片本身不穿透到下面的控件
 
     # ---- 画 ----
@@ -199,7 +196,7 @@ class _Card(QtWidgets.QWidget):
         p.setPen(pen)
         p.drawPath(body)
 
-        self._draw_icon(p, bar, h)
+        draw_level_icon(p, self.level, bar, float(_u(23)), h / 2, _u(6.2), max(2, _u(2.4)))
 
         # 文案（超宽省略）
         p.setPen(QtGui.QColor(fg))
@@ -223,31 +220,32 @@ class _Card(QtWidgets.QWidget):
         p.drawLine(QtCore.QPointF(cx - q, cy + q), QtCore.QPointF(cx + q, cy - q))
         p.end()
 
-    def _draw_icon(self, p, color, h):
-        """矢量等级图标（不依赖字体里有没有 ✓）。"""
-        cx, cy = float(_u(23)), h / 2.0
-        th = max(2.0, _u(2.4))
-        r = _u(6.2)
-        pen = QtGui.QPen(color)
-        pen.setWidthF(th)
-        pen.setCapStyle(QtCore.Qt.RoundCap)
-        pen.setJoinStyle(QtCore.Qt.RoundJoin)
-        p.setPen(pen)
-        P = QtCore.QPointF
-        if self.level == "ok":
-            path = QtGui.QPainterPath(P(cx - r, cy + th * 0.10))
-            path.lineTo(P(cx - r * 0.22, cy + r * 0.74))
-            path.lineTo(P(cx + r, cy - r * 0.80))
-            p.drawPath(path)
-        elif self.level == "error":
-            p.drawLine(P(cx - r, cy - r), P(cx + r, cy + r))
-            p.drawLine(P(cx - r, cy + r), P(cx + r, cy - r))
-        elif self.level == "warn":
-            p.drawLine(P(cx, cy - r), P(cx, cy + r * 0.18))
-            p.drawPoint(P(cx, cy + r * 0.70))
-        else:
-            p.drawPoint(P(cx, cy - r + th / 2.0))
-            p.drawLine(P(cx, cy - r * 0.25), P(cx, cy + r))
+
+def draw_level_icon(p, level, color, cx, cy, r, th):
+    """弹窗和消息中心共用矢量图标，不依赖字体符号。"""
+    p.save()
+    p.setBrush(QtCore.Qt.NoBrush)
+    pen = QtGui.QPen(color)
+    pen.setWidthF(th)
+    pen.setCapStyle(QtCore.Qt.RoundCap)
+    pen.setJoinStyle(QtCore.Qt.RoundJoin)
+    p.setPen(pen)
+    P = QtCore.QPointF
+    if level == "ok":
+        path = QtGui.QPainterPath(P(cx - r, cy + th * 0.10))
+        path.lineTo(P(cx - r * 0.22, cy + r * 0.74))
+        path.lineTo(P(cx + r, cy - r * 0.80))
+        p.drawPath(path)
+    elif level == "error":
+        p.drawLine(P(cx - r, cy - r), P(cx + r, cy + r))
+        p.drawLine(P(cx - r, cy + r), P(cx + r, cy - r))
+    elif level == "warn":
+        p.drawLine(P(cx, cy - r), P(cx, cy + r * 0.18))
+        p.drawPoint(P(cx, cy + r * 0.70))
+    else:
+        p.drawPoint(P(cx, cy - r + th / 2.0))
+        p.drawLine(P(cx, cy - r * 0.25), P(cx, cy + r))
+    p.restore()
 
 
 class ToastHost(QtCore.QObject):
@@ -267,6 +265,10 @@ class ToastHost(QtCore.QObject):
         self._timer = QtCore.QTimer(self)
         self._timer.setTimerType(QtCore.Qt.PreciseTimer)
         self._timer.timeout.connect(self._tick)
+        # 关闭动效时仍要计时，不能依赖淡入动画启动帧定时器。
+        self._expiry = QtCore.QTimer(self)
+        self._expiry.setInterval(50)
+        self._expiry.timeout.connect(self._tick)
         parent.installEventFilter(self)
 
     # ---- 对外 ----
@@ -288,14 +290,20 @@ class ToastHost(QtCore.QObject):
                     if snap:
                         it.opacity = 1.0
                     self._layout(snap=snap)
-                    if not snap:
-                        self._ensure_tick()
+                    self._ensure_tick()
                     return it
         card = _Card(self, self._parent, text, level, ms, sticky, key)
         self._items.append(card)
         live = [c for c in self._items if not c.leaving]
         while len(live) > self.max_items:
-            self.dismiss(live.pop(0))
+            oldest = live.pop(0)
+            if oldest.opacity == 0.0:
+                # 同帧批量到达，超限卡还没绘制过，不必让它们占据离场位置。
+                self._items.remove(oldest)
+                oldest.hide()
+                oldest.deleteLater()
+            else:
+                self.dismiss(oldest)
         self._layout(snap=snap, new=card)
         card.show()
         card.raise_()
@@ -303,21 +311,24 @@ class ToastHost(QtCore.QObject):
             card.opacity = 1.0
             card.move(int(round(card.x_f)), int(round(card.y_f)))
             card.update()
-        else:
-            self._ensure_tick()
+        self._ensure_tick()
         return card
 
     def dismiss(self, card):
         if card in self._items and not card.leaving:
             card.leaving = True
+            card.exit_opacity = card.opacity
             card.target_opacity = 0.0
             if fx.anim_scale() <= 0.0:      # 特效强度=关闭：直接消失，不做淡出
                 self._items.remove(card)
                 card.hide()
                 card.deleteLater()
                 self._layout(snap=True)
+                if not self._items:
+                    self._expiry.stop()
+                    self._timer.stop()
                 return
-            self._layout(snap=False)
+            # 淡出期间保留这一格，完全消失后才让上方卡片补位。
             self._ensure_tick()
 
     def clear(self):
@@ -336,9 +347,11 @@ class ToastHost(QtCore.QObject):
         """卡片栈的右下角（主窗口坐标，避开状态栏）。"""
         par = self._parent
         bottom = par.height()
-        sb = getattr(par, "statusBar", None)
+        # 不能调 par.statusBar()：QMainWindow 的这个方法是「调用即创建」，
+        # 每弹一次吐司就会凭空长出一条空状态栏（底部那条 22px 灰条 + 尺寸手柄）。
+        # 用 findChild 探测已存在的状态栏。
         try:
-            bar = sb() if callable(sb) else None
+            bar = par.findChild(QtWidgets.QStatusBar) if hasattr(par, "findChild") else None
             if bar is not None and bar.isVisible():
                 bottom -= bar.height()
         except Exception:
@@ -350,19 +363,23 @@ class ToastHost(QtCore.QObject):
         right, y = self._anchor()
         for c in reversed(self._items):
             c.target_x = right - c.width()
-            if c.leaving:
-                # 要走的卡原地淡出，不占位置：上面的卡会滑下来补位
-                c.target_y = c.y_f if c.y_f is not None else y - c.height()
-                continue
             c.target_y = y - c.height()
-            if c is new or c.y_f is None:
-                # 新卡：从目标下方一点淡入滑上来
-                c.y_f = c.target_y + (0 if snap else _SLIDE_PX)
-                c.x_f = c.target_x
+            y = c.target_y - _GAP
+
+        previous = None
+        for c in self._items:
             if snap:
                 c.x_f, c.y_f = c.target_x, c.target_y
-            c.move(int(round(c.x_f)), int(round(c.y_f)))
-            y = c.target_y - _GAP
+            elif new is not None and c.opacity == 0.0 and not c.leaving:
+                # 同帧尚未显示的卡片作为一组入场，只移一小段。已有卡片
+                # 使用同一缓动系数，起点和终点都留足间距，途中也不会重叠。
+                c.x_f = c.target_x
+                c.y_f = c.target_y + _SLIDE_PX
+                if previous is not None:
+                    c.y_f = max(c.y_f, previous.y_f + previous.height() + _GAP)
+            previous = c
+            if snap or c.opacity == 0.0:
+                c.move(round(c.x_f), round(c.y_f))
 
     def eventFilter(self, obj, ev):
         if obj is self._parent and ev.type() in (QtCore.QEvent.Resize, QtCore.QEvent.Show):
@@ -371,15 +388,29 @@ class ToastHost(QtCore.QObject):
 
     # ---- 动画 ----
     def _ensure_tick(self):
+        if fx.anim_scale() <= 0:
+            if not self._expiry.isActive():
+                self._timer.stop()
+                self._t_last = time.perf_counter()
+                self._expiry.start()
+            return
+        self._expiry.stop()
         if not self._timer.isActive():
             self._t_last = time.perf_counter()
-            self._timer.start(_TICK_MS)
+            # 跟随刷新率(同 Tk 的 anim.frame_ms):240Hz 下 4ms,160ms 淡入约 40 帧。
+            # 定时器在 _tick 里"没有东西在动"时自己停,所以这里不必再分档。
+            try:
+                from utils import anim
+                self._timer.start(max(4, int(anim.frame_ms(self._parent))))
+            except Exception:
+                self._timer.start(_TICK_MS)
 
     def _tick(self):
         now = time.perf_counter()
         dt = (now - (self._t_last or now)) * 1000.0
         self._t_last = now
-        k = _ease(0, dt)
+        scale = fx.anim_scale()
+        k = _ease(0, dt / scale) if scale > 0 else 1.0
         fade_step = dt / float(max(1, fx.ms(_FADE_MS)))
         busy = False
         relayout = False
@@ -388,6 +419,8 @@ class ToastHost(QtCore.QObject):
                 c.elapsed += dt
                 if c.expired():
                     self.dismiss(c)
+                    if c not in self._items:
+                        continue
             # 透明度线性走，位置按 dt 指数趋近
             if c.opacity < c.target_opacity:
                 c.opacity = min(c.target_opacity, c.opacity + fade_step)
@@ -400,7 +433,9 @@ class ToastHost(QtCore.QObject):
                 c.y_f = ty
             if abs(tx - c.x_f) < 0.5:
                 c.x_f = tx
-            c.move(int(round(c.x_f)), int(round(c.y_f)))
+            # 沿水平方向轻退，避免向下滑到下一张卡上。
+            retreat = _SLIDE_PX * (c.exit_opacity - c.opacity) if c.leaving else 0.0
+            c.move(round(c.x_f + retreat), round(c.y_f))
             if c.leaving and c.opacity <= 0.0:
                 self._items.remove(c)
                 c.hide()
@@ -415,3 +450,4 @@ class ToastHost(QtCore.QObject):
             busy = busy or bool(self._items)
         if not busy:
             self._timer.stop()
+            self._expiry.stop()

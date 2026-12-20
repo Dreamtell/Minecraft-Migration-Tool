@@ -147,6 +147,10 @@ def run_host(argv):
             pass
 
     from PySide6 import QtCore          # 只在子进程里加载 Qt
+    # --qt-host 在 app.py 初始化主界面之前分流，单独读取特效档位。
+    from utils import fx
+    from utils.config import load_raw_config
+    fx.bootstrap(load_raw_config())
 
     # 界面语言：子进程不装 Tk 那一层（这里没有 Tk，也不许有），只激活翻译 + 包 Qt 控件。
     # 语言取自同一个配置（MCTOOL_CONFIG 环境变量/用户主目录），主进程和子进程一致。
@@ -161,6 +165,8 @@ def run_host(argv):
     try:
         from ui import qt_big_view as Q
         app = Q.ensure_app(主题 or None)
+        from ui import qt_motion
+        qt_motion.install(app)
     except Exception as e:
         try:
             Path(str(结果路径) + ".err").write_text(
@@ -356,11 +362,8 @@ def run_host(argv):
                             _th = dict(命令.get("theme") or {})
                             # 全局调色板也要重铺：QTabWidget/滚动条/右键菜单这些
                             # 不走窗口自己的 QSS，只跟着 app palette 走
-                            try:
-                                from ui.qt_big_view import ensure_app
-                                ensure_app(_th)
-                            except Exception:
-                                pass
+                            from ui.qt_palette import apply_palette
+                            apply_palette(app, _th)
                             view.set_theme(_th)
                             写结果({"action": "theme_ok", "kind": kind,
                                     "bg": (命令.get("theme") or {}).get("bg")})

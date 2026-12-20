@@ -1,0 +1,1260 @@
+"""Modrinth 项目详情。只在用户打开项目后加载，网络任务不持有窗口。"""
+from functools import partial
+from html import escape
+from html.parser import HTMLParser
+import re
+import webbrowser
+
+from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
+from shiboken6 import isValid
+
+from core import mod_search as api
+from ui.qt_frame_anim import FrameAnim, draw_slide, translate_slide
+from ui.qt_mod_style import ModTabs, SingleLineLabel, fallback_icon, draw_icon
+from ui.qt_project_media import AnimatedImage, ImageCache, decode_image, discard_movie, play_visible
+from ui.qt_project_art import Landscape, PageEntrance, ReleaseDelegate
+from ui.qt_project_versions import (VersionFilters, VersionTable, channel_name, download_link,
+                                    loader_names, primary_file)
+from ui.qt_big_view import _SolidListView, _mix
+from utils import fx
+from utils.i18n import tr, trp
+
+Qt = C.Qt
+
+
+class _Reply(C.QObject):
+    ready = C.Signal(object, object)
+
+
+class _Request(C.QRunnable):
+    def __init__(self, key, fetch, receiver):
+        super().__init__()
+        self.key = key
+        self.fetch = fetch
+        self.reply = _Reply()
+        self.reply.ready.connect(receiver, Qt.QueuedConnection)
+
+    def run(self):
+        try:
+            data = self.fetch()
+        except Exception:
+            data = None
+        try:
+            self.reply.ready.emit(self.key, data)
+        except RuntimeError:
+            # 退出程序时 Qt 可能先销毁信号源，再等网络任务结束。
+            if isValid(self.reply):
+                raise
+
+
+def _image(url):
+    return decode_image(api.fetch_project_image(url))
+
+
+def _gallery_image(item):
+    """原图过大、格式不支持或不可用时，尝试同一张图的预览。"""
+    for url in dict.fromkeys((item.get("raw_url"), item.get("url"))):
+        if not api.project_image_url(url):
+            continue
+        try:
+            image = _image(url)
+        except (OSError, ValueError):
+            continue
+        if image is not None:
+            return image
+    return None
+
+
+class _InlineImages:
+    """Qt 导入 Markdown 时会丢失图片外层的链接。先按文本导入，再就地换成图片。"""
+
+    def __init__(self):
+        self.items = []
+
+    def add(self, url, attrs):
+        def pixels(key):
+            raw = attrs.get(key) or ""
+            return min(1600, int(raw)) if re.fullmatch(r"[0-9]{1,4}", raw) else 0
+
+        marker = f"\ue000{len(self.items)}\ue001"
+        self.items.append((marker, url, pixels("width"), pixels("height")))
+        return marker
+
+    def markdown(self, text):
+        def replace(match):
+            url = match["src"]
+            return self.add(url, {}) if api.project_image_url(url) else match[0]
+
+        # 缩进代码与转义的叹号交给 Qt 按原文处理，不能触发额外图片请求。
+        return re.sub(r'(?m)^(?: {4}|\t)[^\n]*|(?<!\\)!\[[^\]\n]*\]\('
+                      r'<?(?P<src>https://[^\s<>()]+)>?(?:\s+"[^"\n]*")?\)', replace, text)
+
+    def insert(self, doc):
+        pos = 0
+        for marker, url, width, height in self.items:
+            cursor = doc.find(marker, pos)
+            if cursor.isNull():
+                continue
+            fmt = G.QTextImageFormat()
+            fmt.setName(url)
+            href = cursor.charFormat().anchorHref()
+            if href.startswith(("https://", "#")):
+                fmt.setAnchor(True)
+                fmt.setAnchorHref(href)
+                fmt.setToolTip(href)
+            # 记录每一处的原始尺寸，窗口缩放后仍能恢复，重复图片可以有不同大小。
+            fmt.setProperty(G.QTextFormat.UserProperty, C.QSize(width, height))
+            if width and height:
+                fmt.setWidth(width)
+                fmt.setHeight(height)
+            cursor.insertImage(fmt)
+            pos = cursor.position()
+
+
+class _Article(HTMLParser):
+    """整篇 HTML 仅保留文档结构和安全链接，不采纳来源的颜色、样式或外部资源。"""
+
+    tags = {"p", "b", "strong", "i", "em", "u", "s", "del", "sub", "sup", "pre",
+            "code", "blockquote", "ul", "ol", "li", "table", "tr", "td", "th",
+            "h1", "h2", "h3", "h4", "h5", "h6", "div", "br", "hr"}
+
+    def __init__(self, images):
+        super().__init__()
+        self.images = images
+        self.parts = []
+        self.skip = 0
+        self.anchor = ""
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.parts.append(escape(data))
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "iframe"):
+            self.skip += 1
+        if self.skip:
+            return
+        if tag in self.tags:
+            self.parts.append(f"<{tag}>")
+        elif tag == "a":
+            href = dict(attrs).get("href") or ""
+            self.anchor = href if href.startswith(("https://", "#")) else ""
+            if self.anchor:
+                self.parts.append(f'<a href="{escape(href)}">')
+        elif tag == "img":
+            attrs = dict(attrs)
+            src = attrs.get("src") or ""
+            if api.project_image_url(src):
+                self.parts.append(self.images.add(src, attrs))
+            elif src.startswith("https://"):
+                target = C.QUrl(self.anchor).host() or self.anchor
+                label = escape(attrs.get("alt") or attrs.get("title") or target or tr("查看外部图片 ↗"))
+                self.parts.append(label if self.anchor else f'<a href="{escape(src)}">{label}</a>')
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "iframe"):
+            self.skip = max(0, self.skip - 1)
+        elif not self.skip and tag == "a" and self.anchor:
+            self.parts.append("</a>")
+            self.anchor = ""
+        elif not self.skip and tag in self.tags and tag not in ("br", "hr"):
+            self.parts.append(f"</{tag}>")
+
+    def render(self, text):
+        # 部分项目用标题标签包裹横幅，图片占位链接不应继承标题字号。
+        text = re.sub(r"<(h[1-6])\b[^>]*>\s*(<img\b[^>]*>)\s*</\1>", r"<p>\2</p>", text, flags=re.I)
+        self.feed(text)
+        self.close()
+        return re.sub(r"<(p|h[1-6])>\s*</\1>", "", "".join(self.parts))
+
+
+class _MarkdownTags(HTMLParser):
+    """转换项目说明里常见的排版标签，不交给浏览器执行。"""
+
+    def __init__(self, images):
+        super().__init__(convert_charrefs=False)
+        self.images = images
+        self.parts = []
+        self.links = []
+
+    def handle_data(self, data):
+        self.parts.append(self.images.markdown(data))
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "img":
+            attrs = dict(attrs)
+            src = attrs.get("src")
+            if api.project_image_url(src) and not any(c in src for c in "<>\n"):
+                self.parts.append(self.images.add(src, attrs))
+        elif tag == "a":
+            href = dict(attrs).get("href") or ""
+            if href.startswith(("https://", "#")) and not any(c in href for c in "<>\r\n"):
+                self.parts.append("[")
+                self.links.append(f"](<{href}>)")
+            else:
+                self.links.append("")
+        elif tag in ("br", "p", "summary"):
+            self.parts.append("\n\n")
+        elif tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            self.parts.append("\n\n" + "#" * int(tag[1]) + " ")
+        elif tag in ("b", "strong", "i", "em", "code", "del", "s"):
+            self.handle_endtag(tag)
+        elif tag not in ("center", "sup", "sub", "details", "div", "span"):
+            self.parts.append(self.get_starttag_text())
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self.links:
+            self.parts.append(self.links.pop())
+        elif tag in ("b", "strong", "i", "em", "code", "del", "s"):
+            self.parts.append({"code": "`", "i": "*", "em": "*", "del": "~~", "s": "~~"}.get(tag, "**"))
+        elif tag in ("h1", "h2", "h3", "h4", "h5", "h6", "p", "summary", "details", "center"):
+            self.parts.append("\n\n")
+
+    def handle_entityref(self, name):
+        self.parts.append("&" + name + ";")
+
+    def handle_charref(self, name):
+        self.parts.append("&#" + name + ";")
+
+
+def _markdown(text, images):
+    # 代码示例中的 HTML 与图片语法都是原文，不能转换成排版标记。
+    chunks = re.split(r"(?ms)(^ {0,3}~~~[^\n]*\n.*?^ {0,3}~~~+[ \t]*$|```.*?```|`[^`\n]+`)", text)
+    return "".join(chunk if i % 2 else _markdown_prose(chunk, images)
+                   for i, chunk in enumerate(chunks))
+
+
+def _markdown_prose(text, images):
+    # Qt 的 Markdown 导入器会直接略过 alt 为空的图片。
+    text = text.replace("![](", "![ ](")
+    if not re.search(r"<(?:a|img|details|center|h[1-6]|summary|br|b|strong|i|em|del|s|p)\b", text, re.I):
+        return images.markdown(text)
+    parser = _MarkdownTags(images)
+    parser.feed(text)
+    parser.close()
+    return "".join(parser.parts)
+
+
+class _Body(_SolidListView, W.QTextBrowser):
+    """禁用本地资源和自动跳转。只显示由后台显式加载的图片。"""
+
+    _RETRY_IMAGE = G.QTextFormat.UserProperty.value + 1
+
+    def __init__(self):
+        super().__init__()
+        self.setOpenLinks(False)
+        self.anchorClicked.connect(self._open)
+        self.document().setDocumentMargin(14)
+        self.images = {}
+        self.urls = ()
+        self.failed = set()
+        self.movies = {}
+        self._movie_cursors = {}
+        self.link_color = None
+        self.verticalScrollBar().valueChanged.connect(self._sync_movies)
+
+    def wheel_px(self):
+        return max(48, self.fontMetrics().lineSpacing() * 3)
+
+    def _open(self, url):
+        if url.isRelative() and url.fragment():
+            self.scrollToAnchor(url.fragment())
+        elif url.scheme() == "https" and url.host():
+            webbrowser.open(url.toString())
+
+    def loadResource(self, kind, url):
+        return self.images.get(url.toString(), G.QImage())
+
+    def markdown(self, text, heading=""):
+        self._sw_cancel()
+        self.stop_movies()
+        self.images.clear()
+        self.failed.clear()
+        doc = self.document()
+        images = _InlineImages()
+        if re.match(r"\s*<(?:p|h[1-6]|div|ul|ol|article|html)\b", text, re.I) and not re.search(
+                r"(?m)^\s{0,3}(?:#{1,6} |[-*] |```)|!?\[[^\]\n]*\]\(|\*\*[^*\n]+\*\*", text):
+            prefix = f"<h2>{escape(heading)}</h2>" if heading else ""
+            doc.setHtml(prefix + _Article(images).render(text))
+        else:
+            prefix = f"## {heading}\n\n" if heading else ""
+            doc.setMarkdown(prefix + _markdown(text, images),
+                            G.QTextDocument.MarkdownDialectGitHub | G.QTextDocument.MarkdownNoHTML)
+        images.insert(doc)
+        self.urls = tuple(dict.fromkeys(fmt.name() for _, fmt in self.pictures()
+                                       if api.project_image_url(fmt.name())))
+        self._typeset()
+        if self.link_color:
+            self.set_link_color(self.link_color)
+        self.verticalScrollBar().setValue(0)
+
+    def _typeset(self):
+        # Qt 默认将 h5/h6 缩得比正文更小，统一两种文档的标题层次与段落间距。
+        cursor = G.QTextCursor(self.document())
+        cursor.beginEditBlock()
+        while True:
+            block = cursor.block()
+            level = block.blockFormat().headingLevel()
+            style = G.QTextBlockFormat()
+            # 图片已含自身留白，正文的 130% 行高会在大图下方额外撑出一截空白。
+            image_only = not block.text().replace("\ufffc", "").strip()
+            style.setLineHeight(100 if image_only else 130, G.QTextBlockFormat.ProportionalHeight.value)
+            if level and block.text().strip():
+                style.setTopMargin(16 if block.position() else 0)
+                style.setBottomMargin(5)
+                font = G.QTextCharFormat()
+                font.setFontPointSize((18, 16, 15, 14, 12, 11)[min(level, 6) - 1])
+                font.setProperty(G.QTextFormat.FontSizeAdjustment, 0)
+                font.setFontWeight(G.QFont.Bold)
+                cursor.movePosition(G.QTextCursor.EndOfBlock, G.QTextCursor.KeepAnchor)
+                cursor.mergeCharFormat(font)
+                cursor.clearSelection()
+            elif not block.textList():
+                style.setTopMargin(0)
+                style.setBottomMargin(8)
+            cursor.mergeBlockFormat(style)
+            if not cursor.movePosition(G.QTextCursor.NextBlock):
+                break
+        cursor.endEditBlock()
+
+    def _fragments(self):
+        block = self.document().begin()
+        while block.isValid():
+            it = block.begin()
+            while not it.atEnd():
+                yield it.fragment()
+                it += 1
+            block = block.next()
+
+    def set_link_color(self, color):
+        # Qt 导入 Markdown 时把系统链接颜色写进了文档，换调色板不会更新已有链接。
+        self.link_color = color
+        links = [(f.position(), f.length()) for f in self._fragments()
+                 if f.charFormat().anchorHref() and not f.charFormat().isImageFormat()]
+        style = G.QTextCharFormat()
+        style.setForeground(G.QColor(color))
+        style.setFontUnderline(True)
+        cursor = G.QTextCursor(self.document())
+        cursor.beginEditBlock()
+        for pos, length in links:
+            cursor.setPosition(pos)
+            cursor.setPosition(pos + length, G.QTextCursor.KeepAnchor)
+            cursor.mergeCharFormat(style)
+        cursor.endEditBlock()
+
+    def pictures(self):
+        for fragment in self._fragments():
+            if fragment.charFormat().isImageFormat():
+                for i in range(fragment.length()):
+                    yield fragment.position() + i, fragment.charFormat().toImageFormat()
+
+    def image_failed(self, url):
+        # 无法连接图床时仍能访问原链接。保留原图片格式，重试成功后原地恢复。
+        self.failed.add(url)
+        cursor = G.QTextCursor(self.document())
+        for pos, fmt in reversed(list(self.pictures())):
+            if fmt.name() != url:
+                continue
+            target = fmt.anchorHref() or url
+            link = G.QTextCharFormat()
+            link.setAnchor(True)
+            link.setAnchorHref(target)
+            link.setFontUnderline(True)
+            if self.link_color:
+                link.setForeground(G.QColor(self.link_color))
+            link.setProperty(self._RETRY_IMAGE, fmt)
+            # 相邻相同的文本格式会被 Qt 合成一个 fragment，重试时必须逐张恢复。
+            link.setProperty(self._RETRY_IMAGE + 1, pos)
+            cursor.setPosition(pos)
+            cursor.setPosition(pos + 1, G.QTextCursor.KeepAnchor)
+            cursor.insertText(C.QUrl(target).host() or target, link)
+
+    def put_image(self, url, image):
+        self.failed.discard(url)
+        scroll = self.verticalScrollBar()
+        top = scroll.value()
+        if url in self.movies:
+            discard_movie(self.movies.pop(url))
+        if isinstance(image, AnimatedImage):
+            movie = image.player(self)
+            movie.setObjectName(url)
+            movie.frameChanged.connect(self._frame)
+            self.movies[url] = movie
+            image = image.first
+        cursor = G.QTextCursor(self.document())
+        for fragment in reversed(list(self._fragments())):
+            fmt = fragment.charFormat().property(self._RETRY_IMAGE)
+            if fmt is not None and fmt.name() == url:
+                cursor.setPosition(fragment.position())
+                cursor.setPosition(fragment.position() + fragment.length(), G.QTextCursor.KeepAnchor)
+                cursor.insertImage(fmt)
+        # QTextDocument 默认快速缩放会让高清徽标的斜边出现锯齿。
+        width = max((fmt.width() or image.width() for _, fmt in self.pictures() if fmt.name() == url),
+                    default=image.width())
+        pixels = round(width * self.devicePixelRatioF())
+        if 0 < pixels < image.width():
+            image = image.scaledToWidth(pixels, Qt.SmoothTransformation)
+        self.images[url] = image
+        self.document().addResource(G.QTextDocument.ImageResource, C.QUrl(url), image)
+        self._fit()
+        scroll.setValue(top)
+        self._sync_movies()
+
+    def stop_movies(self):
+        for movie in self.movies.values():
+            discard_movie(movie)
+        self.movies.clear()
+        self._movie_cursors.clear()
+
+    @C.Slot(int)
+    def _frame(self, _index):
+        movie = self.sender()
+        url = movie.objectName()
+        if self.movies.get(url) is not movie:
+            return
+        frame = movie.currentImage()
+        if not frame.isNull():
+            # 保持 QTextImageFormat、链接和滚动位置，换帧不用重排整份文档。
+            self.images[url] = frame
+            self.document().addResource(G.QTextDocument.ImageResource, C.QUrl(url), frame)
+            for cursor in self._movie_cursors.get(url, ()):
+                line = self.cursorRect(cursor)
+                self.viewport().update(0, line.top() - 2, self.viewport().width(), line.height() + 4)
+
+    def _sync_movies(self):
+        if not self.movies:
+            return
+        visible = self.isVisible() and not self.window().isMinimized()
+        viewport = self.viewport().rect()
+        for url, movie in self.movies.items():
+            cursors = self._movie_cursors.get(url, ())
+            play_visible(movie, visible and any(self.cursorRect(c).intersects(viewport) for c in cursors))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_movies()
+
+    def hideEvent(self, event):
+        for movie in self.movies.values():
+            play_visible(movie, False)
+        super().hideEvent(event)
+
+    def _fit(self):
+        if not self.images:
+            return
+        doc = self.document()
+        width = max(1, self.viewport().width() - 2 * doc.documentMargin() - 2)
+        self._movie_cursors.clear()
+        for pos, fmt in list(self.pictures()):
+            img = self.images.get(fmt.name())
+            if img is None:
+                continue
+            # 文本光标随文档编辑自动更新位置，滚动时只检查动图所在行。
+            if fmt.name() in self.movies:
+                anchor = G.QTextCursor(doc)
+                anchor.setPosition(pos)
+                self._movie_cursors.setdefault(fmt.name(), []).append(anchor)
+            requested = fmt.property(G.QTextFormat.UserProperty)
+            w = min(width, img.width())
+            if requested and requested.width() > 0:
+                w = min(w, requested.width())
+            elif requested and requested.height() > 0:
+                w = min(w, requested.height() * img.width() / img.height())
+            h = w * img.height() / img.width()
+            if fmt.width() != w or fmt.height() != h:
+                fmt.setWidth(w)
+                fmt.setHeight(h)
+                cursor = G.QTextCursor(doc)
+                cursor.setPosition(pos)
+                cursor.movePosition(G.QTextCursor.NextCharacter, G.QTextCursor.KeepAnchor)
+                cursor.setCharFormat(fmt)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
+        self._sync_movies()
+
+
+class _Photo(W.QLabel):
+    image = None
+    media = None
+    movie = None
+
+    def __init__(self):
+        super().__init__()
+        self.slide = FrameAnim(self, smooth_long_frames=True)
+        self.slide.setStartValue(0.)
+        self.slide.setEndValue(1.)
+        self.slide.setEasingCurve(C.QEasingCurve.OutCubic)
+        self.slide.valueChanged.connect(self._step)
+        self.slide.finished.connect(self._settle)
+        self._previous = None
+        self._blend = None
+
+    def _step(self, value):
+        self.progress = value
+        self.update()
+
+    def _settle(self):
+        self.slide.stop()
+        self._previous = self._blend = None
+        self.update()
+
+    def display(self, media, direction=0):
+        if media is self.media:
+            return
+        duration = fx.ms(210, floor=0)
+        previous = None
+        if direction and duration and media is not None and self.image is not None and self.isVisible():
+            # 快速折返时沿用最后实际画出的合成帧，不能闪到尚未到达的终点。
+            if self._blend is not None:
+                previous = G.QPixmap.fromImage(self._blend)
+            else:
+                previous = self._previous if self._previous is not None else self.image
+        self._settle()
+        if previous is not None:
+            self._previous = previous
+            self.direction = direction
+            self.progress = 0.
+            self.slide.setDuration(duration)
+            self.slide.start()
+        if self.movie is not None:
+            discard_movie(self.movie)
+            self.movie = None
+        self.media = media
+        if isinstance(media, AnimatedImage):
+            self.image = media.first
+            self.movie = media.player(self)
+            self.movie.frameChanged.connect(self._frame)
+            play_visible(self.movie, self.isVisible())
+        else:
+            self.image = media
+        self.update()
+
+    def _frame(self):
+        if self.sender() is self.movie:
+            self.image = self.movie.currentImage()
+            self.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        play_visible(self.movie, True)
+
+    def hideEvent(self, event):
+        self._settle()
+        play_visible(self.movie, False)
+        super().hideEvent(event)
+
+    def resizeEvent(self, event):
+        self._settle()
+        super().resizeEvent(event)
+
+    def paintEvent(self, event):
+        if self.image is None:
+            return super().paintEvent(event)
+        with G.QPainter(self) as painter:
+            painter.setRenderHint(G.QPainter.SmoothPixmapTransform)
+            if self._previous is None:
+                self._draw(painter, self.image, 0)
+                return
+            # 复用一张透明层，只保留到翻图结束。直接叠两张半透明图会透出底色。
+            scale = self.devicePixelRatioF()
+            if self._blend is None or self._blend.devicePixelRatio() != scale:
+                self._blend = G.QImage(self.size() * scale, G.QImage.Format_ARGB32_Premultiplied)
+                self._blend.setDevicePixelRatio(scale)
+            self._blend.fill(Qt.transparent)
+            distance = min(48, self.width() * .05) * self.direction
+            with G.QPainter(self._blend) as layer:
+                layer.setRenderHint(G.QPainter.SmoothPixmapTransform)
+                offset = -distance * self.progress
+                if isinstance(self._previous, G.QPixmap):
+                    draw_slide(layer, self._previous, C.QPointF(offset, 0))
+                else:
+                    self._draw(layer, self._previous, offset)
+                # Source 配合全局透明度直接按比例插值两图的预乘颜色与 alpha。
+                layer.setCompositionMode(G.QPainter.CompositionMode_Source)
+                layer.setOpacity(self.progress)
+                target = self._draw(layer, self.image, distance * (1 - self.progress))
+                # 横图换竖图时也要同步淡出新图没有盖住的部分。
+                outside = G.QPainterPath()
+                outside.addRect(C.QRectF(self.rect()))
+                outside.addRect(target)
+                layer.setOpacity(1.)
+                layer.setCompositionMode(G.QPainter.CompositionMode_DestinationOut)
+                layer.fillPath(outside, G.QColor(0, 0, 0, round(255 * self.progress)))
+            painter.drawImage(0, 0, self._blend)
+
+    def _draw(self, painter, image, offset):
+        area = self.size() - C.QSize(24, 24)
+        rect = C.QRect(C.QPoint(), image.size().scaled(area, Qt.KeepAspectRatio))
+        rect.moveCenter(self.rect().center())
+        painter.save()
+        translate_slide(painter, C.QPointF(offset, 0))
+        painter.drawImage(rect, image)
+        painter.restore()
+        return C.QRectF(rect).translated(offset, 0.)
+
+
+class _ReleaseList(_SolidListView, W.QListWidget):
+    def wheel_px(self):
+        return max(56, self.sizeHintForRow(0))
+
+
+class _Changelog(W.QWidget):
+    """左侧时间线与版本表共用选中行，右侧标题固定，正文单独滚动。"""
+
+    def __init__(self):
+        super().__init__()
+        layout = W.QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+        self.rail = W.QFrame()
+        self.rail.setObjectName("rail")
+        self.rail.setMinimumWidth(185)
+        self.rail.setMaximumWidth(245)
+        side = W.QVBoxLayout(self.rail)
+        side.setContentsMargins(6, 10, 5, 6)
+        side.setSpacing(5)
+        label = W.QLabel(tr("版本历史"))
+        label.setObjectName("railLabel")
+        side.addWidget(label)
+        self.history = _ReleaseList()
+        self.history.setAccessibleName(label.text())
+        self.history.setFrameShape(W.QFrame.NoFrame)
+        self.history.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.history.setVerticalScrollMode(W.QAbstractItemView.ScrollPerPixel)
+        self.history.setUniformItemSizes(True)
+        self.history.setMouseTracking(True)
+        self.history.viewport().setCursor(Qt.PointingHandCursor)
+        self.history.setItemDelegate(ReleaseDelegate(self.history))
+        side.addWidget(self.history, 1)
+        layout.addWidget(self.rail, 1)
+        self.card = W.QFrame()
+        self.card.setObjectName("releaseCard")
+        layout.addWidget(self.card, 4)
+        content = W.QVBoxLayout(self.card)
+        content.setContentsMargins(0, 0, 0, 9)
+        content.setSpacing(0)
+        self.head = W.QWidget()
+        head = W.QGridLayout(self.head)
+        head.setContentsMargins(18, 13, 18, 12)
+        head.setHorizontalSpacing(10)
+        head.setVerticalSpacing(6)
+        self.title = SingleLineLabel()
+        self.title.setObjectName("releaseTitle")
+        self.kind = W.QLabel()
+        self.kind.setObjectName("releaseKind")
+        self.meta = SingleLineLabel()
+        self.meta.setObjectName("muted")
+        head.addWidget(self.title, 0, 0)
+        head.addWidget(self.kind, 0, 1, Qt.AlignVCenter)
+        head.addWidget(self.meta, 1, 0, 1, 2)
+        head.setColumnStretch(0, 1)
+        content.addWidget(self.head)
+        self.rule = W.QFrame()
+        self.rule.setFixedHeight(1)
+        self.rule.setObjectName("rule")
+        content.addWidget(self.rule)
+        self.body = _Body()
+        self.body.setObjectName("changes")
+        self.body.document().setDocumentMargin(16)
+        content.addWidget(self.body, 1)
+        self.placeholder = W.QLabel()
+        self.placeholder.setObjectName("muted")
+        self.placeholder.setAlignment(Qt.AlignCenter)
+        self.placeholder.setTextFormat(Qt.PlainText)
+        content.addWidget(self.placeholder, 1)
+        self.fill([])
+        self.show_version({})
+
+    def fill(self, rows):
+        self.rail.setVisible(len(rows) > 1)
+        self.history._sw_cancel()
+        self.history.itemDelegate().tiles.clear()
+        with C.QSignalBlocker(self.history):
+            self.history.clear()
+            for row in rows[:api.PROJECT_PAGE]:
+                number = row.get("version_number") or row.get("name") or "—"
+                date = (row.get("date_published") or "")[:10]
+                loaders = loader_names(row.get("loaders"))
+                item = W.QListWidgetItem(number + "\n" + date)
+                item.setData(Qt.UserRole, loaders)
+                item.setToolTip(item.text() + "  " + loaders)
+                self.history.addItem(item)
+            self.history.scrollToTop()
+
+    def show_version(self, version):
+        for widget in (self.head, self.rule, self.body):
+            widget.setVisible(bool(version))
+        self.placeholder.setVisible(not version)
+        if not version:
+            if not self.body.document().isEmpty():
+                self.body.markdown("")
+            return
+        self.title.setText(version.get("name") or version.get("version_number") or tr("更新日志"))
+        kind = channel_name(version.get("version_type"))
+        self.kind.setText(kind)
+        self.kind.setVisible(bool(kind))
+        self.kind.setProperty("channel", version.get("version_type", ""))
+        self.kind.style().unpolish(self.kind)
+        self.kind.style().polish(self.kind)
+        number = version.get("version_number") or ""
+        games = ", ".join(version.get("game_versions") or [])
+        loader = loader_names(version.get("loaders"))
+        title = self.title.text().casefold()
+        self.meta.setText("    ·    ".join(filter(None, (
+            number if number.casefold() not in title else "",
+            (version.get("date_published") or "")[:10],
+            loader if loader.casefold() not in title else "",
+            "Minecraft " + games if games and games not in title else "",
+            trp("下载 {0}", api.format_downloads(version["downloads"])) if version.get("downloads") else "",
+        ))))
+        self.body.markdown(version.get("changelog") or tr("该版本没有更新日志。"))
+
+
+class ProjectPage(W.QWidget):
+    back = C.Signal()
+
+    def __init__(self, hit, filters, icon_path, theme, parent):
+        super().__init__(parent)
+        self.setObjectName("projectPage")
+        self.setAttribute(Qt.WA_StyledBackground)
+        self.setFont(G.QFont("Microsoft YaHei", 10))
+        self.hit = dict(hit)
+        self.pid = hit["project_id"]
+        self.project_url = hit.get("project_url") or "https://modrinth.com/mod/" + self.pid
+        self.filters = filters
+        self.page = self.photo_index = 0
+        self.version_row = 0
+        self.pending = set()
+        self.project = None
+        self.inline_cache = ImageCache()
+        self.pages = {}
+        self._page_positions = {}
+        self._page_direction = 0
+        self._log_dirty = False
+        self.gallery = []
+        self.photos = ImageCache()
+        self.closed = False
+        layout = W.QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 8)
+        layout.setSpacing(10)
+        toolbar = W.QHBoxLayout()
+        toolbar.setSpacing(12)
+        self.back_button = W.QPushButton(tr("← 返回搜索"))
+        self.back_button.setToolTip("Esc")
+        self.back_button.clicked.connect(self.close)
+        toolbar.addWidget(self.back_button)
+        source = SingleLineLabel("Modrinth")
+        source.setObjectName("muted")
+        toolbar.addWidget(source, 1)
+        home = W.QPushButton(tr("项目主页 ↗"))
+        home.setObjectName("primary")
+        home.clicked.connect(self._home)
+        toolbar.addWidget(home)
+        layout.addLayout(toolbar)
+        self.landscape = Landscape()
+        head = W.QGridLayout(self.landscape)
+        head.setContentsMargins(18, 14, 12, 14)
+        head.setHorizontalSpacing(15)
+        head.setVerticalSpacing(4)
+        head.setColumnStretch(1, 3)
+        head.setColumnStretch(2, 2)
+        self.icon = W.QLabel()
+        self.icon.setFixedSize(72, 72)
+        self.set_icon(icon_path)
+        head.addWidget(self.icon, 0, 0, 3, 1)
+        title = SingleLineLabel(hit["title"])
+        title.setObjectName("title")
+        self.subtitle = SingleLineLabel(hit.get("description") or "")
+        self.subtitle.setObjectName("muted")
+        head.addWidget(title, 0, 1)
+        head.addWidget(self.subtitle, 1, 1)
+        stats = W.QHBoxLayout()
+        stats.setSpacing(7)
+        head.addLayout(stats, 2, 1)
+        self.stats = W.QLabel()
+        self.stats.setTextFormat(Qt.PlainText)
+        stats.addWidget(self.stats)
+        self.tags = [W.QLabel() for _ in range(2)]
+        for tag in self.tags:
+            tag.setObjectName("tag")
+            tag.setTextFormat(Qt.PlainText)
+            stats.addWidget(tag, 0, Qt.AlignVCenter)
+        stats.addStretch()
+        self._stats(hit)
+        layout.addWidget(self.landscape)
+        self.tabs = ModTabs()
+        self.version_filters = VersionFilters(filters)
+        self.tabs.setCornerWidget(self.version_filters)
+        self.version_filters.changed.connect(self._filter_versions)
+        self.entrance = PageEntrance(self.tabs)
+        self._last_tab = 0
+        self._photo_direction = 0
+        layout.addWidget(self.tabs, 1)
+        self.body = _Body()
+        self.body.setPlainText(tr("正在加载项目…"))
+        self.tabs.addTab(self.body, tr("描述"))
+        self.versions = VersionTable(theme)
+        self.versions.logRequested.connect(self._show_log)
+        self.tabs.addTab(self.versions, tr("版本"))
+        self.changes = _Changelog()
+        self.log = self.changes.body
+        self.tabs.addTab(self.changes, tr("更新日志"))
+        self.photo = _Photo()
+        self.photo.setTextFormat(Qt.PlainText)
+        self.photo.setAlignment(Qt.AlignCenter)
+        self.photo.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Ignored)
+        self.tabs.addTab(self.photo, tr("图库"))
+        nav = W.QHBoxLayout()
+        self.note = SingleLineLabel()
+        self.note.setObjectName("muted")
+        nav.addWidget(self.note, 1)
+        self.retry = W.QPushButton(tr("重试"))
+        self.previous = W.QPushButton("‹")
+        self.next = W.QPushButton("›")
+        self.counter = W.QLabel()
+        self.open_version = W.QPushButton(tr("版本详情 ↗"))
+        self.copy_link = W.QPushButton(tr("复制下载链接"))
+        self.copy_link.setObjectName("primary")
+        self.copy_link.clicked.connect(self._copy_link)
+        self._copied = C.QTimer(self, singleShot=True, interval=1500)
+        self._copied.timeout.connect(self._reset_copy)
+        self.retry.clicked.connect(self._retry)
+        self.previous.clicked.connect(lambda: self._move(-1))
+        self.next.clicked.connect(lambda: self._move(1))
+        self.open_version.clicked.connect(self._version_link)
+        for widget in (self.retry, self.open_version, self.copy_link, self.previous, self.counter, self.next):
+            nav.addWidget(widget)
+        layout.addLayout(nav)
+        self.tabs.currentChanged.connect(self._tab_changed)
+        self.versions.currentCellChanged.connect(self._row_changed)
+        self.changes.history.currentRowChanged.connect(self._choose_release)
+        for view in (self.body, self.versions, self.changes.history, self.log):
+            view.verticalScrollBar().valueChanged.connect(self._scrolled)
+        for button in self.findChildren(W.QPushButton):
+            button.setCursor(Qt.PointingHandCursor)
+            button.setAutoDefault(False)
+        self.tabs.tabBar().setCursor(Qt.PointingHandCursor)
+        self.set_theme(theme)
+        self._request("project", partial(api.fetch_modrinth_project, self.pid))
+        self._render()
+
+    def _stats(self, data):
+        tags = api.categories_cn(data.get("categories") or self.hit.get("categories"))
+        downloads = data.get("downloads", self.hit.get("downloads", 0))
+        parts = [trp("下载 {0}", api.format_downloads(downloads))]
+        if data.get("followers") is not None:
+            parts.append(trp("关注 {0}", api.format_downloads(data["followers"])))
+        self.stats.setText("  ·  ".join(parts))
+        for i, tag in enumerate(self.tags):
+            tag.setText(tr(tags[i]) if i < len(tags) else "")
+            tag.setVisible(bool(tag.text()))
+
+    def set_icon(self, path):
+        source = G.QPixmap(path) if path else G.QPixmap()
+        if source.isNull():
+            source = fallback_icon(self.hit["title"])
+        pm = G.QPixmap(self.icon.size() * 2)
+        pm.fill(Qt.transparent)
+        with G.QPainter(pm) as painter:
+            draw_icon(painter, C.QRectF(pm.rect()), source)
+        pm.setDevicePixelRatio(2)
+        self.icon.setPixmap(pm)
+
+    def set_theme(self, th):
+        self.entrance.finish()
+        self._page_direction = 0
+        self.photo._settle()
+        bg, fg, surface, muted = th["bg"], th["fg"], th["entry_bg"], th["muted_fg"]
+        self.background = bg
+        self.versions.set_theme(th)
+        self.version_filters.set_theme(th)
+        self.changes.history.theme = th
+        self.changes.history.itemDelegate().tiles.clear()
+        self.changes.history.viewport().update()
+        selected, active = th["card_sel_bg"], th["card_sel_fg"]
+        edge = _mix(surface, fg, .11)
+        thumb = _mix(surface, fg, .32)
+        hover = _mix(surface, th["card_sel_bar"], .22)
+        ok = th.get("ok_fg", active)
+        warn = th.get("warn_fg", active)
+        self.landscape.set_theme(_mix(surface, th["card_sel_bar"], .085), edge)
+        self.tabs.tabBar().set_color(selected)
+        for browser in (self.body, self.log):
+            browser.set_link_color(th.get("data_fg", active))
+        self.setStyleSheet(f"""
+            QWidget#projectPage {{background:{bg}}}
+            QLabel, QTextBrowser, QTableWidget, QPushButton {{color:{fg}}}
+            QLabel {{background:transparent}}
+            QLabel#title {{font-size:21px;font-weight:bold}}
+            QLabel#releaseTitle {{font-size:18px;font-weight:bold}}
+            QLabel#railLabel {{padding:2px 10px 4px;color:{muted};font-weight:bold}}
+            QLabel#releaseKind {{color:{active};background:{selected};padding:4px 10px;border-radius:9px;font-weight:bold}}
+            QLabel#releaseKind[channel="release"] {{color:{ok};background:{_mix(surface, ok, .11)}}}
+            QLabel#releaseKind[channel="alpha"] {{color:{warn};background:{_mix(surface, warn, .09)}}}
+            QLabel#muted {{color:{muted}}}
+            QLabel#tag {{color:{active};background:{selected};padding:4px 9px;border-radius:8px}}
+            QTabWidget::pane {{border:0;padding-top:10px}}
+            QTabBar {{background:{surface};border-radius:10px}}
+            QTabBar::tab {{padding:9px 16px;margin-right:6px;color:{muted};font-weight:bold;
+                           background:transparent;border:none}}
+            QTabBar::tab:hover {{color:{fg}}}
+            QTabBar::tab:selected {{color:{active}}}
+            QTextBrowser {{font-size:11pt}}
+            QTextBrowser,QTableWidget,_Photo {{background:{surface};border:1px solid {edge};border-radius:12px;
+                 padding:6px;alternate-background-color:{bg};selection-background-color:{selected};
+                 selection-color:{active}}}
+            QHeaderView::section {{background:{surface};color:{muted};padding:9px 2px;border:0;font-weight:bold}}
+            QHeaderView::section:first {{padding-left:17px}}
+            QTableWidget {{outline:0}}
+            QFrame#rail,QFrame#releaseCard {{background:{surface};border:1px solid {edge};border-radius:12px}}
+            QFrame#rule {{background:{edge};border:none}}
+            QListWidget {{color:{fg};background:{surface};border:0;outline:0;padding:0}}
+            QTextBrowser#changes {{background:{surface};border:none;padding:2px;border-radius:0}}
+            QPushButton {{padding:7px 12px;border:1px solid {edge};border-radius:9px;background:{surface}}}
+            QPushButton#primary {{font-weight:bold;background:{selected};color:{active}}}
+            QPushButton:hover,QPushButton#primary:hover {{background:{hover};color:{fg}}}
+            QPushButton:pressed,QPushButton#primary:pressed {{background:{edge}}}
+            QPushButton:focus {{border-color:{th["card_sel_bar"]}}}
+            QPushButton:disabled {{color:{muted};background:{bg}}}
+            QScrollBar:vertical {{background:transparent;width:10px;margin:4px 1px}}
+            QScrollBar::handle:vertical {{background:{thumb};min-height:26px;border-radius:4px}}
+            QScrollBar::handle:vertical:hover {{background:{muted}}}
+            QScrollBar::sub-line:vertical,QScrollBar::add-line:vertical {{height:0}}
+            QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical {{background:transparent}}
+        """)
+        self.update()
+
+    def event(self, event):
+        # 优先消费本层 Esc，避免宿主 DetailStack 的快捷键同时退出模组详情。
+        if event.type() == C.QEvent.ShortcutOverride and event.key() == Qt.Key_Escape:
+            event.accept()
+            return True
+        return super().event(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.close()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _request(self, key, fetch):
+        if key not in self.pending and not self.closed:
+            self.pending.add(key)
+            C.QThreadPool.globalInstance().start(_Request(key, fetch, self._received))
+
+    def _load_inline(self):
+        # 描述和所选版本共用缓存，同一 URL 同时只发一次请求。
+        active = sum(key[0] == "body" for key in self.pending)
+        for browser in ((self.log, self.body) if self.tabs.currentIndex() == 2 else (self.body,)):
+            for url in browser.urls:
+                if url in browser.images or url in browser.failed or ("body", url) in self.pending:
+                    continue
+                if url in self.inline_cache:
+                    self.inline_cache.move_to_end(url)
+                    browser.put_image(url, self.inline_cache[url])
+                elif active < 2:
+                    self._request(("body", url), partial(_image, url))
+                    active += 1
+
+    def _load_gallery(self):
+        # 连点翻图时只补当前图与相邻图，迟到的响应也能用于返回查看。
+        index = self.photo_index
+        active = sum(key[0] == "photo" for key in self.pending)
+        for i in (index, index + 1, index - 1):
+            if active >= 2:
+                break
+            if 0 <= i < len(self.gallery) and i not in self.photos and ("photo", i) not in self.pending:
+                self._request(("photo", i), partial(_gallery_image, self.gallery[i]))
+                active += 1
+
+    @C.Slot(object, object)
+    def _received(self, key, data):
+        if self.closed:
+            return
+        self.pending.discard(key)
+        direction = 0
+        if key == "project":
+            self.project = data
+            if data is None:
+                self.body.setPlainText(self.hit.get("description") or tr("（该模组未提供描述）"))
+            else:
+                self._stats(data)
+                self.version_filters.populate(data, self.version_filters.values())
+                self.subtitle.setText(data.get("description") or self.subtitle.text())
+                self.body.markdown(data.get("body") or self.subtitle.text() or tr("（该模组未提供描述）"))
+                self.gallery = [x for x in data.get("gallery") or [] if api.project_image_url(x.get("url"))]
+        elif key[0] == "body":
+            url = key[1]
+            if data is not None:
+                self.inline_cache.store(url, data, url)
+            # 快速换版本后，旧请求只暖缓存，不能把旧图插进新的日志。
+            for browser in (self.body, self.log):
+                if url in browser.urls:
+                    if data is not None:
+                        browser.put_image(url, data)
+                    else:
+                        browser.image_failed(url)
+            # 后台图片返回时，不能为无关的版本表或图库多截一次整页快照。
+            visible = {0: self.body, 2: self.log}.get(self.tabs.currentIndex())
+            if visible is None or url not in visible.urls:
+                self._load_inline()
+                return
+        elif key[0] == "photo":
+            self.photos.store(key[1], data, self.photo_index)
+            if self.tabs.currentIndex() != 3:
+                return
+            if key[1] != self.photo_index:
+                self._load_gallery()
+                return
+        elif key[0] == "versions":
+            if key[2] != self.version_filters.values():
+                return
+            self.pages[key[1]] = data
+            if self.page != key[1]:
+                return
+            direction, self._page_direction = self._page_direction, 0
+            self._fill_versions(data or [])
+        self._render()
+        if direction and data:
+            self._page_entrance(direction)
+
+    def _filter_versions(self):
+        # 项目内的筛选不改上层搜索条件。切换后旧响应不能覆盖同页码的新结果。
+        self.entrance.finish()
+        self.pages.clear()
+        self._page_positions.clear()
+        self._page_direction = 0
+        self.page = self.version_row = 0
+        self._fill_versions([])
+        self._render()
+
+    def _fill_versions(self, rows):
+        self.changes.fill(rows)
+        self.versions.fill(rows[:api.PROJECT_PAGE], self.version_row)
+        self._select_version()
+
+    def _row_changed(self, row, column, previous, old_column):
+        if row != previous:
+            self._select_version()
+            if self.tabs.currentIndex() == 1:
+                self.entrance.finish()
+                self._render()
+
+    def _scrolled(self):
+        # 切页后立即滚动时要直接看到列表位移，不能让入场快照挡住前几帧。
+        if self.entrance.isVisible() and self.sender().isVisible():
+            self.entrance.finish()
+
+    def _selected(self):
+        rows = self.pages.get(self.page) or []
+        row = self.versions.currentRow()
+        return rows[row] if 0 <= row < len(rows) else {}
+
+    def _select_version(self):
+        self._reset_copy()
+        if self._selected():
+            self.version_row = self.versions.currentRow()
+        # 在页签获得焦点前同步时间线，避免 Qt 自动选择首项覆盖当前行。
+        with C.QSignalBlocker(self.changes.history):
+            self.changes.history.setCurrentRow(self.versions.currentRow())
+        # 方向键浏览版本时，不在后台反复排版整篇更新日志。
+        self._log_dirty = True
+
+    def _choose_release(self, row):
+        if row < 0 or row == self.version_row:
+            return
+        self.entrance.finish()
+        direction = 1 if row > self.version_row else -1
+        self.versions.selectRow(row)
+        self._render()
+        if W.QApplication.mouseButtons() & Qt.LeftButton:
+            self.entrance.play(self.changes.card, direction, self.background, vertical=True)
+
+    def _tab_changed(self, tab):
+        direction = 1 if tab > self._last_tab else -1
+        self._last_tab = tab
+        self._page_direction = 0
+        self.entrance.finish()
+        self._photo_direction = 0
+        self._render()
+        if not self.tabs.tabBar().keyboard_select:
+            self.entrance.play(self.tabs.currentWidget(), direction, self.background)
+
+    def resizeEvent(self, event):
+        self.entrance.finish()
+        super().resizeEvent(event)
+
+    def hideEvent(self, event):
+        self.entrance.finish()
+        self._page_direction = 0
+        super().hideEvent(event)
+
+    def _show_log(self, row):
+        self.versions.selectRow(row)
+        self.tabs.setCurrentIndex(2)
+
+    def _copy_link(self):
+        url = download_link(self._selected())
+        if url:
+            W.QApplication.clipboard().setText(url)
+            self.copy_link.setText(tr("已复制链接"))
+            self._copied.start()
+
+    def _reset_copy(self):
+        self._copied.stop()
+        self.copy_link.setText(tr("复制下载链接"))
+
+    def _home(self):
+        webbrowser.open(self.project_url)
+
+    def _version_link(self):
+        version = self._selected().get("id")
+        if version and version.isalnum():
+            webbrowser.open(f"{self.project_url}/version/{version}")
+
+    def _move(self, offset):
+        self.entrance.finish()
+        self._page_direction = 0
+        if self.tabs.currentIndex() == 3:
+            if not 0 <= self.photo_index + offset < len(self.gallery):
+                return
+            self._photo_direction = offset
+            self.photo_index += offset
+        elif self.tabs.currentIndex() == 2 and 0 <= self.version_row + offset < self.versions.rowCount():
+            self.versions.selectRow(self.version_row + offset)
+        else:
+            listing = self.tabs.currentIndex() == 1
+            bar = self.versions.verticalScrollBar()
+            if listing and self.versions.rowCount():
+                self._page_positions[self.page] = (self.version_row, bar.value())
+            self.page += offset
+            if self.page not in self.pages:
+                # 尚未缓存时，等这一页真正到达才播放。切走、改条件、乱序回包都不抢画面。
+                self._page_direction = offset
+            # 列表翻页记住上次读到的位置。日志跨页则顺着版本顺序读。
+            if listing:
+                self.version_row, top = self._page_positions.get(self.page, (0, 0))
+            else:
+                self.version_row = api.PROJECT_PAGE - 1 if offset < 0 else 0
+            self._fill_versions(self.pages.get(self.page) or [])
+            if listing and top:
+                bar.setValue(top)
+        self._render()
+        self._page_entrance(offset)
+
+    def _page_entrance(self, offset):
+        if self.tabs.currentIndex() == 2 and self._selected():
+            self.entrance.play(self.changes.card, offset, self.background, vertical=True)
+        elif self.tabs.currentIndex() == 1 and self.versions.rowCount():
+            self.entrance.play(self.versions, offset, self.background)
+
+    def _retry(self):
+        if self.tabs.currentIndex() == 2 and self.log.failed:
+            self.log.failed.clear()
+        elif self.tabs.currentIndex() in (1, 2):
+            self.pages.pop(self.page, None)
+        elif self.project is None:
+            self._request("project", partial(api.fetch_modrinth_project, self.pid))
+        elif self.tabs.currentIndex() == 0:
+            self.body.failed.clear()
+        else:
+            self.photos.pop(self.photo_index, None)
+        self._render()
+
+    def _render(self):
+        tab = self.tabs.currentIndex()
+        if tab == 2 and self._log_dirty:
+            self._log_dirty = False
+            self.changes.show_version(self._selected())
+        self._load_inline()
+        versions = tab in (1, 2)
+        self.version_filters.setVisible(versions)
+        self.open_version.setVisible(versions and bool(self._selected()))
+        self.open_version.setEnabled(bool(self._selected().get("id")))
+        self.copy_link.setVisible(tab == 1 and bool(download_link(self._selected())))
+        failed = False
+        note = tr("加载中…")
+        counter = ""
+        if versions:
+            filters = self.version_filters.values()
+            if self.page not in self.pages:
+                self._request(("versions", self.page, filters),
+                              partial(api.fetch_modrinth_versions, self.pid, self.page, *filters))
+            rows = self.pages.get(self.page)
+            failed = self.page in self.pages and rows is None
+            if rows:
+                note = ((primary_file(self._selected()).get("filename") or tr("双击版本查看更新日志"))
+                        if tab == 1 else tr("当前版本的更新日志"))
+                counter = trp("第 {0} 页", self.page + 1)
+            elif rows == []:
+                note = tr("没有符合筛选条件的版本。")
+            self.previous.setEnabled(self.page > 0)
+            self.next.setEnabled(len(rows or []) > api.PROJECT_PAGE)
+            if tab == 2 and rows:
+                position = self.page * api.PROJECT_PAGE + self.version_row + 1
+                counter = (f"{position} / {self.page * api.PROJECT_PAGE + len(rows)}"
+                           if len(rows) <= api.PROJECT_PAGE else str(position))
+                self.previous.setEnabled(self.page > 0 or self.version_row > 0)
+                self.next.setEnabled(self.version_row + 1 < len(rows))
+        elif "project" not in self.pending:
+            if not self.project:
+                failed = True
+            elif tab == 0:
+                author = self.hit.get("author")
+                updated = (self.project.get("updated") or "")[:10]
+                license_id = (self.project.get("license") or {}).get("id")
+                note = "    ·    ".join(filter(None, (
+                    trp("作者 {0}", author) if author else "",
+                    trp("更新于 {0}", updated) if updated else "",
+                    trp("许可证 {0}", license_id) if license_id else "",
+                )))
+            elif self.gallery:
+                index = self.photo_index
+                item = self.gallery[index]
+                counter = f"{index + 1} / {len(self.gallery)}"
+                self.previous.setEnabled(index > 0)
+                self.next.setEnabled(index + 1 < len(self.gallery))
+                self._load_gallery()
+                if index in self.photos:
+                    self.photos.move_to_end(index)
+                    failed = self.photos[index] is None
+                    self.photo.display(self.photos[index], self._photo_direction)
+                    if not failed:
+                        note = item.get("title") or item.get("description") or self.hit["title"]
+                    self._photo_direction = 0
+            else:
+                note = tr("项目暂未提供图库。")
+        if failed:
+            note = tr("加载失败，请重试或打开项目主页。")
+        elif (tab == 0 and self.body.failed) or (tab == 2 and self.log.failed):
+            failed = True
+            note = tr("部分图片未能加载。")
+        if tab == 3:
+            self.photo.setText("" if self.photo.image is not None else note)
+        if tab == 1 and not self.versions.rowCount():
+            self.versions.empty.setText(note)
+        if tab == 2 and not self._selected():
+            self.changes.placeholder.setText(note)
+        self.note.setText("" if versions and not self._selected() else note)
+        self.retry.setVisible(failed)
+        self.counter.setText(counter)
+        titles = {2: (tr("上一个版本"), tr("下一个版本")), 3: (tr("上一张"), tr("下一张"))}
+        for button, title in zip((self.previous, self.next), titles.get(tab, (tr("上一页"), tr("下一页")))):
+            button.setToolTip(title)
+            button.setAccessibleName(title)
+            button.setVisible(bool(counter) or (versions and self.page > 0))
+        self.entrance.refresh()
+
+    def closeEvent(self, event):
+        if not self.closed:
+            self.closed = True
+            self.body.stop_movies()
+            self.log.stop_movies()
+            self.inline_cache.clear()
+            self.photo.display(None)
+            self.photos.clear()
+            self.back.emit()
+        super().closeEvent(event)

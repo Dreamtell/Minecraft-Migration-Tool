@@ -18,6 +18,8 @@ os.environ["MCTOOL_LANG"] = "zh"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
 
 from _testcfg import use_config as _use_config   # noqa: E402
+from _testcfg import install_qt_autorelease  # noqa: E402
+install_qt_autorelease()
 _CFG_PATH = os.environ["MCTOOL_CONFIG"]
 
 
@@ -92,7 +94,10 @@ class PackWarningTests(unittest.TestCase):
         self.assertIn(r"旧实例目录：C:\packs\Old Pack 1.0", text)
         self.assertIn(r"新实例目录：C:\packs\New Pack 2.0", text)
         self.assertEqual(w.pack_warning_bar._copy_label.text(), "已复制 ✓")
-        pump(1700)
+        # 恢复是写死 1600ms 的定时器：轮询到恢复为止，别整段干等（最长 3s）。
+        end = time.perf_counter() + 3.0
+        while time.perf_counter() < end and w.pack_warning_bar._copy_label.text() != "复制 AI 提示词":
+            pump(20)
         self.assertEqual(w.pack_warning_bar._copy_label.text(), "复制 AI 提示词")
 
     def test_prompt_without_paths_says_not_selected(self):
@@ -149,8 +154,10 @@ class BusyLockTests(unittest.TestCase):
 
     def _locked(self):
         w = self.w
+        # mod_magnify / cfg_magnify 在对应清单为空时本身就处于禁用态；这里先填上内容
+        # 或按“有条目时的忙态可恢复集合”来检验，下面在 setUp / 测试里覆盖空清单场景。
         return ([w._btn_widgets[k] for k in w._BUSY_LOCKED_KEYS]
-                + [w.settings_btn, w.theme_btn, w.buttons_btn, w.src_browse_btn,
+                + [w.settings_btn, w.theme_btn, w.src_browse_btn,
                    w.tgt_browse_btn] + list(w._path_btns.values()))
 
     def _inputs(self):
@@ -165,6 +172,9 @@ class BusyLockTests(unittest.TestCase):
 
     def test_scan_locks_and_unlocks(self):
         w = self.w
+        # 先填一条模组和一条 config，使放大查看按钮在闲时处于可用态，验证忙态锁定与解锁
+        w.mod_text.setPlainText("a.jar")
+        w.config_text.setPlainText("jei/jei.toml")
         self.assertTrue(all(x.isEnabled() for x in self._locked()))
         w._scanning = True
         w._refresh_busy_state()
@@ -180,6 +190,8 @@ class BusyLockTests(unittest.TestCase):
 
     def test_countdown_locks_but_start_button_stays_clickable(self):
         w = self.w
+        w.mod_text.setPlainText("a.jar")
+        w.config_text.setPlainText("jei/jei.toml")
         w._begin_countdown(5, {})
         try:
             self.assertFalse(any(x.isEnabled() for x in self._locked()))
@@ -255,11 +267,16 @@ class SmallSettingsTests(unittest.TestCase):
         v = d.values()
         self.assertFalse(v["net_float_shadow"])
         self.assertTrue(v["msg_click_outside_close"])
-        d.float_shadow_check.setChecked(True)
-        d.msg_outside_check.setChecked(False)
+        # 新设置窗没有「确定/取消」:拨开关 = 用户操作,当场落到主窗口配置
+        d.float_shadow_switch.toggle()
+        d.msg_outside_switch.toggle()
+        self.assertTrue(self.w.config["net_float_shadow"])
+        self.assertFalse(self.w.config["msg_click_outside_close"])
         v = d.values()
         self.assertTrue(v["net_float_shadow"])
         self.assertFalse(v["msg_click_outside_close"])
+        d.close()
+        pump(30)
 
     def test_apply_settings_persists_both_keys(self):
         self.w._apply_settings({"theme": "dark", "net_float_shadow": False,
@@ -305,6 +322,7 @@ class SmallSettingsTests(unittest.TestCase):
         self.assertTrue(dock.isVisible())                 # 默认关:点外面不动
         dock.set_close_on_outside_click(True)
         self._click(w.mod_text)
+        dock._slide_anim.setCurrentTime(dock._slide_anim.duration())
         self.assertFalse(dock.isVisible())                # 开了:点主窗口内容就收
 
     def test_click_inside_dock_or_on_bell_does_not_close_it(self):

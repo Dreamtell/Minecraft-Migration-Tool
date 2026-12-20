@@ -19,6 +19,8 @@ os.environ["MCTOOL_LANG"] = "zh"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
 
 from _testcfg import use_config as _use_config   # noqa: E402
+from _testcfg import install_qt_autorelease  # noqa: E402
+install_qt_autorelease()
 _CFG_PATH = os.environ["MCTOOL_CONFIG"]
 
 
@@ -125,6 +127,14 @@ class SwitchRowTests(unittest.TestCase):
         seen = []
         w.toggled.connect(seen.append)
         QtTest = __import__("PySide6.QtTest", fromlist=["QTest"]).QTest
+        # 控件外按下:不切换
+        QtTest.mouseClick(w, QtCore.Qt.LeftButton, pos=QtCore.QPoint(w.width() + 8, 5))
+        self.assertEqual(seen, [])
+        # 里面按下、拖到外面松手:不切换(标准按钮语义,靠 rect().contains 守卫)
+        QtTest.mousePress(w, QtCore.Qt.LeftButton, pos=QtCore.QPoint(10, 10))
+        QtTest.mouseRelease(w, QtCore.Qt.LeftButton, pos=QtCore.QPoint(w.width() + 8, 5))
+        self.assertEqual(seen, [])
+        # 按下和松手都在里面:切换
         QtTest.mouseClick(w, QtCore.Qt.LeftButton, pos=QtCore.QPoint(10, 10))
         self.assertEqual(seen, [True])
 
@@ -163,12 +173,20 @@ class SwitchRowTests(unittest.TestCase):
         w.setChecked(True)
         self.assertIn("#ff6b6b", desc_colors(w))                              # 深色主题的警示色
 
-    def test_anim_scale_zero_jumps_without_animation(self):
-        w = self.make(compact=True)
-        with mock.patch("ui.qt_main.switch_row._anim_scale", return_value=0.0):
+    def test_switch_animation_ignores_fx_level(self):
+        """开关滑动已从「特效强度」里摘出来：档位关闭时照样播动画。"""
+        from utils import fx
+        old = fx.current()
+        try:
+            fx.set_level("off")
+            import ui.qt_main.switch_row as sr
+            self.assertEqual(sr._anim_scale(), 1.0)       # 不再读 fx.anim_scale()
+            w = self.make(compact=True)
             w.toggle()
-        self.assertEqual(w._t, 1.0)                       # 「特效强度」关闭:一步到位
-        self.assertFalse(w._anim.state() == QtCore.QAbstractAnimation.Running)
+            self.assertGreater(w._anim.duration(), 0)     # 时长没有被压成 0
+            self.assertEqual(w._anim.state(), QtCore.QAbstractAnimation.Running)
+        finally:
+            fx.set_level(old)
 
     def test_theme_switch_repaints(self):
         w = self.make(compact=True, accent="switch_on")
@@ -206,6 +224,215 @@ class MainTabsTests(unittest.TestCase):
                           ("PILL_Y", 5), ("RADIUS", 12), ("SLIDE_MS", 170), ("PAGE_MS", 150)):
             self.assertRegex(tk, r"(?m)^%s\s*=\s*%d\b" % (name, val), name)
 
+    # ---- 尾部药丸:放不下时按 priority 省 / 压缩,绝不越界 ----
+    PACK, RESTORE, APPLY = "⚠ 更新提醒", "↩ 还原清单", "🔁 应用上次记录"
+
+    def _add_three(self, t):
+        # 优先级和 window.py 一致:restore=1 最先走,pack=2 其次,apply=9 永远是最后一颗
+        t.add_tail("pack", "warn", self.PACK, lambda: None, priority=2)
+        t.add_tail("restore", "apply", self.RESTORE, lambda: None, priority=1)
+        t.add_tail("apply", "apply", self.APPLY, lambda: None, priority=9)
+        pump(30)
+
+    def _pill_w(self, t, txt):
+        from ui.qt_main import main_tabs as m
+        return QtGui.QFontMetrics(t.bar.font_()).horizontalAdvance(txt) + m.PAD_X * 2
+
+    def _fit_width(self, t, avail):
+        """挑一个让「药丸区可用宽度」恰好是 avail 的控件宽度。
+
+        标签占掉的那段是固定的:拿当前宽度反推,不写死像素(换台机器字体不同,
+        写死就成了假绿)。
+        """
+        return int((t.bar.width() - t.bar.tail_available()) + avail)
+
+    def _keys(self, t):
+        return [x["handle"].key for x in t._tails]
+
+    def test_narrow_bar_drops_pills_by_priority_instead_of_clipping_the_main_one(self):
+        """尾部药丸放不下时，按 priority 先省掉次要的那几颗，别把主入口裁掉。
+
+        以前是三颗一起往右排、超出控件宽度的部分直接被裁——被裁的正是最右边的
+        「应用上次记录 / 还原到应用前」，文字看不见、点也点不到（实测只剩 20% 宽）。
+        """
+        from ui.qt_main import main_tabs as m
+        t = self.make()
+        self._add_three(t)
+        three = (self._pill_w(t, self.PACK) + self._pill_w(t, self.RESTORE)
+                 + self._pill_w(t, self.APPLY) + m.GAP * 2)
+        two = self._pill_w(t, self.PACK) + self._pill_w(t, self.APPLY) + m.GAP
+
+        t.resize(self._fit_width(t, three + 2), 300)
+        pump(30)
+        self.assertEqual(self._keys(t), ["pack", "restore", "apply"])      # 放得下：三颗都在
+
+        t.resize(self._fit_width(t, two + 2), 300)
+        pump(30)
+        self.assertEqual(self._keys(t), ["pack", "apply"])                 # 先省 restore
+        _, tails = t.bar.layout_items()
+        self.assertLessEqual(tails[-1][0] + tails[-1][1], t.bar.width() + 0.5)  # 主入口没被裁
+        self.assertAlmostEqual(tails[-1][1], self._pill_w(t, self.APPLY), places=0)  # 也没被压缩
+
+        t.resize(self._fit_width(t, self._pill_w(t, self.APPLY) + 2), 300)
+        pump(30)
+        self.assertEqual(self._keys(t), ["apply"])                         # 再省 pack,只剩主入口
+        _, tails = t.bar.layout_items()
+        x, w = tails[0]
+        self.assertAlmostEqual(w, self._pill_w(t, self.APPLY), places=0)
+        self.assertLessEqual(x + w, t.bar.width() + 0.5)
+        self.assertEqual(t.bar._hit_tail(int(x + w / 2)), 0)               # 点得到
+
+    def test_only_one_pill_left_still_never_overflows(self):
+        """只剩一颗也不能画出控件外:按可用宽度压窄,压到下限 40 就贴着右端收。
+
+        旧写法只把起点往左夹、宽度不动 —— 于是那颗药丸的一半跑到窗口外面,
+        看得见的那点文字也点不中。
+        """
+        t = self.make()
+        t.add_tail("apply", "apply", self.APPLY, lambda: None, priority=9)
+        pump(30)
+        nat = self._pill_w(t, self.APPLY)
+
+        t.resize(self._fit_width(t, int(nat / 2)), 300)          # 只有半颗的宽度
+        pump(30)
+        self.assertEqual(self._keys(t), ["apply"])
+        _, tails = t.bar.layout_items()
+        x, w = tails[0]
+        self.assertLess(w, nat)                                  # 真的压了
+        self.assertLessEqual(x + w, t.bar.width() + 0.5)
+        self.assertGreaterEqual(w, 39.5)
+
+        t.resize(self._fit_width(t, 12), 300)                    # 比下限还窄:取 40,靠右端收
+        pump(30)
+        _, tails = t.bar.layout_items()
+        x, w = tails[0]
+        self.assertAlmostEqual(w, 40.0)
+        self.assertGreaterEqual(x, 0.0)
+        self.assertLessEqual(x + w, t.bar.width() + 0.5)
+
+    def test_wide_window_shows_all_three_uncut(self):
+        """宽窗:三颗完整显示,位置和以前一样(右端贴 width-6,不压缩、不省略)。"""
+        from ui.qt_main import main_tabs as m
+        t = self.make()
+        self._add_three(t)
+        three = (self._pill_w(t, self.PACK) + self._pill_w(t, self.RESTORE)
+                 + self._pill_w(t, self.APPLY) + m.GAP * 2)
+        t.resize(self._fit_width(t, three + 200), 300)
+        pump(30)
+        self.assertEqual(self._keys(t), ["pack", "restore", "apply"])
+        _, tails = t.bar.layout_items()
+        fm = QtGui.QFontMetrics(t.bar.font_())
+        total = sum(w for _x, w in tails) + m.GAP * 2
+        self.assertAlmostEqual(tails[0][0], t.bar.width() - 6 - total, places=0)   # 整排贴右端
+        for (x, w), txt in zip(tails, (self.PACK, self.RESTORE, self.APPLY)):
+            self.assertAlmostEqual(w, self._pill_w(t, txt), places=0)              # 没压缩
+            # 没压缩 → elidedText 原样返回 → 画出来和改之前逐像素一致
+            self.assertEqual(fm.elidedText(txt, QtCore.Qt.ElideRight, int(w - 12)), txt)
+
+    def test_count_change_recomputes_pills_without_resizing(self):
+        """清单条数一变标签就变宽,药丸可用宽度骤降:不用等用户再动一下窗口就该重算。
+
+        以前 setTabText 只重排标签,药丸还停在旧集合上(858 宽的窗口里主入口只剩 1.4% 可见)。
+        """
+        t = self.make(labels=("🧩 模组清单", "⚙️ config 清单", "📦 其它文件"))
+        self._add_three(t)
+        three = (self._pill_w(t, self.PACK) + self._pill_w(t, self.RESTORE)
+                 + self._pill_w(t, self.APPLY) + 8)
+        delta = QtGui.QFontMetrics(t.bar.font_()).horizontalAdvance(" 456")
+        self.assertLess(delta, 60)                     # 下面按 avail 反推,字体变了也成立
+        # 刚好放得下三颗;把标签加宽 delta 后则只放得下两颗
+        t.resize(self._fit_width(t, three + delta / 2), 300)
+        pump(30)
+        self.assertEqual(self._keys(t), ["pack", "restore", "apply"])
+
+        t.setTabText(0, "🧩 模组清单 456")              # 只改文字,不 resize
+        pump(20)
+        self.assertEqual(self._keys(t), ["pack", "apply"])
+        _, tails = t.bar.layout_items()
+        self.assertLessEqual(tails[-1][0] + tails[-1][1], t.bar.width() + 0.5)
+
+        t.setTabText(0, "🧩 模组清单")                  # 条列清空:集合跟着回来
+        pump(20)
+        self.assertEqual(self._keys(t), ["pack", "restore", "apply"])
+
+    def test_resize_wide_narrow_wide_round_trip(self):
+        """从宽拉到窄再拉回来:集合正确增减,窄时被省掉的那颗回来状态正常。"""
+        t = self.make(labels=("🧩 模组清单 456", "⚙️ config 清单 12", "📦 其它文件 3"))
+        self._add_three(t)
+        three = (self._pill_w(t, self.PACK) + self._pill_w(t, self.RESTORE)
+                 + self._pill_w(t, self.APPLY) + 8)
+        wide = self._fit_width(t, three + 200)
+        t.resize(wide, 300)
+        pump(30)
+        self.assertEqual(self._keys(t), ["pack", "restore", "apply"])
+        t.bar._tail_hover = 1                       # 悬停在 restore 上
+        t.resize(200, 300)                          # 极窄:只剩主入口
+        pump(30)
+        self.assertEqual(self._keys(t), ["apply"])
+        self.assertEqual(t.bar._tail_hover, -1)      # 下标指着别人了,要清掉
+        t.resize(wide, 300)
+        pump(30)
+        self.assertEqual(self._keys(t), ["pack", "restore", "apply"])
+        self.assertIs(t._tails[1]["handle"], t._handles[1])
+        self.assertAlmostEqual(t.bar.layout_items()[1][-1][1], self._pill_w(t, self.APPLY),
+                               places=0)            # 回来时是自然宽,没留着压缩过的尺寸
+
+    # 长按阈值是产品写死的 1.0s；在用例里 patch 到 0.15s 免得每个用例干等一秒，
+    # press_progress()/_tick_press 都在调用时读这个全局，所以触发与进度一起缩。
+    @mock.patch("ui.qt_main.main_tabs.LONG_PRESS_S", 0.15)
+    def test_long_press_still_fires_when_pill_is_compressed(self):
+        """压缩过的药丸照样点得中、按满阈值照样触发。"""
+        t = self.make()
+        fired = []
+        t.add_tail("apply", "apply", self.APPLY, lambda: fired.append(1), priority=9)
+        pump(30)
+        t.resize(self._fit_width(t, 80), 300)
+        pump(30)
+        _, tails = t.bar.layout_items()
+        x, w = tails[0]
+        self.assertLess(w, self._pill_w(t, self.APPLY))          # 确实是压缩状态
+        pos = QtCore.QPoint(int(x + w / 2), 20)
+        self.assertEqual(t.bar._hit_tail(pos.x()), 0)
+        QtTest = __import__("PySide6.QtTest", fromlist=["QTest"]).QTest
+        QtTest.mousePress(t.bar, QtCore.Qt.LeftButton, pos=pos)
+        while t.bar.press_progress() < 0.3:   # 按进度取消；固定 pump 在 0.15s 阈值下只剩 90ms 余量
+            pump(5)
+        self.assertEqual(fired, [])
+        pump(250)
+        self.assertEqual(fired, [1])
+        QtTest.mouseRelease(t.bar, QtCore.Qt.LeftButton, pos=pos)
+        pump(40)
+        self.assertEqual(fired, [1])
+
+    def test_compressed_pill_text_is_elided_not_cut_off(self):
+        """压缩后画的是「右端省略」的文字,不是把原文硬裁半截;放宽回来又一个字不少。
+
+        绘制和几何共用 layout_items 的 (x, w),这里量的是真正交给 drawText 的字符串。
+        """
+        t = self.make()
+        # 同优先级 → 一颗都不省,两颗一起压(省不省是 _sync_tails 的事,这里只验绘制)
+        t.add_tail("a", "warn", self.PACK, None)
+        t.add_tail("b", "apply", self.APPLY, None)
+        pump(30)
+        t.resize(self._fit_width(t, 110), 300)
+        pump(30)
+        _, tails = t.bar.layout_items()
+        self.assertEqual(len(tails), 2)
+        j = len(tails) - 1
+        x, w = tails[j]
+        self.assertLess(w, self._pill_w(t, self.APPLY))         # 确实是压缩状态
+        txt = t.bar._tail_text(j, w)
+        self.assertNotEqual(txt, self.APPLY)                    # 原文放不下,省略了
+        self.assertTrue(txt.endswith("…"))
+        self.assertGreater(len(txt), 1)                         # 不是只剩一个点
+
+        # 放宽:elidedText 放得下时原样返回 → 画出来和压缩功能之前逐像素一致
+        t.resize(self._fit_width(t, 400), 300)
+        pump(30)
+        _, tails = t.bar.layout_items()
+        j = len(tails) - 1
+        self.assertEqual(t.bar._tail_text(j, tails[j][1]), self.APPLY)
+
     def test_qtabwidget_like_interface(self):
         t = self.make()
         self.assertEqual(t.count(), 3)
@@ -219,8 +446,12 @@ class MainTabsTests(unittest.TestCase):
         self.assertEqual(seen, [2])
         t.setCurrentIndex(2)
         self.assertEqual(seen, [2])                       # 同一页不重复发
-        self.assertTrue(t.widget(2).isVisible())
+        # 目标页在切页动画期间先收着(动的是一张快照),动画结束才显示 —— 见 _Pages.show_page
+        self.assertFalse(t.widget(2).isVisible())
         self.assertFalse(t.widget(0).isVisible())
+        pump(260)
+        self.assertTrue(t.widget(2).isVisible())
+        self.assertEqual(t.widget(2).y(), 0)
 
     def test_selected_slides_and_snaps_when_text_changes(self):
         t = self.make()
@@ -243,24 +474,133 @@ class MainTabsTests(unittest.TestCase):
         tabs, _ = t.bar.layout_items()
         self.assertAlmostEqual(t.bar._sel_x, tabs[2][0], places=1)
 
-    def test_anim_scale_zero_snaps(self):
-        t = self.make()
-        with mock.patch("ui.qt_main.main_tabs._anim_scale", return_value=0.0):
+    def test_page_swap_ignores_fx_level(self):
+        """页签切换同样已从「特效强度」里摘出来：档位关闭时照样滑。"""
+        from utils import fx
+        old = fx.current()
+        try:
+            fx.set_level("off")
+            import ui.qt_main.main_tabs as mt
+            self.assertEqual(mt._anim_scale(), 1.0)
+            t = self.make()
             t.setCurrentIndex(1)
-        tabs, _ = t.bar.layout_items()
-        self.assertAlmostEqual(t.bar._sel_x, tabs[1][0], places=1)
-        self.assertEqual(t.pages._dy, 0)
+            tabs, _ = t.bar.layout_items()
+            self.assertNotAlmostEqual(t.bar._sel_x, tabs[1][0], places=1)  # 起点，不是瞬移
+            pump(300)
+            self.assertAlmostEqual(t.bar._sel_x, tabs[1][0], places=1)     # 落位
+        finally:
+            fx.set_level(old)
 
     def test_page_slides_in_from_below(self):
+        """滑的是快照,不是页本身:页固定按最终尺寸排好版,动画期间不挪、不重排。"""
+        t = self.make()
+        pg = t.pages
+        t.setCurrentIndex(1)
+        self.assertEqual(pg._dy, 10)
+        self.assertTrue(pg._sliding)
+        self.assertTrue(pg._slide.isVisible())                 # 动的是位图
+        self.assertFalse(t.widget(1).isVisible())              # 真页先收着
+        self.assertEqual(t.widget(1).y(), 0)                   # 已经是最终位置,动画期间不再改它
+        pix = pg._slide._pix
+        self.assertIsNotNone(pix)
+        self.assertFalse(pix.isNull())
+        self.assertEqual((pix.width(), pix.height()),
+                         (t.pages.width(), t.pages.height()))
+        pump(60)
+        self.assertEqual(pg._slide.y(), 0)
+        self.assertTrue(0 < pg._slide.offset < 10)             # 控件固定，位图上滑
+        self.assertFalse(t.widget(1).isVisible())
+        self.assertEqual(t.widget(1).y(), 0)
+        pump(220)
+        self.assertEqual(pg._dy, 0)
+        self.assertFalse(pg._sliding)
+        self.assertFalse(pg._slide.isVisible())
+        self.assertTrue(t.widget(1).isVisible())
+        self.assertEqual(t.widget(1).y(), 0)
+
+    def test_page_content_is_not_relaid_out_during_the_slide(self):
+        """卡顿的根源:动画期间页里的文本框/按钮跟着每帧重排重画。快照方案下这些必须是 0。"""
+        t = self.make()
+        seen = []
+
+        class Watch(QtCore.QObject):
+            def eventFilter(self, obj, ev):
+                if ev.type() in (QtCore.QEvent.LayoutRequest, QtCore.QEvent.Resize,
+                                 QtCore.QEvent.Paint):
+                    seen.append((type(obj).__name__, ev.type()))
+                return False
+
+        watch = Watch()
+        page = t.widget(1)
+        page.installEventFilter(watch)
+        for child in page.findChildren(QtWidgets.QWidget):
+            child.installEventFilter(watch)
+        t.setCurrentIndex(1)
+        seen.clear()                                            # 切页那一下(拍照)之后
+        pump(120)                                               # 动画进行中
+        self.assertTrue(t.pages._sliding)
+        self.assertEqual(seen, [], "动画期间页内容不该收到布局/重绘")
+        pump(150)
+        self.assertFalse(t.pages._sliding)
+        self.assertTrue(seen, "动画结束后页要真正显示出来")
+
+    def test_first_wheel_during_slide_reaches_target_page_once(self):
+        from PySide6.QtTest import QTest
+        from ui.qt_main.smooth import SmoothLogText
+        t = self.make(labels=("List",))
+        editor = SmoothLogText()
+        editor.setPlainText("entry\n" * 180)
+        t.addTab(editor, "Log")
+        t.setCurrentIndex(1)
+        self.assertTrue(t.pages._sliding)
+        pos = t.pages.mapTo(t, t.pages.rect().center())
+        QTest.wheelEvent(t.windowHandle(), pos, QtCore.QPoint(0, -120))
+        self.assertTrue(editor.isVisible())
+        self.assertFalse(t.pages._sliding)
+        self.assertIsNone(t.pages._slide._pix)
+        self.assertFalse(t.pages._activate_timer.isActive())
+        self.assertTrue(editor._sw_busy())
+        for _ in range(15):
+            editor.tick_scroll(editor._sw_last + .016)
+        self.assertEqual(editor.verticalScrollBar().value(), editor.wheel_px())
+        t.setCurrentIndex(0)
+        t.hide()
+        self.assertIsNone(t.pages._slide._pix)
+        self.assertEqual(t.pages._anim.state(), QtCore.QAbstractAnimation.Stopped)
+        self.assertEqual(t.bar._anim.state(), QtCore.QAbstractAnimation.Stopped)
+        t.setCurrentIndex(1)
+        t.show()
+        self.assertTrue(editor.isVisible())
+        self.assertFalse(t.pages._sliding)
+
+    def test_switching_again_mid_slide_drops_the_old_snapshot(self):
+        """连点两个药丸:旧快照必须收起,不能和新页叠在一起。"""
         t = self.make()
         t.setCurrentIndex(1)
-        self.assertEqual(t.pages._dy, 10)
-        self.assertEqual(t.widget(1).y(), 10)                  # 一开始比终点低 10px
-        pump(60)
-        self.assertTrue(0 < t.widget(1).y() < 10, t.widget(1).y())   # 真的在往上滑,不是瞬移
-        pump(220)
-        self.assertEqual(t.pages._dy, 0)
-        self.assertEqual(t.widget(1).y(), 0)
+        pump(30)
+        self.assertTrue(t.pages._slide.isVisible())
+        t.setCurrentIndex(2)
+        pump(30)
+        self.assertTrue(t.pages._sliding)
+        self.assertTrue(t.pages._slide.isVisible())
+        self.assertFalse(t.widget(1).isVisible())               # 上一张的页不该露出来
+        pump(300)
+        self.assertFalse(t.pages._sliding)
+        self.assertFalse(t.pages._slide.isVisible())
+        self.assertTrue(t.widget(2).isVisible())
+        self.assertFalse(t.widget(1).isVisible())
+
+    def test_resizing_mid_slide_finishes_it_on_the_spot(self):
+        t = self.make()
+        t.setCurrentIndex(1)
+        pump(30)
+        t.resize(700, 260)                                      # 动画中窗口变了
+        pump(20)
+        self.assertFalse(t.pages._sliding)
+        self.assertFalse(t.pages._slide.isVisible())
+        self.assertTrue(t.widget(1).isVisible())
+        self.assertEqual((t.widget(1).width(), t.widget(1).height()),
+                         (t.pages.width(), t.pages.height()))
 
     def test_locked_ignores_clicks(self):
         t = self.make()
@@ -309,6 +649,7 @@ class MainTabsTests(unittest.TestCase):
         pump(40)
         self.assertEqual(fired, [1])                                   # 松手不会再触发一次
 
+    @mock.patch("ui.qt_main.main_tabs.LONG_PRESS_S", 0.15)
     def test_leaving_the_bar_cancels_long_press(self):
         t = self.make()
         fired = []
@@ -317,13 +658,15 @@ class MainTabsTests(unittest.TestCase):
         _, tails = t.bar.layout_items()
         pos = QtCore.QPoint(int(tails[0][0] + 10), 20)
         QtTest.mousePress(t.bar, QtCore.Qt.LeftButton, pos=pos)
-        pump(200)
+        while t.bar.press_progress() < 0.2:   # 按住到「确实在计时」再移出，别卡时间窗
+            pump(5)
         QtCore.QCoreApplication.sendEvent(t.bar, QtCore.QEvent(QtCore.QEvent.Leave))
-        pump(1000)
+        pump(300)
         self.assertEqual(fired, [])
 
+    @mock.patch("ui.qt_main.main_tabs.LONG_PRESS_S", 0.15)
     def test_releasing_halfway_cancels_long_press(self):
-        """按到一半松手:进度清零、之后不会自己数到 1 秒触发(上一条是移出,这一条是松手)。"""
+        """按到一半松手:进度清零、之后不会自己数满阈值触发(上一条是移出,这一条是松手)。"""
         t = self.make()
         fired = []
         t.add_tail("b", "apply", "🔁 应用", lambda: fired.append(1))
@@ -331,14 +674,16 @@ class MainTabsTests(unittest.TestCase):
         _, tails = t.bar.layout_items()
         pos = QtCore.QPoint(int(tails[0][0] + 10), 20)
         QtTest.mousePress(t.bar, QtCore.Qt.LeftButton, pos=pos)
-        pump(400)
+        while t.bar.press_progress() < 0.2:   # 按到一半就松手：按进度取中间态
+            pump(5)
         self.assertGreater(t.bar.press_progress(), 0.2)
         QtTest.mouseRelease(t.bar, QtCore.Qt.LeftButton, pos=pos)
         self.assertEqual(t.bar.press_progress(), 0.0)
         self.assertFalse(t.bar._press_timer.isActive())
-        pump(1200)
+        pump(300)
         self.assertEqual(fired, [])
 
+    @mock.patch("ui.qt_main.main_tabs.LONG_PRESS_S", 0.15)
     def test_disabled_tail_does_not_fire(self):
         t = self.make()
         fired = []
@@ -347,16 +692,17 @@ class MainTabsTests(unittest.TestCase):
         QtTest = __import__("PySide6.QtTest", fromlist=["QTest"]).QTest
         _, tails = t.bar.layout_items()
         pos = QtCore.QPoint(int(tails[0][0] + 10), 20)
-        # 第二道保险:就算按下被放过(状态在按住期间才变成禁用),走满 1 秒也不能触发
+        # 第二道保险:就算按下被放过(状态在按住期间才变成禁用),走满阈值也不能触发
         h.setEnabled(True)
         QtTest.mousePress(t.bar, QtCore.Qt.LeftButton, pos=pos)
-        pump(300)
+        while t.bar.press_progress() < 0.2:   # 按住中再禁用：按进度取中间态
+            pump(5)
         h.setEnabled(False)
-        pump(1200)
+        pump(250)
         QtTest.mouseRelease(t.bar, QtCore.Qt.LeftButton, pos=pos)
         self.assertEqual(fired, [])
         QtTest.mousePress(t.bar, QtCore.Qt.LeftButton, pos=pos)
-        pump(1200)
+        pump(250)
         QtTest.mouseRelease(t.bar, QtCore.Qt.LeftButton, pos=pos)
         self.assertEqual(fired, [])
         h.click()
@@ -392,15 +738,27 @@ class MainTabsTests(unittest.TestCase):
         self.assertEqual(px(img, int(x2 + 6), 22), DARK_THEME["button_bg"])   # 未选中的底
 
     def test_number_gets_data_color(self):
-        """条数那段字用 tab_num_fg(选中的那块用 tab_num_sel_fg),不和名字同色。"""
+        """条数那段字用 tab_num_fg，**名字那段不能**也用它（否则整块同色，看不出哪个是数字）。"""
         t = self.make(labels=("名字 7", "名字 8"))
         img = grab(t.bar)
         tabs, _ = t.bar.layout_items()
-        want_unsel = QtGui.QColor(DARK_THEME["tab_num_fg"]).name()
+        want_num = QtGui.QColor(DARK_THEME["tab_num_fg"]).name()
+        want_name = QtGui.QColor(DARK_THEME["fg"]).name()
+        fm = QtGui.QFontMetrics(t.bar.font_())
         x, w = tabs[1]
-        found = {px(img, xx, yy) for xx in range(int(x), int(x + w))
-                 for yy in range(12, 34)}
-        self.assertIn(want_unsel, found)
+        main, num = "名字", "8"
+        total = max(fm.horizontalAdvance(main) + fm.horizontalAdvance(num),
+                    fm.horizontalAdvance("名字 8"))
+        x0 = int(x + max(0, (w - total) // 2))
+        name_end = x0 + fm.horizontalAdvance(main)
+        num_start = name_end + 2
+        name_zone = {px(img, xx, yy) for xx in range(x0, name_end) for yy in range(18, 30)}
+        num_zone = {px(img, xx, yy)
+                    for xx in range(num_start, num_start + fm.horizontalAdvance(num) + 2)
+                    for yy in range(18, 30)}
+        self.assertIn(want_num, num_zone)                  # 数字是数据色
+        self.assertNotIn(want_num, name_zone)              # 名字不是数据色
+        self.assertIn(want_name, name_zone)                # 名字用的是正文色
 
 
 # ====================================================================
@@ -472,6 +830,39 @@ class BottomBarTests(unittest.TestCase):
         QtTest = __import__("PySide6.QtTest", fromlist=["QTest"]).QTest
         QtTest.mouseDClick(b.spark, QtCore.Qt.LeftButton, pos=QtCore.QPoint(10, 8))
         self.assertEqual(seen, [1])
+
+    def test_bottom_bar_and_spark_let_backdrop_show_through(self):
+        """有背景图时底栏与折线全透明，直接透出底层背景图（不能压出黑带/补丁）。"""
+        from ui.qt_main import backdrop
+        host = QtWidgets.QWidget()
+        host.resize(600, 60)
+        # 放一块纯红底层模拟背景图，上面叠 BottomBar
+        host.setStyleSheet("background: #ff0000;")
+        lay = QtWidgets.QVBoxLayout(host)
+        lay.setContentsMargins(0, 10, 0, 10)
+        from ui.qt_main.bottom_bar import BottomBar
+        b = BottomBar(DARK_THEME, "声明", host)
+        lay.addWidget(b)
+        host.show()
+        pump(30)
+        self.addCleanup(host.deleteLater)
+
+        # 无背景图：底栏和折线都是纯 bottom_bg（不透红）；x=220 避开居中在 x=300 的声明文字
+        plain = grab(host)
+        bar_y = b.geometry().y() + b.height() // 2
+        self.assertEqual(px(plain, 220, bar_y), DARK_THEME["bottom_bg"])
+
+        # 有背景图：底栏和折线全透明，直接透出底层纯红 #ff0000
+        with mock.patch.object(backdrop, "is_active_for", lambda w: w is host):
+            b.update()
+            b.spark.update()
+            pump(20)
+            img = grab(host)
+        self.assertEqual(px(img, 220, bar_y), "#ff0000",
+                         "有背景图时底栏应全透明直接透出底图")
+        spark_x = b.geometry().x() + b.spark.geometry().x() + 4
+        self.assertEqual(px(img, spark_x, bar_y), "#ff0000",
+                         "有背景图时折线应全透明直接透出底图")
 
 
 # ====================================================================
@@ -584,10 +975,18 @@ class WindowWiringTests(unittest.TestCase):
         self.assertTrue(w.dry_run_check._compact and w.overwrite_check._compact)
         self.assertEqual(w.dry_run_check.text(), "模拟运行（仅显示操作）")
         self.assertEqual(w.overwrite_check.text(), "覆盖已存在的模组")
-        w._migration_running = True
-        w._refresh_busy_state()
-        self.assertTrue(w.dry_run_check.isChecked())              # 锁住后状态还看得清
-        self.assertTrue(w.dry_run_check._keep_state)
+        # 真正要守的是「禁用后还看得清」：_keep_state 决定禁用时要不要灰掉。
+        # 断言它驱动的那条行为，而不是断言构造期就定死的值。
+        sw = w.dry_run_check
+        self.assertTrue(sw.isChecked())
+        sw.setEnabled(False)
+        self.assertFalse(sw._gray_on_disabled())          # 锁住 ≠ 灰掉
+        self.assertTrue(sw.isChecked())                   # 状态仍读得出来
+        sw._keep_state = False
+        self.assertTrue(sw._gray_on_disabled())           # 关掉这个开关才会灰
+        sw._keep_state = True
+        sw.setEnabled(True)
+        self.assertTrue(sw.isChecked())
 
     def test_tabs_locked_while_busy(self):
         w = self.make()
@@ -673,6 +1072,72 @@ class WindowWiringTests(unittest.TestCase):
         with mock.patch("os.startfile", create=True) as start:
             w._open_full_log()
         start.assert_called_once_with(str(p))
+
+    def test_magnify_buttons_disabled_when_list_is_empty(self):
+        """模组清单 / config 清单为空时对应的「放大查看」不可用，填入条目启用，忙态解锁后仍保持空清单禁用。"""
+        w = self.make()
+        mod_btn = w._btn_widgets["mod_magnify"]
+        cfg_btn = w._btn_widgets["cfg_magnify"]
+        scan_btn = w._btn_widgets["scan_diff"]
+
+        # 初始两个清单均为空：对应放大查看禁用；扫描差异不受空清单限制
+        self.assertFalse(mod_btn.isEnabled())
+        self.assertFalse(cfg_btn.isEnabled())
+        self.assertTrue(scan_btn.isEnabled())
+
+        # 只有空白和注释行仍算空
+        w.mod_text.setPlainText("   \n# 注释\n")
+        w.config_text.setPlainText("# only comment\n  ")
+        self.assertFalse(mod_btn.isEnabled())
+        self.assertFalse(cfg_btn.isEnabled())
+
+        # 填入有效条目后独立启用
+        w.mod_text.setPlainText("sodium.jar")
+        self.assertTrue(mod_btn.isEnabled())
+        self.assertFalse(cfg_btn.isEnabled())
+
+        w.config_text.setPlainText("jei/jei.toml")
+        self.assertTrue(mod_btn.isEnabled())
+        self.assertTrue(cfg_btn.isEnabled())
+
+        # 清空 mod 后仅 mod 放大查看变灰，且经历一次忙态锁定/解锁后不会误恢复为可用
+        w.mod_text.setPlainText("")
+        self.assertFalse(mod_btn.isEnabled())
+        self.assertTrue(cfg_btn.isEnabled())
+        w._scanning = True
+        w._refresh_busy_state()
+        self.assertFalse(mod_btn.isEnabled())
+        self.assertFalse(cfg_btn.isEnabled())
+        w._scanning = False
+        w._refresh_busy_state()
+        self.assertFalse(mod_btn.isEnabled(), "空模组清单在忙态结束后不应把放大查看误启用")
+        self.assertTrue(cfg_btn.isEnabled())
+
+    def test_init_never_flashes_orphan_toplevel_windows(self):
+        """构造 QtMainWindow（show 之前）绝不能把无 parent 按钮短暂弹成独立顶层小窗。"""
+        shown = []
+
+        class _Watch(QtCore.QObject):
+            def eventFilter(self, obj, ev):
+                if (ev.type() == QtCore.QEvent.Show
+                        and isinstance(obj, QtWidgets.QWidget)
+                        and obj.isWindow()):
+                    shown.append(type(obj).__name__)
+                return False
+
+        qapp = QtWidgets.QApplication.instance()
+        watcher = _Watch()
+        qapp.installEventFilter(watcher)
+        try:
+            w = self.W()
+            pump(20)
+            w.close()
+            w._close_session_log()
+            w.deleteLater()
+            pump(20)
+        finally:
+            qapp.removeEventFilter(watcher)
+        self.assertEqual(shown, [], f"show() 之前不应弹出任何顶层窗口，实际弹出: {shown}")
 
 
 if __name__ == "__main__":

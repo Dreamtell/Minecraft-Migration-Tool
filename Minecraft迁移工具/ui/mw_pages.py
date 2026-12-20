@@ -13,11 +13,12 @@ from tkinter import messagebox
 from ui.mw_common import _ICON_BTN, _grad_width, WrapRow, _BTN_ADD, _BTN_DANGER, _BTN_NEUTRAL, _FS_BODY, _FS_HINT
 from ui.pack_warning import PackWarning
 from ui.rounded_tabs import RoundedTabs
+from ui.tk_scenery import pack_scene
 from utils.dpi import UI_SCALE, px, window_geometry
 from utils.helpers import (
     log_font,
     LiquidProgress, RoundedTextArea, SegmentedControl, SmoothScroller, SwitchRow,
-    bind_text_scroll, create_gradient_button, is_dark_theme, style_window,
+    bind_text_scroll, create_gradient_button, is_dark_theme, mark_overlay, style_window,
     set_window_icon,
 )
 # 「开始迁移」一个按钮换成 3D 翻转组件（视觉取自 特效2.py 原型）；其余按钮不动。
@@ -73,6 +74,7 @@ class PagesMixin:
             self._hide_tooltip()        # 从别的控件直接滑过来时先收掉上一个，别叠窗
             self.tooltip = tk.Toplevel(widget)
             self.tooltip.wm_overrideredirect(True)
+            mark_overlay(self.tooltip)          # 悬停提示是浮层
             # 落在指针右下：贴太近会把被解释的那个图标（就十几个像素大）盖住
             self.tooltip.wm_geometry(f"+{event.x_root + 14}+{event.y_root + 18}")
             label = tk.Label(self.tooltip, text=msg,
@@ -110,8 +112,12 @@ class PagesMixin:
     # ---------- 界面构建（由于太长，拆分为多个辅助方法） ----------
     def create_widgets(self):
         # 顶部栏：两个正方形图标按钮。设置在最右，主题切换在它左边（都用图标，不放文字）
-        top_bar = tk.Frame(self.root)
-        top_bar.pack(fill="x", padx=10, pady=5)
+        header = tk.Frame(self.root, bg=self.theme["bg"])
+        header.pack(fill="x", padx=10, pady=5)
+        # 按钮容器保持独立，让 _placeable_row 能继续执行换序动画。
+        top_bar = tk.Frame(header)
+        top_bar.pack(side="right")
+        pack_scene(header, "railway", px(48))
         self.settings_btn = create_gradient_button(
             top_bar, "⚙", self.open_settings,
             colors=("#546e7a", "#78909c"),
@@ -284,6 +290,16 @@ class PagesMixin:
             try:
                 宽 = self.root.winfo_width()
             except Exception:
+                return
+            if self._reflow_w is None:
+                # 窗口**第一次**显示出来触发的那次：只记基准宽度，不重排。
+                # 建界面时 _apply_button_layout 已经把按钮摆好了，这次重摆的结果和它
+                # 逐个控件完全一样（实测 25 个按钮 0 个位置/大小有变化），但重摆要先
+                # pack_forget/place_forget 全部按钮、等 Tk 下一次空闲才重画 ——
+                # 窗口已经可见，用户就看到「查看历史」「设置」「主题」等按钮
+                # 在启动后 0.4~0.8 秒里消失一下又出现（"启动时按钮闪一下"）。
+                # WrapRow 那几排自己绑了 <Map>/<Configure>，不靠这里。
+                self._reflow_w = 宽
                 return
             if 宽 == self._reflow_w:
                 return
@@ -1335,8 +1351,11 @@ class PagesMixin:
                         fg=self.theme.get("muted_fg", "#888888"),
                         font=("微软雅黑", 9), anchor="w", justify="left")
         信息.pack(side="bottom", fill="x", padx=px(12), pady=(0, px(8)))
-        关闭钮 = create_gradient_button(顶, "关闭", lambda: _关闭())
-        关闭钮.pack(side="bottom", pady=(0, px(10)))
+        底栏 = tk.Frame(顶, bg=self.theme["bg"])
+        底栏.pack(side="bottom", fill="x", padx=px(12), pady=(0, px(10)))
+        关闭钮 = create_gradient_button(底栏, "关闭", lambda: _关闭())
+        关闭钮.pack(side="right")
+        pack_scene(底栏, "lighthouse", px(44))
 
         图 = Figure(figsize=(px(760) / 100.0, px(390) / 100.0), dpi=100, facecolor=底色)
         轴 = 图.add_subplot(111, facecolor=底色)
@@ -1752,7 +1771,7 @@ class PagesMixin:
             else:
                 self.open_net_float()
                 if self._net_float is not None and self._net_float.alive():
-                    self.toast(trp("📌 桌面浮标已显示（可拖动，双击看曲线）"), level="ok",
+                    self.toast(trp("📌 桌面浮标已显示（单击看曲线，按住拖动换位置）"), level="ok",
                                key="net_float")
                 else:
                     self.toast(trp("⚠️ 浮标打不开，详见日志"), level="warn")

@@ -12,6 +12,8 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "Minecraft迁移工具"))
 
+from _testcfg import install_qt_autorelease  # noqa: E402
+install_qt_autorelease()
 from PySide6 import QtCore, QtWidgets      # noqa: E402
 
 from ui import qt_win                     # noqa: E402

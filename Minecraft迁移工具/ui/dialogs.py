@@ -20,6 +20,7 @@ from core.mod_search import (search_modrinth, fetch_project_latest,
 from utils.theme import LIGHT_THEME, apply_theme_to_widget_tree  # 新增导入
 # 文案模板：trp 按位置填值（中文模式下与原拼接结果逐字一致）
 from utils.i18n import tr, trp
+from ui.tk_scenery import pack_scene
 
 
 class ProgressWindow:
@@ -77,11 +78,14 @@ class ProgressWindow:
                                     fg=theme.get("muted_fg", theme.get("fg", "#222")))
         self.stats_label.pack(fill="x", padx=10, pady=5)
 
-        self.cancel_btn = create_gradient_button(self.win, "取消迁移", self.on_cancel,
+        actions = tk.Frame(self.win, bg=self.win.cget("bg"))
+        actions.pack(fill="x", padx=10, pady=10)
+        self.cancel_btn = create_gradient_button(actions, "取消迁移", self.on_cancel,
                                                  colors=("#e53935", "#ef5350"),
                                                  width=104, height=30,
                                                  font=("微软雅黑", 9, "bold"))
-        self.cancel_btn.pack(pady=10)
+        self.cancel_btn.pack(side="right")
+        pack_scene(actions, "railway")
 
         self.hint_label = tk.Label(
             self.win,
@@ -329,7 +333,7 @@ def ask_migrate_confirm(parent, theme, info):
     win.transient(parent)
     win.resizable(False, False)
 
-    tk.Label(win, text="⚠ 即将开始迁移（会覆盖目标整合包里的同名文件）",
+    tk.Label(win, text="⚠ " + trp("开始迁移前，请核对目标实例和文件变动"),
              bg=theme["bg"], fg=theme.get("fail_fg", "#c62828"),
              font=("微软雅黑", 11, "bold")).pack(padx=26, pady=(18, 10))
 
@@ -358,6 +362,17 @@ def ask_migrate_confirm(parent, theme, info):
                    trp("覆盖（先备份）" if info.get("其它文件冲突") == "overwrite"
                        else "跳过（目标保持不动）")),
        强调=覆盖)
+
+    impact = info.get("impact")
+    if impact:
+        一行(trp("影响范围"), impact["summary"], 强调=bool(impact["counts"]["conflict"]))
+        if impact["text"]:
+            from tkinter.scrolledtext import ScrolledText
+            details = ScrolledText(win, width=56, height=6, wrap="char", relief="flat",
+                                   bg=卡["bg"], fg=theme["fg"], padx=8, pady=5)
+            details.insert("1.0", impact["text"])
+            details.configure(state="disabled")
+            details.pack(fill="x", padx=24, pady=(5, 0))
 
     tk.Label(win, text="迁移前会自动备份目标实例的 mods / config / saves，出问题可一键回滚。",
              bg=theme["bg"], fg=theme.get("muted_fg", theme["fg"]),
@@ -396,6 +411,49 @@ def ask_migrate_confirm(parent, theme, info):
         pass
     win.wait_window()
     return result["ok"]
+
+
+def ask_restore_confirm(parent, theme, plan, when=None):
+    from tkinter.scrolledtext import ScrolledText
+    win = tk.Toplevel(parent, bg=theme["bg"])
+    win.withdraw()
+    win.title(trp("回滚影响预览"))
+    win.transient(parent)
+    set_window_icon(win)
+    accepted = False
+
+    def accept():
+        nonlocal accepted
+        accepted = True
+        win.destroy()
+
+    heading = (trp("要把目标实例恢复到「{0}」这次迁移之前吗？", when) if when
+               else trp("要把目标实例恢复到最近一次迁移之前吗？"))
+    text = "\n".join((heading, trp("目标实例：") + str(plan["target"]),
+                      trp("本次还原：{0}", " / ".join(sorted(plan["parts"]))),
+                      trp("所选范围将按下方预览还原。请先关闭游戏。"), plan["summary"]))
+    tk.Label(win, text=text, justify="left", wraplength=540, bg=theme["bg"],
+             fg=theme["fg"]).pack(anchor="w", padx=18, pady=12)
+    buttons = tk.Frame(win, bg=theme["bg"])
+    buttons.pack(side="bottom", pady=14)
+    cancel = ttk.Button(buttons, text=trp("先不滚"), command=win.destroy)
+    cancel.pack(side="left", padx=8)
+    ttk.Button(buttons, text=trp("回滚"), command=accept).pack(side="left", padx=8)
+    tk.Label(win, text=trp("此操作不可撤销。回滚过程看主界面的执行日志。"),
+             bg=theme["bg"], fg=theme.get("fail_fg", theme["fg"])).pack(side="bottom")
+    detail = ScrolledText(win, height=12, width=60, wrap="char", relief="flat",
+                          bg=theme.get("entry_bg", theme["bg"]), fg=theme["fg"])
+    detail.insert("1.0", plan["text"])
+    detail.configure(state="disabled")
+    detail.pack(fill="both", expand=True, padx=18, pady=(0, 10))
+    win.bind("<Escape>", lambda _: win.destroy())
+    win.update_idletasks()
+    center_window(win, max(580, win.winfo_reqwidth()), win.winfo_reqheight())
+    win.deiconify()
+    win.grab_set()
+    cancel.focus_set()
+    win.wait_window()
+    return accepted
 
 
 def _configure_mod_detail_styles(theme):
@@ -902,6 +960,7 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
     open_btn.pack(side="right", padx=4)
     copy_link_btn.pack(side="right", padx=4)
     copy_proj_btn.pack(side="right", padx=4)
+    pack_scene(act, "observatory")
 
     create_gradient_button(win, "✕ 关闭", win.destroy,
                            colors=("#e53935", "#c62828"),

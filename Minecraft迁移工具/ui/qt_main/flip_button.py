@@ -12,9 +12,13 @@ Tk 版要 PIL 烤帧表、Tk text item 补字体回退；Qt 的 QPainter 有抗�
 （clicked / setText / text / setEnabled），主窗口原来对 start_btn 的调用不用改。
 """
 import math
+import re
 import time
 
 from PySide6 import QtCore, QtGui, QtWidgets
+
+from ui import qt_button_icons as icons
+from utils import fx
 
 # ---- 配色（与 ui/flip_button.py 同值）----
 FACE_IDLE = {"face_top": "#1b2a20", "face_bot": "#0a120d",
@@ -33,18 +37,18 @@ FACE_DISABLED = {"face_top": "#262626", "face_bot": "#111111",
                  "face_top_hover": "#262626", "face_bot_hover": "#111111",
                  "edge": "#4a4a4a", "edge_hot": "#4a4a4a", "accent": "#6e6e6e",
                  "title": "#9a9a9a"}
-FACE_IDLE_L = {"face_top": "#e9f6ee", "face_bot": "#cde7d8",
-               "face_top_hover": "#f3fbf6", "face_bot_hover": "#d8eee1",
-               "edge": "#9dbfab", "edge_hot": "#1f9d55", "accent": "#1f9d55",
-               "title": "#0d2a19"}
-FACE_SEARCH_L = {"face_top": "#fbebeb", "face_bot": "#f5d3d3",
-                 "face_top_hover": "#fdf5f5", "face_bot_hover": "#f8dede",
-                 "edge": "#d9a3a3", "edge_hot": "#cc2b2b", "accent": "#c62828",
-                 "title": "#4a0f0e"}
-FACE_DRY_L = {"face_top": "#fbf4e2", "face_bot": "#f2e4c3",
-              "face_top_hover": "#fdfaf0", "face_bot_hover": "#f7ecd2",
-              "edge": "#d3c39a", "edge_hot": "#b8791a", "accent": "#b8791a",
-              "title": "#3b2b09"}
+FACE_IDLE_L = {"face_top": "#2fb36a", "face_bot": "#1f8f52",
+               "face_top_hover": "#3cc678", "face_bot_hover": "#27a05d",
+               "edge": "#1a7a45", "edge_hot": "#8ff0b8", "accent": "#c6f7da",
+               "title": "#ffffff"}
+FACE_SEARCH_L = {"face_top": "#e5534b", "face_bot": "#c4302b",
+                 "face_top_hover": "#f0645b", "face_bot_hover": "#d33a34",
+                 "edge": "#a82722", "edge_hot": "#ffb3ae", "accent": "#ffd6d3",
+                 "title": "#ffffff"}
+FACE_DRY_L = {"face_top": "#f6c046", "face_bot": "#e3a21f",
+              "face_top_hover": "#fbcd5c", "face_bot_hover": "#eeb02e",
+              "edge": "#c08413", "edge_hot": "#fff1c2", "accent": "#7a4f05",
+              "title": "#3b2600"}
 FACE_DISABLED_L = {"face_top": "#f2f2f2", "face_bot": "#e4e4e4",
                    "face_top_hover": "#f2f2f2", "face_bot_hover": "#e4e4e4",
                    "edge": "#cfcfcf", "edge_hot": "#cfcfcf", "accent": "#bdbdbd",
@@ -81,6 +85,24 @@ _PROGRESS_MIN = 0.06
 _TEXT_LO, _TEXT_HI = 0.15, 0.45
 _HOVER_IN_MS, _HOVER_OUT_MS = 90.0, 150.0
 _TICK_MS = 8
+# 正面文字的逐字波浪（和 ui/qt_main/pulse_demo.py 是同一套曲线）
+_WAVE_MS = 1400.0       # 一个完整循环（用户在 demo 里定的 1.4 秒）
+_WAVE_AMP = 1.0         # 0=不动，1=最暗到 30% 亮度（用户定的满格）
+_WAVE_STAGGER = 0.14    # 每字错开相位（用户定的 0.14）
+_EMOJI_HEAD = re.compile(
+    r"^([\U0001F000-\U0001FAFF\u2190-\u21FF\u2300-\u23FF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\s]+)(.*)$",
+    re.S)
+
+
+def _split_emoji_prefix(label):
+    """把 "🚀 开始迁移" 拆成 ("🚀 ", "开始迁移")：波浪只作用在正文上。"""
+    m = _EMOJI_HEAD.match(label or "")
+    if not m:
+        return "", label or ""
+    return m.group(1), m.group(2)
+
+
+_WAVE_FRAME = 33        # 30fps 足够，别为一行字把整个按钮按 60fps 重绘
 
 
 def _clamp(v, lo=0.0, hi=1.0):
@@ -130,7 +152,8 @@ class FlipButton(QtWidgets.QPushButton):
         self._feel = feel if feel in PRESETS else DEFAULT_FEEL
         self._dry = bool(dry_run)
         self._f = 0.0                 # 当前翻面进度
-        self._target = "front"        # 正在/已经朝外的那一面
+        self._target = "front"        # 目的地（动画开始时写，不是当前面）
+        self._shown_side = "front"    # 当前真正朝外的那一面（动画结束才变）
         self._anim_t0 = None
         self._anim_dir = 0
         self._done_cb = None
@@ -141,46 +164,57 @@ class FlipButton(QtWidgets.QPushButton):
         self._sweep_t0 = None
         self._back_t0 = time.perf_counter()
         self._progress = None         # None = 不定进度（脉冲），float = 0~1
+        self._inert = False           # 迁移期间锁定：不响应点击/悬停，但视觉特效照常
+        self._wave = True             # 正面文字逐字波浪
+        self._wave_phase = 0.0
+        self._wave_t = time.perf_counter()
         self._t_last = time.perf_counter()
         self._timer = QtCore.QTimer(self)
         self._timer.setTimerType(QtCore.Qt.PreciseTimer)
         self._timer.timeout.connect(self._tick)
         self.setAttribute(QtCore.Qt.WA_Hover, True)
         self.setCursor(QtCore.Qt.PointingHandCursor)
-        self.setMinimumHeight(38)
+        self.setMinimumHeight(44)
         f = self.font()
         f.setBold(True)
-        f.setPixelSize(15)
+        f.setPixelSize(19)          # Tk：14pt bold（96dpi ≈ 18.7px）
         self.setFont(f)
 
     # ---------------- 对外 ----------------
     def setText(self, text):
-        """改「正朝外 / 正翻向」那一面的文字（兼容主窗口原来对 QPushButton 的调用）。"""
-        self._labels[self._target] = str(text)
+        """只写**正面**文案（同 Tk 的 set_text）；背面走 set_back_text。"""
+        self._labels["front"] = str(text)
         super().setText(str(text))
         self.updateGeometry()
         self.update()
 
     def text(self):
-        return self._labels.get(self._target, "")
+        """当前**真正显示**的那一面的文案（动画结束才切，不是目的地）。"""
+        return self._labels.get(self._shown_side, "")
 
     def is_back(self):
-        return self._target == "back"
+        """当前真正朝外的是不是背面（动画结束才为 True）。"""
+        return self._shown_side == "back"
 
     def flip_to_back(self, text=None):
         if text is not None:
             self._labels["back"] = str(text)
-        if self._target == "back":
+        if self._anim_t0 is not None:
+            if self._anim_dir > 0:      # 已经在翻向背面：同向重复调用是 no-op
+                self.update()
+                return
+        elif self._shown_side == "back":
             self.update()
             return
         self._back_t0 = time.perf_counter()
+        self._done_cb = None            # 反向打断时，原来等着的回调作废
         self._start_flip("back", +1)
 
     def set_back_text(self, text=None):
         """Update the reverse-side label without changing the front label."""
         value = "" if text is None else str(text)
         self._labels["back"] = value
-        if self._target == "back":
+        if self._shown_side == "back":
             super().setText(value)
         self.updateGeometry()
         self.update()
@@ -188,16 +222,30 @@ class FlipButton(QtWidgets.QPushButton):
     def flip_to_front(self, text=None, done=None):
         if text is not None:
             self._labels["front"] = str(text)
-        self._done_cb = done
-        if self._target == "front" and self._anim_t0 is None:
+        if self._anim_t0 is not None:
+            if self._anim_dir < 0:      # 已经在翻向正面：同向重复调用是 no-op
+                return
+            # 正在翻向背面：反向翻回（Tk _flip 同）
+        elif self._shown_side == "front":
+            self._done_cb = done
             self._finish_cb()
             self.update()
             return
+        self._done_cb = done
         self._start_flip("front", -1)
 
     def set_progress(self, frac):
-        """背面底部进度条：None = 不定进度（来回脉冲），0~1 = 实际进度。"""
+        """背面底部进度条：None = 不定进度（来回脉冲），0~1 = 实际进度。
+
+        0.0 表示隐藏进度条（窗口还没收到第一条进度），不是"画一条最短的"。
+        """
         self._progress = None if frac is None else _clamp(float(frac))
+        self.update()
+
+    def set_inert(self, flag):
+        """迁移期间锁定：不响应点击、不响应 hover，但视觉特效照常
+        （斜纹流动、进度条、悬停提亮都保留）。对应 Tk 的 set_inert。"""
+        self._inert = bool(flag)
         self.update()
 
     def set_dry_run(self, flag):
@@ -211,37 +259,88 @@ class FlipButton(QtWidgets.QPushButton):
     def get_feel(self):
         return self._feel
 
+    def set_wave(self, flag):
+        """正面文字的逐字波浪开关（默认开）。"""
+        self._wave = bool(flag)
+        self._ensure_tick()
+        self.update()
+
+    def wave(self):
+        return self._wave
+
     def set_dark(self, dark):
         self._dark = bool(dark)
         self.update()
 
-    def sizeHint(self):
+    def _widest_label(self):
+        """Tk 版撑宽度用的是「四张面 + 倒计时文案」里最宽的那条
+        (ui/flip_button.py:`_btn_text_width` 取 max,倒计时是运行时才换上去的
+        第五种文案,不预先算进去会被裁掉半个字)。"""
         fm = QtGui.QFontMetrics(self.font())
-        w = max(fm.horizontalAdvance(self._labels["front"]),
-                fm.horizontalAdvance(self._labels["back"] or "")) + 2 * 18 + 8
-        return QtCore.QSize(max(120, w), 38)
+        texts = [self._labels.get("front", ""), self._labels.get("back", "")]
+        try:
+            from utils.i18n import trp
+            texts.append(trp("⏳ {0} 秒后开始", 10))
+        except Exception:
+            pass
+        return max([fm.horizontalAdvance(t) for t in texts] or [0])
+
+    def sizeHint(self):
+        # 宽度算式对齐 Tk:`最宽文案 + _BTN_TEXT_PAD(18) + extra_w(14)`,最小 44。
+        # 原来只量正面两张面、内边距写 2*18+8 = 44,结果比 Tk 短一截。
+        return QtCore.QSize(max(44, self._widest_label() + 18 + 14), 44)
 
     def minimumSizeHint(self):
         return self.sizeHint()
 
     # ---------------- 事件 ----------------
+    def _hover_ok(self):
+        """现在要不要响应 hover：正面同 Tk —— 禁用就不亮；背面同 Tk —— 一直亮
+        （迁移中按钮是 disabled 状态，但背面红面必须照样能提亮）。"""
+        return (self.isEnabled() or self._shown_side == "back"
+                or (self._anim_t0 is not None and self._anim_dir > 0))
+
     def enterEvent(self, e):
-        if self.isEnabled():
+        if self._hover_ok():
             self._hv_target = 1.0
-            self._sweep_t0 = time.perf_counter()
+            self._sweep_t0 = time.perf_counter() if (
+                self._target == "back" or fx.anim_scale() > 0) else None
             self._ensure_tick()
         super().enterEvent(e)
 
     def leaveEvent(self, e):
+        icons.forget(self)
         self._hv_target = 0.0
+        self._sweep_t0 = None           # 扫光：每次悬停重新扫
         self._ensure_tick()
         super().leaveEvent(e)
+
+    def mousePressEvent(self, e):
+        # inert（迁移中锁按钮）：像 Tk 的 _on_click 一样什么都不做，但特效不受影响
+        if self._inert:
+            e.ignore()
+            return
+        super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if self._inert:
+            e.ignore()
+            return
+        super().mouseReleaseEvent(e)
+
+    def keyPressEvent(self, e):
+        if self._inert and e.key() in (QtCore.Qt.Key_Space, QtCore.Qt.Key_Return,
+                                       QtCore.Qt.Key_Enter):
+            e.ignore()
+            return
+        super().keyPressEvent(e)
 
     def changeEvent(self, e):
         if e.type() == QtCore.QEvent.EnabledChange:
             self.setCursor(QtCore.Qt.PointingHandCursor if self.isEnabled()
                            else QtCore.Qt.ArrowCursor)
-            if not self.isEnabled():
+            # 背面同 Tk：禁用只影响点击，不该把悬停亮度抹掉（迁移中指针还压在按钮上）
+            if not self.isEnabled() and self._shown_side != "back":
                 self._hv_target = 0.0
                 self._ensure_tick()
             self.update()
@@ -252,7 +351,15 @@ class FlipButton(QtWidgets.QPushButton):
         self._target = target
         self._anim_dir = direction
         self._anim_t0 = time.perf_counter()
+        # 正面反光结束后指针可能还在，翻到背面时恢复原有循环扫光。
+        if target == "back" and self._hv_target and self._sweep_t0 is None:
+            self._sweep_t0 = self._anim_t0
+        elif target == "front":
+            self._sweep_t0 = None
         self._last_f = self._f
+        # 翻面用的是常色帧，悬停亮度必须先归零（Tk _animate 同）：否则
+        # 「点开始 → 取消 → 翻回正面」第一帧就是最亮的悬停色。
+        self._hv = 0.0
         super().setText(self._labels[target])
         self._ensure_tick()
 
@@ -264,6 +371,17 @@ class FlipButton(QtWidgets.QPushButton):
             except Exception:
                 pass
 
+    def showEvent(self, e):
+        # 计时器是靠"有没有东西在动"自管的（见 _wanted_interval），
+        # 但总得先起一次表；否则正面文字的波浪要等到第一次 hover 才开始
+        self._wave_t = time.perf_counter()
+        self._ensure_tick()
+        super().showEvent(e)
+
+    def hideEvent(self, e):
+        self._timer.stop()          # 藏起来就别烧 CPU 了，显示时会重新起表
+        super().hideEvent(e)
+
     def _ensure_tick(self):
         want = self._wanted_interval()
         if want is None:
@@ -274,22 +392,41 @@ class FlipButton(QtWidgets.QPushButton):
         if self._timer.interval() != want or not self._timer.isActive():
             self._timer.start(want)
 
+    def _frame_ms(self):
+        """这一帧隔多久：跟随刷新率（同 Tk 的 anim.frame_ms），240Hz 下 4ms。"""
+        try:
+            from utils import anim
+            return max(4, min(33, int(anim.frame_ms(self.window()))))
+        except Exception:
+            return _TICK_MS
+
     def _wanted_interval(self):
-        """只在真有东西在动时起表：翻转 / hover 渐变 / 扫光用 8ms，背面斜纹 33ms，否则停表。"""
-        now = time.perf_counter()
+        """只在真有东西在动时起表：翻转 / hover 渐变 / 扫光 / 背面斜纹，否则停表。"""
         if self._anim_t0 is not None or abs(self._hv - self._hv_target) > 1e-3:
-            return _TICK_MS
-        if self._sweep_t0 is not None and (now - self._sweep_t0) * 1000.0 < _SWEEP_MS \
-                and self._target == "front" and self._hv > 0:
-            return _TICK_MS
-        if self._target == "back" and self.isVisible():
-            return 33
+            return self._frame_ms()
+        if self._sweep_t0 is not None and self._hv > 0:
+            return self._frame_ms()     # 正面只掠过一次，背面循环扫光
+        if self._shown_side == "front" and self._wave and self.isVisible() \
+                and self.isEnabled():
+            return _WAVE_FRAME
+        if self._shown_side == "back" and self.isVisible():
+            # 背面斜纹：Qt 每帧都要重绘（不像 Tk 换预烤图），按 Tk 的相位密度
+            # （180 相位 / 2.417s ≈ 13.4ms）压到不低于 13ms，别白烧 CPU
+            return max(self._frame_ms(), 13)
         return None
 
     def _tick(self):
         now = time.perf_counter()
         dt = (now - self._t_last) * 1000.0
         self._t_last = now
+        if (self._target == "front" and self._sweep_t0 is not None
+                and (now - self._sweep_t0) * 1000 >= _SWEEP_MS * fx.anim_scale()):
+            self._sweep_t0 = None
+        # 波浪相位：按真实时间推进，暂停/翻面都不会跳一下
+        _wt = now - self._wave_t
+        self._wave_t = now
+        if self._wave:
+            self._wave_phase = (self._wave_phase + _wt * 1000.0 / _WAVE_MS) % 1.0
         # hover 线性渐变：淡入 90ms / 淡出 150ms
         if self._hv < self._hv_target:
             self._hv = min(self._hv_target, self._hv + dt / _HOVER_IN_MS)
@@ -308,7 +445,9 @@ class FlipButton(QtWidgets.QPushButton):
             if t >= 1.0:
                 self._f = 1.0 if self._anim_dir > 0 else 0.0
                 self._anim_t0 = None
-                if self._target == "front":
+                # 真正朝外的一面：动画结束才切（is_back/text/setText 都跟着它）
+                self._shown_side = "back" if self._anim_dir > 0 else "front"
+                if self._anim_dir < 0:
                     self._finish_cb()
         self.update()
         want = self._wanted_interval()
@@ -333,7 +472,8 @@ class FlipButton(QtWidgets.QPushButton):
                             _RADIUS, _RADIUS)
         return path
 
-    def _draw_face(self, p, w, h, side, pal, hv, text_alpha, shade=0.0, now=None):
+    def _draw_face(self, p, w, h, side, pal, hv, text_alpha, shade=0.0, now=None,
+                   show_bar=True):
         now = time.perf_counter() if now is None else now
         path = self._face_path(w, h)
         grad = QtGui.QLinearGradient(0, 0, 0, h)
@@ -344,10 +484,11 @@ class FlipButton(QtWidgets.QPushButton):
         p.save()
         p.setClipPath(path)
         if side == "back":
-            # 斜纹按真实时间流动
+            # 斜纹按真实时间流动：颜色取这一面配色的 accent（暗 #ff5a5a / 浅 #ffd6d3）。
+            # 白/黑斜纹压在暗红面上反差太大（实测亮度抬 +23，Tk 只 +7）。
             off = ((now - self._back_t0) * _STRIPE_SPEED) % _STRIPE_STEP
-            sc = QtGui.QColor(255, 255, 255, _STRIPE_ALPHA) if self._dark \
-                else QtGui.QColor(0, 0, 0, _STRIPE_ALPHA)
+            sc = QtGui.QColor(pal["accent"])
+            sc.setAlpha(_STRIPE_ALPHA)
             sp = QtGui.QPen(sc)
             sp.setWidthF(_STRIPE_W)
             p.setPen(sp)
@@ -356,37 +497,38 @@ class FlipButton(QtWidgets.QPushButton):
                 x0 = x + off
                 p.drawLine(QtCore.QPointF(x0, h), QtCore.QPointF(x0 + h, 0))
                 x += _STRIPE_STEP
-            # 底部进度条：不定进度时来回脉冲（cos 周期 2.417s，同 Tk 版）
-            if self._progress is None:
-                ph = (now - self._back_t0) * (2.0 * math.pi / 2.417)
-                frac = max(_PROGRESS_MIN, 0.5 - 0.5 * math.cos(ph))
-            else:
-                frac = max(_PROGRESS_MIN, self._progress)
-            bg = QtGui.QLinearGradient(0, 0, w, 0)
-            bg.setColorAt(0.0, QtGui.QColor("#e53935"))
-            bg.setColorAt(1.0, QtGui.QColor("#ff7043"))
-            p.fillRect(QtCore.QRectF(0, h - _PROGRESS_H - _BORDER_INSET, w * frac, _PROGRESS_H),
-                       QtGui.QBrush(bg))
-        elif hv > 0 and self._sweep_t0 is not None:
-            # 悬停白色斜扫光：半宽按比例取（照抄绝对 110px 会把窄按钮整面刷白）
-            t = (now - self._sweep_t0) * 1000.0 / _SWEEP_MS
-            if 0.0 <= t < 1.0:
-                half = w * _SWEEP_HALF_RATIO
-                cx = -half + (w + 2 * half) * t
-                sg = QtGui.QLinearGradient(cx - half, h, cx + half, 0)
-                peak = QtGui.QColor(255, 255, 255, int(_SWEEP_PEAK * hv))
-                clear = QtGui.QColor(255, 255, 255, 0)
-                sg.setColorAt(0.0, clear)
-                sg.setColorAt(0.5, peak)
-                sg.setColorAt(1.0, clear)
-                p.fillRect(QtCore.QRectF(0, 0, w, h), QtGui.QBrush(sg))
+            # 底部 3px 进度条，同 Tk：颜色 pal["accent"]、贴底（y = h-3）。
+            # 翻转中不画（Tk 在动画开始 _apply_bar(None)）；progress 为 0 时也不画
+            # （不再用 _PROGRESS_MIN 强留一截）。
+            if show_bar:
+                if self._progress is None:
+                    ph = (now - self._back_t0) * (2.0 * math.pi / 2.417)
+                    frac = max(_PROGRESS_MIN, 0.5 - 0.5 * math.cos(ph))
+                else:
+                    frac = self._progress
+                if frac > 1e-4:
+                    p.fillRect(QtCore.QRectF(0, h - _PROGRESS_H, w * frac, _PROGRESS_H),
+                               QtGui.QBrush(QtGui.QColor(pal["accent"])))
+        if side == "front" and show_bar and self.isEnabled() and not self._inert:
+            if self.isDown():
+                shadow = QtGui.QLinearGradient(0, 0, 0, h)
+                shadow.setColorAt(0, QtGui.QColor(0, 0, 0, 95))
+                shadow.setColorAt(.24, QtGui.QColor(0, 0, 0, 36))
+                shadow.setColorAt(1, QtGui.QColor(0, 0, 0, 12))
+                p.fillPath(path, shadow)
+            elif hv > 0 and fx.anim_scale() > 0:
+                self._draw_glint(p, w, h, pal, hv, now)
+        elif side == "back" and hv > 0:
+            self._draw_sweep(p, w, h, hv, now)
         if shade > 0:
             p.fillRect(QtCore.QRectF(0, 0, w, h), QtGui.QColor(0, 0, 0, int(255 * shade)))
         p.restore()
 
         # 左侧竖条（内缩胶囊）
+        # 颜色同 Tk：lerp(edge, accent, hv) —— 静止时等于描边色（几乎看不见），
+        # 悬停才点亮。写死 accent 的话正常态就挂着一条亮绿杠，很扎眼。
         p.setPen(QtCore.Qt.NoPen)
-        p.setBrush(QtGui.QColor(pal["accent"]))
+        p.setBrush(_mix(pal["edge"], pal["accent"], hv))
         p.drawRoundedRect(QtCore.QRectF(_ACCENT_INSET_X, _ACCENT_INSET_Y, _ACCENT_W,
                                         max(2.0, h - 2 * _ACCENT_INSET_Y)),
                           _ACCENT_W / 2.0, _ACCENT_W / 2.0)
@@ -398,13 +540,155 @@ class FlipButton(QtWidgets.QPushButton):
         p.drawPath(path)
 
         if text_alpha > 0.02:
-            c = QtGui.QColor(pal["title"])
-            c.setAlphaF(_clamp(text_alpha))
-            p.setPen(c)
-            p.setFont(self.font())
-            p.drawText(QtCore.QRectF(_ACCENT_INSET_X + _ACCENT_W, 0,
-                                     w - _ACCENT_INSET_X - _ACCENT_W, h),
-                       QtCore.Qt.AlignCenter, self._labels.get(side, ""))
+            label = self._labels.get(side, "")
+            f = self.font()
+            p.setFont(f)
+            rect = QtCore.QRectF(_ACCENT_INSET_X + _ACCENT_W, 0,
+                                 w - _ACCENT_INSET_X - _ACCENT_W, h)
+            if side == "front" and self._wave and label and self.isEnabled():
+                self._draw_wave_text(p, rect, label, pal, text_alpha)
+            else:
+                c = QtGui.QColor(pal["title"])
+                c.setAlphaF(_clamp(text_alpha))
+                p.setPen(c)
+                if side == "back":
+                    p.save()
+                    p.setOpacity(_clamp(text_alpha))
+                    p.setPen(QtGui.QColor(pal["title"]))
+                    # 复用背面斜纹时钟，只有悬停时图标才换帧。
+                    icons.paint_label(self, p, rect, label, schedule=False, busy=True)
+                    p.restore()
+                else:
+                    p.drawText(rect, QtCore.Qt.AlignCenter, label)
+
+    def _draw_glint(self, p, w, h, pal, hv, now):
+        """点亮左侧竖条周围，上沿的反光只走一遍，避开图标和文字。"""
+        tint = QtGui.QColor(pal["edge_hot"])
+        halo = QtGui.QRadialGradient(_ACCENT_INSET_X, h / 2, h * .78)
+        tint.setAlpha(round(55 * hv))
+        halo.setColorAt(0, tint)
+        tint.setAlpha(0)
+        halo.setColorAt(1, tint)
+        p.fillRect(QtCore.QRectF(0, 0, h, h), halo)
+        if self._sweep_t0 is None:
+            return
+        t = _clamp((now - self._sweep_t0) * 1000 / fx.ms(_SWEEP_MS))
+        radius = min(42.0, w * .22)
+        x = -radius + (w + 2 * radius) * t
+        shine = QtGui.QRadialGradient(0, 0, 1)
+        shine.setColorAt(0, QtGui.QColor(255, 255, 240, round(205 * hv)))
+        tint.setAlpha(round(75 * hv))
+        shine.setColorAt(.35, tint)
+        tint.setAlpha(0)
+        shine.setColorAt(1, tint)
+        p.save()
+        p.translate(x, 1.5)
+        p.scale(radius, min(9.0, h * .2))
+        p.fillRect(QtCore.QRectF(-1, -1, 2, 2), shine)
+        p.restore()
+
+    def _draw_sweep(self, p, w, h, hv, now=None):
+        """悬停白色斜扫光（对齐 Tk 的 _sweep_layer）：
+
+        · 行程 -0.35w → +1.35w（Tk 的 x 范围）；
+        · 带子向右下倾斜：Tk 按行位移，带心越往下越靠左，所以渐变轴取
+          左上 → 右下（旧版取的是反方向，镜像了）；
+        · 悬停期间每 780ms 循环一趟（不是只扫一次就走完收工）。
+        """
+        if self._sweep_t0 is None:
+            return
+        now = time.perf_counter() if now is None else now
+        t = ((now - self._sweep_t0) * 1000.0 / _SWEEP_MS) % 1.0
+        # 半宽按比例取（照抄绝对 110px 会把窄按钮整面刷白），下限同 Tk 的 24px
+        half = max(24.0, w * _SWEEP_HALF_RATIO)
+        cx = -0.35 * w + 1.7 * w * t
+        sg = QtGui.QLinearGradient(cx - half, 0.0, cx + half, h)
+        peak = QtGui.QColor(255, 255, 255, int(_SWEEP_PEAK * hv))
+        clear = QtGui.QColor(255, 255, 255, 0)
+        sg.setColorAt(0.0, clear)
+        sg.setColorAt(0.5, peak)
+        sg.setColorAt(1.0, clear)
+        p.fillRect(QtCore.QRectF(0, 0, w, h), QtGui.QBrush(sg))
+
+    def _wave_source(self, label, color):
+        """把整行字渲染成一张透明底图，之后只对这层做渐变遮罩。
+
+        缓存按 (文字, 颜色, 字号) 存，主题切换换 key 自然失效。
+        """
+        cache = getattr(self, "_wave_cache", None)
+        if cache is None:
+            cache = self._wave_cache = {}
+        key = (label, color.name(), self.font().pixelSize(), round(float(self.devicePixelRatioF()), 2))
+        pm = cache.get(key)
+        if pm is not None:
+            return pm
+        fm = QtGui.QFontMetricsF(self.font())
+        dpr = max(1.0, float(self.devicePixelRatioF()))   # 按屏幕 DPR 渲染，别让系统再放大
+        w = int(math.ceil(fm.horizontalAdvance(label))) + 6
+        h = int(math.ceil(fm.height())) + 6
+        pm = QtGui.QPixmap(max(1, int(w * dpr)), max(1, int(h * dpr)))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(QtCore.Qt.transparent)
+        pp = QtGui.QPainter(pm)
+        pp.setRenderHint(QtGui.QPainter.TextAntialiasing)
+        pp.setFont(self.font())
+        pp.setPen(color)
+        pp.drawText(QtCore.QPointF(3.0, 3.0 + fm.ascent()), label)
+        pp.end()
+        if len(cache) > 8:
+            cache.clear()
+        cache[key] = pm
+        return pm
+
+    def _draw_wave_text(self, p, rect, label, pal, text_alpha):
+        """逐字波浪（精密版）：不再按字跳变，而是整行叠一张连续的亮度渐变。
+
+        旧版每个字只有一个 alpha，五个字就是五档台阶，看着像"闪"；
+        现在把字渲染成底图，再沿 x 方向按正弦取 24 个渐变档做 DestinationIn，
+        亮度在字与字之间也是连续的，波浪像"光带扫过整行"。
+        """
+        color = QtGui.QColor(pal["title"])
+        # 表情/符号前缀（🚀 之类）不参与波浪，只有正文那部分随光带变亮变暗
+        pref, body = _split_emoji_prefix(label)
+        if not body:
+            p.setOpacity(_clamp(text_alpha))
+            p.setPen(color)
+            p.drawText(rect, QtCore.Qt.AlignCenter, label)
+            p.setOpacity(1.0)
+            return
+        fm = QtGui.QFontMetricsF(self.font())
+        pref_w = fm.horizontalAdvance(pref) if pref else 0.0
+        body_w = fm.horizontalAdvance(body)
+        x0 = rect.center().x() - (pref_w + body_w) / 2.0
+        if pref.strip():
+            p.setOpacity(_clamp(text_alpha))
+            slot = QtCore.QRectF(x0, rect.top(), pref_w, rect.height())
+            icons.draw(self, p, pref.strip(), slot, color, schedule=False)
+            p.setOpacity(1.0)
+        src = self._wave_source(body, color)
+        lo = 1.0 - 0.70 * _WAVE_AMP
+        n = max(1, len(body))
+        lw = src.width() / src.devicePixelRatio() if src.devicePixelRatio() else src.width()
+        grad = QtGui.QLinearGradient(0.0, 0.0, float(lw), 0.0)
+        steps = 24
+        for i in range(steps + 1):
+            u = i / float(steps)
+            k = 0.5 - 0.5 * math.cos(2.0 * math.pi *
+                                     ((self._wave_phase + u * n * _WAVE_STAGGER) % 1.0))
+            grad.setColorAt(u, QtGui.QColor(255, 255, 255,
+                                            int(round(255 * (lo + (1.0 - lo) * k)))))
+        out = src.copy()
+        mp = QtGui.QPainter(out)
+        mp.setCompositionMode(QtGui.QPainter.CompositionMode_DestinationIn)
+        mp.fillRect(out.rect(), QtGui.QBrush(grad))
+        mp.end()
+        p.setOpacity(_clamp(text_alpha))
+        ow = out.width() / (out.devicePixelRatio() or 1.0)
+        oh = out.height() / (out.devicePixelRatio() or 1.0)
+        # 底图左边留了 3px 防裁切，贴到前缀右端时补回来
+        p.drawPixmap(int(round(x0 + pref_w - 3.0)),
+                     int(round(rect.center().y() - oh / 2.0)), out)
+        p.setOpacity(1.0)
 
     def _draw_knife(self, p, w, h, ang, side):
         pal = self._palette(side, True)
@@ -437,8 +721,10 @@ class FlipButton(QtWidgets.QPushButton):
             return
         if abs(ang) < 1e-4:
             # 静止：直接画（字最清楚，hover / 扫光只在这里出现）
-            hv = self._hv if (side == "front" and self.isEnabled()) else 0.0
-            self._draw_face(p, w, h, side, pal, hv, 1.0, now=now)
+            # 背面同 Tk：hv 照常生效（迁移中按钮 disabled，红面也要能提亮）
+            hv = self._hv if (side == "back" or self.isEnabled()) else 0.0
+            self._draw_face(p, w, h, side, pal, hv, 1.0, now=now,
+                            show_bar=not animating)
             p.end()
             return
         # 翻转中：整面先画进图，再按透视四边形贴上去（真透视，不是压扁）
@@ -453,7 +739,8 @@ class FlipButton(QtWidgets.QPushButton):
         c = abs(math.cos(ang))
         text_alpha = _clamp((c - _TEXT_LO) / (_TEXT_HI - _TEXT_LO))
         self._draw_face(ip, w, h, side, pal, 0.0, text_alpha,
-                        shade=abs(math.sin(ang)) * _SHADE_MAX, now=now)
+                        shade=abs(math.sin(ang)) * _SHADE_MAX, now=now,
+                        show_bar=False)
         ip.end()
         src = QtGui.QPolygonF([QtCore.QPointF(0, 0), QtCore.QPointF(w, 0),
                                QtCore.QPointF(w, h), QtCore.QPointF(0, h)])

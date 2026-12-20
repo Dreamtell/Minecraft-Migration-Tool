@@ -9,6 +9,8 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
 
+from _testcfg import install_qt_autorelease  # noqa: E402
+install_qt_autorelease()
 from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 from ui.qt_main.log_overview import LogOverview  # noqa: E402
 
@@ -129,6 +131,33 @@ class LogOverviewTests(unittest.TestCase):
         self.assertIs(overview._pixmap, cached)
         self.assertFalse(overview._refresh_timer.isActive())
 
+    def test_theme_reuses_layout_unless_size_or_log_changed(self):
+        _host, editor, overview = self.make(["info", "error"], {1: 3})
+        rows = overview._segments
+        overview.set_theme(dict(THEME, log_error_fg="#a12345"))
+        self.assertIs(overview._segments, rows)
+        for width in (96, 14):
+            overview.setFixedWidth(width)
+            overview.set_theme(THEME)
+            self.assertEqual(overview._snap(self.marker_for(overview, 1)[0]), (1, 3))
+            self.assertEqual(len(overview._segments), 2 if width == 96 else 1)
+        editor.clear()
+        overview.set_theme(THEME)
+        self.assertEqual(overview._segments, [])
+        self.assertEqual(overview._markers, [])
+
+    def test_switch_right_after_replacing_log_with_same_length_page(self):
+        _host, editor, overview = self.make(["1111", "2222"], {0: 2, 1: 3})
+        overview.setFixedWidth(96)
+        overview._rebuild()
+        editor.setPlainText("3333\n4444\n")
+        editor.document().findBlockByNumber(1).setUserState(4)
+        overview.set_theme(dict(THEME, log_success_fg="#33aa77"))
+        self.assertEqual([(i, state) for _, i, state in overview._markers], [(1, 4)])
+        first_frame = overview._pixmap.toImage()
+        overview._rebuild()
+        self.assertEqual(first_frame, overview._pixmap.toImage())
+
     def test_dragging_viewport_scrolls_without_rebuilding_map(self):
         _host, editor, overview = self.make(["line %d" % i for i in range(200)], {30: 2})
         box = overview._viewport_box()
@@ -163,6 +192,86 @@ class LogOverviewTests(unittest.TestCase):
         overview._rebuild()
         self.assertEqual(self.marker_for(overview, 14)[2], 5)
         self.assertTrue(all(block_no < 70 for _y, block_no, _state in overview._markers))
+
+
+class EmbeddedOverviewTests(unittest.TestCase):
+    """放大日志窗里嵌一条总览:宽度可配、整份 HTML 重灌后标记还在。"""
+
+    def test_embedded_overview_accepts_a_width_and_survives_set_html(self):
+        host = QtWidgets.QWidget()
+        layout = QtWidgets.QHBoxLayout(host)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        source = QtWidgets.QTextEdit()
+        source.setPlainText("\n".join("line %d" % i for i in range(300)) + "\n")
+        block = source.document().findBlockByNumber(120)
+        block.setUserState(3)
+        block = source.document().findBlockByNumber(240)
+        block.setUserState(2)
+
+        editor = QtWidgets.QTextEdit()
+        editor.setReadOnly(True)
+        overview = LogOverview(editor, {**THEME, "log_bg": "#1e1e1e"},
+                               host, width=120)
+        layout.addWidget(editor, 1)
+        layout.addWidget(overview)
+        host.resize(520, 240)
+        host.show()
+        self.addCleanup(host.close)
+        self.addCleanup(host.deleteLater)
+        pump(120)
+
+        # 放大窗就是这样把主日志整份灌进来的(会连带 -qt-user-state 一起复制)
+        editor.setHtml(source.document().toHtml())
+        pump(150)
+        overview._rebuild()
+        self.assertEqual(overview.width(), 120)
+        self.assertEqual({item[1] for item in overview._markers}, {120, 240})
+
+    def test_row_helper_wraps_editor_and_overview(self):
+        """放大日志窗要用的一行封装：编辑器 + 右侧总览列。"""
+        from ui.qt_main.log_overview import row_with_overview
+        editor = QtWidgets.QTextEdit()
+        row, overview = row_with_overview(editor, THEME, width=96)
+        self.addCleanup(row.deleteLater)
+        layout = row.layout()
+        self.assertEqual(layout.count(), 2)
+        self.assertIs(layout.itemAt(0).widget(), editor)
+        self.assertIs(layout.itemAt(1).widget(), overview)
+        self.assertEqual(overview.width(), 96)
+        self.assertIs(overview.parentWidget(), row)
+
+    def test_wide_mode_paints_level_colors(self):
+        host = QtWidgets.QWidget()
+        layout = QtWidgets.QHBoxLayout(host)
+        editor = QtWidgets.QTextEdit()
+        editor.setPlainText("\n".join(
+            ("ERROR boom" if i == 40 else "line %d" % i) for i in range(120)) + "\n")
+        editor.document().findBlockByNumber(40).setUserState(3)
+        overview = LogOverview(editor, {**THEME, "log_bg": "#1e1e1e"},
+                               host, width=120)
+        layout.addWidget(editor, 1)
+        layout.addWidget(overview)
+        host.resize(520, 240)
+        host.show()
+        self.addCleanup(host.close)
+        self.addCleanup(host.deleteLater)
+        pump(150)
+        overview._rebuild()
+        image = overview.grab().toImage()
+        want = QtGui.QColor(THEME["log_error_fg"])
+        found = False
+        for y in range(image.height()):
+            for x in range(image.width()):
+                c = image.pixelColor(x, y)
+                if (abs(c.red() - want.red()) <= 8
+                        and abs(c.green() - want.green()) <= 8
+                        and abs(c.blue() - want.blue()) <= 8):
+                    found = True
+                    break
+            if found:
+                break
+        self.assertTrue(found, "宽总览里应该能看见错误行的色块")
 
 
 if __name__ == "__main__":

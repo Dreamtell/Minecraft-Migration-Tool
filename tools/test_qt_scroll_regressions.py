@@ -13,6 +13,8 @@ _temp=tempfile.TemporaryDirectory(prefix='mctool-qt-scroll-')
 os.environ['MCTOOL_CONFIG']=str(Path(_temp.name)/'config.json')
 
 from _testcfg import use_config as _use_config   # noqa: E402
+from _testcfg import install_qt_autorelease  # noqa: E402
+install_qt_autorelease()
 _CFG_PATH = os.environ["MCTOOL_CONFIG"]
 
 
@@ -65,6 +67,83 @@ class QtScrollTests(unittest.TestCase):
         self.assertEqual(self.view._sw_last,old)
         self.assertEqual(self.view._sw_timer.timerId(),timer_id)
 
+    def test_card_hover_reuses_action_glyphs_at_the_same_scale_and_color(self):
+        from ui.qt_big_view import CardDelegate
+        from ui import qt_button_icons as icons
+        with mock.patch.object(icons.time, 'perf_counter', return_value=1.0):
+            for _, glyph in CardDelegate.ACTIONS:
+                glyph = glyph.rstrip('\ufe0f')
+                icon = icons._sprite(glyph, 25, '#222222')
+                self.assertFalse(icon.isNull())
+                key = icon.cacheKey()
+                self.assertEqual(key, icons._sprite(glyph, 25, '#222222').cacheKey())
+                self.assertNotEqual(key, icons._sprite(glyph, 25, '#ffffff').cacheKey())
+                self.assertNotEqual(key, icons._sprite(glyph, 30, '#222222').cacheKey())
+
+    def test_scroll_uses_current_screen_period_and_respects_cap_on_restart(self):
+        with mock.patch.object(anim, 'refresh_hz', return_value=144) as refresh, \
+                mock.patch.object(anim, 'FPS_CAP', 0):
+            self.view.wheelEvent(self.event(angle=-120))
+            timer = self.view._sw_timer
+            refresh.assert_called_once_with(self.view)
+            self.assertEqual(timer._period, round(1e9 / 144))
+            target = self.view._sw_target
+            refresh.return_value = 59.94
+            self.view._sw_step()
+            self.assertEqual(timer._period, round(1e9 / 59.94))
+            self.assertEqual(self.view._sw_target, target)
+            self.view._sw_cancel()
+            refresh.return_value = 240
+            anim.FPS_CAP = 165
+            self.view.wheelEvent(self.event(angle=-120))
+            self.assertEqual(timer._period, round(1e9 / 165))
+            self.assertTrue(timer.isActive())
+
+    def test_native_clock_keeps_fractional_deadlines_and_skips_missed_frames(self):
+        from ui import qt_scroll_clock as clock
+        notifier, kernel = mock.Mock(), mock.Mock()
+        native = notifier, kernel, None
+        with mock.patch.object(clock, '_waitable_timer', return_value=native), \
+                mock.patch.object(clock.time, 'perf_counter_ns', return_value=1000000000) as now:
+            timer = clock.ScrollClock(self.view)
+            fired = []
+            timer.timeout.connect(lambda: fired.append(now.return_value))
+            timer.start(240)
+            period = round(1e9 / 240)
+            self.assertEqual(timer._deadline, 1000000000 + period)
+            now.return_value += period + 500000
+            timer._wake()
+            self.assertEqual(timer._deadline, 1000000000 + period * 2)
+            now.return_value += period * 8
+            timer._wake()
+            self.assertGreater(timer._deadline, now.return_value)
+            self.assertEqual(len(fired), 2)
+            timer.stop()
+            timer._wake()
+            self.assertEqual(len(fired), 2)
+            notifier.setEnabled.assert_called_with(False)
+            kernel.CancelWaitableTimer.assert_called_once()
+            timer.start(240)
+            deadline = timer._deadline
+            timer._wake()  # 上一轮迟到的通知
+            self.assertEqual(timer._deadline, deadline)
+            self.assertEqual(len(fired), 2)
+            timer.stop()
+
+    def test_qt_fallback_when_high_resolution_clock_is_unavailable_or_arm_fails(self):
+        from ui import qt_scroll_clock as clock
+        notifier, kernel = mock.Mock(), mock.Mock()
+        kernel.SetWaitableTimer.return_value = 0
+        for native in (None, (notifier, kernel, None)):
+            with mock.patch.object(clock, '_waitable_timer', return_value=native):
+                timer = clock.ScrollClock(self.view)
+                timer.start(240)
+                self.assertTrue(timer._qt.isActive())
+                self.assertEqual(timer.interval(), 4)
+                self.assertEqual(timer._qt.timerType(), QtCore.Qt.PreciseTimer)
+                timer.stop()
+                self.assertFalse(timer.isActive())
+
     def test_same_timestamp_does_not_snap_to_target(self):
         self.view.wheelEvent(self.event(angle=-120))
         cur=self.view._sw_cur
@@ -94,12 +173,12 @@ class QtScrollTests(unittest.TestCase):
         positions=[]
         for dt in (.004,.008,.016):
             self.view._sw_cancel()
-            self.view._sw_active=True
-            self.view._sw_cur=0.0
-            self.view._sw_target=500.0
-            self.view._sw_last=0.0
-            for n in range(1,round(.096/dt)+1):
-                self.view.tick_scroll(n*dt)
+            self.view.verticalScrollBar().setValue(0)
+            self.view.wheelEvent(self.event(angle=-1200))
+            start = self.view._sw_last
+            for n in range(1, round(.096/dt)+1):
+                self.view.tick_scroll(start + n*dt)
+            self.assertTrue(0 < self.view._sw_cur < 10 * self.view.wheel_px())
             positions.append(self.view._sw_cur)
         for position in positions[1:]:
             self.assertAlmostEqual(position,positions[0],places=8)
@@ -127,6 +206,50 @@ class QtScrollTests(unittest.TestCase):
                     self.view._sw_step()
                     self.assertFalse(self.view._sw_timer.isActive())
                     self.assertEqual(anim._hr_holders, self.holds)
+
+    def test_small_reverse_brakes_a_burst_without_restarting_the_clock(self):
+        v = self.view
+        for sign in (-1, 1):
+            v._sw_cancel()
+            v.verticalScrollBar().setValue(500)
+            v.wheelEvent(self.event(angle=-sign * 600))
+            v.tick_scroll(v._sw_last + .022)
+            before, last = v._sw_cur, v._sw_last
+            v.wheelEvent(self.event(angle=sign * 120))
+            self.assertEqual(v._sw_last, last)
+            self.assertEqual(v._sw_velocity, 0)
+            self.assertAlmostEqual(v._sw_target, before - sign * v.wheel_px())
+            v.tick_scroll(last + .016)
+            self.assertLess((v._sw_cur - before) * sign, 0)
+            v.wheelEvent(self.event(pixels=sign * 9))
+            self.assertFalse(v._sw_busy())
+            self.assertFalse(v._sw_timer.isActive())
+
+    def test_shrinking_range_clips_the_target_and_velocity(self):
+        v = self.view
+        bar = v.verticalScrollBar()
+        v.wheelEvent(self.event(angle=-1200))
+        v.tick_scroll(v._sw_last + .022)
+        limit = bar.value() + 15
+        bar.setMaximum(limit)
+        for _ in range(12):
+            v.tick_scroll(v._sw_last + .01)
+            self.assertLessEqual(v._sw_cur, limit)
+        self.assertEqual(v._sw_target, limit)
+        self.assertFalse(v._sw_busy())
+        v.wheelEvent(self.event(angle=120))
+        self.assertLess(v._sw_target, limit)
+
+    def test_stalled_text_frame_does_not_catch_up_all_at_once(self):
+        v = self.view
+        with mock.patch.object(anim, "refresh_hz", return_value=144):
+            v.wheelEvent(self.event(angle=-120))
+            v.tick_scroll(v._sw_last + .022)
+            before = v._sw_cur
+            with mock.patch("ui.qt_big_view.time.perf_counter", return_value=v._sw_last + .04):
+                v.tick_scroll()
+            self.assertGreater(v._sw_cur, before)
+            self.assertLess(v._sw_cur - before, v.wheel_px() * .13)
 
     def test_reverse_wheel_reaches_signed_total(self):
         self.view.wheelEvent(self.event(angle=-1200))

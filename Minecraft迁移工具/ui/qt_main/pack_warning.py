@@ -75,9 +75,12 @@ class _LinkLabel(QtWidgets.QLabel):
     def __init__(self, text, color, hover_bg, bg, parent=None):
         super().__init__(text, parent)
         self._style = "color: %s; background: %s; text-decoration: underline; padding: 2px 4px;"
-        self._color, self._hover, self._bg = color, hover_bg, bg
-        self.setStyleSheet(self._style % (color, bg))
+        self.set_colors(color, hover_bg, bg)
         self.setCursor(QtCore.Qt.PointingHandCursor)
+
+    def set_colors(self, color, hover_bg, bg):
+        self._color, self._hover, self._bg = color, hover_bg, bg
+        self.setStyleSheet(self._style % (color, hover_bg if self.underMouse() else bg))
 
     def enterEvent(self, e):
         self.setStyleSheet(self._style % (self._color, self._hover))
@@ -104,9 +107,10 @@ class PackWarningBar(QtWidgets.QFrame):
         self._get_paths = get_paths or (lambda: ("", ""))
         self._collapsed = bool(collapsed)
         self._dialog = None
-        self._copy_label = None
+        self._copied = False
         self.setObjectName("packWarningBar")
         self._build()
+        self._apply_colors()
 
     # ---------- 状态 ----------
     def is_collapsed(self):
@@ -121,42 +125,40 @@ class PackWarningBar(QtWidgets.QFrame):
             self.collapsed_changed.emit(collapsed)
 
     def set_dark(self, dark):
-        self._dark = bool(dark)
-        self._build()
-        if self._dialog is not None:
-            self._dialog.close()
+        if self._dark != bool(dark):
+            self._dark = bool(dark)
+            self._apply_colors()
 
-    # ---------- 横幅 ----------
-    def _build(self):
-        old = self.layout()
-        if old is not None:
-            while old.count():
-                item = old.takeAt(0)
-                if item.widget() is not None:
-                    item.widget().deleteLater()
-            QtWidgets.QWidget().setLayout(old)     # 摘下旧布局，下面才能装新的
+    def _apply_colors(self):
         c = palette(self._dark)
         self.setStyleSheet(
             "QFrame#packWarningBar { background: %s; border: 1px solid %s;"
             " border-left: 4px solid %s; }" % (c["bg"], c["edge"], c["edge"]))
+        self._icon.setStyleSheet(
+            "color: %s; font-size: 14pt; background: transparent; border: none;" % c["icon"])
+        self._text.setStyleSheet("color: %s; background: transparent; border: none;" % c["text"])
+        self._copy_label.set_colors(c["edge" if self._copied else "main"], c["hover"], c["bg"])
+        self._fold.set_colors(c["weak"], c["hover"], c["bg"])
+        if self._dialog is not None:
+            self._dialog.apply_colors(c)
+
+    def _build(self):
+        c = palette(self._dark)
         row = QtWidgets.QHBoxLayout(self)
         row.setContentsMargins(10, 6, 10, 6)
-        icon = QtWidgets.QLabel("⚠")
-        icon.setStyleSheet("color: %s; font-size: 18px; background: transparent; border: none;"
-                           % c["icon"])
-        icon.setAlignment(QtCore.Qt.AlignTop)
-        row.addWidget(icon)
-        text = QtWidgets.QLabel(tr(BANNER_TEXT))
-        text.setWordWrap(True)
-        text.setStyleSheet("color: %s; background: transparent; border: none;" % c["text"])
-        row.addWidget(text, 1)
+        self._icon = QtWidgets.QLabel("⚠")
+        self._icon.setAlignment(QtCore.Qt.AlignTop)
+        row.addWidget(self._icon)
+        self._text = QtWidgets.QLabel(tr(BANNER_TEXT))
+        self._text.setWordWrap(True)
+        row.addWidget(self._text, 1)
         side = QtWidgets.QVBoxLayout()
         self._copy_label = _LinkLabel(tr("复制 AI 提示词"), c["main"], c["hover"], c["bg"])
         self._copy_label.clicked.connect(self.copy_prompt)
-        fold = _LinkLabel(tr("收起 ▴"), c["weak"], c["hover"], c["bg"])
-        fold.clicked.connect(lambda: self.set_collapsed(True))
+        self._fold = _LinkLabel(tr("收起 ▴"), c["weak"], c["hover"], c["bg"])
+        self._fold.clicked.connect(lambda: self.set_collapsed(True))
         side.addWidget(self._copy_label)
-        side.addWidget(fold)
+        side.addWidget(self._fold)
         side.addStretch()
         row.addLayout(side)
 
@@ -175,15 +177,16 @@ class PackWarningBar(QtWidgets.QFrame):
             return
         c = palette(self._dark)
         lbl.setText(tr("已复制 ✓"))
-        lbl._color = c["edge"]
-        lbl.setStyleSheet(lbl._style % (c["edge"], c["bg"]))
+        self._copied = True
+        lbl.set_colors(c["edge"], c["hover"], c["bg"])
 
         def restore():
             try:
                 lbl.setText(tr("复制 AI 提示词"))
-                lbl._color = c["main"]
-                lbl.setStyleSheet(lbl._style % (c["main"], c["bg"]))
-            except RuntimeError:        # 横幅在 1.6 秒内被重建了
+                self._copied = False
+                colors = palette(self._dark)
+                lbl.set_colors(colors["main"], colors["hover"], colors["bg"])
+            except RuntimeError:        # 窗口已经关闭
                 pass
         QtCore.QTimer.singleShot(1600, restore)
 
@@ -202,18 +205,23 @@ class PackWarningBar(QtWidgets.QFrame):
         fit_window(dlg, 520, 280, 640, 380)
         v = QtWidgets.QVBoxLayout(dlg)
         head = QtWidgets.QFrame()
-        head.setStyleSheet("QFrame { background: %s; border: 1px solid %s; }"
-                           % (c["bg"], c["edge"]))
         hrow = QtWidgets.QHBoxLayout(head)
         icon = QtWidgets.QLabel("⚠")
-        icon.setStyleSheet("color: %s; font-size: 22px; border: none;" % c["icon"])
         hrow.addWidget(icon)
         col = QtWidgets.QVBoxLayout()
         title = QtWidgets.QLabel(tr("整合包更新提醒"))
-        title.setStyleSheet("color: %s; font-weight: bold; font-size: 14px; border: none;"
-                            % c["text"])
         sub = QtWidgets.QLabel(tr("这条提醒不能关闭，只能收起成一个 ⚠ 图标"))
-        sub.setStyleSheet("color: %s; font-size: 11px; border: none;" % c["weak"])
+
+        def apply_colors(colors):
+            head.setStyleSheet("QFrame { background: %s; border: 1px solid %s; }"
+                               % (colors["bg"], colors["edge"]))
+            icon.setStyleSheet("color: %s; font-size: 18pt; border: none;" % colors["icon"])
+            title.setStyleSheet("color: %s; font-weight: bold; font-size: 11pt; border: none;"
+                                % colors["text"])
+            sub.setStyleSheet("color: %s; font-size: 8pt; border: none;" % colors["weak"])
+
+        dlg.apply_colors = apply_colors
+        apply_colors(c)
         col.addWidget(title)
         col.addWidget(sub)
         hrow.addLayout(col, 1)

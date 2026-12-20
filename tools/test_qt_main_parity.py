@@ -17,6 +17,8 @@ os.environ["MCTOOL_LANG"] = "zh"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
 
 from _testcfg import use_config as _use_config   # noqa: E402
+from _testcfg import install_qt_autorelease  # noqa: E402
+install_qt_autorelease()
 _CFG_PATH = os.environ["MCTOOL_CONFIG"]
 
 
@@ -88,14 +90,33 @@ class MainWindowTests(unittest.TestCase):
         pump(30)
 
     def _finish(self, success=True, err="", silent=False):
-        self.w._silent_run = silent
-        self.w._worker_thread = None
-        self.w._progress_dialog = None
+        info, crit, notify, _log = self._finish_direct(success, err, silent=silent)
+        return info, crit, notify
+
+    def _finish_direct(self, success=True, err="", silent=False, dry_run=True,
+                       elapsed=None, total_files=0, target=""):
+        """只驱动收尾 `_on_migration_finished`,不真跑迁移(worker/线程/进度窗全置空)。
+
+        `dry_run=False` 才算「真跑过一次」——只有这条路会弹自绘完成卡片
+        (见 window._on_migration_finished 的 _mig_dry_run 分支);给 `elapsed` 就把起点
+        拨回去,卡片上的「耗时」才有确定值。日志也一并 mock 掉,测试不去碰会话日志文件。
+        """
+        w = self.w
+        w._silent_run = silent
+        w._worker_thread = None
+        w._progress_dialog = None
+        w._mig_dry_run = dry_run
+        w._mig_total_files = total_files
+        w._mig_started_at = (None if elapsed is None
+                             else time.perf_counter() - float(elapsed))
+        w._failed_items = []
+        w.target_path = target
         with mock.patch.object(QtWidgets.QMessageBox, "information") as info, \
                 mock.patch.object(QtWidgets.QMessageBox, "critical") as crit, \
-                mock.patch.object(self.w, "_notify") as notify:
-            self.w._on_migration_finished(success, err)
-        return info, crit, notify
+                mock.patch.object(w, "_notify") as notify, \
+                mock.patch.object(w, "log") as log:
+            w._on_migration_finished(success, err)
+        return info, crit, notify, log
 
     def test_silent_run_skips_message_boxes_but_notifies(self):
         info, crit, notify = self._finish(True, silent=True)
@@ -106,12 +127,73 @@ class MainWindowTests(unittest.TestCase):
         crit.assert_not_called()
         self.assertEqual(notify.call_count, 1)
 
-    def test_normal_run_still_shows_message_boxes(self):
-        info, crit, notify = self._finish(True, silent=False)
-        info.assert_called_once()
+    def test_notice_matches_task_and_current_tray_state(self):
+        for dry in (True, False):
+            for silent, tray in ((True, False), (True, True), (False, True)):
+                for success in (False, True):
+                    with self.subTest(dry=dry, silent=silent, tray=tray, success=success):
+                        self.w._hidden_in_tray = tray
+                        _, _, notify, _ = self._finish_direct(success, silent=silent, dry_run=dry)
+                        notify.assert_called_once()
+                        title, body = notify.call_args.args
+                        self.assertIn("模拟运行" if dry else "迁移", title)
+                        self.assertIn("✅" if success else "⚠", title)
+                        self.assertEqual("未改动游戏文件" in body, dry)
+                        self.assertEqual("托盘" in body, tray)
+                        self.assertNotIn("后台", body)
+                        self.assertIn("执行日志", body)
+                        self.assertFalse(self.w._silent_run)
+        self.w._hidden_in_tray = False
+        self._finish_direct(False, silent=False, dry_run=True)[2].assert_not_called()
+
+    def test_dry_run_completion_logs_and_shows_no_card(self):
+        """模拟运行跑完:不弹任何窗口,只有日志里那行「模拟运行完成」。"""
+        info, crit, notify, log = self._finish_direct(True, dry_run=True, total_files=7)
+        info.assert_not_called()
+        crit.assert_not_called()
+        # 卡片引用是懒建的(只有 _show_migration_done 里才赋值),没有 = 没弹过
+        self.assertIsNone(getattr(self.w, "_done_card", None), "模拟运行不该弹卡片")
+        消息 = [str(c.args[0]) for c in log.call_args_list if c.args]
+        self.assertTrue(any("模拟运行完成" in m for m in 消息), 消息)
+        self.assertNotIn("✅ 迁移完成", 消息)
+
+    def test_completion_shows_a_card_instead_of_message_box(self):
+        """真跑完不再弹原生 QMessageBox.information,改成自绘完成卡片。
+
+        原用例的意思是「完成时用户要看得到反馈」,只是反馈换了载体 —— 这里逐项核对
+        卡片上该有的东西(文件数 / 耗时 / 失败数 / 目标 + 两颗按钮)。
+        """
+        info, crit, notify, log = self._finish_direct(
+            True, dry_run=False, elapsed=1.0, total_files=42,
+            target=str(Path(_tmp.name) / "tgt-done"))
+        info.assert_not_called()                                # 原生框已经换成卡片
+        crit.assert_not_called()
         notify.assert_not_called()                              # 窗口没在托盘 → 不发通知
-        info, crit, notify = self._finish(False, "boom", silent=False)
+        self.assertTrue(any("迁移完成" in str(c.args[0])
+                            for c in log.call_args_list if c.args))
+        card = getattr(self.w, "_done_card", None)
+        self.assertIsNotNone(card, "真跑完却没弹完成卡片")
+        try:
+            self.assertTrue(card.isVisible())                    # 可见的反馈,不是只写日志
+            文字 = "\n".join(l.text() for l in card.findChildren(QtWidgets.QLabel))
+            for 片段 in ("迁移文件", "42 个", "耗时", "1.0 秒", "失败", "0 个",
+                        "目标", "tgt-done"):
+                self.assertIn(片段, 文字)
+            按钮 = [b.text() for b in card._buttons]
+            self.assertIn("📂 打开目标文件夹", 按钮)
+            self.assertIn("关闭", 按钮)
+        finally:
+            card.hide()
+            self.w._done_card = None
+            card.deleteLater()
+            pump(20)
+
+    def test_failure_still_uses_message_box(self):
+        """失败路径没改:仍然走 QMessageBox.critical,不弹完成卡片。"""
+        info, crit, notify, _log = self._finish_direct(False, "boom", dry_run=False)
         crit.assert_called_once()
+        info.assert_not_called()
+        self.assertIsNone(getattr(self.w, "_done_card", None))
 
     def test_progress_dialog_closes_after_hold_on_success(self):
         from ui.qt_main.migration import ProgressDialog
@@ -179,8 +261,106 @@ class MainWindowTests(unittest.TestCase):
         self.assertTrue(v["rename_migrated_mods"])
         self.assertEqual(v["rename_marker"], "✦")
         self.assertTrue(v["silent_background"])
-        d.rename_check.setChecked(False)
-        self.assertFalse(d.marker_combo.isEnabled())             # 没开标记时符号选择灰掉
+        # 新契约：没有「确定/取消」，开关一按就立刻落到主窗口并写进配置
+        self.assertTrue(d.rename_switch.isChecked())
+        d.rename_switch.toggle()
+        self.assertFalse(d.values()["rename_migrated_mods"])
+        self.assertFalse(self.w.config["rename_migrated_mods"])
+        self.assertFalse(_cfg.load_raw_config()["rename_migrated_mods"])
+        # 预览行同 Tk：关着也把符号画出来，方便先挑
+        self.w.config["rename_migrated_mods"] = False
+        d2 = SettingsDialog(self.w, self.w.config)
+        self.assertIn("✦", d2.marker_preview.text())
+        self.assertIn("create-1.20.1-6.0.9.jar", d2.marker_preview.text())
+        # 按开关 / 换符号都要当场刷新预览（Tk 的 _toggle_rename_marker / _set_rename_marker）
+        d2.rename_switch.toggle()
+        self.assertIn("已开启", d2.marker_preview.text())
+        d2.marker_seg.setValue("NEW_", emit=True)
+        self.assertIn("NEW_", d2.marker_preview.text())
+
+    def test_open_link_reports_success_and_failure(self):
+        """Tk 的 open_link 成功给提示、失败弹错误框；Qt 不能默默吞掉。"""
+        from ui.qt_main.settings import SettingsDialog
+        d = SettingsDialog(self.w, self.w.config)
+        toasts = []
+        with mock.patch.object(self.w, "toast", lambda *a, **k: toasts.append(a[0])), \
+                mock.patch("webbrowser.open", return_value=True):
+            d.open_link("https://example.com")
+        self.assertTrue(any("example.com" in t for t in toasts))
+        with mock.patch("webbrowser.open", side_effect=OSError("没默认浏览器")), \
+                mock.patch.object(QtWidgets.QMessageBox, "warning") as warn:
+            d.open_link("https://example.com")
+        self.assertEqual(warn.call_count, 1)
+        self.assertIn("没默认浏览器", warn.call_args[0][2])
+
+    def test_settings_window_is_a_non_modal_singleton(self):
+        """同 Tk 的 open_settings：已经开着就聚焦，不重复开；设置开着也能操作主窗口。"""
+        self.w._open_settings()
+        d1 = self.w._settings_dlg
+        self.assertIsNotNone(d1)
+        self.assertFalse(d1.isModal())
+        self.w._open_settings()
+        self.assertIs(self.w._settings_dlg, d1)              # 没有开第二个
+        d1.close()
+        QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
+        pump(20)
+        self.assertIsNone(self.w._settings_dlg)              # 关掉后引用被清空
+        self.w._open_settings()
+        self.assertIsNot(self.w._settings_dlg, d1)           # 下次能重开
+
+    def test_language_switch_restarts_after_a_short_delay(self):
+        """同 Tk：写目标语言 → 提示「正在重启…」→ 650ms 后才真正重启（界面不当场翻）。"""
+        from ui.qt_main.settings import SettingsDialog
+        calls, toasts = [], []
+        self.w.restart_app = lambda: calls.append(1)
+        # 这个用例真会写 language=en；用完必须还原，否则后面的用例建窗口时
+        # 按配置把 i18n 切成英文，断言里的中文文案全对不上。
+        self.addCleanup(_cfg.save_raw_config, {"language": "zh"})
+        d = SettingsDialog(self.w, self.w.config)
+
+        class _Box:
+            Question = 0
+            AcceptRole = object()
+            RejectRole = object()
+
+            def __init__(self, *a, **k):
+                self._buttons, self._clicked = {}, None
+
+            def setIcon(self, *a):
+                pass
+
+            def setWindowTitle(self, *a):
+                pass
+
+            def setText(self, *a):
+                pass
+
+            def addButton(self, text, role):
+                self._buttons[text] = object()
+                return self._buttons[text]
+
+            def setDefaultButton(self, b):
+                pass
+
+            def exec(self):
+                self._clicked = [v for k, v in self._buttons.items()
+                                 if "重启" in k and "稍后" not in k][0]
+
+            def clickedButton(self):
+                return self._clicked
+
+        with mock.patch.object(self.w, "toast", lambda *a, **k: toasts.append(a[0])), \
+                mock.patch("ui.qt_main.settings.QtWidgets.QMessageBox", _Box):
+            d._change_language("en")
+        self.assertEqual(calls, [])                          # 不是立刻重启
+        self.assertTrue(any("正在重启" in t for t in toasts))
+        self.assertEqual(_cfg.load_raw_config().get("language"), "en")
+        pump(750)
+        self.assertEqual(calls, [1])
+
+    def test_top_bar_matches_tk(self):
+        """Tk 顶栏只有 ⚙ 和主题按钮；「界面按钮」只在设置窗（第 4 页）。"""
+        self.assertFalse(hasattr(self.w, "buttons_btn"))
 
     def test_force_foreground_never_raises_and_is_called_on_show(self):
         with mock.patch.object(self.w, "_force_foreground") as ff:
@@ -282,7 +462,8 @@ class ScrollSpeedTests(unittest.TestCase):
             CFG.write_text('{"language":"zh","theme":"dark","net_float_on":false}', encoding="utf-8")
 
     def _travel(self, level, steps=6):
-        """一格滚轮后推进固定时长,返回已走的距离:档位越快,走得越远。"""
+        """一格滚轮后推进固定时长，返回走完的百分比（不依赖字体行高）。"""
+        from PySide6.QtTest import QTest
         from ui.qt_big_view import SmoothTextEdit
         self.SW.set_speed(level)
         v = SmoothTextEdit()
@@ -290,16 +471,12 @@ class ScrollSpeedTests(unittest.TestCase):
         v.setPlainText(chr(10).join(str(n) for n in range(2000)))
         v.show()
         APP.processEvents()
-        v._sw_setup()
-        self.SW.set_speed(level)                      # _sw_setup 可能重读配置,这里以测试给的档位为准
         v.verticalScrollBar().setValue(1000)
-        v._sw_cur = v._sw_target = 1000.0
-        v._sw_target = 1000.0 + 100.0
-        v._sw_active = True
-        v._sw_last = 0.0
+        QTest.wheelEvent(v.windowHandle(), QtCore.QPoint(20, 20), QtCore.QPoint(0, -120))
+        start = v._sw_last
         for n in range(1, steps + 1):
-            v.tick_scroll(n * 0.008)
-        moved = v._sw_cur - 1000.0
+            v.tick_scroll(start + n * 0.008)
+        moved = 100 * (v._sw_cur - 1000.0) / v.wheel_px()
         v._sw_cancel()
         v.close()
         v.deleteLater()
@@ -311,26 +488,11 @@ class ScrollSpeedTests(unittest.TestCase):
         self.assertLess(moved[0], moved[2])
         self.assertLess(moved[2], moved[4])
 
-    def test_default_level_matches_the_original_curve(self):
-        """第 3 档 = GLIDE_SCALE 1.0 = 改动前的曲线(不能因为接了档位就改掉默认手感)。"""
-        self.SW.set_speed(3)
-        ease, frame, dt = self.SW.WHEEL_EASE, self.SW.WHEEL_FRAME_S, 0.008
-        expect = 100.0 * (1.0 - (1.0 - ease) ** (dt / frame))
-        from ui.qt_big_view import SmoothTextEdit
-        v = SmoothTextEdit()
-        v.resize(400, 200)
-        v.setPlainText(chr(10).join(str(n) for n in range(2000)))
-        v.show()
-        APP.processEvents()
-        v._sw_setup()
-        self.SW.set_speed(3)
-        v.verticalScrollBar().setValue(1000)
-        v._sw_cur, v._sw_target, v._sw_active, v._sw_last = 1000.0, 1100.0, True, 0.0
-        v.tick_scroll(dt)
-        self.assertAlmostEqual(v._sw_cur - 1000.0, expect, places=6)
-        v._sw_cancel()
-        v.close()
-        v.deleteLater()
+    def test_default_level_glides_over_the_full_duration(self):
+        """第 3 档：起步不跳，56ms 走一半，112ms 精确到位。"""
+        self.assertTrue(0 < self._travel(3, steps=1) < 5)
+        self.assertAlmostEqual(self._travel(3, steps=7), 50.0, places=6)
+        self.assertEqual(self._travel(3, steps=14), 100.0)
 
 
 class ScrollSpeedSettingsTests(unittest.TestCase):
@@ -352,13 +514,17 @@ class ScrollSpeedSettingsTests(unittest.TestCase):
         from ui.qt_main.settings import SettingsDialog
         self.w.config["scroll_speed"] = 5
         d = SettingsDialog(self.w, self.w.config)
-        self.assertEqual(d.scroll_speed_spin.value(), 5)
+        self.assertEqual(d.scroll_stepper.value(), 5)
         self.assertEqual(d.values()["scroll_speed"], 5)
-        d.scroll_speed_spin.setValue(2)
+        d.scroll_stepper.setValue(2)
         self.assertEqual(d.values()["scroll_speed"], 2)
-        self.assertEqual((d.scroll_speed_spin.minimum(), d.scroll_speed_spin.maximum()), (1, 5))
+        # 范围 1–5：步进器自己夹住越界值
+        d.scroll_stepper.setValue(9)
+        self.assertEqual(d.scroll_stepper.value(), 5)
+        d.scroll_stepper.setValue(0)
+        self.assertEqual(d.scroll_stepper.value(), 1)
         self.w.config["scroll_speed"] = "坏值"                  # 配置里是脏数据 → 回默认 3,不抛
-        self.assertEqual(SettingsDialog(self.w, self.w.config).scroll_speed_spin.value(), 3)
+        self.assertEqual(SettingsDialog(self.w, self.w.config).scroll_stepper.value(), 3)
 
     def test_apply_settings_takes_effect_immediately_and_persists(self):
         from ui.qt_big_view import _SmoothWheel

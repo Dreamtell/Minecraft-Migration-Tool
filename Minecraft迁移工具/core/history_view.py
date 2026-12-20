@@ -82,7 +82,11 @@ def result_kind(rec):
 
 
 def failed_count(rec):
-    """lists.failed 里有几条(没有或不是列表时为 0)。"""
+    """明细最多存 100 条；旧档案结合各类别统计还原实际失败数。"""
     lists = (rec or {}).get("lists")
     failed = lists.get("failed") if isinstance(lists, dict) else None
-    return len(failed) if isinstance(failed, list) else 0
+    total = (rec or {}).get("failed_count")
+    if type(total) is int and total >= 0:
+        return total
+    return max(len(failed) if isinstance(failed, list) else 0,
+               sum(max(0, row[3]) for row in stat_rows(rec)))

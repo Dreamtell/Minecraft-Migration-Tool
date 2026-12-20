@@ -10,7 +10,7 @@ from utils.i18n import trp
 _PART_LABELS = {
     "mods": ("🧩 模组（mods/）", "把 mods 目录整个还原成迁移前的样子"),
     "config": ("⚙️ 配置（config/）", "把 config 目录整个还原成迁移前的样子"),
-    "saves": ("💾 存档（saves/）", "把 saves 目录整个还原成迁移前的样子"),
+    "saves": ("💾 存档（saves/）", "按世界还原，保留其他新增存档"),
     "files": ("📄 根目录文件", "options.txt 这类直接放在实例根目录的文件"),
     "extras": ("📦 「其它文件」清单", "你在「其它文件」页里列的那些条目"),
 }
@@ -150,7 +150,7 @@ def pick_parts(parent, theme, 有无, 默认=None, 记住=False):
         名, 说明 = _PART_LABELS[键]
         数 = int(有无.get(键) or 0)
         文 = trp(名) + (trp("（{0} 项）", 数) if 数 > 0 else "")
-        if 数 < 0:
+        if 数 < 0 and 键 != "saves":
             说明 = "恢复为空或删除迁移新增内容"
         变量们[键] = 做勾选行(壳, 文, trp(说明), 键 in 预选)
 
@@ -176,8 +176,8 @@ def pick_parts(parent, theme, 有无, 默认=None, 记住=False):
             return
         收(选了)
 
-    主 = create_gradient_button(底, trp("↩ 开始回滚"), 开始,
-                                colors=("#d32f2f", "#e53935"), height=32)
+    主 = create_gradient_button(底, trp("回滚影响预览"), 开始,
+                                colors=("#1565c0", "#1976d2"), width=146, height=32)
     主.pack(side="right")
     次 = create_gradient_button(底, trp("取消"), lambda: 收(None),
                                 colors=(色["边"], 色["边"]), height=32)

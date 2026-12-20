@@ -5,9 +5,7 @@
 泵抽),而 Qt 主窗口有自己的事件循环 —— QSystemTrayIcon 直接挂在上面,不需要
 任何轮询,也不依赖 pywin32。
 
-第二实例唤起:Tk 版靠给托盘的 win32 隐藏窗口 PostMessage。Qt 版没有那个窗口,
-改用 QLocalServer(Windows 上是命名管道):已运行的实例监听,新实例连上去发一句
-"show" 就退出。
+第二次启动由 app.py 通知原进程。Qt 直接监听同一用户的 Windows 事件。
 """
 import sys
 from pathlib import Path
@@ -16,57 +14,19 @@ _QT_DIR = Path(__file__).resolve().parent.parent.parent / "_qt"
 if _QT_DIR.is_dir() and str(_QT_DIR) not in sys.path:
     sys.path.insert(0, str(_QT_DIR))
 
-from PySide6 import QtWidgets, QtCore, QtGui, QtNetwork  # noqa: E402
+from PySide6 import QtWidgets, QtCore, QtGui  # noqa: E402
 
 from utils.i18n import tr  # noqa: E402
 
-# 管道名:同一用户下唯一即可(QLocalServer 在 Windows 上自带按用户隔离的前缀)
-SERVER_NAME = "MinecraftMigrationTool-QtMain"
 
+def watch_show_requests(instance, window):
+    """让 Qt 在界面线程处理唤起，不需要轮询，也不依赖托盘可用。"""
+    from shiboken6 import VoidPtr
 
-def request_show_existing(timeout_ms=500):
-    """新实例调用:请已在运行的 Qt 实例把主界面叫出来。成功返回 True。"""
-    sock = QtNetwork.QLocalSocket()
-    sock.connectToServer(SERVER_NAME)
-    if not sock.waitForConnected(timeout_ms):
-        return False
-    sock.write(b"show\n")
-    sock.flush()
-    sock.waitForBytesWritten(timeout_ms)
-    sock.disconnectFromServer()
-    return True
-
-
-class InstanceServer(QtCore.QObject):
-    """已运行实例这边:监听唤起请求,收到 show 就发 show_requested 信号。"""
-
-    show_requested = QtCore.Signal()
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._server = QtNetwork.QLocalServer(self)
-        self._server.newConnection.connect(self._on_conn)
-        # 上次异常退出可能留下同名管道,先清掉再监听
-        QtNetwork.QLocalServer.removeServer(SERVER_NAME)
-        self.ok = self._server.listen(SERVER_NAME)
-
-    def _on_conn(self):
-        sock = self._server.nextPendingConnection()
-        if sock is None:
-            return
-        sock.readyRead.connect(lambda s=sock: self._on_read(s))
-        sock.disconnected.connect(sock.deleteLater)
-
-    def _on_read(self, sock):
-        data = bytes(sock.readAll()).strip()
-        if data == b"show":
-            self.show_requested.emit()
-
-    def close(self):
-        try:
-            self._server.close()
-        except Exception:
-            pass
+    # PySide6 的 HANDLE 绑定需要 VoidPtr，直接传 Python int 会抛 ValueError。
+    watcher = QtCore.QWinEventNotifier(VoidPtr(instance.event), window)
+    watcher.activated.connect(window.show_from_tray)
+    return watcher
 
 
 class QtTray(QtCore.QObject):
@@ -86,6 +46,20 @@ class QtTray(QtCore.QObject):
         super().__init__(parent)
         icon = QtGui.QIcon(icon_path) if icon_path else QtGui.QIcon()
         if icon.isNull():
+            # 先从应用图标取(启动时设的就是 1.ico),再不成就自己再找一遍文件;
+            # 都没有才退系统图标 —— 原来直接退 SP_ComputerIcon,托盘里会变成一台"电脑"
+            app = QtWidgets.QApplication.instance()
+            if app is not None:
+                icon = app.windowIcon()
+        if icon.isNull():
+            try:
+                from ui.qt_main.winstyle import icon_path as _icon_path
+                _p = _icon_path()
+                if _p:
+                    icon = QtGui.QIcon(_p)
+            except Exception:
+                pass
+        if icon.isNull():
             icon = QtWidgets.QApplication.style().standardIcon(
                 QtWidgets.QStyle.SP_ComputerIcon)
         self.tray = QtWidgets.QSystemTrayIcon(icon, self)
@@ -101,8 +75,17 @@ class QtTray(QtCore.QObject):
         act_exit = menu.addAction(tr("退出"))
         act_exit.triggered.connect(self.exit_requested.emit)
         self._menu = menu               # 持有引用,防止被回收
+        self._sync_menu_theme()
+        menu.aboutToShow.connect(self._sync_menu_theme)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._on_activated)
+
+    def _sync_menu_theme(self):
+        # 托盘菜单是独立弹窗，主窗口隐藏后仍须跟随最近一次换色。
+        from ui.qt_main import look
+        theme = getattr(self.parent(), "theme", None)
+        if theme and self._menu.styleSheet() != look.menu_qss(theme):
+            look.style_menu(self._menu, theme)
 
     @staticmethod
     def available():

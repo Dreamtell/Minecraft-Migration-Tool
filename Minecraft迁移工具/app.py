@@ -6,6 +6,23 @@ import ctypes
 import tempfile
 from pathlib import Path
 
+# PyInstaller 打包后 multiprocessing 的子进程会带着 --multiprocessing-fork 重新执行
+# 本入口；必须赶在 Tk/Qt/单实例锁之前把它接住，否则区块扫描的进程池会在子进程里
+# 递归建窗口。源码运行时这一行是空操作。
+import multiprocessing
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
+
+# ---- 崩溃诊断独立子进程入口 ----
+# 崩溃分析要解析几百个 mod JAR 与大量正则规则；跑在主进程 QThread 里会高频争抢
+# Python GIL，拖卡主界面 60fps 动态视频背景。放在独立进程里可彻底隔离 GIL。
+if "--crash-analyse" in sys.argv:
+    try:
+        from core.crash_analyser.runner import run_analysis_subprocess_cli
+    except Exception:
+        sys.exit(2)
+    sys.exit(run_analysis_subprocess_cli())
+
 # ⚠ 必须**在导入其它项目模块之前**就把临时目录定好：只要有任何一个模块在 import 期
 #   调用了 tempfile.mkdtemp()，Python 就会把"解析出来的临时目录"缓存下来，之后再改
 #   tempfile.tempdir 也救不回来（用户 m15432 的 tmpXXXX 目录就是这么掉进程序目录的）。
@@ -33,16 +50,17 @@ if "--splash-child" in sys.argv:
 # ---- Qt 窗口的子进程入口 ----
 # 关键：这条分支要**在 import tkinter 之外**先跑掉，子进程里只有 Qt、没有 Tk
 # （见 ui/qt_host.py 顶部：两个 GUI 库共享主线程会出致命的 GIL 错误）。
-if "--qt-host" in sys.argv:
+# spawn 会以 __mp_main__ 重放入口并继承 --qt-host，扫描进程不能再建一个窗口。
+if __name__ == "__main__" and "--qt-host" in sys.argv:
     try:
         from ui.qt_host import run_host
     except Exception:
         sys.exit(2)
     sys.exit(run_host(sys.argv))
 
-from tendo import singleton
+from utils.single_instance import SingleInstance
 from utils.helpers import (get_icon_path, warm_up_emoji_font, clear_layered_style,
-                           focus_window, force_foreground, trace_exc)
+                           focus_window, trace_exc)
 from utils.config import load_raw_config, save_raw_config
 from winotify import Notification, audio
 
@@ -68,8 +86,8 @@ SPLASH_MIN_SEC = 1.5
 # 出问题时可以用环境变量 DSH_NO_QT_SPLASH=1 关掉，退回进程内闪屏。
 SPLASH_QT = os.environ.get("DSH_NO_QT_SPLASH") != "1"
 
-# 单实例锁的持有者：必须活到进程结束（被回收就释放锁，程序会变成可多开）
-_LOCK_HOLDER = None
+# 只在程序主动重启时等待旧进程交接，不改变普通启动行为。
+_RESTART_FLAG = "--wait-for-instance"
 
 
 def _enable_fatal_log():
@@ -93,7 +111,10 @@ def _enable_fatal_log():
         return None
 
 
-_FATAL_LOG = _enable_fatal_log()
+_IS_MP_CHILD = __name__ == "__mp_main__" or multiprocessing.parent_process() is not None
+# 源码模式下 spawn 子进程会重新执行本模块顶层（frozen 模式由 freeze_support 提前
+# 截住）。子进程不要打开第二份 fatal 日志，也不要去清理程序目录的临时文件夹。
+_FATAL_LOG = None if _IS_MP_CHILD else _enable_fatal_log()
 
 
 def send_toast(title, msg):
@@ -111,9 +132,7 @@ def _准备干净临时目录():
     """把临时目录钉死在一个**我们自己建、确定可写**的地方。
 
     默认走 `%TEMP%` 就够了；但如果 `%TEMP%` 不可写（公司电脑、被清理工具锁住、
-    便携盘上跑），`tempfile` 会**悄悄退回当前目录** —— 于是单实例锁文件
-    （`tendo` 用 `tempfile.gettempdir()` 定位）和 `tempfile.mkdtemp()` 的目录
-    就撒在程序目录里，用户看到的就是"跑一次多出一堆奇怪文件"。
+    便携盘上跑），`tempfile` 会**悄悄退回当前目录**，让临时目录散落在程序目录里。
 
     这里先试 `%TEMP%`，写不进去就换到 `%LOCALAPPDATA%/Minecraft迁移工具/tmp`，
     并把 `TMP`/`TEMP`/`tempfile.tempdir` 一起改过去（子进程、matplotlib 之类也跟着走）。
@@ -167,10 +186,13 @@ def _准备干净临时目录():
 
 
 # 导入期就执行（见上面的注释）：失败也不抛，留 None 走 Python 默认行为
-try:
-    _启动临时目录 = _准备干净临时目录()
-except Exception:
+if _IS_MP_CHILD:
     _启动临时目录 = None
+else:
+    try:
+        _启动临时目录 = _准备干净临时目录()
+    except Exception:
+        _启动临时目录 = None
 
 
 def _清理程序目录里的空临时目录():
@@ -209,13 +231,14 @@ def _清理程序目录里的空临时目录():
     return 删
 
 
-try:
-    _清理程序目录里的空临时目录()
-    import atexit as _atexit
+if not _IS_MP_CHILD:
+    try:
+        _清理程序目录里的空临时目录()
+        import atexit as _atexit
 
-    _atexit.register(_清理程序目录里的空临时目录)
-except Exception:
-    pass
+        _atexit.register(_清理程序目录里的空临时目录)
+    except Exception:
+        pass
 
 
 def _想用Qt主界面():
@@ -235,84 +258,65 @@ def _想用Qt主界面():
     return str(cfg.get("main_window_backend", "tk") or "tk") == "qt"
 
 
-def _重启为纯Tk进程():
-    """Qt 主界面中途失败后的回落：放掉单实例锁，用 MCTOOL_MAIN=tk 另起一个进程，本进程退出。
+def _启动替换进程(*, force_tk=False, as_admin=False):
+    """先启动接班进程。它会等待本进程退出，取消提权或启动失败时原窗口仍持锁。"""
+    import subprocess
+    args = [a for a in sys.argv[1:] if not a.startswith("--qt-host") and a != _RESTART_FLAG]
+    if not getattr(sys, "frozen", False):
+        args.insert(0, os.path.abspath(sys.argv[0]))
+    args.append(_RESTART_FLAG)
+    if as_admin:
+        execute = ctypes.windll.shell32.ShellExecuteW
+        execute.restype = ctypes.c_void_p  # HINSTANCE 在 64 位 Python 中和指针等宽
+        result = execute(None, "runas", sys.executable, subprocess.list2cmdline(args), None, 1)
+        return (result or 0) > 32
+    env = dict(os.environ, MCTOOL_MAIN="tk") if force_tk else None
+    subprocess.Popen([sys.executable, *args], close_fds=True, env=env)
+    return True
 
-    子进程看到 MCTOOL_MAIN=tk 一定走 Tk，不会再试 Qt，所以不会来回重启。
-    """
-    global _LOCK_HOLDER
-    _LOCK_HOLDER = None                     # 放锁：子进程才拿得到
+
+def _重启为纯Tk进程():
+    """Qt 启动失败后另起纯 Tk 进程，不在已加载 Qt 的主线程创建 Tk 窗口。"""
     try:
-        import gc
-        gc.collect()
-    except Exception:
-        pass
-    try:
-        import subprocess
-        参数 = [a for a in sys.argv[1:] if not a.startswith("--qt-host")]
-        if getattr(sys, "frozen", False):
-            命令 = [sys.executable] + 参数
-        else:
-            命令 = [sys.executable, os.path.abspath(sys.argv[0])] + 参数
-        环境 = dict(os.environ, MCTOOL_MAIN="tk")
-        subprocess.Popen(命令, close_fds=True, env=环境)
+        _启动替换进程(force_tk=True)
     except Exception as e:
         trace_exc("app/回落Tk重启", e)
     os._exit(1)
 
 
+def _重启Qt进程():
+    _启动替换进程()
+    os._exit(0)
+
+
 def main():
-    # 单实例检查
-    global _LOCK_HOLDER
-    # 先把临时目录钉在确定可写的地方，锁文件才不会掉到程序目录里（见函数注释）
-    临时 = _启动临时目录 or _准备干净临时目录()
+    if _启动临时目录 is None:
+        _准备干净临时目录()
     # 再清一遍：有些依赖是在我们导入期之后才第一次建临时目录的
     try:
         _清理程序目录里的空临时目录()
     except Exception:
         pass
-    try:
-        # 必须留着这个对象：它被回收就会释放单实例锁，程序就变成"可多开"了。
-        # 放在模块级变量里而不是局部变量，就是为了让它活到进程结束
-        # （顺带也不会被 IDE 当成"赋值了没用"的死变量）。
-        #
-        # ⚠ 显式给 lockfile：tendo 默认把锁放在 `tempfile.gettempdir()` 里，
-        #   虽然上面已经把它指好了，但显式传一次能从根上保证"锁永远不会落在 exe 旁边"。
-        锁名 = os.path.splitext(os.path.abspath(sys.argv[0]))[0].replace(
-            "/", "-").replace(":", "").replace("\\", "-") + "-.lock"
-        _锁路径 = str((临时 or Path(tempfile.gettempdir())) / 锁名)
-        _LOCK_HOLDER = singleton.SingleInstance(lockfile=_锁路径)
-    except singleton.SingleInstanceException:
-        # 已经在跑了：优先请那个实例把主界面叫出来（窗口可能正挂在托盘里，
-        # 这种状态下靠标题 FindWindow + ShowWindow 是叫不动的）
-        try:
-            # 前台锁：别的进程替我们调 SetForegroundWindow 默认会被忽略，
-            # 这里先"授权"给那个实例，它才有资格把窗口抢到前台
-            ctypes.windll.user32.AllowSetForegroundWindow(-1)     # ASFW_ANY
-        except Exception:
-            pass
-        # 已经在跑的可能是 Qt 主界面：先走命名管道叫它（失败不要紧，下面还有 Tk 那条路）
-        if _想用Qt主界面():
-            try:
-                # tray.py 自己会把 _qt 加进 sys.path 再 import PySide6
-                from ui.qt_main.tray import request_show_existing as _qt_show
-                if _qt_show():
-                    sys.exit(0)
-            except SystemExit:
-                raise
-            except Exception:
-                pass
-        from ui import tray as _tray_mod
-        if not _tray_mod.request_show_existing():
-            try:
-                hwnd = ctypes.windll.user32.FindWindowW(
-                    None, "Minecraft 整合包迁移工具 - 增强版 v5")
-                if hwnd:
-                    force_foreground(hwnd)      # 提到最前（不只是 SetForegroundWindow）
-            except Exception:
-                pass
-        sys.exit(0)
 
+    # 重启时旧进程还在撤托盘和关子窗口，给它时间收尾。普通双击立即唤起。
+    restarting = _RESTART_FLAG in sys.argv[1:]
+    if restarting:
+        sys.argv.remove(_RESTART_FLAG)
+    try:
+        instance = SingleInstance.acquire(restarting=restarting)
+    except OSError as e:
+        trace_exc("app/单实例检查", e)
+        ctypes.windll.user32.MessageBoxW(None, i18n.单实例错误(e), "Minecraft Migration Tool", 0x10)
+        sys.exit(1)
+    if instance is None:
+        sys.exit(0)
+    try:
+        _运行主界面(instance)
+    finally:
+        instance.close()
+
+
+def _运行主界面(instance):
     # ---- Qt 主界面分支（配置 main_window_backend == "qt"）----
     # 必须在建 Tk() 之前分流：一旦建了 Tk 根窗口，这个进程就不能再跑 Qt 主循环
     # （两个 GUI 库共享主线程 = HANDOFF 里那个 GIL 致命错误）。
@@ -321,14 +325,15 @@ def main():
         try:
             from ui.qt_main.app_qt import run as _run_qt, qt_available as _qt_ok
             if _qt_ok():
-                sys.exit(_run_qt(icon_path=get_icon_path()))
+                sys.exit(_run_qt(icon_path=get_icon_path(), instance=instance,
+                                 restart_app=_重启Qt进程))
         except SystemExit:
             raise
         except Exception as e:
             trace_exc("app/Qt主界面启动失败，回落Tk", e)
             # PySide6 已经进了本进程（QApplication 可能都建好了）就不能在这里接着建 Tk()：
             # 两个 GUI 库共用主线程 = HANDOFF 里那个 GIL 致命错误。
-            # 这种情况放锁、另起一个强制 Tk 的干净进程，自己退出。
+            # 另起一个强制 Tk 的干净进程，当前进程退出后交接单实例锁。
             if any(m == "PySide6" or m.startswith("PySide6.") for m in sys.modules):
                 _重启为纯Tk进程()
 
@@ -573,14 +578,13 @@ def main():
     poll_id = {"v": None}          # tray_poll 的 after id（退出时要撤掉）
     quitting = {"v": False}
 
-    def notify_task_done(name, detail="", force=False):
+    def notify_task_done(title, detail="", force=False):
         """任务跑完时弹个系统通知。
 
-        force=True 是"后台静默执行"用的：那种模式下没有任何窗口反馈，
-        所以不管界面是不是挂在托盘里都得通知一声。
+        静默执行时即使窗口在前台也通知。标题由任务提供，失败时不能套用成功标题。
         """
         if hidden["v"] or force:
-            send_toast(trp("✅ {0}完成", name), detail or trp("点托盘图标打开主界面查看"))
+            send_toast(title, detail or trp("点托盘图标打开主界面查看"))
 
     app._task_done_cb = notify_task_done
     app._in_tray_cb = lambda: hidden["v"]
@@ -639,66 +643,20 @@ def main():
             send_toast(trp("已收进系统托盘"),
                        trp("程序仍在后台运行。点托盘图标可重新打开，右键可退出。"))
 
-    def restart_app():
-        """重启自己（切语言后用它，比"当场换文案"稳）。
-
-        顺序很重要：先存盘 → 撤托盘/关 Qt 子进程 → **放掉单实例锁** → 起新进程 →
-        结束自己。锁不放的话新进程一启动就被 tendo 判成"已经在跑"，会自己退出。
-        """
-        global _LOCK_HOLDER
+    def restart_app(*, as_admin=False):
+        """切换语言或提权。成功拉起新进程后才撤托盘、关子窗口和退出。"""
         try:
             app.save_config()
         except Exception:
             pass
-        if tray is not None:
-            try:
-                tray.stop()
-            except Exception:
-                pass
         try:
-            app.stop_qt_host()
-        except Exception:
-            pass
-        _LOCK_HOLDER = None                 # 放锁：让新进程能拿到
-        try:
-            import gc
-            gc.collect()
-        except Exception:
-            pass
-        try:
-            import subprocess
-            参数 = [a for a in sys.argv[1:] if not a.startswith("--qt-host")]
-            if getattr(sys, "frozen", False):
-                # 打包后 sys.executable 就是 exe 本身，别再拼 app.py
-                命令 = [sys.executable] + 参数
-            else:
-                命令 = [sys.executable, os.path.abspath(sys.argv[0])] + 参数
-            subprocess.Popen(命令, close_fds=True)
+            ok = _启动替换进程(as_admin=as_admin)
         except Exception as e:
             trace_exc("app/重启", e)
-        try:
-            root.destroy()
-        except Exception:
-            pass
-        os._exit(0)
-
-    # 设置页切语言时要能调到它；探针直接建 MigrationGUI 时没有这个属性，
-    # 所以验证脚本仍然走"当场翻"，不会把测试进程重启掉
-    try:
-        app.重启程序 = restart_app
-    except Exception as e:
-        trace_exc("app/挂重启入口", e)
-
-    def relaunch_as_admin():
-        """以管理员身份重新启动（目标的目录要管理员权限时才用得上）。
-
-        走 ShellExecuteW 的 runas：会弹一次 UAC。锁要先放掉，道理同 restart_app。
-        """
-        global _LOCK_HOLDER
-        try:
-            app.save_config()
-        except Exception:
-            pass
+            return
+        if not ok:
+            app.log(trp("以管理员身份重启被取消，继续用普通权限运行。"), level="WARNING")
+            return
         if tray is not None:
             try:
                 tray.stop()
@@ -708,44 +666,14 @@ def main():
             app.stop_qt_host()
         except Exception:
             pass
-        _LOCK_HOLDER = None
-        try:
-            import gc
-            gc.collect()
-        except Exception:
-            pass
-        ok = False
-        try:
-            import ctypes
-            参数 = " ".join([a for a in sys.argv[1:] if not a.startswith("--qt-host")])
-            if getattr(sys, "frozen", False):
-                程序 = sys.executable
-                参数字符串 = 参数
-            else:
-                程序 = sys.executable
-                参数字符串 = '"' + os.path.abspath(sys.argv[0]) + '" ' + 参数
-            r = ctypes.windll.shell32.ShellExecuteW(
-                None, "runas", 程序, 参数字符串, None, 1)
-            ok = int(r) > 32          # ShellExecuteW 返回 >32 才算成功
-        except Exception as e:
-            trace_exc("app/提权重启", e)
-        if not ok:
-            # 用户在 UAC 上点了"否"：把锁拿回来，程序继续用普通权限跑
-            try:
-                app.log("以管理员身份重启被取消，继续用普通权限运行。", level="WARNING")
-            except Exception:
-                pass
-            return
         try:
             root.destroy()
         except Exception:
             pass
         os._exit(0)
 
-    try:
-        app.重启管理员 = relaunch_as_admin
-    except Exception as e:
-        trace_exc("app/挂提权入口", e)
+    app.重启程序 = restart_app
+    app.重启管理员 = lambda: restart_app(as_admin=True)
 
     def request_quit():
         """请求退出：先跳出主循环，存盘和销毁统一放到 mainloop 之后做。
@@ -773,6 +701,8 @@ def main():
         """
         if quitting["v"]:
             return
+        if instance.take_show_request():
+            show_main_window()
         if tray is not None:
             try:
                 tray.pump()
@@ -830,8 +760,8 @@ def main():
             request_quit()
 
     root.protocol("WM_DELETE_WINDOW", on_closing)
-    if tray is not None:
-        root.after(300, tray_poll)
+    # 没装 pywin32 时也要能从最小化状态唤起。
+    poll_id["v"] = root.after(80, tray_poll)
     # 主线程看门狗：界面被卡住超过 1 秒，就把**当时各线程的调用栈**写进
     # ~/.minecraft_migrate_hang.log。用户报"点几下鼠标就未响应"这类问题时，让 ta 复现
     # 一次、把这个文件发过来，就能直接看到卡在哪一行 —— 比事后猜靠谱得多。
@@ -842,6 +772,8 @@ def main():
     except Exception:
         pass
     root.mainloop()
+    # 托盘轮询已经停了。新进程需等保存和 280ms 关窗动画结束后接管。
+    instance.begin_shutdown()
 
     # 主循环结束（不管从哪条路退出）：统一收尾
     # ⚠ 第一件事就是把浮标关掉：它是**独立的分层顶层窗口**，下面那段 exit 流程会
@@ -851,7 +783,7 @@ def main():
     try:
         浮 = getattr(app, "_net_float", None)
         if 浮 is not None:
-            浮.close()
+            浮.close(退出=True)      # 退出不是用户关的：别把 net_float_on 落盘成 False
     except Exception:
         pass
     try:

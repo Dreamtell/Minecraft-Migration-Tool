@@ -22,6 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "Minecraft迁移工具"))
 
 from _testcfg import use_config as _use_config   # noqa: E402
+from _testcfg import install_qt_autorelease  # noqa: E402
+install_qt_autorelease()
 _CFG_PATH = os.environ["MCTOOL_CONFIG"]
 
 
@@ -983,8 +985,11 @@ class ScanFlowTests(_WinBase):
         warn.assert_called_once()
 
 class DiffApplyTests(_WinBase):
-    def test_apply_in_diff_view_appends_and_keeps_existing_entries(self):
-        """用户决定保持「追加」(Tk 是整张替换):清单里原有的条目不能被覆盖。"""
+    def test_apply_in_diff_view_replaces_the_list_like_tk(self):
+        """「应用所选」是**整张替换**（同 Tk 的 apply_callback：先 delete 再 insert）。
+
+        之前这里写成追加，扫一次差异再点应用，清单会从几百条涨到两千多条。
+        """
         self.w._replace_text(self.w.mod_text, "Keep.jar")
         captured = {}
 
@@ -1004,9 +1009,24 @@ class DiffApplyTests(_WinBase):
                 pass
         with mock.patch("ui.qt_diff_view.QtDiffView", FakeView):
             self.w._open_diff_view([("B.jar", "新增", "B.jar", 1.0, "", "?", "?", "?", "x")])
-        captured["cb"](["B.jar"])
-        self.assertEqual(self.lines(self.w.mod_text), ["Keep.jar", "B.jar"])
+        captured["cb"](["B.jar", "C.jar"])
+        self.assertEqual(self.lines(self.w.mod_text), ["B.jar", "C.jar"])
         self.w._unlock_edit("diff")
+
+    def test_apply_with_nothing_selected_leaves_the_list_alone(self):
+        """取消全部勾选后点应用：不该把整份清单清空。"""
+        self.w._replace_text(self.w.mod_text, "Keep.jar\nAlso.jar")
+        self.assertEqual(self.w._apply_diff_selection([]), 0)
+        self.assertEqual(self.lines(self.w.mod_text), ["Keep.jar", "Also.jar"])
+        self.assertEqual(self.w._apply_diff_selection(None), 0)
+        self.assertEqual(self.lines(self.w.mod_text), ["Keep.jar", "Also.jar"])
+
+    def test_apply_does_not_pile_up_when_repeated(self):
+        """反复应用同一批：清单长度稳定（追加实现下每点一次就翻倍）。"""
+        for _ in range(3):
+            self.w._apply_diff_selection(["A.jar", "B.jar"])
+        self.assertEqual(self.lines(self.w.mod_text), ["A.jar", "B.jar"])
+        self.assertIn("2", self.w.tabs.tabText(0))          # 页签上的条数徽章
 
 
 class ExtraConflictRowTests(_WinBase):
@@ -1016,16 +1036,17 @@ class ExtraConflictRowTests(_WinBase):
 
     def test_row_exists_and_reflects_the_config(self):
         self.assertEqual(self.w.extra_conflict, "overwrite")
-        self.assertTrue(self.w._conflict_btns["overwrite"].isChecked())
-        self.assertFalse(self.w._conflict_btns["skip"].isChecked())
-        self.assertEqual(self.w._conflict_btns["overwrite"].text(), "覆盖（先备份）")
-        self.assertEqual(self.w._conflict_btns["skip"].text(), "跳过（目标保持不变）")
+        seg = self.w._conflict_seg
+        self.assertEqual(seg.value(), "overwrite")
+        self.assertEqual([it[1] for it in seg.items()], ["overwrite", "skip"])
+        self.assertEqual([it[0] for it in seg.items()], ["覆盖（先备份）", "跳过（目标保持不变）"])
 
     def test_click_updates_the_value_and_persists_it(self):
-        self.w._conflict_btns["skip"].click()
+        # 分段选择没有自己的 QPushButton 了,直接走值变化那条路(与真人点击同一条槽)
+        self.w._conflict_seg.setValue("skip", emit=True)
         self.assertEqual(self.w.extra_conflict, "skip")
         self.assertEqual(json.loads(CFG.read_text(encoding="utf-8")).get("extra_conflict"), "skip")
-        self.w._conflict_btns["overwrite"].click()
+        self.w._conflict_seg.setValue("overwrite", emit=True)
         self.assertEqual(json.loads(CFG.read_text(encoding="utf-8")).get("extra_conflict"), "overwrite")
 
     def test_invalid_value_is_ignored(self):
@@ -1034,8 +1055,7 @@ class ExtraConflictRowTests(_WinBase):
 
     def test_settings_dialog_change_moves_the_row(self):
         self.w._apply_settings({**self.w.config, "extra_conflict": "skip", "theme": "dark"})
-        self.assertTrue(self.w._conflict_btns["skip"].isChecked())
-        self.assertFalse(self.w._conflict_btns["overwrite"].isChecked())
+        self.assertEqual(self.w._conflict_seg.value(), "skip")
 
     def test_sync_does_not_toast(self):
         with mock.patch.object(self.w, "toast") as toast:
@@ -1051,10 +1071,23 @@ class ExtraConflictRowTests(_WinBase):
     def test_locked_while_busy(self):
         self.w._scanning = True
         self.w._refresh_busy_state()
-        self.assertFalse(any(b.isEnabled() for b in self.w._conflict_btns.values()))
+        self.assertFalse(self.w._conflict_seg.isEnabled())
         self.w._scanning = False
         self.w._refresh_busy_state()
-        self.assertTrue(all(b.isEnabled() for b in self.w._conflict_btns.values()))
+        self.assertTrue(self.w._conflict_seg.isEnabled())
+
+    def _seg_img(self, seg):
+        return seg.grab().toImage().convertToFormat(QtGui.QImage.Format_RGB32)
+
+    def _seg_has_accent(self, seg):
+        """整条里有没有出现强调色(高亮块)。按像素数,别只看某一点。"""
+        img = self._seg_img(seg)
+        want = seg._accent().rgb() & 0xFFFFFF
+        n = 0
+        for x in range(0, img.width(), 2):
+            if (img.pixel(x, img.height() // 2) & 0xFFFFFF) == want:
+                n += 1
+        return n
 
     def _px(self, btn):
         """按钮上边缘中间那个点的颜色(选中态是 2px 描边 + 高亮底,没选中是普通按钮底)。"""
@@ -1065,25 +1098,23 @@ class ExtraConflictRowTests(_WinBase):
         """全局样式表里没有 :checked 规则,不单独写的话选中和没选中一模一样,用户看不出选的是哪个。"""
         self.w.tabs.setCurrentIndex(self.w._extra_tab_index)
         pump(30)
-        a, b = self.w._conflict_btns["overwrite"], self.w._conflict_btns["skip"]
-        self.assertNotEqual(self._px(a), self._px(b))
-        self.w._conflict_btns["skip"].click()
-        pump(30)
-        self.assertNotEqual(self._px(a), self._px(b))
-        # 选中的换成了 skip:它现在应当是主题的高亮色,原来选中的 overwrite 退回普通按钮底色
-        self.assertEqual(self._px(b).lower(), self.w.theme["highlight_bg"].lower())
-        self.assertNotEqual(self._px(a).lower(), self.w.theme["highlight_bg"].lower())
+        seg = self.w._conflict_seg
+        before = self._seg_img(seg)
+        self.assertGreater(self._seg_has_accent(seg), 0)      # 有高亮块,不是一整条灰
+        seg.setValue("skip", emit=False)
+        pump(120)
+        after = self._seg_img(seg)
+        self.assertNotEqual(before.constBits().tobytes(), after.constBits().tobytes())
 
     def test_chosen_segment_color_follows_the_theme(self):
         self.w.tabs.setCurrentIndex(self.w._extra_tab_index)
         pump(30)
-        sel = self.w._conflict_btns["overwrite"]
-        dark = self._px(sel)
+        seg = self.w._conflict_seg
+        dark = self._seg_img(seg)
         self.w._toggle_theme()
-        pump(30)
-        light = self._px(sel)
-        self.assertNotEqual(dark, light)
-        self.assertEqual(light.lower(), self.w.theme["highlight_bg"].lower())
+        pump(60)
+        light = self._seg_img(seg)
+        self.assertNotEqual(dark.constBits().tobytes(), light.constBits().tobytes())
 
 class PageHintTests(_WinBase):
     def labels(self, role):
@@ -1108,9 +1139,9 @@ class PageHintTests(_WinBase):
 
     def test_the_conflict_row_lives_on_the_extra_page_only(self):
         extra_page = self.w.tabs.widget(self.w._extra_tab_index)
-        self.assertTrue(extra_page.isAncestorOf(self.w._conflict_btns["skip"]))
+        self.assertTrue(extra_page.isAncestorOf(self.w._conflict_seg))
         mod_page = self.w.tabs.widget(self.w._mod_tab_index)
-        self.assertFalse(mod_page.isAncestorOf(self.w._conflict_btns["skip"]))
+        self.assertFalse(mod_page.isAncestorOf(self.w._conflict_seg))
 
 
 class TrayNoticeTests(_WinBase):

@@ -12,6 +12,7 @@ from core.migrator import _is_safe_path, match_mod
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from ui.mw_common import _EXTRA_PRESETS, _center_window, _file_task_lock, _grad_width
+from ui.tk_scenery import pack_scene
 from utils import i18n
 from utils.helpers import (
     DataText, RoundedTextArea, create_gradient_button, focus_window, set_window_icon,
@@ -62,9 +63,36 @@ class ListsMixin:
 
         以前这些是设置页里的一组勾选框（"默认携带的目录"）：勾上之后迁移那一刻自动
         并进清单，而且**不写回**清单 —— 用户看不到、也删不掉。现在统一成"主动加进清单"。
+
+        弹窗是自绘卡片（ui/preset_menu.py）：分组、图标、悬停高亮、「已在清单」徽章；
+        加完一项徽章当场更新、弹窗不关，可以连着加好几样。建不起来时退回原生菜单。
         """
+        menu = getattr(self, "_preset_menu", None)
+        if menu is not None:
+            if menu.alive():
+                menu.close()                  # 再点一次 = 收起
+                return
+            # ⚠ 弹窗开着时点按钮：按下那一下被 grab 送到弹窗（坐标越界）→ 关闭，
+            # 松手才落到按钮上 → 这里又开一次，看起来就是"点了没反应"。
+            # 刚刚才关掉的话，这一次点击算"收起"，别重新打开。
+            if menu.just_closed():
+                return
+        existing = self.extra_text.get("1.0", "end-1c").splitlines()
+        try:
+            from ui.preset_menu import PresetMenu
+            self._preset_menu = PresetMenu(
+                self.root, self.theme, existing, self.add_extra_preset_btn,
+                on_pick=self._quick_add_preset,
+                get_existing=lambda: self.extra_text.get("1.0", "end-1c").splitlines())
+            return
+        except Exception as e:
+            trace_exc("mw_lists/常用目录弹窗", e)
+        self._open_extra_preset_menu_native(existing)
+
+    def _open_extra_preset_menu_native(self, existing):
+        """兜底：原生 tk.Menu（弹窗建不起来时至少还能用）。"""
         已有 = {x.strip().replace("\\", "/").rstrip("/").lower()
-                for x in self.extra_text.get("1.0", "end-1c").splitlines() if x.strip()}
+                for x in existing if x.strip()}
         try:
             菜单 = tk.Menu(self.root, tearoff=0, bg=self.theme.get("entry_bg", "#ffffff"),
                            fg=self.theme.get("fg", "#000000"),
@@ -673,6 +701,7 @@ class ListsMixin:
 
         mk_button(btnbar, trp("确定添加"), confirm).pack(side="right", padx=4)
         mk_button(btnbar, "取消", cancel).pack(side="right", padx=4)
+        pack_scene(btnbar, "harbour", 44)
 
         populate("", src_config)
         update_count()
@@ -1001,7 +1030,10 @@ class ListsMixin:
         base = Path(base_dir)
         if not base.exists():
             return 0, [trp("基准目录不存在：{0}", base)]
-        lines = {l.strip().replace("\\", "/").rstrip("/")
+        # 归一后比较（忽略大小写、反斜杠、末尾 /）：和「＋ 常用目录」的「已在清单」
+        # 徽章用同一个 norm_entry，否则徽章说已在、点一下又添一行。
+        from core.extra_presets import norm_entry
+        lines = {norm_entry(l)
                  for l in text_widget.get("1.0", tk.END).splitlines() if l.strip()}
         added, failed = 0, []
         for p in paths:
@@ -1017,14 +1049,18 @@ class ListsMixin:
                 continue
             if (base / rel_s).is_dir() and not rel_s.endswith("/"):
                 rel_s = rel_s.rstrip("/") + "/"
-            if rel_s.rstrip("/") not in lines:
+            if norm_entry(rel_s) not in lines:
                 text_widget.configure(state=tk.NORMAL)
-                cur = text_widget.get("1.0", tk.END)
+                # ⚠ 必须用 "end-1c"：Text 的 get("1.0", END) **永远**以换行结尾
+                # （最后那个是控件自带的不可见换行），拿它判"末尾是不是换行"恒为真，
+                # 于是从配置读进来、末尾没有换行的清单会出现 "shaderpacks/schematics/"
+                # 这种两行粘成一行（实测）。
+                cur = text_widget.get("1.0", "end-1c")
                 # 只有"已经有内容且末尾不是换行"时才补分隔换行，否则连续添加会出现空行
                 if cur.strip() and not cur.endswith("\n"):
                     text_widget.insert(tk.END, "\n")
                 text_widget.insert(tk.END, rel_s + "\n")
-                lines.add(rel_s.rstrip("/"))
+                lines.add(norm_entry(rel_s))
                 added += 1
         return added, failed
 

@@ -294,15 +294,16 @@ def get_history_path(target_path):
     return target_path / ".migration_history.json"
 
 
-def load_history(target_path):
+def load_history(target_path, *, for_update=False):
     hist_path = get_history_path(target_path)
-    if hist_path.exists():
-        try:
-            with open(hist_path, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except:
-            return []
-    return []
+    try:
+        with hist_path.open(encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, RecursionError):
+        # 更新前必须区分不存在和读不出来，避免覆盖损坏的旧历史。
+        return None if for_update else []
 
 
 def save_history(target_path, history):
@@ -315,9 +316,12 @@ def save_history(target_path, history):
         return False
 
 
-def add_history_entry(target_path, src_path, modlist, configlist, extralist=None):
-    history = load_history(target_path)
+def add_history_entry(target_path, src_path, modlist, configlist, extralist=None, record_id=None):
+    history = load_history(target_path, for_update=True)
+    if not isinstance(history, list):
+        return None
     entry = {
+        "record_id": record_id,
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "source": str(src_path),
         "target": str(target_path),
@@ -332,31 +336,36 @@ def add_history_entry(target_path, src_path, modlist, configlist, extralist=None
         "rollback_time": None
     }
     history.append(entry)
-    save_history(target_path, history)
-    return entry
+    return entry if save_history(target_path, history) else None
 
 
 def mark_rollback(target_path, record_id=None):
     """把"这次回滚对应哪条迁移"记下来。
 
-    给了 record_id 就同时标在迁移档案上（历史窗口里那份），
-    老的目标内 .migration_history.json 也照样标一条（向后兼容）。
+    指定 ID 时只标记完全匹配的条目。旧实例历史缺少 ID 时不能推断是哪一次。
+    只有未指定 ID 的旧版「回滚最近一次」入口才按时间倒序查找。
     """
+    target_path = Path(target_path)
     if record_id:
-        try:
-            from utils import history_store
-            history_store.mark_rolled_back(record_id)
-        except Exception:
-            pass
-    history = load_history(target_path)
-    if history:
-        for entry in reversed(history):
-            if not entry.get("rolled_back", False):
-                entry["rolled_back"] = True
-                entry["rollback_time"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                save_history(target_path, history)
-                return True
-    return False
+        from utils import history_store
+        if not history_store.mark_rolled_back(record_id, target_path):
+            return False
+    history = load_history(target_path, for_update=True)
+    if not isinstance(history, list):
+        return False
+    for entry in reversed(history):
+        if not isinstance(entry, dict):
+            continue
+        if record_id:
+            if entry.get("record_id") != record_id:
+                continue
+        elif entry.get("rolled_back"):
+            continue
+        entry["rolled_back"] = True
+        entry["rollback_time"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        return save_history(target_path, history)
+    # 旧档案或中途取消的迁移可能没有对应的实例条目，档案本身已标记。
+    return bool(record_id)
 
 
 # ---------- 备份与恢复 ----------
@@ -507,6 +516,21 @@ def read_manifest(backup_root):
             return json.load(f)
     except Exception:
         return None
+
+
+def valid_record_manifest(backup_root, record_id):
+    """旧版可无清单。存在时必须可读，不能把损坏的标志当作迁移前不存在。"""
+    if not (Path(backup_root) / _BACKUP_MANIFEST).exists():
+        return True
+    manifest = read_manifest(backup_root)
+    if not isinstance(manifest, dict) or manifest.get("record") not in (None, "", record_id):
+        return False
+    for key in ("dirs", "files", "extras"):
+        flags = manifest.get(key, {})
+        if not isinstance(flags, dict) or not all(isinstance(v, bool) for v in flags.values()):
+            return False
+    parents = manifest.get("created_parents", [])
+    return isinstance(parents, list) and all(isinstance(p, str) for p in parents)
 
 
 def do_backup(target_path, log_func=None, extra_entries=None, record_id=None,
@@ -681,14 +705,14 @@ def backup_parts_available(backup_root):
     return 出
 
 
-def do_restore(target_path, log_func=None, backup_dir=None, parts=None):
+def do_restore(target_path, log_func=None, backup_dir=None, parts=None, *, preview=None):
     """
     从备份恢复目标实例
     返回: 是否成功
 
     和旧版的三点区别：
     1. 目标根的 options.txt 这类文件也在恢复范围内（以前漏了，回滚后它还是源实例的版本）；
-    2. 迁移前不存在的目录/文件，回滚时会被清掉，否则全新实例回滚完仍是迁移产物的堆；
+    2. 普通目录还原到备份状态。存档按世界处理，缺少迁移记录时保留新增世界；
     3. 任何一项出错都返回 False，不再"什么都没恢复却报成功"。
 
     再加上：「其它文件」清单里的条目（用户自己加的那些）也一并还原/清理 ——
@@ -708,7 +732,7 @@ def do_restore(target_path, log_func=None, backup_dir=None, parts=None):
     else:
         选 = {str(x) for x in parts} & set(_RESTORE_PARTS)
         if not 选:
-            选 = set(_RESTORE_PARTS)      # 空集合当"没选"处理，免得点一下什么都没发生
+            return False
 
     target_path = Path(target_path)
     # backup_dir 给了就用它（历史窗口里"回滚到这一次"），否则用老的单份备份
@@ -718,7 +742,21 @@ def do_restore(target_path, log_func=None, backup_dir=None, parts=None):
             log_func(trp("❌ 恢复失败：备份目录不存在"), "ERROR")
         return False
 
-    manifest = read_manifest(backup_root)
+    from core.restore_plan import build_restore_plan, restore_worlds
+    try:
+        current = build_restore_plan(target_path, backup_root, 选,
+                                     (preview or {}).get("world", ""),
+                                     (preview or {}).get("record_id", ""))
+        if preview is not None and current != preview:
+            raise ValueError(trp("预览后文件已变化，请重新检查：{0}", target_path))
+        preview = current
+        if log_func:
+            log_func(preview["summary"], "INFO")
+    except Exception as error:
+        if log_func:
+            log_func(str(error), "ERROR")
+        return False
+    manifest = preview["flags"]
     if manifest is None and log_func:
         log_func(trp("⚠️ 这份备份没有清单（旧版本留下的）：只恢复已有内容，不会清理迁移新建的部分"),
                  "WARNING")
@@ -736,6 +774,11 @@ def do_restore(target_path, log_func=None, backup_dir=None, parts=None):
             continue
         backup_folder = backup_root / folder
         try:
+            if folder == "saves":
+                if folder in preview["states"]:
+                    restore_worlds(preview, log_func)
+                    restored.extend("saves/" + name for name, _, _ in preview["worlds"])
+                continue
             target_folder = _checked_path(target_path, folder)
             if target_folder.is_dir():
                 _validate_tree(target_folder)
@@ -801,7 +844,7 @@ def do_restore(target_path, log_func=None, backup_dir=None, parts=None):
     for rel, 原来有 in (sorted((manifest or {}).get("extras", {}).items())
                         if "extras" in 选 else []):
         rel = _norm_rel(rel)
-        if not rel:
+        if not rel or rel not in preview["extras"]:
             continue
         backup_item = extras_root / rel
         try:
@@ -842,6 +885,8 @@ def do_restore(target_path, log_func=None, backup_dir=None, parts=None):
         for rel in sorted((manifest or {}).get("created_parents", []),
                           key=lambda value: len(Path(value).parts), reverse=True):
             try:
+                if not any(Path(rel) in Path(item).parents for item in preview["extras"]):
+                    continue
                 parent = _checked_path(target_path, rel)
                 if parent.is_dir() and not any(parent.iterdir()):
                     parent.rmdir()
@@ -872,30 +917,58 @@ def do_restore(target_path, log_func=None, backup_dir=None, parts=None):
 # 迁移是"按文件名复制"的：更新版文件名不同（create-6.0.8.jar → create-6.0.9.jar），
 # 目标的旧版不会被覆盖，于是同一个 mod 两个版本共存——Forge 启动直接
 # Duplicate mod 崩溃，Fabric 报 Duplicate mod ID。这里按 **modid** 找出旧版并移走。
-_MODID_CACHE = {}          # {路径: (mtime, size, modid)} 进程内缓存，同一文件只解压一次
+_MODID_CACHE = {}          # 路径 -> (文件指纹, modid, loader)
+
+
+def _modids_for(paths, check_cancel=None, *, loaders=None):
+    """按路径收集 modid；只把未命中的 JAR 交给批量解析器，命中时不启进程。"""
+    from core.scanner import iter_mod_metadata
+
+    ids, pending = {}, {}
+    for path in paths:
+        _check_cancel(check_cancel)
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        stamp = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
+        hit = _MODID_CACHE.get(str(path))
+        if hit and hit[0] == stamp:
+            ids[path] = hit[1]
+            if loaders is not None:
+                loaders[path] = hit[2]
+        else:
+            pending[path] = stamp
+
+    for (path, stamp), metadata in zip(pending.items(), iter_mod_metadata(pending), strict=True):
+        _check_cancel(check_cancel)
+        raw = metadata[0]
+        modid = raw.strip().lower() if isinstance(raw, str) else None
+        if not modid or modid in ("未知", "unknown", "?", "无") or modid.startswith("$"):
+            modid = None
+        loader = (metadata[2] or "").partition("(")[0]
+        if loader not in ("Forge", "NeoForge", "Fabric"):
+            loader = ""
+        # 批量等待期间文件可能被替换；不能据过期 ID 清理目标里的旧版。
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        if (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns) == stamp:
+            ids[path] = modid
+            if loaders is not None:
+                loaders[path] = loader
+            _MODID_CACHE[str(path)] = (stamp, modid, loader)
+    return ids
 
 
 def _modid_of(jar_path):
-    """读 jar 的 modid；读不到（坏包/占位符/非模组文件）返回 None。"""
-    try:
-        jar_path = Path(jar_path)
-        st = jar_path.stat()
-        key = str(jar_path)
-        hit = _MODID_CACHE.get(key)
-        if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
-            return hit[2]
-        from core.scanner import get_mod_metadata
-        modid = get_mod_metadata(jar_path)[0]
-        modid = (modid or "").strip().lower()
-        if not modid or modid in ("未知", "unknown", "?", "无"):
-            modid = None
-        _MODID_CACHE[key] = (st.st_mtime_ns, st.st_size, modid)
-        return modid
-    except Exception:
-        return None
+    """安装前仍按当前指纹核对单个源文件，不沿用计划阶段的过期 ID。"""
+    path = Path(jar_path)
+    return _modids_for([path]).get(path)
 
 
-def index_modids(mods_dir):
+def index_modids(mods_dir, check_cancel=None):
     """把 mods 目录里的 jar 按 modid 建索引：{modid: [Path, ...]}。
 
     解析不出 modid 的会被跳过——这类文件绝不参与"旧版本清理"：
@@ -903,12 +976,14 @@ def index_modids(mods_dir):
     """
     index = {}
     try:
-        for jar in sorted(Path(mods_dir).glob("*.jar")):
-            modid = _modid_of(jar)
-            if modid:
-                index.setdefault(modid, []).append(jar)
-    except Exception:
-        pass
+        jars = sorted(Path(mods_dir).glob("*.jar"))
+    except OSError:
+        return index
+    ids = _modids_for(jars, check_cancel)
+    for jar in jars:
+        modid = ids.get(jar)
+        if modid:
+            index.setdefault(modid, []).append(jar)
     return index
 
 
@@ -934,12 +1009,14 @@ def _record_removed(target_path, modid, moved_names, replaced_by):
         pass
 
 
-def _install_mod(target_path, src, dst, index, log_func):
+def _install_mod(target_path, item, check_cancel):
     """Stage the new JAR, then retire old versions as one reversible operation."""
+    from core.migration_plan import verify_item
+    src, dst = item["src"], item["dst"]
     dst.parent.mkdir(parents=True, exist_ok=True)
-    modid = _modid_of(src)
-    olds = [p for p in index.get(modid, []) if p.exists() and p != dst]
-    if dst.exists():
+    modid = item["modid"]
+    olds = list(item["retire"])
+    if item["action"] == "replace":
         olds.append(dst)
     dest_dir = get_backup_path(target_path) / "removed_mods"
     for candidate in (dest_dir.parent, dest_dir):
@@ -951,6 +1028,7 @@ def _install_mod(target_path, src, dst, index, log_func):
         ok, message = safe_copy(src, staged, False, True)
         if not ok:
             return False, message
+        verify_item(item, target_path, check_cancel)
         moved = []
         try:
             if olds:
@@ -968,8 +1046,6 @@ def _install_mod(target_path, src, dst, index, log_func):
             for original, saved in reversed(moved):
                 os.replace(saved, original)
             raise
-    if modid:
-        index[modid] = [dst]
     if moved:
         _record_removed(target_path, modid, [p.name for p, _ in moved], dst.name)
     return True, trp("复制成功")
@@ -981,10 +1057,13 @@ def run_migration(src_path, tgt_path, world_name, modlist, configlist, dry_run,
                   check_cancel=None, add_history=True, rename_marker=None,
                   extralist=None, extra_overwrite=True, record_id=None, plan=None):
     """Execute a validated inventory; False includes partial failure/cancellation."""
-    from core.migration_plan import build_migration_plan
+    from core.migration_plan import build_migration_plan, verify_item, verify_plan
     src_path, tgt_path = Path(src_path).resolve(), Path(tgt_path).resolve()
     started = time.perf_counter()
     logs, failures = [], []
+    if add_history and not record_id:
+        from utils import history_store
+        record_id = history_store.new_id()
     stats = {key: {"success": 0, "skipped": 0, "failed": 0}
              for key in ("mods", "saves", "config", "extra")}
     outcome = "失败"
@@ -1012,6 +1091,9 @@ def run_migration(src_path, tgt_path, world_name, modlist, configlist, dry_run,
         # Revalidate endpoints immediately before any mutation (plans may wait on confirmation).
         for item in plan["files"] + plan["dirs"]:
             _checked_path(tgt_path, item["dst"].relative_to(plan["target"]))
+        verify_plan(plan, check_cancel)
+        if plan.get("impact"):
+            log(plan["impact"]["summary"], "INFO")
         for category, label, error in plan["errors"]:
             failed(category, label, error)
         for warning in plan["warnings"]:
@@ -1022,7 +1104,6 @@ def run_migration(src_path, tgt_path, world_name, modlist, configlist, dry_run,
             log(resolution["message"], "WARNING" if resolution["reason"] in
                 ("unknown", "equal_version") else "INFO")
 
-        index = index_modids(tgt_path / "mods") if not dry_run else {}
         for category in ("mods", "saves", "config", "extra"):
             log(trp("【复制阶段】{0}", category), "INFO")
             for item in plan["dirs"]:
@@ -1041,25 +1122,35 @@ def run_migration(src_path, tgt_path, world_name, modlist, configlist, dry_run,
                 _check_cancel(check_cancel)
                 src, dst, label = item["src"], item["dst"], item["label"]
                 _checked_path(tgt_path, dst.relative_to(plan["target"]))
-                if dst.exists() and not item["overwrite"]:
+                if item["action"] == "conflict":
+                    failed(category, label, item["conflict"])
+                    continue
+                if item["action"] == "keep":
                     stats[category]["skipped"] += 1
                     log(trp("⏭️ 目标已存在，按设置跳过: {0}", label), "INFO")
                     continue
                 try:
-                    if (dst.parent == tgt_path / "mods" and dst.suffix.lower() == ".jar"
-                            and not dry_run):
-                        ok, message = _install_mod(tgt_path, src, dst, index, log)
+                    if "retire" in item and not dry_run:
+                        ok, message = _install_mod(tgt_path, item, check_cancel)
                     else:
+                        verify_item(item, tgt_path, check_cancel)
                         ok, message = safe_copy(src, dst, dry_run, item["overwrite"])
+                except MigrationCancelled:
+                    raise
                 except Exception as error:
                     ok, message = False, str(error)
                 if not ok:
                     failed(category, label, message)
                     continue
                 stats[category]["success"] += 1
+                for old in item.get("retire", ()):
+                    log(trp("[模拟] 将移走旧模组：{0} → {1}" if dry_run else
+                            "已移走旧模组：{0} → {1}", old.name, dst.name),
+                        "SIMULATE" if dry_run else "INFO")
                 file_index += 1
                 copied_bytes += item["size"]
-                log(trp("[模拟] 将复制: {0}", label) if dry_run
+                log(trp("[模拟] 将覆盖：{0}" if item["action"] == "replace" else
+                        "[模拟] 将复制: {0}", label) if dry_run
                     else trp("✅ 已复制: {0}", label), "SIMULATE" if dry_run else "SUCCESS")
                 if progress_callback:
                     progress_callback(file_index, label, copied_bytes,
@@ -1068,7 +1159,8 @@ def run_migration(src_path, tgt_path, world_name, modlist, configlist, dry_run,
         _check_cancel(check_cancel)
         outcome = "有失败" if failures else ("模拟运行" if dry_run else "成功")
         if not dry_run and add_history:
-            add_history_entry(tgt_path, src_path, modlist, configlist, extralist)
+            if not add_history_entry(tgt_path, src_path, modlist, configlist, extralist, record_id):
+                log(trp("⚠️ 未能保存目标实例内的迁移历史。"), "WARNING")
         log(trp("迁移结束：{0}", outcome), "ERROR" if failures else "INFO")
         return not failures
     except MigrationCancelled:
@@ -1083,11 +1175,11 @@ def run_migration(src_path, tgt_path, world_name, modlist, configlist, dry_run,
         if add_history:
             try:
                 from utils import history_store
-                history_store.save_record({
+                saved = history_store.save_record({
                     "id": record_id, "mode": "dry" if dry_run else "real",
                     "result": outcome, "source": str(src_path), "target": str(tgt_path),
                     "world": world_name, "duration": round(time.perf_counter() - started, 1),
-                    "stats": stats,
+                    "stats": stats, "failed_count": len(failures),
                     "mod_resolutions": plan.get("mod_resolutions", []) if plan else [],
                     "lists": {"mods": list(modlist or [])[:history_store.LIST_MAX],
                               "configs": list(configlist or [])[:history_store.LIST_MAX],
@@ -1095,6 +1187,8 @@ def run_migration(src_path, tgt_path, world_name, modlist, configlist, dry_run,
                               "failed": failures[:100]},
                     "log": "\n".join(line for _, line in logs), "log_lines": logs[-2000:],
                 })
+                if not saved:
+                    log(trp("⚠️ 迁移档案未保存，请检查磁盘空间和档案目录写入权限。"), "WARNING")
             except Exception as error:
                 log(trp("⚠️ 保存迁移档案失败: {0}", error), "WARNING")
         if progress_callback:

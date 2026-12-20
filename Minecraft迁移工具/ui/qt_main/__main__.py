@@ -22,6 +22,9 @@ if _QT_DIR.is_dir() and str(_QT_DIR) not in sys.path:
     sys.path.insert(0, str(_QT_DIR))
 
 
+from ui.qt_main import boot_splash     # noqa: E402  路径就绪后才能 import
+
+
 def main():
     try:
         from PySide6 import QtWidgets
@@ -31,12 +34,22 @@ def main():
         return 1
 
     from ui.qt_main.window import QtMainWindow
+    from ui.qt_main import boot_splash
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(True)   # 预览模式:关窗即退出
-    app.setFont(QtWidgets.QApplication.font())
+    # 和正式入口(app_qt.run)走同一份字体基准；不装的话预览会停在系统默认字体
+    from ui.qt_main import fonts
+    fonts.install(app)
 
+    # 启动动画：和正式入口同一套时序（拉起子进程 → 建窗口 → 补足最短时长 →
+    # 收闪屏 → 显示窗口）。预览入口以前整段没有，从 `python -m ui.qt_main`
+    # 起来的窗口永远看不到启动动画。
+    splash, splash_t0 = boot_splash.start()
     win = QtMainWindow()
+    from ui.qt_main import backdrop as _backdrop
+    _backdrop.install(win)
+    boot_splash.finish(splash, splash_t0, window=win)
     win.show()
     return app.exec()
 

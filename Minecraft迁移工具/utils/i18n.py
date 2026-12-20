@@ -207,6 +207,32 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
 
     # ---------- 设置：分区与页面 ----------
     "🎨 外观与启动": "🎨 Appearance",
+    "GPU 加速": "GPU acceleration",
+    "自动": "Auto",
+    "优先 GPU": "Prefer GPU",
+    "重启后生效。自动加速地图、视频背景和卡片，优先 GPU 还会加速日志、切换动画和设置窗背景。":
+        "After restart, Auto accelerates maps, videos and cards. Prefer GPU adds logs, transitions and the settings background.",
+    # 设置 → 外观与启动 → 主窗口背景图
+    "主窗口背景图：": "Window background:",
+    "选择图片…": "Choose image…",
+    "选择文件…": "Choose file…",
+    "支持 PNG / JPG / GIF / WebP 与 MP4 / WebM / MOV 等动态视频":
+        "Supports PNG / JPG / GIF / WebP images and MP4 / WebM / MOV animated videos",
+    "未设置（用纯色底）": "Not set (plain colour)",
+    "选择背景图": "Choose a background image",
+    "选择背景图片或视频": "Choose a background image or video",
+    "图片与视频": "Images & Videos",
+    "图片": "Images",
+    "视频": "Videos",
+    "这张图读不出来，换一张试试": "Could not read this image. Try another file.",
+    "这个视频读不出来，换一个试试": "Could not read this video. Try another file.",
+    "当前环境缺少视频解码组件，无法加载动态视频背景":
+        "Video playback support (QtMultimedia) is unavailable in this environment.",
+    "水平取景：": "Horizontal framing:",
+    "垂直取景：": "Vertical framing:",
+    "居中": "Centre",
+    "0 = 居中；负值取左/上，正值取右/下（松手生效）":
+        "0 = centred; negative shows the left/top, positive the right/bottom (applied on release)",
     "🚚 迁移与分类": "🚚 Migration",
     "🗂 放大查看": "🗂 Big view",
     "🔘 界面按钮": "🔘 Buttons",
@@ -214,19 +240,19 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "界面语言": "Language",
     "界面语言：": "Language:",
     "主题：": "Theme:",
+    "主题色：": "Accent color:",
+    "选择主题色": "Choose accent color",
+    "自定义…": "Custom…",
     # 「开始迁移」按钮翻转手感（设置 →「🎨 外观与启动」）
     "开始迁移按钮手感：": "Start button feel:",
     "干脆": "Crisp",
     "标准": "Standard",
     "沉": "Heavy",
-    # 特效强度（4 档，统管启动动画/浮标粒子/翻转手感/消息卡片动画）
+    # 特效强度（4 档：只管启动动画/浮标粒子/消息卡片动画，不碰按钮翻面）
     "特效强度": "Effect intensity",
     "特效强度：": "Effect intensity:",
     "轻": "Light",
     "全开": "Full",
-    "※ 关掉后没有启动动画、边缘粒子和消息卡片动画，按钮翻得最干脆":
-        "Off disables the splash animation, edge particles and toast animation; "
-        "the start button then flips with the snappiest feel.",
     "✨ 特效强度已设为「{0}」": "✨ Effect intensity set to {0}",
     "浅色": "Light",
     "深色": "Dark",
@@ -251,6 +277,8 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     # ---------- 弹窗 / 提示 ----------
     "提示": "Notice",
     "错误": "Error",
+    "无法检查迁移工具是否已打开。为避免重复运行，本次启动已停止。\n\n{0}":
+        "Could not check whether the migration tool is open. Startup stopped to avoid running two copies.\n\n{0}",
     "警告": "Warning",
     "确定": "OK",
     "取消": "Cancel",
@@ -283,6 +311,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "📄 浏览添加文件": "📄 Add file…",
     "📁 浏览添加文件夹": "📁 Add folder…",
     "＋ 常用目录 ▾": "＋ Common folders ▾",
+    "＋ 常用目录": "＋ Common folders",
     "🗂 卡片视图": "🗂 Card view",
     "📋 列表视图": "📋 List view",
     "📋 表格视图": "📋 Table view",
@@ -312,9 +341,8 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "点空白处退出主界面编辑": "Leave edit mode when clicking empty space",
     "关闭后只能用编辑开关自己关": "When off, only the edit switch leaves edit mode",
     "迁移完成后按任意键关闭": "Close on any key when the migration finishes",
-    "后台静默执行任务（不弹进度/结果窗口，完成后系统通知）":
-        "Run tasks silently in the background (no progress/result windows; a system "
-        "notification when done)",
+    "静默执行任务（隐藏进度和结果窗口，前台也发系统通知）":
+        "Silent mode (hide progress and results, notify even in the foreground)",
     "⚠ 已开启": "⚠ Enabled",
     "覆盖（先备份）": "Overwrite (back up first)",
     "跳过（目标保持不变）": "Skip (keep target)",
@@ -648,11 +676,91 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "显示 %d 项": "%d shown",
     "滚动到出错条目": "Scroll to the failing entry",
     "请输入搜索词。": "Please enter a search term.",
+    "回车开始搜索。双击 Modrinth 结果查看详情，双击 CurseForge 结果打开主页。":
+        "Press Enter to search. Double-click for Modrinth details or the CurseForge website.",
+    "项目详情": "Project details",
+    "← 返回搜索": "← Back to search",
+    "查看外部图片 ↗": "View external image ↗",
+    "项目主页 ↗": "Project page ↗",
+    "正在加载项目…": "Loading project…",
+    "描述": "Description",
+    "加载器": "Loader",
+    "发布日期": "Published",
+    "更新日志": "Changelog",
+    "图库": "Gallery",
+    "重试": "Retry",
+    "版本详情 ↗": "Version page ↗",
+    "下载量": "Downloads",
+    "查看日志": "Changelog",
+    "复制下载链接": "Copy download link",
+    "已复制链接": "Link copied",
+    "下载 {0}": "{0} downloads",
+    "关注 {0}": "{0} followers",
+    "作者 {0}": "By {0}",
+    "更新于 {0}": "Updated {0}",
+    "许可证 {0}": "License {0}",
+    "该版本没有更新日志。": "No changelog for this version.",
+    "加载中…": "Loading…",
+    "双击版本查看更新日志": "Double-click a version for its changelog",
+    "当前版本的更新日志": "Selected version changelog",
+    "正式版": "Release",
+    "测试版": "Beta",
+    "预览版": "Alpha",
+    "版本历史": "Version history",
+    "第 {0} 页": "Page {0}",
+    "没有符合筛选条件的版本。": "No versions match these filters.",
+    "项目暂未提供图库。": "No gallery images available.",
+    "部分图片未能加载。": "Some images could not be loaded.",
+    "加载失败，请重试或打开项目主页。": "Could not load. Retry or open the project page.",
+    "上一个版本": "Previous version",
+    "下一个版本": "Next version",
+    "上一张": "Previous image",
+    "下一张": "Next image",
     "🌍 打开项目页": "🌍 Open project page",
     "🔍 检测存在性": "🔍 Check existence",
     "⬇️ 打开下载页": "⬇️ Open download page",
     "无 %s 的版本": "No version for %s",
     "没有勾选任何模组": "No mods ticked",
+    "目标独有的模组不在源目录中，无法加入迁移清单。": "Target-only mods are not in the source folder and cannot be added to the migration list.",
+    "可应用 {0}": "Can apply {0}",
+    "另有 {0} 项已选被隐藏": "{0} selected source items hidden",
+    "影响范围": "Impact",
+    "目标有同 ID 的其他加载器模组，迁移时将跳过此文件。":
+        "The target has this mod ID for a different loader. This file will be skipped.",
+    "同 ID 但加载器不同，不会移走此文件。":
+        "Same mod ID, different loader. This file will stay in place.",
+    "迁移明细": "Migration details",
+    "冲突，未复制": "Conflict, not copied",
+    "移走旧模组": "Move old mod aside",
+    "覆盖文件": "Replace file",
+    "回滚影响预览": "Rollback preview",
+    "开始迁移前，请核对目标实例和文件变动": "Review the target and file changes before migration",
+    "按世界还原，保留其他新增存档": "Restore per world and keep other new saves",
+    "正在核对备份和目标文件…": "Comparing backup and target files…",
+    "请选择要回滚的内容": "Select items to restore",
+    "备份清单不完整或与记录不符": "Backup manifest is incomplete or belongs to a different record",
+    "{0}: 备份不完整或路径类型不符": "{0}: Incomplete backup or unexpected file type",
+    "新增 {0} · 覆盖 {1} · 移除 {2} · 原位保留 {3} · 另存 {4}": "Add {0} · Replace {1} · Remove {2} · Keep {3} · Archive {4}",
+    "当前存档将另存到目标实例的 .migrate_backup_recovery-* 目录": "Current saves will be archived under .migrate_backup_recovery-* in the target instance.",
+    "当前存档另存位置：{0}": "Current saves archived in: {0}",
+    "原位保留": "Keep in place",
+    "另存当前存档": "Archive current save",
+    "移除文件": "Remove file",
+    "另有 {0} 项未显示": "{0} additional entries not shown",
+    "所选范围将按下方预览还原。请先关闭游戏。": "The selected items will be restored as shown below. Close the game first.",
+    "保留目标文件": "Keep target file",
+    "新增文件": "Add file",
+    "新增 {0} · 覆盖 {1} · 移走 {2} · 跳过 {3} · 冲突 {4}":
+        "Add {0} · Replace {1} · Move aside {2} · Skip {3} · Conflicts {4}",
+    "预览后文件已变化，请重新检查：{0}": "Files changed since preview. Review again: {0}",
+    "模组 ID、加载器或目标路径冲突，保留原文件：{0}":
+        "Mod ID, loader or destination conflict. Keeping the original: {0}",
+    "同一 Mod ID 选中了不同加载器的文件：{0}": "Multiple loaders selected for the same mod ID: {0}",
+    "[模拟] 将移走旧模组：{0} → {1}": "[Dry run] Would move old mod aside: {0} → {1}",
+    "已移走旧模组：{0} → {1}": "Moved old mod aside: {0} → {1}",
+    "[模拟] 将覆盖：{0}": "[Dry run] Would replace: {0}",
+    "加载器不同：{0} → {1}": "Different loaders: {0} → {1}",
+    "源目录有相同 Mod ID，迁移该模组时此文件可能被移走。": "The source has the same mod ID. Migrating that mod may move this file aside.",
     "自动识别自 %s": "auto-detected from %s",
     "，按 %s 过滤": ", filtered by %s",
     "💾 大小(KB)": "💾 Size (KB)",
@@ -765,11 +873,13 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "大小：%s KB": "Size: %s KB",
     "状态：%s": "Status: %s",
     "路径：%s": "Path: %s",
-    "单击=选中 · 双击=详情 · 右键=菜单 · Ctrl+V=粘贴文件 · Esc=关闭":
-        "Click = select · Double-click = details · Right-click = menu · Ctrl+V = paste "
-        "files · Esc = close",
-    "单击=勾选 · 双击=模组详情 · Ctrl+A=全选 · Ctrl+F=搜索 · Esc=关闭":
-        "Click = tick · Double-click = mod details · Ctrl+A = select all · Ctrl+F = "
+    "← 返回列表": "← Back to list",
+    "单击=选中 · 右键或双击=详情 · Ctrl+V=粘贴文件 · Esc=关闭":
+        "Click = select · Right-click or double-click = details · Ctrl+V = paste files · Esc = close",
+    "单击=选中 · 右键=菜单 · Ctrl+V=粘贴文件 · Esc=关闭":
+        "Click = select · Right-click = menu · Ctrl+V = paste files · Esc = close",
+    "单击=勾选 · 右键或双击=模组详情 · Ctrl+A=全选 · Ctrl+F=搜索 · Esc=关闭":
+        "Click = tick · Right-click or double-click = mod details · Ctrl+A = select all · Ctrl+F = "
         "search · Esc = close",
 
     # ---------- 第 3 批：执行日志正文 ----------
@@ -822,6 +932,16 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "✅ 存在的条目：{0}": "✅ Entries present: {0}",
     "✅ 存在的模组：{0}": "✅ Mods present: {0}",
     "✅ 已复制: {0}": "✅ Copied: {0}",
+    "✅ 已复制 {0} 个": "✅ Copied {0} files",
+    "[模拟] 将复制 {0} 个": "[dry run] Would copy {0} files",
+    "[模拟] 将覆盖 {0} 个": "[dry run] Would replace {0} files",
+    "[模拟] 将复制 {0} 个，覆盖 {1} 个": "[dry run] Would copy {0} and replace {1}",
+    "⏭️ 已跳过 {0} 个": "⏭️ Skipped {0} files",
+    "{0}  ·  最近 {1}": "{0}  ·  Latest {1}",
+    "上一页": "Previous",
+    "下一页": "Next",
+    "剩约 {0}:{1:02d}": "~{0}:{1:02d} left",
+    "第 {0}–{1} 行，共 {2} 行": "Lines {0}–{1} of {2}",
     "✅ 已复制 config: {0}": "✅ Copied config: {0}",
     "✅ 已复制 config: {0}/{1}": "✅ Copied config: {0}/{1}",
     "✅ 已复制其它文件: {0}": "✅ Copied other files: {0}",
@@ -978,10 +1098,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "(windows opened from now on use it immediately)",
     "🎬 启动动画已{0}（下次启动程序生效）":
         "🎬 Splash screen {0} (applies on next launch)",
-    "🤫 后台静默执行已{0}（跑任务时不再弹进度/结果窗口）":
-        "🤫 Silent background run {0} (no progress/result windows while working)",
-    "🤫 后台静默执行已开启：不显示进度窗口，完成后用系统通知提醒":
-        "🤫 Silent background run on: no progress window; a system notification when done",
+    "🤫 静默执行已{0}": "🤫 Silent mode {0}",
     "📂 已打开日志文件夹：{0}": "📂 Opened the log folder: {0}",
     "📝 已标记本次回滚到历史记录": "📝 Marked this rollback in the history",
     "📝 已记录迁移历史到 {0}": "📝 Migration history written to {0}",
@@ -1171,6 +1288,20 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "⏳ 扫描中…": "⏳ Scanning…",
     "⏳ 解析中...": "⏳ Parsing...",
     "迁移历史记录": "Migration history",
+    "搜索时间、路径或结果": "Search dates, paths or results",
+    "⚠️ 未能保存目标实例内的迁移历史。": "⚠️ Could not save migration history in the target instance.",
+    "⚠️ 迁移档案未保存，请检查磁盘空间和档案目录写入权限。": "⚠️ Migration record not saved. Check disk space and write access to the archive folder.",
+    "未能删除档案，请检查文件占用和目录权限。": "Could not delete the record. Check file locks and folder permissions.",
+    "部分档案未能删除，请检查文件占用和目录权限。": "Some records could not be deleted. Check file locks and folder permissions.",
+    "文件已还原，但未能更新回滚记录。": "Files were restored, but the rollback status could not be saved.",
+    "有失败": "Some failed",
+    "匹配 {0} / {1} 份档案": "{0} of {1} records matched",
+    "没有匹配的档案": "No matching records",
+    "只看警告和错误": "Warnings and errors",
+    "应用到主界面": "Apply to main window",
+    "清除搜索后可清空全部档案": "Clear the search to delete all records",
+    "还没有迁移记录，完成一次迁移或模拟后会显示在这里。": "Run a migration or simulation to see it here.",
+    "换个关键词，或清除搜索以查看所有档案。": "Try another keyword or clear the search to see all records.",
     "平滑滚动速度": "Smooth scrolling speed",
     "迁移历史最多保存": "Migration history limit",
     "份（1–15，超出的删最旧）": "(1–15 saves, oldest deleted when over)",
@@ -1237,6 +1368,38 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "☑ 多选": "☑ Multi-select",
     "⇅ 排序": "⇅ Sort",
     "⚙ 设置": "⚙ Settings",
+    "搜索设置": "Search settings",
+    "关闭窗口时：": "When closing the window",
+    "后台继续运行": "Keep running in the background",
+    "最小化到托盘": "Minimize to tray",
+    "结束整个程序": "Stop the app",
+    "关闭时弹一次询问": "Prompt on close",
+    "静默执行任务": "Silent mode",
+    "不弹出进度和结果窗口。即使主窗口在前台，任务结束时也会发送系统通知。":
+        "Hide progress and result windows. Notify me when a task ends, even with the app in the foreground.",
+    "效果（{0}）：{1} create-1.20.1-6.0.9.jar": "Preview ({0})  {1} create-1.20.1-6.0.9.jar",
+    "本地分类缓存：{0} 条（{1}）": "Local tag cache • {0} entries ({1})",
+    "迁移历史保留份数（1–15，超出后删除最旧记录）": "History entries to keep (1–15, oldest removed first)",
+    "平滑滚动速度（1 最慢，5 最快，3 为默认值）": "Scroll speed (1 slowest, 5 fastest, 3 default)",
+    "填写个人 Key 可使用自己的配额。Key 单独保存在 {0}，不会写入主配置或日志。状态栏仅显示末 4 位和指纹。":
+        "Use your own key for a personal quota. It is stored separately in {0} and excluded from "
+        "the main configuration and logs. Only the last four characters and fingerprint are shown.",
+    "迁移只带「其它文件」清单里列出的东西（还有模组 / config / 存档这三个清单）。"
+    "清单是唯一依据：不在这里的一律不动。常用目录在「其它文件」页用「＋ 常用目录」加。":
+        "Only items listed under Mods, Config, Saves and Other files are migrated. "
+        "Use + Common folders on the Other files page to add directories.",
+    "没有匹配的设置": "No matching settings",
+    "主题与语言": "Theme and language",
+    "背景与取景": "Background and framing",
+    "启动与音效": "Startup and sound",
+    "网络浮标": "Network indicator",
+    "编辑与消息": "Editing and notifications",
+    "回滚范围": "Rollback scope",
+    "迁移确认与历史": "Confirmation and history",
+    "列表滚动": "List scrolling",
+    "主界面引擎": "Main window backend",
+    "配置文件与链接": "Configuration and links",
+    "更改自动保存，部分选项重启后生效": "Changes are saved immediately. Some options require a restart.",
     "按钮": "Buttons",
     "请先在列表里选中一个按钮。": "Select a button in the list first.",
     "主界面已锁定（操作按钮全部禁用）；下面是执行日志，不用关窗口也能看进度":
@@ -1512,6 +1675,15 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "You can change this later in Settings → 🎨 Appearance & startup",
     "消息中心":
         "Message center",
+    "搜索消息": "Search messages",
+    "全部消息": "All messages",
+    "警告与错误": "Warnings / errors",
+    "没有匹配的消息": "No matching messages",
+    "试试其他关键词或切换到全部消息": "Try another search or show all messages",
+    "点击展开长消息，右键复制全文": "Click to expand, right-click to copy",
+    "已复制消息": "Message copied",
+    "确认清空全部": "Confirm clear all",
+    "清空所有消息，包括未显示的记录": "Clear all messages, including hidden ones",
     "还没有消息":
         "No messages yet",
     "操作提示会记在这里，吐司消失后也能回看":
@@ -1792,8 +1964,18 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "Running a migration",
     "正在执行迁移任务（模拟运行）":
         "Running a migration (dry run)",
-    "后台静默执行已结束，点托盘图标查看日志":
-        "Silent background run finished — click the tray icon to check the log",
+    "✅ 模拟运行完成": "✅ Dry run complete",
+    "⚠️ 模拟运行未通过": "⚠️ Dry run unsuccessful",
+    "未改动游戏文件。点托盘图标查看执行日志。":
+        "No game files were changed. Click the tray icon to see the log.",
+    "未改动游戏文件。详情见主窗口的执行日志。":
+        "No game files were changed. See the log in the main window for details.",
+    "点托盘图标查看执行日志。": "Click the tray icon to see the log.",
+    "详情见主窗口的执行日志。": "See the log in the main window for details.",
+    "⚠️ 模拟运行有 {0} 个条目出错，未改动游戏文件":
+        "⚠️ Dry run found errors in {0} entries. No game files were changed.",
+    "⚠️ 模拟运行未完成，未改动游戏文件":
+        "⚠️ Dry run did not finish. No game files were changed.",
     "❌ 打开配置文件失败，详见日志":
         "❌ Failed to open the config file; see the log for details",
     "🔔 消息提示已关闭（右下角不再弹卡片）":
@@ -1920,6 +2102,12 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "ℹ️ {0} is already in the list",
     "　✅ 已在清单":
         "　✅ Already in the list",
+    "已在清单": "In the list",
+    "点一下即加入「其它文件」清单": "Click an item to add it to the Other files list",
+    "画面与资源": "Visuals & assets",
+    "地图与投影": "Maps & schematics",
+    "模组与脚本": "Mods & scripts",
+    "未分组": "Ungrouped",
     "检查模组是否存在":
         "check whether the mods exist",
     "⚠️ 有 {0} 项未添加（不在源 config 目录下或不安全）：":
@@ -1990,6 +2178,8 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "Drawing requires matplotlib:\n\npip install matplotlib\n\n({0})",
     "秒（先填满，再滚动）":
         "Seconds (fills up first, then scrolls)",
+    "约 {0} 秒前":
+        "about {0}s ago",
     "{0} 无数据":
         "{0}: no data",
     "{0} 当前 {1} ms":
@@ -1998,8 +2188,11 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "{0}: now {1} · avg {2} · max {3}",
     "📌 桌面浮标已关闭":
         "📌 Desktop overlay closed",
+    "📌 桌面浮标已显示（单击看曲线，按住拖动换位置）":
+        "📌 Desktop overlay shown (click for the chart, hold and drag to move)",
+    # Qt 侧（ui/qt_main/window.py）还是旧文案，这条留着别删，否则它的英文模式会退回中文
     "📌 桌面浮标已显示（可拖动，双击看曲线）":
-        "📌 Desktop overlay shown (drag it; double-click for the chart)",
+        "📌 Desktop overlay shown (click for the chart, hold and drag to move)",
     "❌ 切换浮标失败：{0}":
         "❌ Failed to toggle the overlay: {0}",
     "⚠️ 浮标打不开，详见日志":
@@ -2211,6 +2404,98 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "the record selected in history",
     "↩ 还原到应用前":
         "↩ Undo restore",
+    "↩ 还原清单":
+        "↩ Restore lists",
+    "还没有应用过任何档案":
+        "No archive has been applied yet",
+    "↩ 清单已还原":
+        "↩ Lists restored",
+    "↩ 已按档案还原清单（模组 {0} / config {1} / 其它 {2}）":
+        "↩ Restored the archive's lists (mods {0} / config {1} / other {2})",
+    "日志文件夹还没生成，已打开实例目录：{0}":
+        "No log folder yet — opened the instance folder instead: {0}",
+    "⚠ 目录不存在：{0}":
+        "⚠ Folder not found: {0}",
+    "先选择旧版整合包路径":
+        "Choose the old modpack path first",
+    "先选择新版整合包路径":
+        "Choose the new modpack path first",
+    "实例目录、crash-reports 或 logs 文件夹": "Instance, crash-reports or logs folder",
+    "崩溃诊断": "Crash diagnostics",
+    "诊断结果": "Findings",
+    "开始分析": "Analyse",
+    "正在分析…": "Analysing…",
+    "尚未分析 · {k} 条规则未启用": "Ready · {k} rules disabled",
+    "已分析 {n} 个日志 · 命中 {m} 条 · {k} 条规则未启用": "{n} logs · {m} findings · {k} rules disabled",
+    "支持 latest.log、debug.log、崩溃报告和 hs_err 文件。": "Supports latest.log, debug.log, crash reports and hs_err files.",
+    "实例目录 / crash-reports 文件夹，或直接把日志文件拖进窗口":
+        "Instance folder / crash-reports folder, or drag log files into this window",
+    "浏览文件夹（实例目录、crash-reports 或 logs 文件夹）":
+        "Browse folder (instance folder, crash-reports, or logs folder)",
+    "读取日志、崩溃报告、比对模组快照并跑规则":
+        "Read logs & crash reports, diff mod snapshots, and run rules",
+    "➕ 添加文件":
+        "➕ Add files",
+    "手动选择一个或多个日志 / 崩溃报告文件（支持 .log / .txt / hs_err），也可以直接拖入本窗口":
+        "Pick one or more log / crash report files (.log / .txt / hs_err), or drag and drop them into this window",
+    "清空自选":
+        "Clear files",
+    "清空下方自选 / 拖入的文件列表":
+        "Clear the selected / dropped file list below",
+    "双击或右键可移除单条；支持直接把文件或文件夹拖入窗口":
+        "Double-click or right-click to remove an item; drag and drop files or folders here",
+    "选择实例或崩溃报告目录":
+        "Select instance or crash-reports folder",
+    "选择要分析的日志或崩溃报告文件":
+        "Select log or crash report files to analyse",
+    "日志与崩溃报告 (*.log *.txt *.gz);;所有文件 (*.*)":
+        "Logs & crash reports (*.log *.txt *.gz);;All files (*.*)",
+    "📋 复制诊断报告":
+        "📋 Copy report",
+    "把当前环境摘要与全部诊断结论复制为纯文本，方便求助或存档":
+        "Copy the detected environment summary and all findings as plain text",
+    "✅ 已将诊断报告复制到剪贴板":
+        "✅ Diagnostic report copied to clipboard",
+    "💬 大白话：{0}":
+        "💬 Plain summary: {0}",
+    "专业详情":
+        "Technical details",
+    "切换分析结果展示方式：大白话+专业 / 仅大白话 / 仅专业详情":
+        "Switch display mode: Plain + Technical / Plain only / Technical only",
+    "💬 显示：大白话 + 专业":
+        "💬 View: Plain + Tech",
+    "💬 显示：仅大白话":
+        "💬 View: Plain only",
+    "🔧 显示：仅专业详情":
+        "🔧 View: Tech only",
+    "💡 大白话总览（先看这里）":
+        "💡 Plain-Language Overview (Start Here)",
+    "没找到 logs/latest.log、debug.log、crash-reports/crash-*.txt 或 hs_err_pid*.log。"
+    "先启动一次游戏（最好让它自然崩溃一次）再来诊断。":
+        "No logs/latest.log, debug.log, crash-reports/crash-*.txt or hs_err_pid*.log found. "
+        "Launch the game once (ideally until it crashes) and try again.",
+    "已自选 {n} 项（可继续拖入文件/文件夹，双击条目可移除）":
+        "{n} custom item(s) selected (drop more files/folders, double-click to remove)",
+    "可直接把 crash-reports 文件夹、崩溃报告或日志文件拖入此窗口":
+        "Drag and drop a crash-reports folder, crash reports, or log files into this window",
+    "移除此项":
+        "Remove item",
+    "清空全部自选":
+        "Clear all custom items",
+    "已拖入 {n} 项，点「开始分析」即可诊断":
+        "Added {n} dropped item(s); click Analyse to run",
+    "❌ 路径无效或无可分析目标":
+        "❌ Invalid path or nothing to analyse",
+    "原因：{0}。请选择整合包实例目录、crash-reports / logs 文件夹，或直接添加/拖入日志文件。":
+        "Reason: {0}. Choose a modpack instance folder, a crash-reports / logs folder, or add/drop log files directly.",
+    "还没填路径，也没有添加日志文件":
+        "No path entered and no log files added",
+    "先选择实例目录或添加日志文件":
+        "Choose an instance folder or add log files first",
+    "点开上方的「📂」选整合包实例 / crash-reports / logs 文件夹，或直接把崩溃报告、latest.log、hs_err 等文件拖入窗口，再点「开始分析」。分析在后台线程跑，窗口不会卡住。":
+        "Click 📂 above to pick an instance / crash-reports / logs folder, or drag and drop crash reports, latest.log, or hs_err files into this window, then click Analyse. Analysis runs in a background thread.",
+    "正在收集日志、崩溃报告、比对模组快照并跑规则，请稍候。":
+        "Collecting logs & crash reports, diffing mod snapshots, and running rules...",
     "回滚：这次还原哪些":
         "Rollback: what to restore",
     "勾掉的类别这次不动（迁移后的内容会原样留着）。":
@@ -2416,6 +2701,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "打开差异窗口失败: {0}": "Could not open the difference window: {0}",
     "差异窗口不可用: {0}": "Difference window unavailable: {0}",
     "保存配置失败: {0}": "Could not save settings: {0}",
+    "配置未能保存，当前更改可能在重启后丢失。": "Could not save settings. Your changes may be lost after restarting.",
     "{0}任务正在执行,现在关闭会中断操作。\n\n请等任务结束后再关闭窗口。": "The {0} task is running; closing now would interrupt it.\n\nClose the window after the task finishes.",
     "已添加 {0} 个模组到清单": "Added {0} mods to the list",
     "检测失败: {0}": "Detection failed: {0}",
@@ -2511,6 +2797,14 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "底部动作按钮": "Bottom action buttons",
     "执行日志区": "Log area",
     "界面按钮": "Buttons",
+    "始终显示": "Always on",
+    "显示": "Shown",
+    "隐藏": "Hidden",
+    "全部收起": "Collapse all",
+    "全部展开": "Expand all",
+    "已显示 {0} / {1} 个按钮": "{0} of {1} buttons shown",
+    "开关控制显示，箭头调整组内顺序。也可以按空格切换，Alt + ↑ / ↓ 移动。":
+        "Use switches to show buttons and arrows to reorder within a group. Space toggles visibility. Alt + ↑ / ↓ moves a button.",
     "勾选 = 显示。选中一项后用右边的按钮调整顺序。": "Checked = shown. Select an item and use the buttons on the right to reorder.",
     "网络延迟浮标:单击看曲线,按住拖动换位置": "Network latency badge: click for the chart, drag to move",
     "{0} 秒前": "{0} s ago",
@@ -2556,6 +2850,289 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "No version.json or options.txt; cannot be recognized as a valid instance",
     "已勾选 {0} 个文件夹": "{0} folders ticked",
     "本次还原：{0}": "Restoring this time: {0}",
+    # ---- 第十一批:Qt 完成卡片 / 模拟运行完成提示 ----
+    # 键必须与 ui/qt_main/window.py 里的字面量逐字一致(这几处用的是半角 : 和 ,)
+    "迁移文件": "Files migrated",
+    "📂 打开目标文件夹": "📂 Open target folder",
+    "文件已经复制到目标实例,可以直接启动游戏。":
+        "Files have been copied to the target instance. You can start the game now.",
+    "🧪 模拟运行完成:{0} 个文件只是演练,没有改动任何文件":
+        "🧪 Dry run complete: {0} files simulated; nothing was changed",
+    "{0:.1f} 秒": "{0:.1f}s",
+    "⚠ 目标目录不存在:{0}": "⚠ Target folder does not exist: {0}",
+    "⚠ 打不开目标文件夹:{0}": "⚠ Could not open the target folder: {0}",
+    # Qt 区块管理
+    "定位首块": "Find first",
+    "将地图移到选区中的第一个区块。": "Center the map on the first selected chunk.",
+    "首个区块超出地图定位范围。": "The first chunk is outside the map range.",
+    "文件与当前选区相同，未做修改。": "The file matches the current selection. Nothing changed.",
+    "打开存档地图": "Open a world map",
+    "区块管理": "Chunk manager",
+    "存档写入前会显示计划，请核对后再确认。": "Review the plan before confirming any world changes.",
+    "选区可以撤销，存档写入前请先备份。": "Undo applies to selections only. Back up your world before writing.",
+    "先选择世界和维度，再点「预览」": "Select a world and dimension, then click Preview.",
+    "渲染高度：普通模式只看该 Y 及以下；仅此层/洞穴模式以它为切片":
+        "Show terrain up to this height or use it as a slice for the layer and cave views.",
+    "仅此层": "Layer only",
+    "只画 Y 所在的一层（Java: renderLayerOnly）": "Render only this Y level.",
+    "洞穴": "Caves",
+    "跳过表层，画第一处空气下方的方块（Java: renderCaves）":
+        "Skip the surface and draw the blocks below the first air pocket.",
+    "地表": "Surface",
+    "恢复普通模式和 Y=319，保留视角与选区": "Reset to normal mode at Y=319 and keep the view and selection",
+    "正在渲染 Y={0} · 淡色为上次地图": "Rendering Y={0} · Faded tiles show the previous map",
+    "Y={0} 部分区域加载失败 · 请重新预览": "Y={0} · Some regions failed to load. Preview again.",
+    "当前视野无可见方块": "No visible blocks in this view",
+    "Y={0} 无可见方块 · 淡色为上次地图 · 点「地表」恢复": "Y={0} · Empty view. Faded map is previous terrain. Click Surface.",
+    "地图局部渲染失败 {0} 次": "Failed to render {0} map tiles.",
+    "地图局部渲染失败：{0}": "Map rendering failed. {0}",
+    "撤销": "Undo",
+    "撤销选区修改（地图内 Ctrl+Z），无法撤销存档写入。":
+        "Undo a selection change with Ctrl+Z on the map. World changes cannot be undone.",
+    "重做": "Redo",
+    "重做选区修改（地图内 Ctrl+Y）": "Redo a selection change with Ctrl+Y on the map.",
+    "坐标框选": "Rectangle",
+    "回到原点": "Origin",
+    "工具": "Tools",
+    "选区": "Selection",
+    "查看": "View",
+    "导入区块": "Import chunks",
+    "筛选区块": "Filter chunks",
+    "更改字段": "Change fields",
+    "编辑区块": "Edit chunk",
+    "交换区块": "Swap chunks",
+    "编辑叠加": "Edit overlay",
+    "下一个叠加": "Next overlay",
+    "下一个叠加类型": "Next overlay type",
+    "求和选区": "Sum selection",
+    "预览修改": "Preview changes",
+    "区块 {0} · 双击值进行修改，坐标和标识受保护。": "Chunk {0} · Double-click a value to edit. Coordinates and IDs are protected.",
+    "搜索 NBT 路径": "Search NBT paths",
+    "路径": "Path",
+    "值": "Value",
+    "筛选": "Filter",
+    "当前选区（{0} 个区块）": "Selection ({0} chunks)",
+    "整个维度（所有已生成区块）": "Entire dimension (all generated chunks)",
+    "字段": "Field",
+    "新值": "New value",
+    "范围": "Scope",
+    "请使用与存档版本一致的状态名，例如 minecraft:full。": "Use a status supported by this world version, such as minecraft:full.",
+    "非负整数，单位为游戏刻。": "Nonnegative integer in game ticks.",
+    "输入 0 或 1。": "Enter 0 or 1.",
+    "缺少该字段的区块将跳过。写入前会备份并确认。": "Chunks missing this field are skipped. Changes require confirmation and a backup.",
+    "{0}合计 {1} · 已统计 {2} 个区块 · 不可读 {3}": "{0} total {1} · {2} chunks · {3} unreadable",
+    "已修改 {0} 个区块，备份保存在 {1}": "Changed {0} chunks. Backup saved in {1}",
+    "没有需要修改的区块，请检查字段和选区。": "No changes. Check the field and selection.",
+    "交换 {0} 与 {1}，包括地形、实体和兴趣点。": "Swap {0} and {1}, including terrain, entities and POIs.",
+    "区块 {0} · 修改 {1} 个 NBT 字段": "Chunk {0} · Change {1} NBT fields",
+    "修改 {0} 个区块 · 涉及 {1} 个文件 · 跳过或未变 {2}": "Change {0} chunks in {1} files · {2} skipped or unchanged",
+    "请先退出游戏。此操作无法通过撤销选区恢复，是否写入？": "Close the game first. Selection undo cannot restore these changes. Write to disk?",
+    "确认修改区块": "Confirm chunk changes",
+    "应用": "Apply",
+    "关闭叠加": "No overlay",
+    "叠加类型": "Overlay type",
+    "颜色": "Colors",
+    "最小值": "Minimum",
+    "最大值": "Maximum",
+    "不透明度": "Opacity",
+    "范围只影响着色，求和使用原始值。": "The range only affects colors. Sums use raw values.",
+    "叠加读取异常，区域 {0} · {1} 个错误": "Overlay read failed in region {0} · {1} errors",
+    "压缩大小（字节）": "Compressed size (bytes)",
+    "居住时间（刻）": "Inhabited time (ticks)",
+    "上次更新（刻）": "Last update (ticks)",
+    "数据版本": "Data version",
+    "方块实体数": "Block entity count",
+    "保存时间（秒）": "Timestamp (seconds)",
+    "蓝 → 红": "Blue → red",
+    "绿 → 黄": "Green → yellow",
+    "区块网格": "Chunks",
+    "区域网格": "Regions",
+    "输入区块坐标 X、Z，范围包含两个端点。": "Enter chunk X and Z coordinates. Both corners are included.",
+    "起点": "From",
+    "终点": "To",
+    "仅定位": "Go to",
+    "减选": "Subtract",
+    "加选": "Add",
+    "{0} × {1} · 共 {2} 个区块": "{0} × {1} · {2} chunks",
+    "单次最多框选 {0} 个区域，请缩小范围。": "Select a smaller area, up to {0} regions at a time.",
+    "存档与维度": "World and dimension",
+    "世界目录": "World",
+    "选择含 region/ 的世界目录": "World folder containing region/",
+    "选择世界目录": "Select world folder",
+    "维度": "Dimension",
+    "刷新": "Refresh",
+    "重新发现这个存档里的维度": "Find dimensions in this world again.",
+    "过滤与预览": "Filter and preview",
+    "表达式": "Filter",
+    "留空 = 只加载地形，不选中区块": "Leave blank for terrain only",
+    "预览": "Preview",
+    "按表达式扫描这个维度，命中数写进下方统计": "Scan this dimension and show the matches below.",
+    "示例  InhabitedTime > 30m   ·   悬停查看语法": "Try InhabitedTime > 30m   ·   Hover for syntax",
+    "示例：DataVersion >= 3465 · Status = full · #Entities > 0 · InhabitedTime > 30m · Palette contains \"minecraft:oak_log\"；运算符只认大写 AND/OR，字段与比较符之间必须有空格，名字含下划线要加双引号。空表达式 = 只加载地形，不选中任何区块（要全选用「全选」）。":
+        "Try DataVersion >= 3465, Status = full, #Entities > 0, InhabitedTime > 30m or Palette contains \"minecraft:oak_log\". Use uppercase AND/OR and spaces around operators. Quote names with underscores. A blank filter loads terrain only. Use Select all to select all chunks.",
+    "区块地图": "Chunk map",
+    "等待预览": "No map",
+    "左键加选 · 右键取消 · Shift 涂刷 · 中键平移 · 滚轮缩放":
+        "Left to add · Right to remove · Shift to paint · Middle to pan · Scroll to zoom",
+    "白色 = 颜色表里没有的模组方块（与 MCA Selector 一致）": "White marks blocks missing from the color table.",
+    "当前选区": "Selection",
+    "还没有选区": "No chunks selected",
+    "把该维度所有已登记区块都选上（忽略表达式）": "Select every recorded chunk in this dimension, ignoring the filter.",
+    "打开选区": "Load selection",
+    "保存选区": "Save selection",
+    "用 JSON 或 CSV 坐标替换当前选区，可撤销。请核对世界和维度。":
+        "Replace your selection with JSON or CSV coordinates. Check the world and dimension first. You can undo this.",
+    "仅保存区块坐标，不含地形、世界名或维度。":
+        "Saves chunk coordinates only. Terrain, world name and dimension are excluded.",
+    "备份与写入": "Backups and world changes",
+    "删除选中": "Delete",
+    "删除区块无法撤销，请先备份。确认计划后才会写入。": "Back up first. Deletion is permanent and requires confirmation.",
+    "备份目录（不能放在世界目录里）": "Backup folder outside the world",
+    "选择备份目录": "Select backup folder",
+    "导出选中": "Export",
+    "导出成一个新的维度目录（out/region、entities、poi）":
+        "Export a dimension folder with region, entities and poi data.",
+    "导出目标目录，建议选空目录": "Choose an empty export folder",
+    "选择导出目录": "Select export folder",
+    "来源": "Source",
+    "选择本存档的维度，或点「浏览」添加外部存档。": "Choose a dimension or click Browse to add another world.",
+    "选择已导出的维度目录，或另一个存档的世界目录": "Choose an exported dimension or another world folder.",
+    "扫描源": "Scan source",
+    "按上面的表达式扫描源维度，得到要导入的区块": "Use the filter above to select chunks in the source dimension.",
+    "把源维度扫描到的区块导入当前维度": "Import matching chunks into the current dimension.",
+    "操作日志": "Activity log",
+    "取消扫描": "Cancel scan",
+    "选择世界后会自动列出可用维度。": "Available dimensions appear when you choose a world.",
+    "世界目录不存在：{0}": "World folder not found. {0}",
+    "这个目录里没找到 region/、entities/ 或 poi/，请选存档里世界的那一层":
+        "Choose the world folder containing region/, entities/ or poi/.",
+    "还没有可用的维度": "No dimensions available",
+    "当前维度：{0} · region 下 {1} 个区域文件": "{0} · {1} region files",
+    "当前维度：{0} · 没有 region/ 目录，扫描结果为 0": "{0} · No region/ folder. The scan will be empty.",
+    " · 另有 {0}": " · Also includes {0}",
+    "世界目录已修改，按回车或点「刷新」重新发现维度": "World folder changed. Press Enter or click Refresh to find dimensions.",
+    "已清空选区": "Selection cleared.",
+    "已选 ∞（反选，{0}）": "Inverted selection (∞) · {0}",
+    "已选 {0} 个区块": "{0} chunks selected",
+    "替换已有选区文件 {0}？": "Replace existing selection file {0}?",
+    "选区文件 (*.json *.csv)": "Selection files (*.json *.csv)",
+    "已载入 {0} 个区块坐标，可撤销。": "Loaded {0} chunk coordinates. You can undo this.",
+    "已保存 {0} 个区块坐标。": "Saved {0} chunk coordinates.",
+    "方块: -, - · 区块: -, - · 区域: -, -": "Block – · Chunk – · Region –",
+    "方块: {0}, {1} · 区块: {2}, {3} · 区域: {4}, {5}": "Block {0}, {1} · Chunk {2}, {3} · Region {4}, {5}",
+    "区块选择": "Chunks",
+    "整区域选择": "Regions",
+    "来源只读": "Source · Read only",
+    "{0} · 比例: {1:.2f} · 已选: {2}": "{0} · Scale {1:.2f} · Selected {2}",
+    "扫描中…": "Scanning…",
+    "删除中…": "Deleting…",
+    "导出中…": "Exporting…",
+    "导入中…": "Importing…",
+    "正在读取选区…": "Loading selection…",
+    "正在保存选区…": "Saving selection…",
+    "选择要导入的存档或维度目录": "Choose a source world or dimension",
+    "目录不存在：{0}": "Folder not found. {0}",
+    "这个目录里没有 region/、entities/ 或 poi/，不是存档或维度目录":
+        "No region/, entities/ or poi/ folder found. Choose a world or dimension.",
+    "这个目录就是当前维度，不能作为导入来源；请选择另一个存档或导出的维度目录":
+        "The current dimension cannot be its own source. Choose another world or an exported dimension.",
+    "地形已加载 · 共 {0} 个区块（未选中）": "Terrain loaded · {0} chunks, none selected",
+    "加载地图：{0} 个区块 · 不可读 {1} 个 · 坏区域 {2} 个": "Loaded {0} chunks · {1} unreadable · {2} damaged regions",
+    "命中 {0} 个区块 · 不可读 {1} 个 · 坏区域 {2} 个": "{0} chunks matched · {1} unreadable · {2} damaged regions",
+    "已全选": "Selected all",
+    "源维度命中 {0} 个区块": "{0} source chunks",
+    "扫描已取消": "Scan cancelled.",
+    "正在加载地图…": "Loading map…",
+    "正在扫描…": "Scanning…",
+    "正在读取区块…": "Reading chunk…",
+    "正在检查区块修改…": "Checking chunk changes…",
+    "正在准备备份并写入区块…": "Preparing backup and writing chunks…",
+    "正在统计选区…": "Summing selection…",
+    "正在扫描源维度…": "Scanning source…",
+    "正在扫描 {0}/{1} 个区域文件…": "Scanning regions {0}/{1}…",
+    "操作失败：{0}": "Operation failed. {0}",
+    "已全选：命中 {0} 个区块 · 不可读 {1} 个 · 坏区域 {2} 个": "Selected {0} chunks · {1} unreadable · {2} damaged regions",
+    "预览「{0}」：命中 {1} 个区块 · 不可读 {2} 个 · 坏区域 {3} 个":
+        "{0} · {1} matches · {2} unreadable · {3} damaged regions",
+    "导入会保留实体 UUID。同一世界内复制可能产生重复的实体标识。":
+        "Imports preserve entity UUIDs. Copying within a world can create duplicate entity IDs.",
+    "将导出 {0} 个区块到：{1}": "Export {0} chunks to {1}.",
+    "目标目录已有同名区域文件时会合并，同序号区块会被直接覆盖。导出不会自动备份。":
+        "Existing region files are merged. Matching chunks are overwritten without a backup.",
+    "导出计划中有 {0} 个错误，受影响的区块将跳过，详情见日志。":
+        "Errors in the export plan: {0}. Affected chunks will be skipped. See the log for details.",
+    "导出计划中有 {0} 个错误，未执行导出，详情见日志。":
+        "Errors in the export plan: {0}. No chunks were exported. See the log for details.",
+    "选区中没有可导出的地形区块。": "The selection contains no terrain chunks to export.",
+    "已变更区域文件 {0} 个": "Region files changed: {0}",
+    "已变更：{0}": "Changed: {0}",
+    "已备份 {0} 个文件，日志仅列出前 5 个。":
+        "Backed up {0} files. Only the first 5 are listed here.",
+    "部分文件已变更，操作不会自动回滚。请核对日志，必要时手动恢复。":
+        "Some files changed. There is no automatic rollback. Check the log and restore manually if needed.",
+    "主世界": "Overworld",
+    "下界": "Nether",
+    "末地": "End",
+    "{0}（外部）": "{0} (external)",
+    "（{0} 个区域文件）": " (region files: {0})",
+    "（无 region/，扫描结果为 0）": " (no region/ folder, no terrain chunks)",
+    "先备份": "Back up first",
+    "覆盖已有": "Overwrite existing",
+    "偏移 x/y/z": "Offset x/y/z",
+    "偏移必须是三个整数（方块）": "Enter three whole numbers for the block offsets.",
+    "X、Y、Z 偏移都必须是 16 的倍数。":
+        "X, Y, and Z offsets must all be multiples of 16.",
+    "备份目录不能放在源维度或目标维度内。":
+        "The backup folder cannot be inside the source or target dimension.",
+    "写入前备份原 .mca 和关联的 .mcc。已有备份会保留，恢复需手动操作。":
+        "The original .mca and related .mcc files will be backed up before writing. "
+        "Existing backups are kept. Restore files manually.",
+    "目标位置已有地形、实体或兴趣点数据时，整块跳过。":
+        "A chunk is skipped when terrain, entity, or POI data already exists at its target.",
+    "源区块缺少实体或兴趣点数据时，会保留目标中对应的数据。":
+        "When the source has no entity or POI data, the corresponding target data is kept.",
+    "Y 偏移会同时移动方块、实体和兴趣点。":
+        "Y offsets move blocks, entities, and points of interest together.",
+    "不备份": "No backup",
+    "备份：{0}": "Backup: {0}",
+    "备份目录无效": "Invalid backup folder",
+    "勾选了「先备份」但还没选备份目录": "Select a backup folder or turn off backups.",
+    "没有导入区块": "No chunks imported",
+    "导入": "Import",
+    "导出": "Export",
+    "确认导入": "Confirm import",
+    "确认删除": "Confirm deletion",
+    "将把「{0}」的 {1} 个区块导入「{2}」。": "Import from {0} to {2}. Chunks to import: {1}.",
+    "方块偏移：({0}, {1}, {2}) → 区块偏移 ({3}, {4})":
+        "Block offset ({0}, {1}, {2}) → chunk offset ({3}, {4})",
+    "目标已有区块：{0}": "Existing target chunks: {0}",
+    "计划跳过 {0} 个已存在的目标区块。": "Existing target chunks to skip: {0}.",
+    "将删除 {0} 个区块，涉及 {1} 个区域文件。": "Chunks to delete: {0}. Affected region files: {1}.",
+    "维度：{0}": "Dimension: {0}",
+    "⚠ 部分区域文件删空后会直接消失。": "⚠ Empty region files will be removed.",
+    "检测到 session.lock，游戏可能正在运行，请先退出游戏。":
+        "Found session.lock. The game may be running. Quit the game before proceeding.",
+    "是否继续？": "Continue?",
+    "以下地形文件含坏块，删除时会跳过需要改写这些文件的区域。":
+        "The terrain files below contain corrupt chunks. Regions that would rewrite them are skipped.",
+    "删除计划中有 {0} 个错误，受影响的区域将跳过，详情见日志。":
+        "Errors in the delete plan: {0}. Affected regions will be skipped. See the log for details.",
+    "删除计划中有 {0} 个错误，未执行删除，详情见日志。":
+        "Errors in the delete plan: {0}. No chunks were deleted. See the log for details.",
+    "选区中没有可删除的区块。": "No chunks to delete in this selection.",
+    "导入计划中有 {0} 个错误，受影响的区块将跳过，详情见日志。":
+        "Errors in the import plan: {0}. Affected chunks will be skipped. See the log for details.",
+    "这次不会写入任何区块。": "No chunks will be written this time.",
+    "没有写入任何区块。": "No chunks were written.",
+    "目标已有数据，已跳过 {0} 个区块。请勾选「覆盖已有」或调整偏移。":
+        "Chunks skipped due to existing data: {0}. Enable overwrite or adjust the offset.",
+    "源选区中没有可导入的地形区块。": "The source selection contains no terrain chunks to import.",
+    "导入计划失败，共 {0} 个错误，未执行导入，详情见日志。":
+        "Errors in the import plan: {0}. No chunks were imported. See the log for details.",
+    "导入失败，共 {0} 个错误，详情见日志。":
+        "Import failed. Errors: {0}. See the log for details.",
+    "{0}部分失败，共 {1} 个错误，请重新预览。":
+        "{0} partially failed. Errors: {1}. Preview again.",
 }
 
 
@@ -2678,6 +3255,12 @@ def language():
                 值 = ""
         _语言 = 值 if 值 in (ZH, EN) else ZH
     return _语言
+
+
+def 单实例错误(error):
+    """单实例检查发生在选定 GUI 后端和安装翻译钩子之前。"""
+    模板 = "无法检查迁移工具是否已打开。为避免重复运行，本次启动已停止。\n\n{0}"
+    return (表[模板] if language() == EN else 模板).format(error)
 
 
 def active():

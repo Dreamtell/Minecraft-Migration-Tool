@@ -1,4 +1,5 @@
 # core/scanner.py
+import hashlib
 import io
 import itertools
 import zipfile
@@ -7,11 +8,11 @@ import re
 import threading
 import tempfile
 import tomllib
+from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
-# 界面语言：备注/来源这类拼出来才显示的文案走 trp 模板
-from utils.i18n import trp
+# 仅在生成界面文案时导入 i18n，避免元数据扫描子进程加载 tkinter。
 
 # 模组图标缓存目录（和日志文件一样放用户目录，不动用户实例里的东西）
 ICON_CACHE_DIR = Path.home() / ".minecraft_migrate_icons"
@@ -123,7 +124,7 @@ def guess_tags(desc="", name="", modid=""):
     return tags[:3]
 
 
-def get_mod_icon(jar_path, cache_dir=None):
+def get_mod_icon(jar_path, cache_dir=None, *, _archive=None):
     """取模组图标（返回缓存 PNG 的路径；没有图标返回 None）。
 
     图标来源：Fabric 的 `icon` 字段 / Forge 的 `logoFile` → 包根 icon.png →
@@ -136,7 +137,9 @@ def get_mod_icon(jar_path, cache_dir=None):
     cache = Path(cache_dir) if cache_dir else Path(ICON_CACHE_DIR)
     try:
         st = jar_path.stat()
-        key = f"{abs(hash((str(jar_path), int(st.st_mtime), st.st_size))):x}"
+        # Python 的 hash 在不同进程间随机，扫描子进程重启后也要能命中缓存。
+        identity = f"{jar_path.resolve()}\0{st.st_mtime_ns}\0{st.st_size}"
+        key = hashlib.sha256(identity.encode("utf-8", "surrogatepass")).hexdigest()
     except Exception:
         return None
     png = cache / f"{key}.png"
@@ -147,7 +150,7 @@ def get_mod_icon(jar_path, cache_dir=None):
         return None
     entry = None
     try:
-        with zipfile.ZipFile(jar_path, "r") as zf:
+        with (nullcontext(_archive) if _archive is not None else zipfile.ZipFile(jar_path)) as zf:
             names = zf.namelist()
             lower = {n.lower(): n for n in names}
             if "fabric.mod.json" in names:
@@ -189,14 +192,46 @@ def get_mod_icon(jar_path, cache_dir=None):
         from PIL import Image
         im = Image.open(io.BytesIO(raw)).convert("RGBA")
         im.thumbnail((96, 96), Image.LANCZOS)
-        im.save(png, "PNG")
+        # 重检或重复条目可能同时读写同一缓存，读者只能看见完整 PNG。
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=cache, suffix=".tmp", delete=False) as f:
+                tmp = Path(f.name)
+                im.save(f, "PNG")
+            tmp.replace(png)
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
         return png
     except Exception:
+        if png.exists():
+            return png
         try:
             none_mark.write_bytes(b"")
         except Exception:
             pass
         return None
+
+
+def _jar_version(zf):
+    """Read only main attributes. Per-entry versions belong to other resources."""
+    try:
+        with zf.open("META-INF/MANIFEST.MF") as stream:
+            raw = stream.read(128 * 1024)
+    except (KeyError, OSError, RuntimeError, zipfile.BadZipFile):
+        return None
+    # Continuations may even split a UTF-8 code point.
+    main = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n\n", 1)[0]
+    for line in main.replace(b"\n ", b"").split(b"\n"):
+        key, _, value = line.partition(b":")
+        if key.lower() == b"implementation-version":
+            try:
+                version = value.decode("utf-8").strip()
+            except UnicodeError:
+                return None
+            if version and len(version) <= 256 and not any(c in version for c in "\x00$}{"):
+                return version
+    return None
 
 
 def _read_forge_metadata(zf):
@@ -214,11 +249,15 @@ def _read_forge_metadata(zf):
         for mod in mods:
             if (isinstance(mod, dict) and isinstance(mod.get("modId"), str)
                     and mod["modId"].strip()):
+                if str(mod.get("version", "")).strip() == "${file.jarVersion}":
+                    resolved = _jar_version(zf)
+                    if resolved:
+                        mod["version"] = resolved
                 return mod, data, loader
     return {}, {}, ""
 
 
-def get_mod_metadata(jar_path):
+def get_mod_metadata(jar_path, *, _archive=None):
     """
     从 jar 中读取 modid、version、mod_type
     返回: (modid, version, mod_type)
@@ -231,8 +270,8 @@ def get_mod_metadata(jar_path):
         return any(x in v for x in ('${', '$', '{', '}'))
 
     try:
-        with zipfile.ZipFile(jar_path, 'r') as zf:
-            has_fabric = 'fabric.mod.json' in zf.namelist()
+        with (nullcontext(_archive) if _archive is not None else zipfile.ZipFile(jar_path)) as zf:
+            has_fabric = 'fabric.mod.json' in zf.NameToInfo
             if has_fabric:
                 try:
                     with zf.open('fabric.mod.json') as f:
@@ -307,7 +346,7 @@ def _clean_meta(value, default="未知"):
     return s
 
 
-def get_full_mod_metadata(jar_path):
+def get_full_mod_metadata(jar_path, *, _archive=None):
     """
     从 jar 中读取完整的模组元数据（用于详情展示）
     返回字典: {modid, version, mod_type, name, description, authors, dependencies}
@@ -322,7 +361,7 @@ def get_full_mod_metadata(jar_path):
         "dependencies": "无"
     }
     try:
-        with zipfile.ZipFile(jar_path, 'r') as zf:
+        with (nullcontext(_archive) if _archive is not None else zipfile.ZipFile(jar_path)) as zf:
             if 'fabric.mod.json' in zf.namelist():
                 with zf.open('fabric.mod.json') as f:
                     content = f.read().decode('utf-8', errors='ignore')
@@ -363,25 +402,76 @@ def get_full_mod_metadata(jar_path):
     return info
 
 
-# 并发解析 jar 元数据的线程数。取多少是量出来的（`_dctest/基准_扫描线程.py`，
-# 450 个真 jar / 108MB）：
-#     线程数        1     2     3     4     6     8    12
-#     扫描耗时   0.40  0.42  0.42  0.41  0.43  0.43  0.43 秒   ← 基本不变
-#     界面最坏延迟 13   13    13    14    15    17    17  ms  ← 线程越多界面越挤
-# 解析是"解 zip + 解 JSON"的 Python 活，**卡在 GIL 上**，多开线程换不来速度；
-# 却会让界面线程在 GIL 上排队。3 和 Qt 那侧调好的并发数一致（见 ui/qt_big_view.py）。
-SCAN_WORKERS = 3
+# zipfile 用 Python 遍历整个 JAR 中央目录。多个解析线程轮流占 GIL，会让
+# GUI 和后台视频解码线程同时饿死。只把成批的冷解析移出进程，缓存和进度留在父进程。
+_PROCESS_MIN_JARS = 16
+_PARSE_BATCH = 8
 
-# Old parser results may have mistaken a dependency ID for the mod's own ID.
-_METADATA_CACHE_VERSION = 2
+
+def _parse_batch(paths):
+    return [get_mod_metadata(path) for path in paths]
+
+
+def iter_mod_metadata(paths):
+    """按输入顺序返回元数据。一次只发一小批，取消后无需等整个整合包读完。"""
+    yield from _iter_parsed(paths, _parse_batch)
+
+
+def _details_batch(paths, *, cache_dir):
+    """放大查看同时需要详情和图标，共用一次 JAR 中央目录解析。"""
+    results = []
+    for path in paths:
+        try:
+            with zipfile.ZipFile(path) as archive:
+                info = get_full_mod_metadata(path, _archive=archive)
+                icon = get_mod_icon(path, cache_dir, _archive=archive)
+        except Exception:
+            # 单个损坏的文件沿用详情页的错误描述，不影响同批其它模组。
+            info, icon = get_full_mod_metadata(path), None
+        results.append((info, icon))
+    return results
+
+
+def iter_mod_details(paths):
+    """按输入顺序返回 (完整元数据, 本地图标路径)，不在子进程内联网。"""
+    yield from _iter_parsed(paths, partial(_details_batch, cache_dir=ICON_CACHE_DIR))
+
+
+def _iter_parsed(paths, parse_batch):
+    paths = list(paths)
+    done = 0
+    if len(paths) >= _PROCESS_MIN_JARS and threading.current_thread() is not threading.main_thread():
+        import multiprocessing as mp
+        from concurrent.futures import ProcessPoolExecutor
+
+        # 与区块扫描一样用 spawn，绝不从 GUI 进程 fork Qt 的线程和锁。
+        if not mp.current_process().daemon:
+            try:
+                with ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn")) as pool:
+                    while done < len(paths):
+                        batch = paths[done:done + _PARSE_BATCH]
+                        results = pool.submit(parse_batch, batch).result()
+                        done += len(batch)
+                        yield from results
+            except (OSError, RuntimeError):
+                # 进程不可用或中途退出：只补未交付的部分，不重复发进度。
+                pass
+    for path in paths[done:]:
+        yield from parse_batch([path])
+
+
+# v2 may have cached the Minecraft version instead of the manifest version.
+_METADATA_CACHE_VERSION = 3
 
 
 def scan_mod_differences(src_path, tgt_path, progress_queue=None, total=0):
     """
     扫描两个 mods 目录的差异，返回差异列表
     每个元素: (display_name, status, real_name, size_kb, note, modid, version, mod_type, file_path)
-    status: "新增" / "更新" / "目标独有"
+    status: "新增" / "更新" / "降级" / "目标独有"
     """
+    from utils.i18n import trp
+
     src_path = Path(src_path)
     tgt_path = Path(tgt_path)
 
@@ -432,113 +522,124 @@ def scan_mod_differences(src_path, tgt_path, progress_queue=None, total=0):
     src_cache = {}
     tgt_cache = {}
 
-    src_files = {}
-    tgt_files = {}
-
     src_paths = list(src_mods.glob("*.jar"))
     tgt_paths = list(tgt_mods.glob("*.jar"))
-    total_files = len(src_paths) + len(tgt_paths)
-    if total == 0:
-        total = total_files
-
-    def parse_jar(file_path, is_source):
-        stat = file_path.stat()
-        fingerprint = f"{stat.st_mtime_ns}_{stat.st_size}"
-        cache = src_cached_metadata if is_source else tgt_cached_metadata
-        cached = cache.get(file_path.name)
-        metadata_keys = ("modid", "version", "mod_type")
-        if (isinstance(cached, dict)
-                and cached.get("parser_version") == _METADATA_CACHE_VERSION
-                and cached.get("fingerprint") == fingerprint
-                and all(key in cached and (cached[key] is None or
-                                          isinstance(cached[key], str))
-                        for key in metadata_keys)):
-            modid, version, mod_type = (cached[key] for key in metadata_keys)
-        else:
-            modid, version, mod_type = get_mod_metadata(file_path)
-            final_stat = file_path.stat()
-            if (final_stat.st_mtime_ns, final_stat.st_size) != (stat.st_mtime_ns, stat.st_size):
-                # Do not associate metadata with a file that changed during parsing.
-                fingerprint = None
-            stat = final_stat
-        return {
-            "name": file_path.name,
-            "path": file_path,
-            "size": stat.st_size,
-            "mtime": stat.st_mtime,
-            "fingerprint": fingerprint,
-            "norm": normalize_mod_name(file_path.name),
-            "modid": modid,
-            "version": version,
-            "mod_type": mod_type
-        }
-
+    # 先按目录顺序占位：缓存命中项先返回，不能因此改变差异列表和同 ID 匹配顺序。
+    src_files = dict.fromkeys(path.name for path in src_paths)
+    tgt_files = dict.fromkeys(path.name for path in tgt_paths)
     current = 0
-    lock = threading.Lock()
 
-    def 收一条(result, 是源):
-        """一条解析完了：写进对应容器 + 缓存 + 报进度（都在锁里）。
-
-        注意：这里**只碰普通对象和队列**，不碰 Tk —— 这个方法在 worker 线程上跑。
-        """
+    def collect(path, stat, is_source, fingerprint, metadata):
         nonlocal current
         current += 1
-        files = src_files if 是源 else tgt_files
-        cache = src_cache if 是源 else tgt_cache
-        files[result["name"]] = result
-        if result["fingerprint"] is not None:
-            cache[result["name"]] = {
-                "parser_version": _METADATA_CACHE_VERSION,
-                "fingerprint": result["fingerprint"],
-                "modid": result["modid"],
-                "version": result["version"],
-                "mod_type": result["mod_type"],
+        files = src_files if is_source else tgt_files
+        cache = src_cache if is_source else tgt_cache
+        modid, version, mod_type = metadata
+        files[path.name] = {
+            "name": path.name, "path": path, "size": stat.st_size, "mtime": stat.st_mtime,
+            "norm": normalize_mod_name(path.name), "modid": modid, "version": version,
+            "mod_type": mod_type,
+        }
+        if fingerprint is not None:
+            cache[path.name] = {
+                "parser_version": _METADATA_CACHE_VERSION, "fingerprint": fingerprint,
+                "modid": modid, "version": version, "mod_type": mod_type,
             }
         if progress_queue:
-            progress_queue.put((current, result["name"]))
+            progress_queue.put((current, path.name))
 
-    # 源和目标分两批跑（实测合成一个池没有收益，见 SCAN_WORKERS 上面的对照表）
-    for 是源, 路径们, 缓存文件 in ((True, src_paths, src_cache_file),
-                                  (False, tgt_paths, tgt_cache_file)):
-        with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as executor:
-            future_to_path = {executor.submit(parse_jar, p, 是源): p for p in 路径们}
-            for future in as_completed(future_to_path):
-                with lock:
-                    收一条(future.result(), 是源)
-        save_cache(缓存文件, src_cache if 是源 else tgt_cache)
+    pending = []
+    keys = ("modid", "version", "mod_type")
+    for is_source, paths, cache in ((True, src_paths, src_cached_metadata),
+                                    (False, tgt_paths, tgt_cached_metadata)):
+        for path in paths:
+            stat = path.stat()
+            fingerprint = f"{stat.st_mtime_ns}_{stat.st_size}"
+            hit = cache.get(path.name)
+            if (isinstance(hit, dict) and hit.get("parser_version") == _METADATA_CACHE_VERSION
+                    and hit.get("fingerprint") == fingerprint
+                    and all(k in hit and (hit[k] is None or isinstance(hit[k], str)) for k in keys)):
+                collect(path, stat, is_source, fingerprint, (hit[k] for k in keys))
+            else:
+                pending.append((path, fingerprint, is_source))
 
-    src_by_modid = {info["modid"]: name for name,
-                    info in src_files.items() if info["modid"]}
-    tgt_by_modid = {info["modid"]: name for name,
-                    info in tgt_files.items() if info["modid"]}
-    src_by_norm = {info["norm"]: name for name, info in src_files.items()}
-    tgt_by_norm = {info["norm"]: name for name, info in tgt_files.items()}
+    # 两边的未命中项共用一次子进程；文件在解析期间变过则不能写进缓存。
+    parsed = iter_mod_metadata(path for path, _, _ in pending)
+    for (path, before, is_source), metadata in zip(pending, parsed, strict=True):
+        stat = path.stat()
+        fingerprint = f"{stat.st_mtime_ns}_{stat.st_size}"
+        collect(path, stat, is_source, before if before == fingerprint else None, metadata)
+    save_cache(src_cache_file, src_cache)
+    save_cache(tgt_cache_file, tgt_cache)
+
+    def identity(info):
+        raw = info["modid"]
+        mid = raw.strip().lower() if isinstance(raw, str) else ""
+        if mid in ("未知", "unknown", "?", "无") or mid.startswith("$"):
+            mid = ""
+        # “Forge(文件名推断)”等括号内描述版本来源，不是另一个加载器。
+        loader = (info["mod_type"] or "").partition("(")[0]
+        return mid, loader if loader in ("Fabric", "Forge", "NeoForge") else ""
+
+    # 先预留所有同名覆盖，再按身份、去前缀文件名依次配对。每个目标只用一次。
+    matches = {name: name for name in src_files if name in tgt_files}
+    processed_tgt_names = set(matches)
+    source_ids = set()
+    source_keys = set()
+    target_loaders = {}
+    for info in tgt_files.values():
+        mid, loader = identity(info)
+        if mid and loader:
+            target_loaders.setdefault(mid, set()).add(loader)
+    by_id = {}
+    by_norm = {}
+    for name, info in tgt_files.items():
+        if name in processed_tgt_names:
+            continue
+        key = identity(info)
+        if key[0]:
+            by_id.setdefault(key, []).append(name)
+        by_norm.setdefault(info["norm"], []).append(name)
+
+    for name, info in src_files.items():
+        key = identity(info)
+        if key[0]:
+            source_ids.add(key[0])
+            source_keys.add(key)
+        candidates = by_id.get(key)
+        if name not in matches and candidates:
+            matches[name] = candidates.pop()
+            processed_tgt_names.add(matches[name])
+
+    for name, info in src_files.items():
+        if name in matches:
+            continue
+        mid, loader = identity(info)
+        for candidate in by_norm.get(info["norm"], ()):
+            if candidate in processed_tgt_names:
+                continue
+            other_id, other_loader = identity(tgt_files[candidate])
+            if mid and other_id and mid != other_id:
+                continue
+            if loader and other_loader and loader != other_loader:
+                continue
+            matches[name] = candidate
+            processed_tgt_names.add(candidate)
+            break
 
     results = []
-    processed_tgt_names = set()
-
     for src_name, src_info in src_files.items():
-        matched = False
-        tgt_name = None
-        if src_name in tgt_files:
-            tgt_name = src_name
-            matched = True
-        elif src_info["modid"] and src_info["modid"] in tgt_by_modid:
-            potential_tgt_name = tgt_by_modid[src_info["modid"]]
-            potential_tgt_info = tgt_files[potential_tgt_name]
-            if potential_tgt_info.get("mod_type") == src_info.get("mod_type"):
-                tgt_name = potential_tgt_name
-                matched = True
-        if not matched and src_info["norm"] in tgt_by_norm:
-            tgt_name = tgt_by_norm[src_info["norm"]]
-            matched = True
-
-        if matched:
+        tgt_name = matches.get(src_name)
+        if tgt_name is not None:
             tgt_info = tgt_files[tgt_name]
-            processed_tgt_names.add(tgt_name)
             update_reason = []
-            if src_info["modid"] and tgt_info["modid"] and src_info["modid"] != tgt_info["modid"]:
+            mid, loader = identity(src_info)
+            other_id, other_loader = identity(tgt_info)
+            if mid and other_id and mid != other_id:
                 update_reason.append("modId不同")
+            if loader and other_loader and loader != other_loader:
+                update_reason.append(trp("加载器不同：{0} → {1}", other_loader, loader))
+            identity_changed = bool(update_reason)
             if (src_info["version"] and src_info["version"] != "?" and
                     tgt_info["version"] and tgt_info["version"] != "?" and
                     src_info["version"] != tgt_info["version"]):
@@ -554,7 +655,10 @@ def scan_mod_differences(src_path, tgt_path, progress_queue=None, total=0):
                 # 不能叫"更新"（用户反馈）。比不出来（版本号缺失/格式古怪）就按原样算更新。
                 状态 = "更新"
                 备注 = ", ".join(update_reason)
-                比 = compare_versions(src_info.get("version"), tgt_info.get("version"))
+                # 同名覆盖可能换了模组或加载器，此时不能用版本高低盖掉冲突提示。
+                比 = None
+                if not identity_changed:
+                    比 = compare_versions(src_info.get("version"), tgt_info.get("version"))
                 if 比 is not None and 比 < 0:
                     状态 = "降级"
                     备注 = trp("目标版本更高：{0} → {1}（复制过去会降级，建议保留目标的）",
@@ -571,12 +675,14 @@ def scan_mod_differences(src_path, tgt_path, progress_queue=None, total=0):
                     str(src_info["path"])
                 ))
         else:
+            mid, loader = identity(src_info)
+            conflict = loader and target_loaders.get(mid, set()) - {loader}
             results.append((
                 src_name,
                 "新增",
                 src_name,
                 round(src_info["size"] / 1024, 1),
-                "仅存在于源目录",
+                trp("目标有同 ID 的其他加载器模组，迁移时将跳过此文件。") if conflict else "仅存在于源目录",
                 src_info["modid"] or "?",
                 src_info["version"] or "?",
                 src_info["mod_type"] or "未知",
@@ -585,16 +691,15 @@ def scan_mod_differences(src_path, tgt_path, progress_queue=None, total=0):
 
     for tgt_name, tgt_info in tgt_files.items():
         if tgt_name not in processed_tgt_names:
-            if tgt_info["modid"] and tgt_info["modid"] in src_by_modid:
-                continue
-            if tgt_info["norm"] in src_by_norm:
-                continue
             results.append((
                 tgt_name,
                 "目标独有",
                 tgt_name,
                 round(tgt_info["size"] / 1024, 1),
-                "仅存在于目标（建议保留）",
+                (trp("源目录有相同 Mod ID，迁移该模组时此文件可能被移走。")
+                 if identity(tgt_info) in source_keys else
+                 trp("同 ID 但加载器不同，不会移走此文件。")
+                 if identity(tgt_info)[0] in source_ids else "仅存在于目标（建议保留）"),
                 tgt_info["modid"] or "?",
                 tgt_info["version"] or "?",
                 tgt_info["mod_type"] or "未知",
@@ -677,6 +782,8 @@ def _mc_exact(value):
 
 def _env_from_version_json(root):
     """第 1 层：versions/*/version.json（最权威，里面直接写着版本和库）。"""
+    from utils.i18n import trp
+
     候选 = []
     vdir = root / "versions"
     if vdir.is_dir():
@@ -719,6 +826,8 @@ def _env_from_jars(root):
     只能判加载器；MC 版本顺带看 fabric.mod.json 的 depends.minecraft，
     但那通常是 ">=1.20.1" 这种范围，认不出就不认。
     """
+    from utils.i18n import trp
+
     mods = root / "mods"
     if not mods.is_dir():
         return "", "", ""
@@ -773,6 +882,8 @@ def _env_from_filenames(root):
     取"出现次数最多的那个"：模组自己的版本号各不相同，MC 版本会反复出现，投票能把它顶上来。
     只有一个候选、它又只出现一次、旁边还有别的候选 —— 那就不猜。
     """
+    from utils.i18n import trp
+
     mods = root / "mods"
     if not mods.is_dir():
         return "", ""
@@ -814,6 +925,8 @@ def detect_instance_env(root):
     **整合包自己的版本号（5.11.9 这种）不能被当成 MC 版本** —— 目录名里很常见，
     认错了拿去过滤就是"一条都搜不到"。所以版本号的形状卡得很死（见 _MC_VERSION_RE）。
     """
+    from utils.i18n import trp
+
     if not root:
         return {"mc": "", "loader": "", "src": ""}
     try:

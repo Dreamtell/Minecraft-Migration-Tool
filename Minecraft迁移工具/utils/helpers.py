@@ -288,6 +288,9 @@ class SmoothScroller:
         self._job = None
         self._on_user_scroll = on_user_scroll
         self._on_settle = on_settle
+        # 用户主动发起的滚动（滚轮 / 程序性 scroll_px）：不受"窗口在后台就降到 30fps"
+        # 的限制 —— 他按滚轮就说明他看得见这个窗口。程序自己触发的滚动仍然降帧。
+        self._user_driven = False
         # 必须覆盖而不是 add="+"：类绑定（Tk 自带的一格跳 3 行）排在控件绑定之后，
         # 用 add 的话会先跳一次再动画，等于滚两倍。表头等也要绑，鼠标停在那儿也能滚。
         for w in (bind_widgets or [widget]):
@@ -437,6 +440,7 @@ class SmoothScroller:
             px = float(px)
         except Exception:
             return
+        self._user_driven = True
         self._queue_pixels(px)
 
     def _queue_pixels(self, px):
@@ -459,6 +463,7 @@ class SmoothScroller:
             self._job = None
         self._left = 0.0
         self._vel = 0.0
+        self._user_driven = False
         self._release_hr()
 
     # ------------------------------------------------------------------- 动画
@@ -468,6 +473,7 @@ class SmoothScroller:
         pixels = (-delta / 120.0) * self.px_per_notch
         if not pixels:
             return "break"
+        self._user_driven = True
         self._queue_pixels(pixels)
         if self._on_user_scroll is not None:
             try:
@@ -538,6 +544,24 @@ class SmoothScroller:
         self._vel = 0.0
         self._release_hr()
 
+    def _帧间隔(self):
+        """下一帧隔多久（毫秒）。
+
+        用户主动滚动（滚轮 / scroll_px）时**不降帧**：`anim.delay` 在窗口失焦或在后台
+        时会给 30fps（实测同一格滚轮：前台 17 帧、后台 5 帧，肉眼就是"一失去焦点就卡顿"），
+        而用户按了滚轮就说明他看得见这个窗口（Windows 默认会把滚轮送给鼠标下的非前台窗口）。
+        程序自己触发的滚动（日志跟随等）仍然走 anim.delay 的降帧，看不见时不烧帧。
+        """
+        try:
+            if self._user_driven:
+                return anim.frame_ms(self.widget)
+            return anim.delay(self.widget)
+        except Exception:
+            try:
+                return anim.delay(self.widget)
+            except Exception:
+                return float(self.frame_ms)
+
     def _kick(self):
         """排下一帧（滚轮刚到时也从这里起步）：间隔交给 anim.delay。
 
@@ -549,8 +573,9 @@ class SmoothScroller:
             return
         self._hold_hr()
         self._last_t = time.perf_counter()
+        间隔 = self._帧间隔()
         try:
-            self._job = self.widget.after(anim.delay(self.widget), self._step)
+            self._job = self.widget.after(间隔, self._step)
         except Exception:
             # 起始排帧就排不上（控件正在销毁 / after 被禁用）：同样要还租，不能只清 _job
             self._abort("after(起始排帧)")
@@ -567,6 +592,7 @@ class SmoothScroller:
         if abs(self._left) < 1.0:
             self._left = 0.0
             self._vel = 0.0
+            self._user_driven = False
             self._release_hr()
             self._settle()
             return
@@ -641,7 +667,7 @@ class SmoothScroller:
             # 一帧要 3ms（p95 5ms），周期于是在 4~9ms 之间抖 —— 看着就是卡顿。
             # 扣时之后目标帧率才真能兑现（档案卡列表当初就是这么从 131fps 提到 214fps 的）。
             用了 = (time.perf_counter() - now) * 1000.0
-            间隔 = anim.delay(self.widget)
+            间隔 = self._帧间隔()
             self._job = self.widget.after(max(1, int(间隔 - 用了)), self._step)
         except Exception:
             self._abort("after(续帧)")
@@ -650,6 +676,22 @@ class SmoothScroller:
 # 注：这里原来还有一份简版 `_hwnd_of`，被文件后面那份（支持 Tk/Qt/纯 HWND、
 # 取最外层）静默覆盖，等于死代码，已删。两版失败返回值不同（None / 0），
 # 留着容易删错。tools/test_source_hygiene.py 会挡住同类重复定义。
+
+
+def mark_overlay(win):
+    """把窗口标记成"浮层"（吐司 / 光带 / 悬停提示 / 自绘弹窗）。
+
+    浮标的可见性判定（`ui/net_float._has_other_window`）要区分"用户的另一个窗口"
+    和"我们自己画的浮层"：以前一律按 overrideredirect 判，于是消息中心抽屉
+    （它也是无边框窗、还贴在主界面右下角）被误当成浮层，浮标就压到抽屉上面抢点击。
+    改成显式标记：只有标过的才算浮层，其余（抽屉、设置、各种对话框）都算真窗口。
+
+    新加无边框浮层时**记得调它**，否则浮标会以为用户开着另一个窗口、不再抬升。
+    """
+    try:
+        win._mctool_overlay = True
+    except Exception:
+        pass
 
 
 def is_dark_theme(theme):
@@ -1907,7 +1949,10 @@ def emoji_and_text_width(font, text):
         size = abs(int(_font_size(font)))
     except Exception:
         size = 10
-    emoji_w = int(round(size * 1.88))
+    # 磅值 → 像素要乘 Tk 的 scaling（app.py 把它设成 4/3 * UI_SCALE）。原来固定按
+    # 「字号×1.88」算：100% 下偏大一点（安全），150%（4K）下会估小约四成，图标压字。
+    # 1.41 = 1.88 / (4/3)，换算后 100% 下的结果与改动前完全一致。
+    emoji_w = int(round(size * 1.41 * _tk_scaling(font)))
     width = 0
     plain = []
     for ch in s:
@@ -1931,6 +1976,21 @@ def emoji_and_text_width(font, text):
         except Exception:
             width += len(buf) * 7
     return width
+
+
+def _tk_scaling(font=None):
+    """当前 Tk 的 scaling（1 磅等于多少像素）。拿不到就按 Windows 100% 的 4/3 算。
+
+    app.py 里 `tk scaling` 被设成 4/3 * UI_SCALE：100% 是 1.333，150% 是 2.0。
+    纯估算函数（emoji 宽度）必须乘上它，否则高 DPI 下所有 emoji 都会被量窄。
+    """
+    try:
+        root = getattr(font, "_root", None)
+        if root is not None:
+            return max(1.0, float(root.tk.call("tk", "scaling")))
+    except Exception:
+        pass
+    return 4.0 / 3.0
 
 
 def _font_size(font):
@@ -2717,6 +2777,7 @@ def circular_reveal(win, cx, cy, on_switch=None, steps=30, interval=13, on_done=
         # 2) 覆盖层原样显示旧界面，所以下面的切换是「偷偷」发生的
         ov = tk.Toplevel(win)
         ov._is_theme_overlay = True      # 主题刷新时要跳过它（内容是一张截图）
+        mark_overlay(ov)                 # 也是浮层：不标的话浮标在揭示期间停止抬升
         state["ov"] = ov
         ov.overrideredirect(True)
         ov.geometry(f"{w}x{h}+{x0}+{y0}")
@@ -3946,8 +4007,10 @@ class SegmentedControl(tk.Canvas):
         """(轨道图, 高亮块图, 悬停底图)：都是圆角图，缓存住。"""
         高 = self._h
         if self._track_img is None:
-            边 = _mix_color(self.theme.get("entry_bg", "#ffffff"),
-                            self.theme.get("muted_fg", "#9e9e9e"), 0.45)
+            # 轨道不再用「灰药丸」：底色向 entry_bg 轻混，几乎是背景色的一层淡底，
+            # 只把这一组圈出来，不抢选中块的注意力（用户反馈原来的灰块太扎眼）。
+            边 = _mix_color(self.theme.get("bg", "#f0f0f0"),
+                            self.theme.get("entry_bg", "#ffffff"), 0.60)
             self._track_img = _PILImageTk.PhotoImage(
                 _圆角矩形((self._total_w, 高), 高 / 2.0, self._rgb(边)))
         if self._pill_img is None:

@@ -43,3 +43,6 @@ desktop.ini
 
 # Claude Code 的 worktree 目录：里面是整份仓库副本，会污染全局搜索，也不该入库
 .claude/
+
+# 本地多 agent 工作声明板（每人一个 JSON，只用于本机协作，不入库）
+/.agent_board/

@@ -2,7 +2,7 @@
 """「特效强度」4 档（utils/fx.py）的测试。
 
 覆盖：档位归一化、预设表、派生键、配置读写与老配置兼容、
-毫秒缩放、Qt 设置窗的滑块↔档位映射、Tk 设置窗的落地逻辑、
+毫秒缩放、Qt 与 Tk 设置窗移除强度控件后的偏好兼容、
 吐司/浮标在「关闭」档的行为、闪屏在「关闭」档的 0 粒子。
 """
 import os
@@ -15,6 +15,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCT = ROOT / "Minecraft迁移工具"
 sys.path.insert(0, str(PRODUCT))
+
+from _testcfg import install_qt_autorelease  # noqa: E402
+install_qt_autorelease()        # 本文件建 QApplication；以后加主窗用例也不会漏窗口
 
 from PySide6 import QtCore, QtWidgets  # noqa: E402
 
@@ -51,8 +54,9 @@ class FxPresetTests(unittest.TestCase):
         p = fx.preset("off")
         self.assertFalse(p["splash"])
         self.assertFalse(p["edge_fx"])
-        self.assertEqual(p["feel"], "crisp")
         self.assertEqual(p["toast"], 0)
+        # 翻转手感不属于特效强度，档位里不该再有 feel
+        self.assertNotIn("feel", p)
         self.assertEqual(fx.PRESETS["off"]["particle"], 0.0)
 
     def test_derived_keys_match_preset(self):
@@ -62,15 +66,16 @@ class FxPresetTests(unittest.TestCase):
             self.assertEqual(d["fx_level"], lv)
             self.assertEqual(d["splash"], p["splash"])
             self.assertEqual(d["float_edge_fx"], p["edge_fx"])
-            self.assertEqual(d["start_btn_feel"], p["feel"])
+            self.assertNotIn("start_btn_feel", d)
 
     def test_apply_to_writes_into_config(self):
-        cfg = {"theme": "dark"}
+        cfg = {"theme": "dark", "start_btn_feel": "crisp"}
         fx.apply_to(cfg, "full")
         self.assertEqual(cfg["theme"], "dark")
         self.assertEqual(cfg["fx_level"], "full")
         self.assertTrue(cfg["splash"])
-        self.assertEqual(cfg["start_btn_feel"], "heavy")
+        # 翻面手感是独立设置，拨档位不许覆盖它
+        self.assertEqual(cfg["start_btn_feel"], "crisp")
 
     def test_legacy_config_without_level_is_untouched(self):
         cfg = {"splash": False, "start_btn_feel": "crisp", "float_edge_fx": False}
@@ -101,8 +106,19 @@ class FxPresetTests(unittest.TestCase):
         self.assertEqual(fx.bootstrap(None), fx.DEFAULT)
 
 
+class _RecordingHost(QtWidgets.QWidget):
+    """设置窗的 parent：只记录每一次「改了就落地」的调用。"""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def _apply_settings(self, values, silent=False):
+        self.calls.append((dict(values), silent))
+
+
 class QtSettingsFxTests(unittest.TestCase):
-    """设置窗：星空滑块 4 档 ↔ 派生键。"""
+    """设置窗移除强度选项后，其他设置继续尊重历史偏好。"""
 
     def setUp(self):
         self._old = fx.current()
@@ -112,108 +128,48 @@ class QtSettingsFxTests(unittest.TestCase):
     def tearDown(self):
         fx.set_level(self._old)
 
-    def _dialog(self, **cfg):
-        dlg = self.Dialog(None, dict({"theme": "dark"}, **cfg))
+    def _dialog(self, parent=None, **cfg):
+        dlg = self.Dialog(parent, dict({"theme": "dark"}, **cfg))
         dlg.show()
         APP.processEvents()
         return dlg
 
-    def test_dialog_has_four_stop_slider_starting_at_level(self):
-        dlg = self._dialog(fx_level="light")
-        stops = dlg.fx_card.stops()
-        self.assertEqual(len(stops), len(fx.LEVELS))
-        self.assertAlmostEqual(dlg.fx_card.value(), 1.0 / 3.0, places=3)
-        dlg.close()
+    def test_level_control_removed_and_preferences_preserved(self):
+        for level in fx.LEVELS:
+            with self.subTest(level=level):
+                dlg = self._dialog(fx_level=level)
+                self.addCleanup(dlg.close)
+                self.assertFalse(hasattr(dlg, "fx_seg"))
+                labels = [label.text() for label in dlg.findChildren(QtWidgets.QLabel)]
+                self.assertFalse(any("特效强度" in label for label in labels))
+                vals = dlg.values()
+                for key, value in fx.derived(level).items():
+                    self.assertEqual(vals[key], value)
+                dlg.close()
 
-    def test_values_map_each_level_to_derived_keys(self):
-        dlg = self._dialog(fx_level="standard")
-        for idx, lv in enumerate(fx.LEVELS):
-            dlg.fx_card.setValue(idx / 3.0)
-            APP.processEvents()
-            vals = dlg.values()
-            p = fx.preset(lv)
-            self.assertEqual(vals["fx_level"], lv)
-            self.assertEqual(vals["splash"], p["splash"])
-            self.assertEqual(vals["float_edge_fx"], p["edge_fx"])
-            self.assertEqual(vals["start_btn_feel"], p["feel"])
-        dlg.close()
-
-    def test_slider_snaps_between_levels(self):
-        dlg = self._dialog(fx_level="full")
-        dlg.fx_card.setValue(0.55)
+    def test_changing_button_feel_preserves_effects(self):
+        host = _RecordingHost()
+        self.addCleanup(host.close)
+        dlg = self._dialog(host, fx_level="full")
+        self.addCleanup(dlg.close)
+        self.assertEqual(host.calls, [])
+        dlg.feel_seg.setValue("heavy", emit=True)
         APP.processEvents()
-        self.assertEqual(dlg.values()["fx_level"], "standard")
-        dlg.fx_card.setValue(0.05)
+        self.assertEqual(len(host.calls), 1)
+        vals, silent = host.calls[0]
+        self.assertTrue(silent)
+        self.assertEqual(vals["fx_level"], "full")
+        self.assertEqual(vals["start_btn_feel"], "heavy")
+        dlg.close()
         APP.processEvents()
-        self.assertEqual(dlg.values()["fx_level"], "off")
-        dlg.close()
-
-    def test_dialog_does_not_touch_cache_until_applied(self):
-        fx.set_level("standard")
-        dlg = self._dialog(fx_level="off")
-        self.assertEqual(fx.current(), "standard")
-        dlg.close()
+        self.assertEqual(len(host.calls), 1)
 
 
 class TkSettingsFxTests(unittest.TestCase):
-    """Tk 设置窗：选档位后派生值落到实例上并立即存盘。"""
-
-    def setUp(self):
-        self._old = fx.current()
+    def test_intensity_removed_but_button_feel_available(self):
         from ui.mw_settings import SettingsMixin
-
-        class _Var:
-            def __init__(self, v=""):
-                self.v = v
-
-            def set(self, v):
-                self.v = v
-
-            def get(self):
-                return self.v
-
-        class _Stub(SettingsMixin):
-            def __init__(self):
-                self.settings_fx_var = _Var()
-                self.start_btn_feel = _Var("standard")
-                self.splash_enabled = True
-                self.float_edge_fx = True
-                self.fx_level = fx.DEFAULT
-                self.saved = 0
-                self.toasts = []
-
-            def save_config(self):
-                self.saved += 1
-
-            def toast(self, text, level="info", **kw):
-                self.toasts.append(text)
-
-            def set_float_edge_fx(self, on):
-                self.float_edge_fx = bool(on)
-
-        self._Stub = _Stub
-
-    def tearDown(self):
-        fx.set_level(self._old)
-
-    def test_each_level_updates_instance_and_saves(self):
-        for lv in fx.LEVELS:
-            stub = self._Stub()
-            stub.start_btn_feel.set("standard")
-            stub._set_fx_level(lv)
-            p = fx.preset(lv)
-            self.assertEqual(stub.fx_level, lv)
-            self.assertEqual(stub.splash_enabled, p["splash"])
-            self.assertEqual(stub.float_edge_fx, p["edge_fx"])
-            self.assertEqual(stub.start_btn_feel.get(), p["feel"])
-            self.assertEqual(stub.settings_fx_var.get(), lv)
-            self.assertEqual(stub.saved, 1)
-            self.assertEqual(fx.current(), lv)
-
-    def test_bad_level_falls_back_to_default(self):
-        stub = self._Stub()
-        stub._set_fx_level("nonsense")
-        self.assertEqual(stub.fx_level, fx.DEFAULT)
+        self.assertFalse(hasattr(SettingsMixin, "_set_fx_level"))
+        self.assertTrue(callable(SettingsMixin._set_start_btn_feel))
 
 
 class EffectBehaviourTests(unittest.TestCase):

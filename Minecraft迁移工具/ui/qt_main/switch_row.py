@@ -5,8 +5,7 @@
   · 卡片形态:高 46,圆角 10 的底,轨道 44×22,圆钮 16,左边距 12,开关到文字 12,标题 10 号粗体,
     说明 9 号;开着时底色往强调色混 18%,说明换成警示语
   · 紧凑形态:高 26,没有卡片底,轨道 36×18,圆钮 14,左边距 0,开关到文字 8,标题 10 号
-  · 圆钮左右各留 3,滑动 130ms,OutCubic,按真实时间插值(时长再乘 fx.anim_scale(),「特效强度」
-    关掉时直接到位)
+  · 圆钮左右各留 3,滑动 130ms,OutCubic,按真实时间插值;时长固定,不再受「特效强度」影响
   · 禁用:整条灰掉、点不动、不是手型;keep_state_when_disabled 的开关禁用后颜色不变
 
 对外接口模仿 QCheckBox 的子集(toggled / isChecked / setChecked / setEnabled / isEnabled),
@@ -15,6 +14,8 @@
 import time
 
 from PySide6 import QtCore, QtGui, QtWidgets
+
+from ui.qt_frame_anim import FrameAnim
 
 DURATION = 0.13
 
@@ -28,11 +29,8 @@ def _mix(c0, c1, t):
 
 
 def _anim_scale():
-    try:
-        from utils import fx
-        return float(fx.anim_scale())
-    except Exception:
-        return 1.0
+    # 开关滑动不再受「特效强度」影响（用户明确要求摘出来），恒定为 1。
+    return 1.0
 
 
 class SwitchRow(QtWidgets.QWidget):
@@ -56,7 +54,7 @@ class SwitchRow(QtWidgets.QWidget):
             self._pad_l, self._gap, self._h = 12, 12, 46
         self._on = False
         self._t = 0.0
-        self._anim = QtCore.QVariantAnimation(self)
+        self._anim = FrameAnim(self)
         self._anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
         self._anim.valueChanged.connect(self._on_anim)
         self.setFixedHeight(self._h)
@@ -153,10 +151,6 @@ class SwitchRow(QtWidgets.QWidget):
         target = 1.0 if self._on else 0.0
         scale = _anim_scale()
         self._anim.stop()
-        if scale <= 0:                                   # 特效强度「关闭」:直接到位
-            self._t = target
-            self.update()
-            return
         self._anim.setStartValue(float(self._t))
         self._anim.setEndValue(target)
         self._anim.setDuration(max(1, int(DURATION * 1000 * scale)))
@@ -176,6 +170,10 @@ class SwitchRow(QtWidgets.QWidget):
     def paintEvent(self, e):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        # ⚠ 必须先显式 NoPen：只设画刷的话，QPainter 的默认画笔会给轨道和圆钮
+        # 描一圈 1px 的浅色边（深色主题下尤其明显，像套了个白框，边缘看着也毛糙）。
+        # Tk 的开关是纯色填充、没有描边。
+        p.setPen(QtCore.Qt.NoPen)
         th = self._theme
         muted = QtGui.QColor(th.get("muted_fg", "#888888"))
         gray = self._gray_on_disabled()
@@ -185,11 +183,13 @@ class SwitchRow(QtWidgets.QWidget):
             if not self.isEnabled():
                 base = _mix(base, QtGui.QColor(128, 128, 128), 0.06)
             on = self._accent() if not gray else base
-            p.setPen(QtCore.Qt.NoPen)
             p.setBrush(_mix(base, on, 0.18 * t))
             p.drawRoundedRect(QtCore.QRectF(0, 1.5, self.width(), h - 3), 10, 10)
         # 轨道:关 = muted_fg,开 = 强调色
-        ox, oy = self._pad_l, (h - self._sh) / 2.0
+        # 左端 +0.5px：紧凑开关的 _pad_l 是 0（与 Tk 同值），轨道圆角正好压在控件
+        # 边界上时最外一列像素会被裁掉、看着像被平切了一刀；偏移半像素后左端就是
+        # 正常的抗锯齿圆角。几何数值本身不变。
+        ox, oy = self._pad_l + 0.5, (h - self._sh) / 2.0
         on_color = muted if gray else self._accent()
         p.setBrush(_mix(muted, on_color, t))
         p.drawRoundedRect(QtCore.QRectF(ox, oy, self._sw, self._sh), self._sh / 2.0, self._sh / 2.0)

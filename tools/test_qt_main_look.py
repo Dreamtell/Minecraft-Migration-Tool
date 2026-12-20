@@ -20,6 +20,8 @@ os.environ["MCTOOL_LANG"] = "zh"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
 
 from _testcfg import use_config as _use_config   # noqa: E402
+from _testcfg import install_qt_autorelease  # noqa: E402
+install_qt_autorelease()
 _CFG_PATH = os.environ["MCTOOL_CONFIG"]
 
 
@@ -104,7 +106,7 @@ class QssTests(unittest.TestCase):
         for th in (DARK_THEME, LIGHT_THEME):
             q = look.build_qss(th)
             for kind in look.KIND_COLORS:
-                self.assertIn('QPushButton[kind="%s"]' % kind, q)
+                self.assertIn('QPushButton[tone="%s"]' % kind, q)
             # 写死 Tk 的值(RoundedEntry radius=12、RoundedTextArea radius=8),不引用常量,
             # 否则改常量时断言跟着变,什么也测不到
             self.assertIn("border-radius: 12px", q)
@@ -120,14 +122,78 @@ class QssTests(unittest.TestCase):
         self.assertEqual((look.BTN_RADIUS, look.BTN_HEIGHT, look.ENTRY_HEIGHT), (8, 30, 30))
         self.assertEqual((look.ENTRY_RADIUS, look.AREA_RADIUS), (12, 8))
 
+    def test_entry_height_lands_on_whole_device_pixels(self):
+        """输入框高 × 缩放必须落在整设备像素上，否则描边压在半个像素上。
+
+        30 逻辑像素在 125% 缩放下是 37.5 —— 顶边亮、底边被冲淡、圆角下半圈被裁
+        （用户报的「高亮框有时候有隐藏瑕疵」，只在分数缩放的机器上出现）。
+        取 Tk 的 30 物理像素 ÷ 缩放，两边就都对齐了。
+        """
+        from unittest import mock
+        from ui.qt_main import look
+        expect = {1.0: 30, 1.25: 24, 1.5: 20, 2.0: 15}
+        for dpr, want in expect.items():
+            with mock.patch.object(look, "_ui_dpr", lambda d=dpr: d):
+                h = look.entry_h()
+            self.assertEqual(h, want, "%.2f 缩放下应为 %s 逻辑像素" % (dpr, want))
+            self.assertAlmostEqual(h * dpr, round(h * dpr), delta=0.01)
+
+    def test_focus_only_changes_the_border_colour(self):
+        """聚焦不许改描边宽度：改宽度会让边框盒胀 2 逻辑像素，分数缩放下重新
+        落到半像素，聚焦那一刻高亮框还会变形状。Tk 也只换描边色。
+        """
+        import re
+        from ui.qt_main import look
+        from utils.theme import DARK_THEME, LIGHT_THEME
+        for theme in (DARK_THEME, LIGHT_THEME):
+            qss = look.build_qss(theme)
+            # 只认「选择器以 QLineEdit:focus 开头」的规则：注释里提到这几个字、
+            # 或别的规则的选择器列表里带上 focus 状态，都不该被当成本条测的对象。
+            rules = re.findall(r"(?m)^\s*QLineEdit:focus\b[^{]*\{([^}]*)\}", qss)
+            self.assertTrue(rules, "QSS 里应当有 QLineEdit:focus 规则")
+            for body in rules:
+                self.assertIn("1px", body)
+                self.assertNotIn("2px", body)
+
+    def test_list_edit_border_width_is_the_same_in_both_states(self):
+        """三个清单的描边宽度必须常态/聚焦一致 —— 只许换颜色。
+
+        聚焦时把宽度 +1px 会让框的内沿往里让 1 逻辑像素；125% 缩放下取整成
+        1~2 个设备像素，半透明面板内侧的分界跟着挪，看起来像「整个框向右移了
+        一点」（见 look.build_qss 里那段注释）。
+        """
+        import re
+        from ui.qt_main import look
+        from utils.theme import DARK_THEME, LIGHT_THEME
+        for theme in (DARK_THEME, LIGHT_THEME):
+            qss = look.build_qss(theme)
+            # 同一组选择器在 QSS 里可能出现多次（字体、描边…），只取带 border 的那条
+            def border_rule(selector_re):
+                for m in re.finditer(selector_re + r"\s*\{([^}]*)\}", qss):
+                    hit = re.search(r"border:\s*(\d+)px", m.group(1))
+                    if hit:
+                        return hit.group(1), m.group(1)
+                return None, None
+            w_normal, body_normal = border_rule(
+                r"(?m)^\s*QTextEdit#modListEdit,\s*QTextEdit#configListEdit,"
+                r"\s*QTextEdit#extraListEdit")
+            w_focus, body_focus = border_rule(
+                r"(?m)^\s*QTextEdit#modListEdit:focus,\s*QTextEdit#configListEdit:focus,"
+                r"\s*QTextEdit#extraListEdit:focus")
+            self.assertIsNotNone(w_normal, "缺少三个清单的常态描边规则")
+            self.assertIsNotNone(w_focus, "缺少三个清单的聚焦描边规则")
+            self.assertEqual(w_normal, w_focus, "聚焦不许改描边宽度")
+            self.assertNotIn("padding", body_focus,
+                             "聚焦规则不该再动 padding（那会改内容盒）")
+
     def test_disabled_rule_comes_after_hover(self):
         """禁用必须排在悬停后面,否则灰按钮被鼠标一碰就亮起来。"""
         from ui.qt_main import look
         from utils.theme import DARK_THEME
         q = look.button_rules(DARK_THEME)
         for kind in look.KIND_COLORS:
-            self.assertLess(q.index('[kind="%s"]:hover' % kind),
-                            q.index('[kind="%s"]:disabled' % kind))
+            self.assertLess(q.index('[tone="%s"]:hover' % kind),
+                            q.index('[tone="%s"]:disabled' % kind))
 
     def test_disabled_face_is_tone_of_container(self):
         from ui.qt_main import look
@@ -246,8 +312,9 @@ class WindowLookTests(unittest.TestCase):
             self.assertEqual(h, look.BTN_HEIGHT, (key, h))
         self.assertEqual(w.source_edit.geometry().height(), look.ENTRY_HEIGHT)
         self.assertEqual(w.world_edit.geometry().height(), look.ENTRY_HEIGHT)
-        self.assertEqual((w.settings_btn.width(), w.settings_btn.height()), (34, 34))
-        self.assertEqual((w.theme_btn.width(), w.theme_btn.height()), (34, 34))
+        # Tk 实测:15 号 ⚙ 因 max(44, 量宽) 变成 46×34,主题图标按钮 44×34
+        self.assertEqual((w.settings_btn.width(), w.settings_btn.height()), (46, 34))
+        self.assertEqual((w.theme_btn.width(), w.theme_btn.height()), (44, 34))
         self.assertGreaterEqual(d, 1.0)
 
     def test_path_edits_use_data_colors(self):
@@ -283,6 +350,109 @@ class WindowLookTests(unittest.TestCase):
         # 约定同 Tk:按钮画的是「点了会变成什么」。深色 → 显示太阳(去浅色),浅色 → 显示月亮
         self.assertEqual(w.theme_btn.text(), "🌙")
 
+    def test_chunk_tooltip_keeps_rounded_frame_and_shadow_across_themes(self):
+        from utils.theme import DARK_THEME, LIGHT_THEME
+        w = self.make("dark")
+        button = w.chunk_btn
+        for theme in (DARK_THEME, LIGHT_THEME, DARK_THEME):
+            if w.theme["bg"] != theme["bg"]:
+                w._switch_theme(theme)
+            QtWidgets.QToolTip.showText(button.mapToGlobal(button.rect().center()),
+                                        button.toolTip(), button)
+            pump(30)
+            tip = next(t for t in APP.topLevelWidgets() if t.isVisible()
+                       and t.windowType() == QtCore.Qt.ToolTip and isinstance(t, QtWidgets.QLabel))
+            try:
+                self.assertEqual(tip.text(), button.toolTip())
+                self.assertTrue(tip.windowFlags() & QtCore.Qt.FramelessWindowHint)
+                self.assertTrue(tip.testAttribute(QtCore.Qt.WA_TranslucentBackground))
+                self.assertIsInstance(tip.graphicsEffect(), QtWidgets.QGraphicsDropShadowEffect)
+                img = tip.grab().toImage()
+                scale = img.devicePixelRatio()
+
+                def pixel(x, y):
+                    return img.pixelColor(int(x * scale), int(y * scale))
+
+                self.assertEqual(pixel(0, 0).alpha(), 0)
+                self.assertLess(pixel(10, 8).alpha(), 128)  # 圆角
+                self.assertTrue(0 < pixel(8, 23).alpha() < 128)  # 柔和阴影
+                self.assertNotEqual(pixel(10, 23), pixel(14, 23))  # 描边
+                self.assertEqual(pixel(14, 23), QtGui.QColor(theme["entry_bg"]))
+            finally:
+                tip.close()
+                pump(20)
+
+    def test_tooltip_fades_in_place_and_restores_native_effects(self):
+        from unittest.mock import patch
+        from ui.qt_main import look
+        from ui.qt_frame_anim import FrameAnim
+        from utils import fx
+
+        app = QtWidgets.QApplication
+        roll, fade = QtCore.Qt.UI_AnimateTooltip, QtCore.Qt.UI_FadeTooltip
+        for scale in (1.0, 0.0):
+            tip = QtWidgets.QLabel("tip", None, QtCore.Qt.ToolTip)
+            self.addCleanup(tip.deleteLater)
+            effects = {roll: True, fade: False}
+            with patch.object(app, "isEffectEnabled", effects.get), \
+                    patch.object(app, "setEffectEnabled", effects.__setitem__), \
+                    patch.object(fx, "anim_scale", return_value=scale):
+                look._fade_tooltip(tip)
+                self.assertFalse(any(effects.values()))
+                anim = tip.findChild(FrameAnim)
+                if scale:
+                    self.assertLess(tip.windowOpacity(), .1)
+                    anim.setCurrentTime(anim.duration() // 2)
+                    self.assertTrue(0 < tip.windowOpacity() < 1)
+                    anim.setCurrentTime(anim.duration())
+                else:
+                    self.assertIsNone(anim)
+                self.assertEqual(tip.windowOpacity(), 1.0)
+                APP.processEvents()
+                self.assertEqual(effects, {roll: True, fade: False})
+
+    def test_crash_mode_tooltip_has_transparent_outer_margin(self):
+        from ui.qt_main.crash_page import CrashWindow
+        w = self.make("dark")
+        dialog = CrashWindow(w, w.theme)
+        dialog.show()
+        pump(30)
+        button = dialog.mode_btn
+        QtWidgets.QToolTip.showText(button.mapToGlobal(button.rect().center()),
+                                    button.toolTip(), button)
+        pump(30)
+        tip = next(t for t in APP.topLevelWidgets() if t.isVisible()
+                   and t.windowType() == QtCore.Qt.ToolTip and isinstance(t, QtWidgets.QLabel))
+        try:
+            self.assertEqual(tip.text(), button.toolTip())
+            self.assertIsInstance(tip.graphicsEffect(), QtWidgets.QGraphicsDropShadowEffect)
+            self.assertEqual(tip.grab().toImage().pixelColor(0, 0).alpha(), 0)
+        finally:
+            tip.close()
+            dialog.close()
+            pump(20)
+
+    def test_tray_menu_tracks_theme_while_hidden(self):
+        from ui.qt_main import look
+        from ui.qt_main.tray import QtTray
+        from utils.theme import LIGHT_THEME
+        w = self.make("dark")
+        tray = QtTray(parent=w)
+        menu = tray.tray.contextMenu()
+        self.assertEqual(menu.styleSheet(), look.menu_qss(w.theme))
+        tray.set_close_to_tray(True)
+        w._switch_theme(LIGHT_THEME)
+        w.hide()
+        menu.popup(QtCore.QPoint(40, 40))
+        try:
+            pump(30)
+            self.assertEqual(menu.styleSheet(), look.menu_qss(w.theme))
+            self.assertTrue(menu.testAttribute(QtCore.Qt.WA_TranslucentBackground))
+            self.assertTrue(tray.act_close_to_tray.isChecked())
+            self.assertEqual(menu.grab().toImage().pixelColor(0, 0).alpha(), 0)
+        finally:
+            menu.close()
+
     def test_theme_button_is_icon_only_with_tooltip(self):
         w = self.make("dark")
         self.assertEqual(w.theme_btn.text(), "☀")
@@ -297,6 +467,144 @@ class WindowLookTests(unittest.TestCase):
         for th in (DARK_THEME, LIGHT_THEME):
             self.assertGreater(len(look.build_qss(th)), 3000)
 
+    def test_scan_diff_uses_holo_button_and_respects_fx_and_scanning(self):
+        """「🔍 扫描差异」使用方案 D 全息附魔按钮，联动 fx_level 与扫描忙态，隐藏自动停表。"""
+        from utils import fx
+        from ui.qt_main.grad_button import HoloGradientButton
+        fx.set_level("standard")
+        w = self.make("dark")
+        btn = w._btn_widgets["scan_diff"]
+        self.assertIsInstance(btn, HoloGradientButton)
+        self.assertEqual(btn.property("kind"), "add")
+        self.assertTrue(btn._holo_timer.isActive(), "可见且 fx=standard 时全息动画应运行")
+
+        # 扫描忙态切换：即使禁用态也保持加速全息动画
+        btn.set_scanning(True)
+        self.assertTrue(btn.is_scanning())
+        btn.setEnabled(False)
+        self.assertTrue(btn._holo_timer.isActive(), "扫描忙态期间应保持加速动画")
+        btn.set_scanning(False)
+        self.assertFalse(btn._holo_timer.isActive(), "普通禁用态应停表")
+        btn.setEnabled(True)
+        self.assertTrue(btn._holo_timer.isActive())
+
+        # 特效关闭档立刻停表，恢复档位续播
+        fx.set_level("off")
+        btn.sync_fx()
+        self.assertFalse(btn._holo_timer.isActive(), "fx=off 时全息动画必须暂停")
+        fx.set_level("standard")
+        btn.sync_fx()
+        self.assertTrue(btn._holo_timer.isActive())
+
+        # 扫光无缝回绕检查：平时与悬停态下，shift=0.9999 与 shift=0.0001 两帧像素必须完全一致（0 像素跳变）
+        # 且悬停态仍走连续自动扫光（shift=0.5 与 shift=0.0001 画面应不同，不锁死在鼠标位置）
+        btn._holo_star_phase = 0.0
+        for hover_t in (0.0, 1.0):
+            btn._t = hover_t
+            btn._holo_shift = 0.9999
+            im_end = QtGui.QImage(btn.size(), QtGui.QImage.Format_ARGB32)
+            im_end.fill(QtCore.Qt.transparent)
+            btn.render(im_end)
+            btn._holo_shift = 0.0001
+            im_start = QtGui.QImage(btn.size(), QtGui.QImage.Format_ARGB32)
+            im_start.fill(QtCore.Qt.transparent)
+            btn.render(im_start)
+            self.assertEqual(im_end, im_start, f"hover={hover_t} 时跨 1.0→0.0 循环边界必须零像素跳变")
+            btn._holo_shift = 0.5
+            im_mid = QtGui.QImage(btn.size(), QtGui.QImage.Format_ARGB32)
+            im_mid.fill(QtCore.Qt.transparent)
+            btn.render(im_mid)
+            self.assertNotEqual(im_mid, im_start, f"hover={hover_t} 时全息扫光应持续自动扫过按钮")
+
+        # 隐藏自动停表并释放高精度定时器
+        w.hide()
+        pump(20)
+        self.assertFalse(btn._holo_timer.isActive())
+        self.assertFalse(btn._holo_prec.held)
+
+    def test_chunk_terrain_animation_is_scoped_and_stops_when_inactive(self):
+        from utils import fx
+        self.addCleanup(fx.set_level, fx.current())
+        fx.set_level("standard")
+        w = self.make()
+        btn = w.chunk_btn
+        terrain = btn._terrain
+        self.assertTrue(terrain.isActive())
+        self.assertIsNone(w.settings_btn._terrain)
+        self.assertIsNone(w.crash_btn._terrain)
+        for hover in (0.0, 1.0):
+            btn._t = hover
+            terrain.phase = 0.0
+            start = btn.grab().toImage()
+            terrain.phase = 0.25
+            self.assertNotEqual(start, btn.grab().toImage())
+            terrain.phase = 1.0
+            self.assertEqual(start, btn.grab().toImage())
+        btn.setEnabled(False)
+        self.assertFalse(terrain.isActive())
+        btn.setEnabled(True)
+        self.assertTrue(terrain.isActive())
+        fx.set_level("off")
+        btn.grab()
+        self.assertFalse(terrain.isActive())
+        fx.set_level("standard")
+        btn.grab()
+        self.assertTrue(terrain.isActive())
+        w.hide()
+        self.assertFalse(terrain.isActive())
+        w.show()
+        self.assertTrue(terrain.isActive())
+
+    def test_crash_btn_uses_radar_button_and_respects_fx_and_seam(self):
+        """顶栏「🩺 崩溃诊断」使用方案 A 雷达激光按钮，联动 fx_level、禁用态、无缝回绕且隐藏停表。"""
+        from utils import fx
+        from ui.qt_main.grad_button import RadarGradientButton
+        fx.set_level("standard")
+        w = self.make("dark")
+        btn = w.crash_btn
+        self.assertIsInstance(btn, RadarGradientButton)
+        self.assertEqual(btn.property("kind"), "tool")
+        self.assertEqual(btn.height(), 34)
+        self.assertTrue(btn._radar_timer.isActive(), "可见且 fx=standard 时雷达扫描动画应运行")
+
+        # 禁用态停表，恢复续播
+        btn.setEnabled(False)
+        self.assertFalse(btn._radar_timer.isActive(), "禁用态应停表")
+        btn.setEnabled(True)
+        self.assertTrue(btn._radar_timer.isActive())
+
+        # 特效关闭档立刻停表，恢复档位续播
+        fx.set_level("off")
+        btn.sync_fx()
+        self.assertFalse(btn._radar_timer.isActive(), "fx=off 时雷达动画必须暂停")
+        fx.set_level("standard")
+        btn.sync_fx()
+        self.assertTrue(btn._radar_timer.isActive())
+
+        # 无缝回绕检查：平时与悬停态下，cycle=0.9999 与 cycle=0.0001 两帧像素完全一致，且扫描中段有激光变化
+        for hover_t in (0.0, 1.0):
+            btn._t = hover_t
+            btn._radar_cycle = 0.9999
+            im_end = QtGui.QImage(btn.size(), QtGui.QImage.Format_ARGB32)
+            im_end.fill(QtCore.Qt.transparent)
+            btn.render(im_end)
+            btn._radar_cycle = 0.0001
+            im_start = QtGui.QImage(btn.size(), QtGui.QImage.Format_ARGB32)
+            im_start.fill(QtCore.Qt.transparent)
+            btn.render(im_start)
+            self.assertEqual(im_end, im_start, f"hover={hover_t} 时跨 1.0→0.0 周期边界必须零像素跳变")
+            btn._radar_cycle = 0.40
+            im_mid = QtGui.QImage(btn.size(), QtGui.QImage.Format_ARGB32)
+            im_mid.fill(QtCore.Qt.transparent)
+            btn.render(im_mid)
+            self.assertNotEqual(im_mid, im_start, f"hover={hover_t} 时雷达激光应持续自动扫过按钮")
+
+        # 隐藏自动停表并释放高精度定时器
+        w.hide()
+        pump(20)
+        self.assertFalse(btn._radar_timer.isActive())
+        self.assertFalse(btn._radar_prec.held)
+
 
 class TitleBarTests(unittest.TestCase):
     def test_non_windows_returns_false(self):
@@ -305,9 +613,27 @@ class TitleBarTests(unittest.TestCase):
         with mock.patch.object(winstyle.sys, "platform", "linux"):
             self.assertFalse(winstyle.style_window_hwnd(1, True))
 
-    def test_bad_hwnd_is_swallowed(self):
+    def test_dwm_failure_returns_false_instead_of_raising(self):
+        """DWM 调用抛异常时要被吞掉并返回 False；原来是 assertIn(结果, (True, False))，恒真。"""
+        import ctypes
+        from unittest import mock
         from ui.qt_main import winstyle
-        self.assertIn(winstyle.style_window_hwnd(0, True), (True, False))   # 不抛即可
+        boom = mock.MagicMock()
+        boom.dwmapi.DwmSetWindowAttribute.side_effect = OSError("dwm 不可用")
+        with mock.patch.object(winstyle.sys, "platform", "win32"), \
+                mock.patch.object(ctypes, "windll", boom):
+            self.assertFalse(winstyle.style_window_hwnd(1234, True))
+
+    def test_dwm_success_writes_the_four_attributes(self):
+        import ctypes
+        from unittest import mock
+        from ui.qt_main import winstyle
+        fake = mock.MagicMock()
+        with mock.patch.object(winstyle.sys, "platform", "win32"), \
+                mock.patch.object(ctypes, "windll", fake):
+            self.assertTrue(winstyle.style_window_hwnd(1234, True, round_corners=True))
+        attrs = [c.args[1] for c in fake.dwmapi.DwmSetWindowAttribute.call_args_list]
+        self.assertEqual([a.value for a in attrs], [20, 35, 36, 33])
 
     def test_dark_and_light_colors_match_tk(self):
         """写进 DWM 的标题栏色值和 helpers.style_window_hwnd 一致:深 #202020/白字,浅 #f0f0f0/黑字。"""

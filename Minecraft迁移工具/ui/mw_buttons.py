@@ -134,7 +134,9 @@ class ButtonsMixin:
                 # `x` 是"距右边缘多远"，钳一下别超过容器宽度 —— 否则最左那个会被摆到
                 # 容器外面（英文按钮更宽时，`📋 History` 会在滑动动画途中被裁掉一半）。
                 try:
-                    x = min(x, max(0, row.winfo_width() - w.winfo_reqwidth()))
+                    # 自定宽度的按钮排刚从隐藏恢复时，winfo_width 还是上一帧的窄值。
+                    width = row.winfo_width() if fill in ("x", "both") else off
+                    x = min(x, max(0, width - w.winfo_reqwidth()))
                 except Exception:
                     pass
                 w.place(relx=1.0, x=-(x + w.winfo_reqwidth()), y=y, anchor="nw")

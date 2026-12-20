@@ -31,7 +31,6 @@ except Exception:                       # pywin32 没装
 WM_TRAY = 0x0400 + 20                   # WM_APP + 20，托盘回调消息
 _TRAY_ID = 1
 _CLASS_NAME = "MCToolTrayWnd"
-_SHOW_MSG_NAME = "MCTOOL_SHOW_MAIN_WINDOW"   # 跨进程：让已在跑的实例把窗口叫出来
 
 # 菜单项 id
 _MENU_OPEN = 1
@@ -42,25 +41,6 @@ _MENU_CLOSE_TRAY = 3
 def available():
     """能不能用系统托盘（需要 pywin32）。"""
     return _AVAILABLE
-
-
-def request_show_existing():
-    """请已经在运行的那个实例把主界面叫出来（第二个实例启动时用）。
-
-    窗口挂在托盘里时是 withdraw 状态，靠标题 FindWindow + ShowWindow 叫不回来，
-    所以直接找到托盘的隐藏窗口，给它发一条注册过的消息。
-    """
-    if not _AVAILABLE:
-        return False
-    try:
-        hwnd = win32gui.FindWindow(_CLASS_NAME, None)
-        if not hwnd:
-            return False
-        msg = win32gui.RegisterWindowMessage(_SHOW_MSG_NAME)
-        win32gui.PostMessage(hwnd, msg, 0, 0)
-        return True
-    except Exception:
-        return False
 
 
 class TrayIcon:
@@ -189,9 +169,6 @@ class TrayIcon:
                 self.commands.put("open")
             elif lparam in (win32con.WM_RBUTTONUP, win32con.WM_CONTEXTMENU):
                 self._popup_menu()
-            return 0
-        if msg == win32gui.RegisterWindowMessage(_SHOW_MSG_NAME):
-            self.commands.put("open")       # 第二个实例来敲门
             return 0
         if msg == win32con.WM_CLOSE:
             win32gui.DestroyWindow(hwnd)

@@ -14,7 +14,7 @@ import time
 import tkinter as tk
 from core import precheck
 from core.migrator import (
-    _is_safe_path, do_backup, do_restore, get_backup_path, get_record_backup_path,
+    _is_safe_path, _is_safe_world_name, do_backup, do_restore, get_backup_path, get_record_backup_path,
     list_record_backups, load_history, mark_rollback, match_mod,
     prune_legacy_backup, run_migration, MigrationCancelled,
 )
@@ -23,6 +23,8 @@ from core.migration_plan import build_migration_plan, backup_size
 from pathlib import Path
 from tkinter import messagebox
 from ui.dialogs import ProgressWindow, ScanProgressWindow, ask_migrate_confirm
+from ui.migration_notice import migration_notice
+from ui.tk_scenery import pack_scene
 from ui.mw_common import (
     _SCAN_DONE, _UI_PUMP_BUDGET_MS, _UI_PUMP_MAX_ITEMS, _UI_PUMP_MS,
     _center_window, _file_task_lock, _grad_width,
@@ -827,21 +829,9 @@ class MigrationMixin:
         # 语义没变 —— 仍然是"把目标实例恢复到最近一次迁移之前"，走的还是同一个
         # action_rollback（后台线程 + 备份还原 + 历史里标记已回滚）。
         def 回滚():
-            NL = chr(10)
-            选中记录 = 记录[列表.sel] if (记录 and 0 <= 列表.sel < len(记录)) else None
-            时间 = str((选中记录 or {}).get("time") or "")
-            头句 = trp("要把目标实例恢复到「{0}」这次迁移之前吗？", 时间) if 时间 else trp("要把目标实例恢复到最近一次迁移之前吗？")
-            问 = (头句 + NL + NL
-                  + trp("会用备份覆盖当前内容：mods / config / saves 以及「其它文件」清单里复制过的部分都会还原，迁移前不存在的东西会被删掉。")
-                  + NL + NL
-                  + trp("此操作不可撤销。回滚过程看主界面的执行日志。"))
-            try:
-                from ui import precheck_dialog as _pd
-                继续 = bool(_pd.确认(self.root, self.theme, "↩ 回滚到迁移前", 问,
-                                    主按钮="回滚", 次按钮=trp("先不滚"), 图标级别="fail"))
-            except Exception:
-                继续 = bool(messagebox.askyesno("↩ 回滚到迁移前", trp(问)))
-            if not 继续:
+            选中记录 = 记录[列表.sel] if 0 <= 列表.sel < len(记录) else None
+            if not 选中记录 or not 选中记录.get("id") or 选中记录.get("mode") == "dry":
+                messagebox.showerror("回滚失败", trp("这条迁移记录没有可用的备份,回滚不了。"))
                 return
             try:
                 顶.destroy()
@@ -894,6 +884,7 @@ class MigrationMixin:
         删钮 = create_gradient_button(底, trp("删除这份档案"), 删当前, colors=("#e53935", "#b71c1c"))
         删钮.pack(side="left")
         create_gradient_button(底, "✕ 关闭", lambda: 顶.destroy()).pack(side="right")
+        pack_scene(底, "archive", px(48))
 
         if 记录:
             选中(0)
@@ -927,7 +918,11 @@ class MigrationMixin:
         self.log("=" * 50, level="INFO")
         self.log("🔄 用户请求执行回滚操作", level="INFO")
 
-        tgt = self.target_path.get().strip()
+        tgt = str(记录.get("target") or "").strip() if 记录 else self.target_path.get().strip()
+        if 记录 and (not Path(tgt).is_absolute() or 记录.get("_id_mismatch")
+                   or 记录.get("mode") == "dry" or not _is_safe_world_name(记录.get("id"))):
+            messagebox.showerror("回滚失败", trp("备份清单不完整或与记录不符"))
+            return
         if not tgt:
             self.log("❌ 回滚失败：未选择目标实例根目录", level="ERROR")
             messagebox.showerror("错误", "请先选择目标实例根目录")
@@ -969,15 +964,46 @@ class MigrationMixin:
             self.log(trp("❌ 用户取消了回滚操作"), level="WARNING")
             return
 
-        self.log("✅ 用户确认回滚，开始执行...", level="SUCCESS")
+        self.log(trp("正在核对备份和目标文件…"), level="INFO")
         # 回滚要读写成千上万个文件，绝不能跑在主线程上：do_restore 同步跑的话整个
         # 界面会冻住，Windows 给窗口标"未响应"，用户一慌就强杀进程 —— 目标目录
         # 正好停在一半，既不是迁移后的样子、也不是迁移前的样子。
         # 登记成"文件类任务"：期间按钮全灰、开始迁移会被劝住、关窗口也拦得住。
         self._begin_file_task("回滚")
-        threading.Thread(target=self._run_rollback_thread,
-                         args=(tgt_path, str(backup_root), 记录id, 选了),
-                         daemon=True).start()
+        def scan():
+            try:
+                from core.restore_plan import build_restore_plan
+                plan = build_restore_plan(tgt_path, backup_root, 选了,
+                                          (记录 or {}).get("world") or "", 记录id)
+            except Exception as error:
+                self._ui_post(self._end_file_task)
+                self._ui_post(messagebox.showerror, trp("回滚失败"), str(error))
+                return
+            self._ui_post(self._confirm_restore, plan, 记录)
+        threading.Thread(target=scan, daemon=True).start()
+
+    def _confirm_restore(self, plan, record):
+        from ui.dialogs import ask_restore_confirm
+        from utils import history_store
+        started = False
+        try:
+            if not ask_restore_confirm(self.root, self.theme, plan, (record or {}).get("time")):
+                self.log(trp("❌ 用户取消了回滚操作"), level="WARNING")
+                return
+            if record:
+                current = history_store.load_record(plan["record_id"])
+                if not current or current.get("_id_mismatch") or any(current.get(k) != record.get(k)
+                                      for k in ("target", "epoch", "mode", "world")):
+                    raise ValueError(trp("备份清单不完整或与记录不符"))
+            threading.Thread(target=self._run_rollback_thread,
+                             args=(plan["target"], plan["backup"], plan["record_id"],
+                                   plan["parts"], plan), daemon=True).start()
+            started = True
+        except Exception as error:
+            messagebox.showerror(trp("回滚失败"), str(error))
+        finally:
+            if not started:
+                self._end_file_task()
 
     def _ask_rollback_parts(self, backup_root):
         """问用户这次还原哪些类别；返回集合，取消返回 None。
@@ -989,7 +1015,8 @@ class MigrationMixin:
             有无 = backup_parts_available(backup_root)
         except Exception as e:
             trace_exc("mw_migration/读备份内容", e)
-            有无 = {}
+            messagebox.showerror(trp("回滚失败"), str(e))
+            return None
         try:
             默认 = list(getattr(self, "rollback_parts", None) or _RESTORE_PARTS)
         except Exception:
@@ -1000,8 +1027,8 @@ class MigrationMixin:
             选, 记住 = pick_parts(self.root, self.theme, 有无, 默认, 记住)
         except Exception as e:
             trace_exc("mw_migration/回滚选择框", e)
-            # 对话框起不来就退回"全都还原"，别把回滚功能卡死
-            return set(_RESTORE_PARTS)
+            messagebox.showerror(trp("回滚失败"), str(e))
+            return None
         if 选 is None:
             return None
         if 记住:
@@ -1013,7 +1040,7 @@ class MigrationMixin:
                 trace_exc("mw_migration/记住回滚选择", e)
         return set(选)
 
-    def _run_rollback_thread(self, tgt_path, backup_dir=None, record_id="", parts=None):
+    def _run_rollback_thread(self, tgt_path, backup_dir=None, record_id="", parts=None, preview=None):
         """后台执行回滚。do_restore 的日志回调通过 _ui_post 排回主线程。"""
         def 日志(文本, level="INFO"):
             self._ui_post(self.log, 文本, level)
@@ -1021,7 +1048,7 @@ class MigrationMixin:
         success = False
         try:
             success = bool(do_restore(tgt_path, log_func=日志, backup_dir=backup_dir,
-                                      parts=parts))
+                                      parts=parts, preview=preview))
         except Exception as e:
             self._ui_post(self.log, trp("❌ 回滚过程中出现异常：{0}", e), "ERROR")
         self._ui_post(self._finish_rollback, tgt_path, success, record_id)
@@ -1045,7 +1072,7 @@ class MigrationMixin:
         self.log("=" * 50, level="INFO")
         if success:
             messagebox.showinfo("回滚完成", "目标实例已恢复到迁移前的状态。")
-            self._notify_task_done("回滚", trp("目标实例已恢复到迁移前的状态"))
+            self._notify_task_done(trp("✅ 回滚完成"), trp("目标实例已恢复到迁移前的状态"))
         else:
             messagebox.showerror("回滚失败",
                                  "回滚未能完整完成，详情见日志。\n"
@@ -1334,7 +1361,7 @@ class MigrationMixin:
         if error_msg:
             self.log(trp("❌ 扫描出错: {0}", error_msg), level="ERROR")
             if self._in_tray():
-                self._notify_task_done("扫描模组差异", trp("扫描出错：{0}", error_msg))
+                self._notify_task_done(trp("扫描模组差异"), trp("扫描出错：{0}", error_msg))
             else:
                 messagebox.showerror("扫描错误", trp("扫描过程中发生异常：{0}", error_msg))
             return
@@ -1345,7 +1372,8 @@ class MigrationMixin:
         if not data:
             self.log("📊 扫描完成：无差异", level="INFO")
             if self._in_tray():
-                self._notify_task_done("扫描模组差异", trp("两个 mods 目录完全一致，没有差异"))
+                self._notify_task_done(trp("✅ {0}完成", trp("扫描模组差异")),
+                                       trp("两个 mods 目录完全一致，没有差异"))
             else:
                 messagebox.showinfo("提示", "两个 mods 目录完全一致，没有任何差异。")
             return
@@ -1366,7 +1394,7 @@ class MigrationMixin:
         if self._in_tray():
             # 窗口挂在托盘里：别突然弹出这个窗口，先压着，等叫回主界面再开
             self._pending_diff = (data, apply_callback)
-            self._notify_task_done("扫描模组差异",
+            self._notify_task_done(trp("✅ {0}完成", trp("扫描模组差异")),
                                    trp("发现 {0} 项差异，点托盘图标查看", len(data)))
             return
         self._open_diff_window(data, apply_callback)
@@ -1832,6 +1860,7 @@ class MigrationMixin:
                       confirm=bool(self.confirm_migrate.get()),
                       silent=bool(self.silent_background),
                       cancel_event=self._migration_cancel)
+        self._mig_dry_run = params["dry_run"]
         threading.Thread(target=self._prepare_migration, args=(params,), daemon=True).start()
 
     def _prepare_migration(self, params):
@@ -1865,6 +1894,7 @@ class MigrationMixin:
         self.log(trp("📦 待迁移文件 {0} 个，总大小 {1:.1f} MB",
                      total_files, total_size / 1024 / 1024), "INFO")
         selected_mods = sum(item["dst"].parent == plan["target"] / "mods"
+                            and item.get("action") not in ("keep", "conflict")
                             and item["dst"].suffix.lower() == ".jar" for item in plan["files"])
         skipped_mods = sum(len(item["skipped"]) for item in plan.get("mod_resolutions", []))
         if skipped_mods:
@@ -1878,6 +1908,7 @@ class MigrationMixin:
         if not params["dry_run"] and params["confirm"]:
             confirm = _打桩优先("ask_migrate_confirm", ask_migrate_confirm)
             if not confirm(self.root, self.theme, {
+                    "impact": plan.get("impact"),
                     "源": str(params["src_path"]), "目标": str(params["tgt_path"]),
                     "存档": params["world"], "模组": selected_mods,
                     "config": len(params["configlist"]), "其它文件": len(params["extralist"]),
@@ -2011,10 +2042,10 @@ class MigrationMixin:
             self._flip_start_btn(结束后=lambda: self._flip_progress(None))
             self._refresh_busy_state()
         self.when_log_bottom(finish)
-        if getattr(self, "_silent_notify_on_finish", False):
-            self._silent_notify_on_finish = False
-            self._notify_task_done("迁移", trp("后台静默执行已结束，点托盘图标查看日志"),
-                                   force=True)
-            return
-        self._notify_task_done("迁移", trp("迁移结束：{0}",
-                              trp("成功") if success else trp("未完成，请检查日志")))
+        silent = getattr(self, "_silent_notify_on_finish", False)
+        self._silent_notify_on_finish = False
+        in_tray = self._in_tray()
+        if silent or in_tray:
+            title, detail = migration_notice(dry_run=self._mig_dry_run, success=success,
+                                             in_tray=in_tray)
+            self._notify_task_done(title, detail, force=silent)

@@ -397,7 +397,7 @@ class LogOverview(tk.Canvas):
             except tk.TclError:
                 self._box_items = None
         底 = self.theme.get("bg", "#1e1e1e")
-        强调 = self.theme.get("accent", "#4a90d9")
+        强调 = self.theme.get("accent") or self.theme.get("card_sel_bar") or "#4a90d9"
         框 = _mix(底, 强调, 0.45)
         r = self.create_rectangle(1, y0, w - 1, y1, fill=框, outline=强调)
         l1 = self.create_line(1, y0, w - 1, y0, fill=强调)

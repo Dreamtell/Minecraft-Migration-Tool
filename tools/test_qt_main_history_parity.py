@@ -22,6 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "Minecraft迁移工具"))
 
 from _testcfg import use_config as _use_config   # noqa: E402
+from _testcfg import install_qt_autorelease  # noqa: E402
+install_qt_autorelease()
 _CFG_PATH = os.environ["MCTOOL_CONFIG"]
 
 
@@ -212,15 +214,110 @@ class _WinBase(unittest.TestCase):
 
     def dialog(self):
         from ui.qt_main.history import HistoryDialog
-        d = HistoryDialog(self.w)
-        self.addCleanup(d.deleteLater)
-        return d
+        # 已关闭的对话框由 Qt 释放，仍打开的随 tearDown 里的父窗口一起销毁。
+        return HistoryDialog(self.w)
 
 
 class HistoryDialogViewTests(_WinBase):
+    def test_dialog_margin_click_preserves_main_list_focus_handler(self):
+        from PySide6.QtTest import QTest
+
+        self.w.edit_enabled = True
+        self.w.blank_exit_edit = True
+        d = self.dialog()
+        d.show()
+        pump(30)
+        margin = QtCore.QPoint(5, 5)
+        self.assertIsNone(d.childAt(margin))
+        with mock.patch.object(self.w, "_blur_list_texts") as blur:
+            QTest.mouseClick(d, QtCore.Qt.LeftButton, pos=margin)
+            blur.assert_not_called()
+        self.assertIs(d.window(), d)
+
+    def test_history_uses_classic_theme_colors(self):
+        history_store.save_record(rec())
+        for _ in range(2):
+            d = self.dialog()
+            d.show()
+            pump(30)
+            theme = self.w.theme
+            dark = QtGui.QColor(theme["bg"]).lightness() < 128
+            self.assertEqual(d.colors["accent"], "#64b5f6" if dark else "#1e88e5")
+            self.assertEqual(d.colors["ink"], theme["fg"])
+            self.assertEqual(d.colors["soft"], theme["muted_fg"])
+            self.assertEqual(d.log_view.palette().base().color().name(), theme["bg"])
+            self.assertEqual(d.grab().toImage().pixelColor(4, 4).name(), theme["bg"])
+            d.hide()
+            self.w._toggle_theme()
+            pump(40)
+
+    def test_filter_search_and_delete_only_the_match(self):
+        history_store.save_record(rec(id="a", epoch=1, source="D:/Builder", result="有失败"))
+        history_store.save_record(rec(id="b", epoch=2, source="D:/Sky", result="成功"))
+        d = self.dialog()
+        d.search.setText("buILd")
+        self.assertEqual(d._current()["id"], "a")
+        self.assertIn("1 / 2", d.header.text())
+        self.assertIn("374", d.list_widget.item(0).toolTip())
+        self.assertFalse(d.clear_btn.isEnabled())
+        with mock.patch.object(QtWidgets.QMessageBox, "question", return_value=QtWidgets.QMessageBox.Yes):
+            d._clear_all()
+            self.assertEqual(len(history_store.list_records()), 2)
+            d._delete_current()
+        self.assertIsNone(d._current())
+        self.assertFalse(d.apply_btn.isEnabled())
+        self.assertIn("没有匹配", d.detail.toPlainText())
+        self.assertEqual(d.log_view.toPlainText(), "")
+        d.search.clear()
+        self.assertEqual(d._current()["id"], "b")
+        self.assertTrue(d.clear_btn.isEnabled())
+
+    def test_search_preserves_selected_record_and_avoids_rereading_the_log(self):
+        history_store.save_record(rec(id="a", epoch=1, result="有失败"))
+        history_store.save_record(rec(id="b", epoch=2, result="成功"))
+        d = self.dialog()
+        d.list_widget.setCurrentRow(1)
+        with mock.patch.object(history_store, "load_record") as load:
+            d.search.setText("失败")
+            d.search.clear()
+            d.search.setText("2026-11")
+            self.assertEqual(d._current()["id"], "a")
+            load.assert_not_called()
+
+    def test_long_paths_are_preserved_and_do_not_push_out_log(self):
+        target = "C:/" + "folder <abc> & test/" * 24 + "End"
+        history_store.save_record(rec(target=target))
+        d = self.dialog()
+        d.resize(880, 520)
+        d.show()
+        pump(60)
+        self.assertIn(target, d.detail.toPlainText())
+        self.assertGreater(d.log_view.height(), 65)
+        self.assertGreater(d.detail.verticalScrollBar().maximum(), 0)
+
+    def test_cannot_reject_while_rollback_is_busy(self):
+        d = self.dialog()
+        d.show()
+        d._rb_thread = object()
+        try:
+            d._set_buttons_for(None)
+            self.assertFalse(d.close_btn.isEnabled())
+            d.reject()
+            self.assertTrue(d.isVisible())
+            with mock.patch.object(QtWidgets.QMessageBox, "warning") as warning:
+                self.assertFalse(d.close())
+                warning.assert_called_once()
+            self.assertTrue(d.isVisible())
+            self.assertTrue(self.w._rollback_busy())
+        finally:
+            d._rb_thread = None
+        d.reject()
+        self.assertFalse(d.isVisible())
+
     def test_history_actions_have_semantic_button_kinds(self):
         d = self.dialog()
-        self.assertEqual(d.zoom_btn.property("kind"), "neutral")
+        # 「⤢ 放大」在 Tk 里是细边文字链,不是语义色按钮(见 mw_migration.py:605-608)
+        self.assertIsNone(d.zoom_btn.property("kind"))
         self.assertEqual(d.rollback_btn.property("kind"), "danger")
         self.assertEqual(d.apply_btn.property("kind"), "neutral")
         self.assertEqual(d.delete_btn.property("kind"), "danger")
@@ -249,7 +346,8 @@ class HistoryDialogViewTests(_WinBase):
     def test_empty_state(self):
         d = self.dialog()
         self.assertIn("共 0 份档案", d.header.text())
-        self.assertIn("还没有任何迁移记录", d.detail.toPlainText())
+        self.assertIn("没有档案", d.detail.toPlainText())     # Tk 的空态骨架
+        self.assertIn("源目录", d.detail.toPlainText())
         self.assertEqual(d.log_view.toPlainText(), "")
         self.assertEqual(d.log_count.text(), "")
 
@@ -352,8 +450,8 @@ class HistoryDialogViewTests(_WinBase):
 
 
 class HistoryDialogLogTests(_WinBase):
-    def colors_by_line(self, d):
-        """每一行日志的前景色(#rrggbb 小写)。"""
+    def formats_by_line(self, d):
+        """每一行日志的首个片段的 (文字, 前景, 背景, 字重)。"""
         doc = d.log_view.document()
         out = []
         blk = doc.begin()
@@ -364,9 +462,49 @@ class HistoryDialogLogTests(_WinBase):
                 while not it.atEnd():
                     frag = it.fragment()
                     break
-                out.append((blk.text(), frag.charFormat().foreground().color().name().lower()))
+                fmt = frag.charFormat()
+                out.append((blk.text(),
+                            fmt.foreground().color().name().lower(),
+                            fmt.background().color().name().lower(),
+                            fmt.fontWeight()))
             blk = blk.next()
         return out
+
+    def colors_by_line(self, d):
+        """每一行日志的前景色(#rrggbb 小写)。"""
+        return [(text, fg) for text, fg, _bg, _w in self.formats_by_line(d)]
+
+    def test_info_subkind_colors_match_the_main_log(self):
+        """历史日志的 90% 是 INFO；不叠子类色就会「所有行看起来一个颜色」。"""
+        from ui import log_kinds
+        history_store.save_record(rec(log_lines=[
+            ["INFO", "【复制阶段】开始复制文件"],      # phase：青色 + 加粗
+            ["INFO", "📦 待迁移文件 377 个"],          # stat：数据色
+            ["INFO", "一行认不出子类的普通信息"],       # 保持 INFO 灰
+        ]))
+        d = self.dialog()
+        t = d._theme()
+        got = {text: (fg, bg, w) for text, fg, bg, w in self.formats_by_line(d)}
+        phase = got["【复制阶段】开始复制文件"]
+        self.assertEqual(phase[0], log_kinds.kind_color(t, "phase").lower())
+        self.assertEqual(phase[2], QtGui.QFont.Bold)
+        stat = got["📦 待迁移文件 377 个"]
+        self.assertEqual(stat[0], log_kinds.kind_color(t, "stat").lower())
+        plain = got["一行认不出子类的普通信息"]
+        self.assertEqual(plain[0], t["log_info_fg"].lower())
+        self.assertNotEqual(plain[2], QtGui.QFont.Bold)
+
+    def test_error_line_gets_the_danger_background(self):
+        """同 Tk 主日志：只有错误行铺淡红底。"""
+        history_store.save_record(rec(log_lines=[
+            ["INFO", "开始"],
+            ["ERROR", "❌ 出错了"],
+        ]))
+        d = self.dialog()
+        t = d._theme()
+        got = {text: (fg, bg, w) for text, fg, bg, w in self.formats_by_line(d)}
+        self.assertEqual(got["❌ 出错了"][1], t["danger_bg"].lower())
+        self.assertNotEqual(got["开始"][1], t["danger_bg"].lower())
 
     def test_each_line_gets_the_color_of_its_level(self):
         history_store.save_record(rec())
@@ -395,7 +533,7 @@ class HistoryDialogLogTests(_WinBase):
         history_store.save_record(r)
         d = self.dialog()
         self.assertIn("这份档案没有日志", d.log_view.toPlainText())
-        self.assertEqual(d.log_count.text(), "")
+        self.assertEqual(d.log_count.text(), "1 行")      # 同 Tk:占位那行也算一行
 
     def test_selecting_another_record_swaps_the_log(self):
         history_store.save_record(rec(id="a", epoch=1.0, log_lines=[["INFO", "甲"]]))
@@ -441,6 +579,10 @@ class HistoryDialogLogTests(_WinBase):
         elapsed = time.perf_counter() - t0
         self.assertEqual(d.log_count.text(), "2000 行")
         self.assertLess(elapsed, 3.0, "2000 行日志渲染 %.2fs 太慢" % elapsed)
+        d.show()
+        pump(230)
+        self.assertGreater(d.log_view.verticalScrollBar().maximum(), 0)
+        self.assertEqual(d.log_view.verticalScrollBar().value(), 0)
 
     def test_log_follows_the_theme_colors(self):
         history_store.save_record(rec())
@@ -453,7 +595,287 @@ class HistoryDialogLogTests(_WinBase):
         self.assertNotEqual(dark, light)
 
 
+class HistoryDialogScrollResetTests(_WinBase):
+    """切档案 / 刷新列表时必须停掉滚轮缓动。
+
+    缓动是控件自驱动的 QTimer：clear() 把滚动条归零之后，还在跑的那段动画会把
+    旧目标值重新 setValue 回去 —— 新日志从上一个档案的位置开始、删档案后列表
+    跳回原位。这两条都是真机上报过的症状，这里用「动画在跑 → 换档案/刷新 →
+    等 80ms（足够跑十几帧）」来钉住。
+    """
+
+    def _shown_dialog(self):
+        """没 show() 就没有布局：滚动条上限恒为 0，这个文件测的东西全都动不了。"""
+        d = self.dialog()
+        d.resize(900, 700)
+        d.show()
+        pump(40)
+        return d
+
+    def _scroll_to(self, view, target):
+        view._sw_setup()
+        view._sw_active = True
+        view._sw_cur = float(view.verticalScrollBar().value())
+        view._sw_target = float(target)
+        view._sw_ensure_timer()
+
+    def _pixel_wheel(self, view, dy):
+        from PySide6.QtTest import QTest
+        dialog = view.window()
+        viewport = view.viewport()
+        # QTest 向原生窗口发送物理坐标。高 DPI 下直接传逻辑坐标会命中相邻控件。
+        point = viewport.mapTo(dialog, viewport.rect().center()) * dialog.devicePixelRatioF()
+        QTest.wheelEvent(dialog.windowHandle(), point, QtCore.QPoint(), QtCore.QPoint(0, dy))
+
+    def test_switching_records_stops_the_log_scroll(self):
+        long = [["INFO", "第 %d 行" % i] for i in range(300)]
+        history_store.save_record(rec(id="a", epoch=1.0, log_lines=long))
+        history_store.save_record(rec(id="b", epoch=2.0, log_lines=long))
+        d = self._shown_dialog()                           # 倒序:b 在第 0 行
+        self.assertGreater(d.log_view.verticalScrollBar().maximum(), 60)
+        self._scroll_to(d.log_view, 60)
+        d.list_widget.setCurrentRow(1)                     # 换到 a
+        pump(80)
+        self.assertFalse(getattr(d.log_view, "_sw_active", False), "切档案后缓动还在跑")
+        self.assertEqual(d.log_view.verticalScrollBar().value(), 0, "新日志没有回到顶部")
+
+    def test_refresh_stops_the_list_scroll(self):
+        for i in range(20):
+            history_store.save_record(rec(id="r%d" % i, epoch=float(i)))
+        d = self._shown_dialog()
+        self.assertGreater(d.list_widget.verticalScrollBar().maximum(), 60)
+        self._scroll_to(d.list_widget, 60)
+        d._refresh(keep_row=0)
+        pump(80)
+        self.assertFalse(getattr(d.list_widget, "_sw_active", False), "刷新后缓动还在跑")
+        self.assertEqual(d.list_widget.verticalScrollBar().value(), 0, "刷新后列表跳回旧位置")
+
+    def test_card_paint_reuses_rows_without_copying_logs_through_qt(self):
+        lines = [["INFO", f"row-{i}"] for i in range(2000)]
+        records = [rec(id=str(i), source=f"D:/source-{i}", log_lines=lines) for i in range(12)]
+        with mock.patch.object(history_store, "list_records", return_value=records):
+            d = self._shown_dialog()
+        view = d.list_widget
+        vp = view.viewport()
+        self.assertTrue(vp.autoFillBackground())
+        self.assertIs(d._current(), records[0])
+        self.assertIsNone(view.item(0).data(QtCore.Qt.UserRole + 1))
+        delegate = d.card_delegate
+        vp.grab()
+        with mock.patch.object(delegate, "_draw_card", wraps=delegate._draw_card) as draw:
+            # 强制整屏重画，模拟非整数缩放。只允许为新露出的行排版。
+            for offset in range(1, 16):
+                view.verticalScrollBar().setValue(offset)
+                vp.grab()
+            self.assertLessEqual(draw.call_count, 1)
+            draw.reset_mock()
+            d.search.setText("source-8")
+            vp.grab()
+            self.assertIs(d._current(), records[8])
+            self.assertIs(draw.call_args.args[2], records[8])
+            self.assertEqual(len(d._log_lines), 2000)
+            d.search.clear()
+            self.assertIs(d._current(), records[8])
+            self.assertEqual(view.currentRow(), 8)
+
+    def test_archive_wheel_interrupts_zoom_restore_on_the_first_pixel(self):
+        records = [rec(id=str(i)) for i in range(12)]
+        with mock.patch.object(history_store, "list_records", return_value=records):
+            d = self._shown_dialog()
+        zoom = d._zoom_transition
+        with mock.patch("ui.qt_main.history.fx.anim_scale", return_value=1):
+            d.zoom_btn.click()
+            zoom.anim.setCurrentTime(zoom.anim.duration())
+            d.zoom_btn.click()
+        self.assertTrue(zoom.isVisible())
+        self._pixel_wheel(d.list_widget, -11)
+        self.assertFalse(zoom.isVisible())
+        self.assertIsNone(zoom.normal)
+        self.assertEqual(d.list_widget.verticalScrollBar().value(), 11)
+        self.assertFalse(d.list_widget._sw_busy())
+
+    def test_closing_modal_history_releases_cached_cards_and_busy_hook(self):
+        from ui.qt_main.history import HistoryDialog
+        history_store.save_record(rec())
+        for method in ("close", "reject"):
+            d = HistoryDialog(self.w)
+            QtCore.QTimer.singleShot(0, getattr(d, method))
+            d.exec()
+            self.assertIsNone(self.w._rollback_busy)
+            self.assertFalse(self.w.findChildren(HistoryDialog))
+
+    def test_slide_finish_yields_and_pending_batches_follow_selection(self):
+        lines = [["INFO", f"row-{i}"] for i in range(2000)]
+        history_store.save_record(rec(id="a", epoch=1, log_lines=lines))
+        history_store.save_record(rec(id="b", epoch=2, log_lines=[["INFO", "other"]]))
+        d = self._shown_dialog()
+        with mock.patch.object(history_store, "load_record") as load:
+            d.list_widget.setCurrentRow(1)
+            load.assert_not_called()
+        first = d._log_offset
+        self.assertLess(first, 2000)
+        d.right_host._anim.stop()
+        d.right_host._finish_slide()
+        self.assertEqual(d._log_offset, first)
+        self.assertTrue(d._log_timer.isActive())
+        d._log_timer.stop()
+        d._append_log_batch()
+        self.assertEqual(d._log_offset, first + d._LOG_BATCH)
+        self.assertTrue(d._log_timer.isActive())
+        d.list_widget.setCurrentRow(0)
+        pump(220)
+        self.assertEqual(d.log_view.toPlainText().splitlines(), ["other"])
+        self.assertFalse(d._log_timer.isActive())
+
+    def test_touchpad_takes_over_history_slide_and_resumes_log_once(self):
+        lines = [["INFO", f"line-{i}"] for i in range(480)]
+        history_store.save_record(rec(id="a", epoch=1, log_lines=lines))
+        history_store.save_record(rec(id="b", epoch=2))
+        d = self._shown_dialog()
+        d.list_widget.setCurrentRow(1)
+        self.assertTrue(d.right_host._sliding)
+        self._pixel_wheel(d.log_view, -11)
+        self.assertEqual(d.log_view.verticalScrollBar().value(), 11)
+        self.assertFalse(d.right_host._sliding)
+        self.assertIsNone(d.right_host._snap._pix)
+        self.assertEqual(d.right_host._anim.state(), QtCore.QAbstractAnimation.Stopped)
+        pump(320)
+        self.assertEqual(d.log_view.toPlainText().splitlines(), [line[1] for line in lines])
+        self.assertEqual(d.log_view.verticalScrollBar().value(), 11)
+
+    def test_resume_after_hiding_during_slide_preserves_full_log_and_scroll(self):
+        lines = [["INFO", f"line-{i}"] for i in range(2000)]
+        history_store.save_record(rec(id="a", epoch=1, log_lines=lines))
+        history_store.save_record(rec(id="b", epoch=2))
+        d = self._shown_dialog()
+        d.list_widget.setCurrentRow(1)
+        d.hide()
+        self.assertFalse(d._log_timer.isActive())
+        d.show()
+        bar = d.log_view.verticalScrollBar()
+        bar.setValue(35)
+        self.assertEqual(bar.value(), 35)
+        pump(550)
+        self.assertEqual(d.log_view.toPlainText().splitlines(), [line[1] for line in lines])
+        self.assertFalse(d._log_timer.isActive())
+        self.assertEqual(bar.value(), 35)
+
+    def test_slide_uses_frame_anim_and_defers_tail_log_until_slide_done(self):
+        """长日志切档案时先铺首屏让滑入动画满帧起跑，滑入落位后再把剩余日志补全，连续切换不串台。"""
+        from ui.qt_frame_anim import FrameAnim
+        long_a = [["INFO", "A-行-%d" % i] for i in range(400)]
+        long_b = [["INFO", "B-行-%d" % i] for i in range(400)]
+        history_store.save_record(rec(id="a", epoch=1.0, log_lines=long_a))
+        history_store.save_record(rec(id="b", epoch=2.0, log_lines=long_b))
+        d = self._shown_dialog()
+        self.assertIsInstance(d.right_host._anim, FrameAnim)
+        # 切到 a（第 1 行）：动画期间已显示首屏且计数已是完整 400 行，滑完后 400 行全部补齐
+        d.list_widget.setCurrentRow(1)
+        self.assertEqual(d.log_count.text(), "400 行")
+        self.assertIn("A-行-0", d.log_view.toPlainText())
+        # 等滑入动画结束
+        pump(260)
+        self.assertFalse(d.right_host._sliding)
+        text = d.log_view.toPlainText()
+        self.assertIn("A-行-399", text)
+        self.assertNotIn("B-行-0", text)
+        self.assertEqual(d.log_view.verticalScrollBar().value(), 0)
+
+        # 快速连续切 b → a：不能把 b 的剩余日志误插进 a
+        d.list_widget.setCurrentRow(0)
+        d.list_widget.setCurrentRow(1)
+        pump(260)
+        final_text = d.log_view.toPlainText()
+        self.assertIn("A-行-399", final_text)
+        self.assertNotIn("B-行-", final_text)
+
+
 class HistoryDialogZoomTests(_WinBase):
+    def dialog(self):
+        # 离屏屏幕默认只有 800×800 物理像素，200% 下自动限宽会让右栏宽度为零。
+        d = super().dialog()
+        d.resize(900, 700)
+        return d
+
+    def test_zoom_survives_layout_and_reverses_from_visible_frame(self):
+        history_store.save_record(rec())
+        d = self.dialog()
+        d.show()
+        pump(200)
+        self.assertGreater(d.log_view.viewport().width(), 0)
+        zoom = d._zoom_transition
+        with mock.patch("ui.qt_main.history.fx.anim_scale", return_value=1):
+            d.zoom_btn.click()
+            d.layout().activate()
+            self.assertTrue(zoom.isVisible())
+            self.assertEqual(zoom.geometry(), d.right_host.geometry())
+            zoom.anim.setCurrentTime(zoom.anim.duration() // 2)
+            progress = zoom.fraction
+            self.assertAlmostEqual(progress, .5)
+            middle = zoom.grab().toImage()
+            self.assertNotEqual(middle, zoom.normal.toImage())
+            self.assertNotEqual(middle, zoom.large.toImage())
+            d.zoom_btn.click()
+            self.assertAlmostEqual(zoom.anim.startValue(), progress)
+            zoom.anim.setCurrentTime(zoom.anim.duration())
+            self.assertFalse(zoom.isVisible())
+            self.assertIsNone(zoom.large)
+            self.assertTrue(d.list_widget.isVisible())
+        with mock.patch("ui.qt_main.history.fx.anim_scale", return_value=0), \
+                mock.patch.object(zoom, "capture") as capture:
+            d.zoom_btn.click()
+            capture.assert_not_called()
+            self.assertFalse(d.detail.isVisible())
+
+    def test_zoom_preserves_reading_position_and_stops_on_hide(self):
+        lines = [["INFO", f"{i} " + "example-path/" * 8] for i in range(450)]
+        history_store.save_record(rec(log_lines=lines))
+        d = self.dialog()
+        d.show()
+        pump(280)
+        view = d.log_view
+        bar = view.verticalScrollBar()
+        bar.setValue(bar.maximum() // 2)
+        anchor = view.cursorForPosition(QtCore.QPoint()).blockNumber()
+        d.zoom_btn.click()
+        pump(350)
+        self.assertEqual(view.cursorForPosition(QtCore.QPoint()).blockNumber(), anchor)
+        self.assertFalse(d._zoom_transition.isVisible())
+        bar.setValue(bar.maximum())
+        d.zoom_btn.click()
+        pump(350)
+        self.assertEqual(bar.value(), bar.maximum())
+        d.zoom_btn.click()
+        d.hide()
+        self.assertFalse(d._zoom_transition.reflow.isActive())
+        self.assertIsNone(d._zoom_transition.normal)
+
+    def test_issue_filter_during_slide_and_restore(self):
+        lines = [["INFO", str(i)] for i in range(400)] + [["WARNING", "warn"], ["ERROR", "error"]]
+        history_store.save_record(rec(id="a", epoch=1, log_lines=lines))
+        history_store.save_record(rec(id="b", epoch=2, log_lines=[["INFO", "clean"]]))
+        d = self.dialog()
+        d.show()
+        self.assertFalse(d.issues_btn.isEnabled())
+        d.list_widget.setCurrentRow(1)
+        d.issues_btn.click()
+        pump(260)
+        self.assertEqual(d.log_view.toPlainText().splitlines(), ["warn", "error"])
+        self.assertEqual(d.log_count.text(), "2 行")
+        d.issues_btn.click()
+        self.assertEqual(len(d.log_view.toPlainText().splitlines()), 402)
+        d.list_widget.setCurrentRow(0)
+        d.list_widget.setCurrentRow(1)
+        d.zoom_btn.click()
+        pump(260)
+        self.assertIn("399", d.log_view.toPlainText())
+        d.issues_btn.click()
+        d.search.setText("no-match")
+        self.assertFalse(d.issues_btn.isChecked())
+        self.assertIn("没有匹配", d.zoom_head.text())
+        d.zoom_btn.click()
+        self.assertTrue(d.list_widget.isVisible())
+
     def test_zoom_hides_the_list_and_overview_then_restores(self):
         history_store.save_record(rec())
         d = self.dialog()
@@ -472,9 +894,104 @@ class HistoryDialogZoomTests(_WinBase):
 
 
 class HistoryDialogConfirmTests(_WinBase):
-    def make_rollbackable(self, d):
-        d._record_backup_dir = lambda r: Path(_tmp.name)
-        self.w.target_path = _tmp.name
+    def make_rollbackable(self):
+        from core.migrator import do_backup
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        a, b = Path(tmp.name) / "A", Path(tmp.name) / "B"
+        for target in (a, b):
+            (target / "config").mkdir(parents=True)
+            file = target / "config/x.toml"
+            file.write_bytes(b"before")
+            do_backup(target, record_id="r1")
+            file.write_bytes(b"after")
+        self.w.target_path = str(b)
+        history_store.save_record(rec(mode="real", target=str(a)))
+        return self.dialog(), a, b
+
+    def test_worker_restores_archive_target_even_if_other_instance_has_same_id(self):
+        d, a, b = self.make_rollbackable()
+        self.assertTrue(d.rollback_btn.isEnabled())
+        with mock.patch("ui.qt_main.history.pick_rollback_parts", return_value={"config"}), \
+                mock.patch.object(d, "_confirm_rollback", return_value=True), \
+                mock.patch.object(QtWidgets.QMessageBox, "information") as info, \
+                mock.patch.object(QtWidgets.QMessageBox, "critical") as error:
+            d._do_rollback()
+            deadline = time.monotonic() + 10
+            while d._rb_thread is not None and time.monotonic() < deadline:
+                pump(10)
+            if d._rb_thread is not None:
+                d._rb_thread.quit()
+                d._rb_thread.wait()
+                self.fail("回滚未正常结束")
+            error.assert_not_called()
+            info.assert_called_once()
+        self.assertEqual((a / "config/x.toml").read_bytes(), b"before")
+        self.assertEqual((b / "config/x.toml").read_bytes(), b"after")
+        self.assertTrue(history_store.load_record("r1")["rolled_back"])
+
+    def test_backup_identity_checked_again_after_confirmation(self):
+        d, _, _ = self.make_rollbackable()
+        record = d._current()
+        self.assertIsNone(d._record_backup_dir(dict(record, mode="dry")))
+        self.assertIsNone(d._record_backup_dir(dict(record, _id_mismatch=True)))
+        manifest = d._record_backup_dir(record) / "manifest.json"
+
+        def change_manifest(*args):
+            manifest.write_text('{"record":"other"}', encoding="utf-8")
+            return True
+
+        with mock.patch("ui.qt_main.history.pick_rollback_parts", return_value={"config"}), \
+                mock.patch.object(d, "_confirm_rollback", side_effect=change_manifest), \
+                mock.patch.object(QtWidgets.QMessageBox, "critical") as error, \
+                mock.patch.object(d, "_start_rollback_worker") as start:
+            d._do_rollback()
+            error.assert_called_once()
+            start.assert_not_called()
+        manifest.write_bytes(b"{")
+        self.assertIsNone(d._record_backup_dir(record))
+        manifest.write_bytes(b'{"record":"r1","dirs":{"config":null}}')
+        self.assertIsNone(d._record_backup_dir(record))
+        manifest.unlink()
+        self.assertEqual(d._record_backup_dir(record), manifest.parent)
+
+    def test_replaced_record_stops_rollback(self):
+        d, _, b = self.make_rollbackable()
+
+        def replace_record(*args):
+            history_store.save_record(rec(mode="real", target=str(b)))
+            return True
+
+        with mock.patch("ui.qt_main.history.pick_rollback_parts", return_value={"config"}), \
+                mock.patch.object(d, "_confirm_rollback", side_effect=replace_record), \
+                mock.patch.object(QtWidgets.QMessageBox, "critical") as error, \
+                mock.patch.object(d, "_start_rollback_worker") as start:
+            d._do_rollback()
+            error.assert_called_once()
+            start.assert_not_called()
+            self.assertEqual(d._current()["target"], str(b))
+
+    def test_invalid_lists_do_not_break_apply_or_split_strings(self):
+        history_store.save_record(rec())
+        path = history_store._root() / "r1.json"
+        for lists in ("bad", {"mods": "bad", "configs": [None, {}, " "]}):
+            path.write_text(json.dumps(rec(lists=lists)), encoding="utf-8")
+            self.assertFalse(self.w._apply_last_record())
+            d = self.dialog()
+            d._apply_current()
+            self.assertNotEqual(d.result(), QtWidgets.QDialog.Accepted)
+
+    def test_delete_and_clear_report_failures(self):
+        history_store.save_record(rec())
+        d = self.dialog()
+        with mock.patch.object(QtWidgets.QMessageBox, "question", return_value=QtWidgets.QMessageBox.Yes), \
+                mock.patch.object(QtWidgets.QMessageBox, "warning") as warning, \
+                mock.patch.object(history_store, "delete_record", return_value=False), \
+                mock.patch.object(history_store, "clear_all", return_value=0):
+            d._delete_current()
+            d._clear_all()
+            self.assertEqual(warning.call_count, 2)
+            self.assertEqual(len(d.records), 1)
 
     def test_delete_confirmation_names_the_record_and_says_games_are_untouched(self):
         history_store.save_record(rec())
@@ -512,6 +1029,7 @@ class HistoryDialogConfirmTests(_WinBase):
                                lambda box: seen.update(text=box.text()) or 0):
             d._confirm_rollback(rec(), {"mods", "config"})
         t = seen["text"]
+        self.assertIn(rec()["target"], t)
         self.assertIn("2026-11-15 01:00:00", t)                        # 说清是哪一次
         self.assertIn("会用备份覆盖当前内容", t)
         self.assertIn("迁移前不存在的东西会被删掉", t)
@@ -534,9 +1052,7 @@ class HistoryDialogConfirmTests(_WinBase):
             self.assertTrue(d._confirm_rollback(rec(), {"mods"}))
 
     def test_declining_the_confirmation_does_not_start_a_rollback(self):
-        history_store.save_record(rec())
-        d = self.dialog()
-        self.make_rollbackable(d)
+        d, _, _ = self.make_rollbackable()
         started = []
         with mock.patch("ui.qt_main.history.pick_rollback_parts", return_value={"mods"}), \
                 mock.patch.object(d, "_confirm_rollback", return_value=False), \
@@ -545,15 +1061,14 @@ class HistoryDialogConfirmTests(_WinBase):
         self.assertEqual(started, [])
 
     def test_accepting_the_confirmation_starts_it_with_the_chosen_parts(self):
-        history_store.save_record(rec())
-        d = self.dialog()
-        self.make_rollbackable(d)
+        d, a, _ = self.make_rollbackable()
         started = []
         with mock.patch("ui.qt_main.history.pick_rollback_parts", return_value={"mods"}), \
                 mock.patch.object(d, "_confirm_rollback", return_value=True), \
                 mock.patch.object(d, "_start_rollback_worker", lambda *a: started.append(a)):
             d._do_rollback()
         self.assertEqual(len(started), 1)
+        self.assertEqual(started[0][0], str(a))
         self.assertEqual(started[0][3], {"mods"})
 
 
