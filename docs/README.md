@@ -8,6 +8,7 @@
 | --- | --- |
 | 安装并使用工具 | [中文用户指南](../README.zh-CN.md) |
 | Read the guide in English | [English README](../README.md) |
+| 查看产品目录内的详细说明和历史记录 | [产品目录 README](../Minecraft迁移工具/README.md) |
 | 搭建开发环境、运行测试、定位启动问题 | [开发者指南](DEVELOPMENT.md) |
 | 接手当前实现、了解已知坑 | [总交接文档](HANDOFF.md) |
 | 只处理 Qt 主界面 | [Qt 主界面分册](HANDOFF-qt-main.md) |

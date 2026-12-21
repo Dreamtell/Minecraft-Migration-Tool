@@ -112,6 +112,7 @@ tools/
 | `MCTOOL_UI_SCALE` | 固定界面缩放，适合测试布局 |
 | `MCTOOL_SECRET_FILE` | 指定 CurseForge 密钥文件 |
 | `MCTOOL_CURSEFORGE_KEY` | 运行时提供 CurseForge 密钥 |
+| `MCTOOL_CF_KEY` | 打包脚本使用的开发者密钥注入变量，仅在明确设置时生效 |
 | `DSH_NO_QT_SPLASH=1` | 禁用独立 Qt 闪屏，改用进程内闪屏 |
 
 以下文件属于本机数据，不应提交到仓库

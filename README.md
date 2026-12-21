@@ -266,6 +266,15 @@ and result files are scrubbed of secrets before they are written.
 
 ---
 
+## 📚 Documentation
+
+- [Documentation index](docs/README.md) — choose the right guide for users, developers, testing,
+  hand-off work and release preparation.
+- [Developer guide](docs/DEVELOPMENT.md) — source setup, Tk/Qt startup modes, configuration,
+  test commands, troubleshooting and packaging.
+- [Project hand-off](docs/HANDOFF.md) — current implementation details and known pitfalls for
+  maintainers taking over the codebase.
+
 ## 🔐 Privacy & data
 
 Everything the tool writes stays on your machine:
