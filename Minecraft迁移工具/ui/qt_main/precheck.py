@@ -31,6 +31,7 @@ if _QT_DIR.is_dir() and str(_QT_DIR) not in sys.path:
 from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
 from ui.qt_frame_anim import FrameAnim  # noqa: E402
+from ui.qt_main import popup_backdrop  # noqa: E402
 from ui.qt_main.grad_button import GradientButton, tk  # noqa: E402
 from ui.qt_main.smooth import SmoothLogText, SmoothScrollArea  # noqa: E402
 from utils.dpi import px  # noqa: E402
@@ -128,6 +129,7 @@ def _字体(磅, 粗=False):
 class _Card(QtWidgets.QDialog):
     """无边框圆角卡片：图标 + 标题 + 副标题 + 正文 / 键值行 / 条目清单 + 药丸按钮。"""
 
+    _paints_popup_background = True
     _圆角 = 12
 
     def __init__(self, parent, 调色, 标题, 副标题="", 正文="", 条目=(), 键值行=(),
@@ -158,7 +160,7 @@ class _Card(QtWidgets.QDialog):
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
         r = QtCore.QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         p.setPen(QtGui.QPen(QtGui.QColor(self._pal["边"]), 1))
-        p.setBrush(QtGui.QColor(self._pal["卡"]))
+        p.setBrush(popup_backdrop.brush(self, self._pal["卡"]))
         p.drawRoundedRect(r, self._圆角, self._圆角)
 
     # ---------- 布局 ----------

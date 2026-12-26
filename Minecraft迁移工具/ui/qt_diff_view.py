@@ -295,7 +295,7 @@ class DiffTableModel(QtCore.QAbstractTableModel):
         return None
 
 
-class QtDiffView(QtWidgets.QWidget):
+class QtDiffView(Q.CardWindow):
     """差异扫描窗口（由 Tk 侧 after 泵驱动）。"""
 
     def __init__(self, data, theme, hooks=None, apply_callback=None, parent=None,
@@ -531,6 +531,8 @@ class QtDiffView(QtWidgets.QWidget):
         bottom.addStretch(1)
         lay.addLayout(bottom)
 
+        from ui.qt_card_surface import register_window
+        register_window(self)
         self._apply_style()
         self._update_summary()
         self.store.reset.connect(self._on_store_reset)
@@ -539,7 +541,7 @@ class QtDiffView(QtWidgets.QWidget):
     # ------------------------------------------------------------------ 主题
     def _apply_style(self):
         th = self.theme
-        self.frame.setStyleSheet("#root{background:%s;}" % th.get("bg", "#ffffff"))
+        self._style_card_frame()
         self.scene.set_theme(th)
         for button in self.frame.findChildren(AnimButton):
             button.theme = th
@@ -564,6 +566,8 @@ class QtDiffView(QtWidgets.QWidget):
             % (th.get("entry_bg"), th.get("fg"), th.get("muted_fg")))
         _style_view_palette(self.table, th)
         _style_view_palette(self.cards, th)
+        if self.cards.wallpaper or self.cards.styleSheet():
+            Q._style_card_surface(self)
         self.table.horizontalHeader().setStyleSheet(_header_qss(th))
         self.scroll_progress.set_theme(th)
         if getattr(self, "overview", None) is not None:
@@ -581,6 +585,8 @@ class QtDiffView(QtWidgets.QWidget):
         self.card_delegate.theme = self.theme
         self.card_delegate._pix.clear()
         self._apply_style()
+        if self.isVisible() and self.isWindow():
+            Q.style_window_hwnd(int(self.winId()), Q._is_dark(self.theme))
         self._update_summary()
         self.table.viewport().update()
         self.cards.viewport().update()

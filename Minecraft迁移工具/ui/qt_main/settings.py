@@ -543,6 +543,7 @@ class _PageSlide(QtWidgets.QWidget):
 class SettingsDialog(QtWidgets.QDialog):
     """五页设置窗。改任何一项都立刻经主窗口落地（同 Tk），没有确定/取消。"""
 
+    _paints_popup_background = True
     _cf_test_done = QtCore.Signal(bool, str)
     _ROLLBACK_ORDER = ("mods", "config", "saves", "files", "extras")
 
@@ -750,6 +751,11 @@ class SettingsDialog(QtWidgets.QDialog):
         self._bg_frame_pm = None
         super().closeEvent(e)
 
+    def _popup_background_changed(self):
+        self._page_slide.cancel()
+        self._bg_frame_pm = None
+        self._bg_frame_dirty = True
+
     def _raster_background(self):
         w, h = self.width(), self.height()
         dpr = max(1.0, self.devicePixelRatioF())
@@ -770,9 +776,13 @@ class SettingsDialog(QtWidgets.QDialog):
 
     def paintEvent(self, e):
         """先贴静态背景缓存，再让对话框和子控件正常绘制。"""
-        bg = getattr(self, "_bg", None)
-        if bg is not None and not bg.is_off():
+        background = getattr(self, "_popup_bg", None)
+        pm = background.render(self._theme["bg"]) if background else None
+        if pm is not None:
+            self._bg_frame_pm = pm  # 切页过渡与窗口底图共用同一份缓存。
+        elif self._bg is not None and not self._bg.is_off():
             pm = self._raster_background()
+        if pm is not None:
             with QtGui.QPainter(self) as p:
                 p.drawPixmap(0, 0, pm)
         super().paintEvent(e)
@@ -1073,7 +1083,7 @@ class SettingsDialog(QtWidgets.QDialog):
         bgl.setSpacing(8)
         self.bg_pick_btn = QtWidgets.QPushButton(tr("选择文件…"))
         self.bg_pick_btn.setToolTip(tr(
-            "支持 PNG / JPG / GIF / WebP 图片和 MP4 / WebM / MOV 等视频。主窗口和卡片视图共用背景与取景位置。"))
+            "支持 PNG、JPG、GIF、WebP 图片和 MP4、WebM、MOV 等视频。弹窗沿用主窗口取景，图片模糊显示，视频和动图取一帧模糊显示。"))
         set_button_kind(self.bg_pick_btn, "neutral")
         self.bg_pick_btn.clicked.connect(self._pick_background)
         self.bg_clear_btn = QtWidgets.QPushButton(tr("清除"))

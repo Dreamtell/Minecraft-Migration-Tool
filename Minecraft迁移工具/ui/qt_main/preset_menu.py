@@ -44,7 +44,7 @@ from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
 from core.extra_presets import norm_entry, preset_groups  # noqa: E402
 from ui.qt_frame_anim import FrameAnim  # noqa: E402
-from ui.qt_main import fonts  # noqa: E402
+from ui.qt_main import fonts, popup_backdrop  # noqa: E402
 from ui.qt_main.grad_button import tk  # noqa: E402
 from ui.qt_main.smooth import SmoothScrollArea  # noqa: E402
 from utils.dpi import px  # noqa: E402
@@ -741,7 +741,7 @@ class PresetMenu(QtWidgets.QWidget):
         path = QtGui.QPainterPath()
         radius = float(_u(_圆角))
         path.addRoundedRect(r, radius, radius)
-        p.fillPath(path, self.card)
+        p.fillPath(path, popup_backdrop.brush(self, self.card))
         p.setPen(QtGui.QPen(self.line, 1))
         p.drawPath(path)
 

@@ -18,6 +18,7 @@ import time
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ui.qt_main import popup_backdrop
 from utils import fx
 
 LEVELS = {
@@ -179,7 +180,7 @@ class _Card(QtWidgets.QWidget):
         r = float(_u(_RADIUS))
         body = QtGui.QPainterPath()
         body.addRoundedRect(QtCore.QRectF(0.5, 0.5, w - 1.0, h - 1.0), r, r)
-        p.fillPath(body, QtGui.QColor(bg))
+        p.fillPath(body, popup_backdrop.brush(self, bg))
 
         # 左侧等级色条：裁在卡片轮廓里，左侧两个圆角和卡片重合、右边直切
         p.save()

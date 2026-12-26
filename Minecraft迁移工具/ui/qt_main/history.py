@@ -26,6 +26,7 @@ from utils.i18n import tr, trp  # noqa: E402
 from utils import fx, history_store  # noqa: E402
 from ui.qt_frame_anim import FrameAnim, TransitionInput, draw_slide  # noqa: E402
 from ui.qt_button_icons import IconButton  # noqa: E402
+from ui.qt_main import popup_backdrop  # noqa: E402
 from ui.qt_main.dialog_style import apply_button_styles, set_button_kind, theme_for  # noqa: E402
 from ui.qt_big_view import SmoothTextEdit, _SolidListView  # noqa: E402
 
@@ -354,6 +355,8 @@ class _ArchiveSurface(qt_card_surface.Surface):
     """Quick 只移动已缓存的档案行，滚轮曲线、选择和索引仍由列表维护。"""
 
     def _background(self):
+        if self.view.wallpaper:
+            return QtGui.QColor(QtCore.Qt.transparent)
         return self.view.viewport().palette().base().color()
 
     def _display_offset(self, offset):
@@ -536,7 +539,7 @@ class _SlideSnapshot(qt_gpu.PaintWidget):
 
     def draw_content(self, p):
         # 整块先铺对话框底色遮住底下静止的 _child，再在偏移 _dx 处画快照（滑出的空白边就是底色）
-        p.fillRect(self.rect().adjusted(0, 0, 1, 1), self._bg)
+        popup_backdrop.paint_under(self, p, self._bg)
         if self._pix is not None and not self._pix.isNull():
             draw_slide(p, self._pix, QtCore.QPointF(self._dx, 0.))
 
@@ -654,7 +657,17 @@ class _ZoomTransition(qt_gpu.PaintWidget):
         self.margins = dialog.right_panel.layout().contentsMargins()
         viewport = dialog.log_view.viewport()
         area = QtCore.QRect(origin(viewport), viewport.size())
-        shot = dialog.grab(self.geometry())
+        if dialog.list_widget.wallpaper:
+            # 只移动前景。直接 grab 对话框会把壁纸也截进来，缩放时墙纸随侧栏横移。
+            dpr = dialog.devicePixelRatioF()
+            shot = QtGui.QPixmap(self.size() * dpr)
+            shot.setDevicePixelRatio(dpr)
+            shot.fill(QtCore.Qt.transparent)
+            for child in (dialog.list_widget, dialog.right_panel):
+                if child.isVisible():
+                    child.render(shot, origin(child), QtGui.QRegion(), QtWidgets.QWidget.DrawChildren)
+        else:
+            shot = dialog.grab(self.geometry())
         if self.anchor is not None:
             self._preview(shot, area)
         if dialog._zoomed:
@@ -730,7 +743,7 @@ class _ZoomTransition(qt_gpu.PaintWidget):
         width, height = self.width(), self.height()
         top = self.large_top + y
         bar = top - self.bar_gap
-        p.fillRect(self.rect().adjusted(0, 0, 1, 1), QtGui.QColor(colors["bg"]))
+        popup_backdrop.paint_under(self, p, colors["bg"])
         p.setClipRect(0, 0, x, height)
         p.drawPixmap(x - self.inset, 0, self.normal)
         p.setClipRect(self.rect())
@@ -842,9 +855,8 @@ class _SlideHost(QtWidgets.QWidget):
             pix = QtGui.QPixmap(max(1, round(w * dpr)), max(1, round(h * dpr)))
             pix.setDevicePixelRatio(dpr)
             pix.fill(QtCore.Qt.transparent)
-            self._child.render(pix, QtCore.QPoint(), QtGui.QRegion(),
-                               QtWidgets.QWidget.RenderFlag.DrawWindowBackground
-                               | QtWidgets.QWidget.RenderFlag.DrawChildren)
+            # DrawWindowBackground 会强制用调色板填满圆角外沿。
+            self._child.render(pix, QtCore.QPoint(), QtGui.QRegion(), QtWidgets.QWidget.DrawChildren)
             return None if pix.isNull() else pix
         except Exception:
             return None
@@ -1120,6 +1132,17 @@ class HistoryDialog(QtWidgets.QDialog):
                 self._zoom_transition.finish()
             self._fit_overview()
 
+    def _popup_background_changed(self):
+        view = self.list_widget
+        active = self._popup_bg.has_image()
+        if view.wallpaper != active:
+            view.wallpaper = active
+            view.setStyleSheet(self._list_qss())
+            view.viewport().setAutoFillBackground(not active)
+            if view.surface is not None:
+                view.surface.wallpaper_changed()
+            view.viewport().update()
+
     def _list_qss(self):
         return """
             QListWidget {background:%(bg)s; border:none; outline:none; padding:0;}
@@ -1129,7 +1152,7 @@ class HistoryDialog(QtWidgets.QDialog):
             QListWidget QScrollBar::add-line, QListWidget QScrollBar::sub-line
                 {height:0; border:none; background:transparent;}
             QListWidget QScrollBar::add-page, QListWidget QScrollBar::sub-page {background:transparent;}
-        """ % self.colors
+        """ % (dict(self.colors, bg="transparent") if self.list_widget.wallpaper else self.colors)
 
     def _refresh(self, keep_row=0):
         try:

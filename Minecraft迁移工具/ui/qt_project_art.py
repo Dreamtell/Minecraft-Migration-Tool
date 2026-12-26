@@ -199,13 +199,9 @@ class PageEntrance(PaintWidget):
         if self.target is not None:
             origin = self.target.mapTo(self.parentWidget(), C.QPoint())
             self.setGeometry(C.QRect(origin, self.target.size()))
-            # QTabWidget 的空白区域本来透出宿主背景。直接 grab 会混进系统底色，
-            # 在页签上方留下一个随动画结束而消失的深色矩形。
-            scale = self.target.devicePixelRatioF()
-            self.snapshot = G.QPixmap(self.target.size() * scale)
-            self.snapshot.setDevicePixelRatio(scale)
-            self.snapshot.fill(self.background)
-            self.target.render(self.snapshot, C.QPoint(), G.QRegion(), W.QWidget.DrawChildren)
+            # 独立 Qt 宿主从大视图开始导入，qt_main 包会反向加载大视图，需延迟导入。
+            from ui.qt_main.popup_backdrop import page_snapshot
+            self.snapshot = page_snapshot(self.target, self.background)
             # 首次排版若恰好赶在第一拍之前，不让抓图耗时吃掉开头的位移。
             # 已经动起来的页面只换快照，后续资源到达不重启动画。
             if self.anim.state() == C.QAbstractAnimation.Running and self.progress == 0.:
@@ -219,7 +215,8 @@ class PageEntrance(PaintWidget):
         self.update()
 
     def draw_content(self, p):
-        p.fillRect(self.rect().adjusted(0, 0, 1, 1), self.background)
+        from ui.qt_main.popup_backdrop import paint_under
+        paint_under(self, p, self.background)
         if self.snapshot is not None:
             # 首帧即显示目标页，避免快速连点时整块内容闪空。
             p.setOpacity(.55 + .45 * self.progress)

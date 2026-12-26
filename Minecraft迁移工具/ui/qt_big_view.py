@@ -2698,6 +2698,7 @@ class _CardReveal(QtWidgets.QWidget):
         return QtCore.QRectF(left, top, self.width() - left - right, bottom - top)
 
     def paintEvent(self, event):
+        from ui.qt_main.popup_backdrop import paint_under
         t = self.progress
         rect = self._bounds(t)
         path = QtGui.QPainterPath()
@@ -2709,12 +2710,16 @@ class _CardReveal(QtWidgets.QWidget):
             outside.addRect(QtCore.QRectF(self.rect()))
             p.setClipPath(outside)
             if self.cards is not None:
+                if self.cards.hasAlphaChannel():
+                    paint_under(self, p, self.parentWidget().host.theme["bg"])
                 p.drawPixmap(0, 0, self.cards)
             strength = min(1., t * 6, (1 - t) * 6)
             if strength > 0:
                 self._shadow(p, rect, radius, strength)
             if self.detail is not None:
                 p.setClipPath(path)
+                if self.detail.hasAlphaChannel():
+                    paint_under(self, p, self.parentWidget().host.theme["bg"])
                 p.drawPixmap(0, self._offset(t), self.detail)
 
     @staticmethod
@@ -2838,7 +2843,8 @@ class DetailStack(QtWidgets.QStackedWidget):
         if fx.anim_scale() > 0 and self.isVisible():
             host.card_delegate._finish_intro()
             self._prepare_cards(cards)
-            self.reveal.cards = self.widget(0).grab()
+            from ui.qt_main.popup_backdrop import page_snapshot
+            self.reveal.cards = page_snapshot(self.widget(0))
             # 直达搜索时若缓存结果先于展开结束到达，原生子窗会穿透圆角遮罩。
             # 让活动页先用同一套行图绘制，展开结束后再交给 Qt Quick。
             panel = getattr(page, "_search_panel", None)
@@ -2877,7 +2883,8 @@ class DetailStack(QtWidgets.QStackedWidget):
             search = getattr(self.detail, "_search_panel", None)
             if search is not None and search.cards.isVisible() and search.cards.surface is not None:
                 search.cards.surface.suspend()
-            layer.detail = self.detail.grab()
+            from ui.qt_main.popup_backdrop import page_snapshot
+            layer.detail = page_snapshot(self.detail)
             layer.cards = None
             if layer.isHidden():
                 layer.progress = 1.
@@ -3030,6 +3037,8 @@ class DetailDialog(QtWidgets.QDialog):
         lay.addLayout(btns)
         self._back = back
         self._style_detail(theme)
+        from ui.qt_main.popup_backdrop import attach
+        attach(self, manual=back is not None)
         self._item = it
         if back:
             # 初次展开只构造可见内容。联网控件等用户切到第二页时再初始化。
@@ -3123,8 +3132,9 @@ class DetailDialog(QtWidgets.QDialog):
         self.tabs.tabBar().set_color(theme["card_sel_bg"])
         self.reveal.theme = self.close_btn.theme = theme
         tab_padding = 12 if self._back else 8
+        # 内嵌详情直接透出卡片窗口的背景，避免重复取景。
         self.setStyleSheet(f"""
-            QDialog {{ background:{bg}; }}
+            QDialog {{ background:{"transparent" if self._back else bg}; }}
             QLabel {{ color:{fg}; }}
             QLabel#meta {{ color:{muted}; }}
             QTabWidget::pane {{ border:0; }}
@@ -3623,6 +3633,11 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         self.cards.verticalScrollBar().valueChanged.connect(self._scroll_started)
         self._signals.info.connect(self.status.setText)
         self.set_theme(self.theme)
+        from ui.qt_main.popup_backdrop import attach
+        attach(self, manual=host is not None)
+
+    def _popup_background_changed(self):
+        _sync_card_wallpaper(self)
 
     # ---------------- UI ----------------
     def _build(self, title, query, local_version):
@@ -3812,7 +3827,8 @@ class OnlineSearchDialog(QtWidgets.QDialog):
     def set_theme(self, theme: dict):
         self.entrance.finish()
         th = self.theme = dict(theme)
-        self.setStyleSheet("QDialog{background:%s;}" % th["bg"])
+        bg = "transparent" if self._navigation is not None else th["bg"]
+        self.setStyleSheet("QDialog{background:%s;}" % bg)
         self.context_label.setStyleSheet("color:%s;font-size:13pt;font-weight:bold;" % th["fg"])
         for source, label in self.sources.items():
             color = _tag_color(source)[0]
@@ -3831,7 +3847,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         self.model.layoutChanged.emit()
         self.card_store.theme = self.card_delegate.theme = th
         self.card_delegate._pix.clear()
-        self.cards.setStyleSheet(mod_style.cards_qss(th, _mix(th["bg"], th["fg"], .3)))
+        _style_card_surface(self)
         self.cards.viewport().update()
         if self._project is not None:
             self._project.set_theme(th)
@@ -4303,7 +4319,57 @@ class OnlineSearchDialog(QtWidgets.QDialog):
 # --------------------------------------------------------------------------- #
 # 主窗口
 # --------------------------------------------------------------------------- #
-class QtBigView(QtWidgets.QWidget):
+def _style_card_surface(owner):
+    th, cards = owner.theme, owner.cards
+    bg = "transparent" if cards.wallpaper else th["bg"]
+    cards.setStyleSheet(mod_style.cards_qss(dict(th, bg=bg), _mix(th["bg"], th["fg"], .3)))
+    cards.viewport().setAutoFillBackground(not cards.wallpaper)
+
+
+def _sync_card_wallpaper(owner):
+    """壁纸只影响卡片底板。取景或底图变化不清空缓存，也不打断滚动。"""
+    cards = owner.cards
+    active = owner._popup_bg.has_image()
+    if cards.wallpaper == active:
+        return
+    cards._sw_cancel()
+    cards.wallpaper = active
+    owner.card_delegate._row_tiles.clear()
+    _style_card_surface(owner)
+    if cards.surface is not None:
+        cards.surface.wallpaper_changed()
+    cards.viewport().update()
+
+
+class CardWindow(QtWidgets.QWidget):
+    """放大查看和差异窗口都使用静态模糊壁纸，滚动和进度不再等待视频帧。"""
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.isWindow():
+            style_window_hwnd(int(self.winId()), _is_dark(self.theme))
+
+    def set_card_background(self, path=None):
+        from ui.qt_main.popup_backdrop import for_cards
+        for_cards(self, path)
+
+    def _popup_background_changed(self):
+        _sync_card_wallpaper(self)
+        self._style_card_frame()
+
+    def _style_card_frame(self):
+        bg = "transparent" if self.cards.wallpaper else self.theme["bg"]
+        style = "#root{background:%s;}" % bg
+        if self.frame.styleSheet() != style:
+            self.frame.setStyleSheet(style)
+            # 内嵌详情与搜索共用此底色。无壁纸时不依赖系统窗口调色板。
+            palette = self.pages.palette()
+            palette.setColor(QtGui.QPalette.Window, QtGui.QColor(self.theme["bg"]))
+            self.pages.setPalette(palette)
+            self.pages.setAutoFillBackground(not self.cards.wallpaper)
+
+
+class QtBigView(CardWindow):
     """Qt 主界面与独立 Qt 宿主共用的放大查看窗口。"""
 
     def __init__(self, entries, is_mod, source_path, title, theme, online_tags=True,
@@ -4561,68 +4627,11 @@ class QtBigView(QtWidgets.QWidget):
         self.store.scan_all()
 
     # ---------------- 主题 ----------------
-    def set_card_background(self, path):
-        from ui.qt_main.backdrop import Backdrop, current_offset
-        bd = getattr(self, "_card_window_backdrop", None)
-        if bd is None:
-            if not path:
-                return
-            bd = self._card_window_backdrop = Backdrop(self, self.theme)
-            bd.videoFrameReady.connect(self.cards.verticalScrollBar().flush)
-            bd.setGeometry(self.rect())
-            bd.lower()
-        active = bd.set_path(path)
-        bd.set_offset(*current_offset())
-        bd.setVisible(active)
-        bar = self.cards.verticalScrollBar()
-        bar.video = bd.is_video()
-        bar.flush()
-        if active == self.cards.wallpaper:
-            return
-        # 底板透明度变化时，两层行缓存都要作废，避免新旧卡片混用。
-        cards = self.cards
-        cards._sw_cancel()
-        cards.wallpaper = active
-        self.card_delegate._row_tiles.clear()
-        self._style_card_background()
-        if cards.surface is not None:
-            cards.surface.wallpaper_changed()
-        cards.viewport().update()
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        bd = getattr(self, "_card_window_backdrop", None)
-        if bd is not None:
-            bd.setGeometry(self.rect())
-
-    def changeEvent(self, event):
-        super().changeEvent(event)
-        bd = getattr(self, "_card_window_backdrop", None)
-        if bd is not None and event.type() == QtCore.QEvent.WindowStateChange:
-            bd.sync_playback()
-
-    def _style_card_background(self):
-        th = self.theme
-        bg = "transparent" if self.cards.wallpaper else th["bg"]
-        frame_bg = th["bg"]
-        if self.cards.wallpaper:
-            # 标题和底栏压暗/提亮，卡片区仍保留原视频色彩。
-            r, g, b, _ = QtGui.QColor(frame_bg).getRgb()
-            shade = f"rgba({r},{g},{b},175)"
-            frame_bg = ("qlineargradient(x1:0,y1:0,x2:0,y2:1,"
-                        f"stop:0 {shade},stop:0.16 {shade},stop:0.28 transparent,"
-                        f"stop:0.91 transparent,stop:0.97 {shade},stop:1 {shade})")
-        self.frame.setStyleSheet("#root{background:%s;}" % frame_bg)
-        self.cards.setStyleSheet(mod_style.cards_qss(dict(th, bg=bg), _mix(th["bg"], th["fg"], .3)))
-        self.cards.viewport().setAutoFillBackground(not self.cards.wallpaper)
-
     def _apply_style(self):
         """所有 QSS 集中在这里，主题切换时重跑一遍即可（自绘控件读 self.theme）。"""
         th = self.theme
-        self._style_card_background()
-        card_backdrop = getattr(self, "_card_window_backdrop", None)
-        if card_backdrop is not None:
-            card_backdrop.set_theme(th)
+        self._style_card_frame()
+        _style_card_surface(self)
         self.scene.set_theme(th)
         self.title_label.setStyleSheet("color:%s;" % th.get("fg"))
         for button in self.frame.findChildren(AnimButton):
@@ -5626,7 +5635,6 @@ class QtBigView(QtWidgets.QWidget):
         super().showEvent(ev)
         if not getattr(self, "_native_styled", False):
             self._native_styled = True
-            style_window_hwnd(int(self.winId()), self._is_dark())
             self.card_delegate.reveal()
             # 预热首帧：字体/样式/绘制路径的首次初始化很贵（实测首次滚动单帧 33ms），
             # 开窗时先把两张视图整块画一遍，用户第一次滚轮就不会撞上这一下。
@@ -5683,8 +5691,6 @@ class QtBigView(QtWidgets.QWidget):
 
     def closeEvent(self, ev):
         self._alive = False
-        if getattr(self, "_card_window_backdrop", None) is not None:
-            self._card_window_backdrop.stop_media()
         self.pages.setCurrentIndex(0)
         self.pages.finish()
         try:

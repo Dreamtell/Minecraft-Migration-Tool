@@ -1473,6 +1473,17 @@ class ChunkPreview(PaintWidget):
 
     # ---------------- 绘制 ----------------
     def draw_content(self, painter):
+        self._draw_map(painter)
+        if isinstance(self.parentWidget(), _ChunkCard):
+            # 只补画圆角外的四个小角，地图瓦片、网格和选区仍按原始像素坐标绘制。
+            rect = QtCore.QRectF(self.rect())
+            corners = QtGui.QPainterPath()
+            corners.addRect(rect.adjusted(-1, -1, 1, 1))
+            corners.addRoundedRect(rect, 9, 9)
+            painter.setRenderHint(QtGui.QPainter.Antialiasing)
+            painter.fillPath(corners, QtGui.QColor(_colors(self._theme)["card"]))
+
+    def _draw_map(self, painter):
         self._ensure_offset()
         painter.fillRect(self.rect().adjusted(0, 0, 1, 1), QtGui.QColor(BACKGROUND_COLOR))
         painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
@@ -2797,6 +2808,9 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             QMenuBar, QMenu, QTableWidget, QHeaderView::section {
                 background: %(field)s; color: %(fg)s; gridline-color: %(edge)s;
             }
+            QMenuBar { border: 1px solid %(edge)s; border-radius: 9px; padding: 2px 4px; }
+            QMenuBar::item { background: transparent; padding: 3px 10px; border-radius: 6px; }
+            QTableWidget { border: 1px solid %(edge)s; border-radius: 10px; padding: 5px; }
             QMenu { border: 1px solid %(edge)s; padding: 3px; }
             QMenu::item { padding: 5px 12px; }
             QMenu::separator { height: 1px; background: %(edge)s; margin: 3px 5px; }

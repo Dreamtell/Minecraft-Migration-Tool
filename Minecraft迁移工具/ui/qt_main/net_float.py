@@ -27,6 +27,7 @@ from PySide6 import QtWidgets, QtCore, QtGui  # noqa: E402
 from utils import fx  # noqa: E402
 from ui import mw_net
 from ui.qt_frame_anim import FrameTimer, draw_slide
+from ui.qt_main import popup_backdrop
 from ui.qt_main.dialog_style import set_muted_label
 from ui.qt_win import fit_window
 from ui.qt_scenery import Scenery
@@ -1002,14 +1003,14 @@ class _Chart(QtWidgets.QWidget):
         dpr = self.devicePixelRatioF()
         cap = self._from_cap if self._phase < .5 else self._cap
         filling = self._origin is not None and self.now - self._origin < self.window_s
-        key = (self.size(), dpr, self.window_s, cap, self.font(), filling)
+        key = (self.size(), self.pos(), dpr, self.window_s, cap, self.font(), filling)
         if self._bg_key == key:
             return self._bg
         c = self.colors
         pm = QtGui.QPixmap(math.ceil(self.width() * dpr), math.ceil(self.height() * dpr))
         pm.setDevicePixelRatio(dpr)
-        pm.fill(QtGui.QColor(c["bg"]))
         with QtGui.QPainter(pm) as q:
+            popup_backdrop.paint_under(self, q, c["bg"])
             q.setRenderHint(QtGui.QPainter.Antialiasing)
             q.setPen(QtGui.QColor(c["edge"]))
             q.setBrush(QtGui.QColor(c["surface"]))
@@ -1225,7 +1226,7 @@ class _Chart(QtWidgets.QWidget):
 
     def _empty(self, p):
         c = self.colors
-        p.fillRect(self.rect(), QtGui.QColor(c["bg"]))
+        popup_backdrop.paint_under(self, p, c["bg"])
         p.setPen(QtGui.QColor(c["edge"]))
         p.setBrush(QtGui.QColor(c["surface"]))
         p.drawRoundedRect(QtCore.QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 14, 14)
@@ -1295,6 +1296,10 @@ class NetChartDialog(QtWidgets.QDialog):
         self._timer.setInterval(200)  # 只查内存里的历史，不决定画面帧率
         self._timer.timeout.connect(self._tick)
         self._last_stats = None
+
+    def _popup_background_changed(self):
+        self.chart._bg_key = None
+        self.chart.update()
 
     @QtCore.Slot()
     def _tick(self):

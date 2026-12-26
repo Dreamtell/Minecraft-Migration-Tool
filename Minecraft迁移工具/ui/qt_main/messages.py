@@ -19,7 +19,7 @@ from PySide6 import QtWidgets, QtCore, QtGui  # noqa: E402
 from utils.i18n import tr, trp  # noqa: E402
 from ui.qt_main.smooth import SmoothList  # noqa: E402
 from ui.qt_main.toast import draw_level_icon
-from ui.qt_main import fonts, look  # noqa: E402
+from ui.qt_main import fonts, look, popup_backdrop  # noqa: E402
 from ui.qt_main.grad_button import tk  # noqa: E402
 from utils import fx
 from utils.dpi import px as _dpi_px  # noqa: E402
@@ -320,7 +320,7 @@ class _Panel(QtWidgets.QWidget):
         rect = QtCore.QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
         path = QtGui.QPainterPath()
         path.addRoundedRect(rect, radius, radius)
-        painter.fillPath(path, QtGui.QColor(colors["card_bg"]))
+        painter.fillPath(path, popup_backdrop.brush(self, colors["card_bg"]))
         painter.setPen(QtGui.QPen(QtGui.QColor(colors["border"]), 1))
         painter.drawPath(path)
 

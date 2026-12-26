@@ -203,10 +203,11 @@ PySide6 缺失时打印安装提示返回 1（`:32-34`）；正式入口则是**
 | `bottom_bar.py` | 底栏：网络延迟、火花线、置顶、铃铛、免责声明 | `ui/mw_pages` 里日志之后那一条 |
 | `history.py` | 历史与回滚窗（`HistoryDialog` + `RollbackWorker` + `PartPickerDialog`） | `ui/mw_migration.action_rollback` |
 | `crash_page.py` | 🩺 崩溃诊断独立窗（`CrashWindow` + `CrashWorker`，`QThread()` 不挂 parent）+ `make_crash_link` | 无（Tk 侧还没有这个功能） |
-| `settings.py` | 设置窗（五页、改完即生效、没有确定/取消）；持有缓存静态背景 | `ui/mw_settings.py` |
+| `settings.py` | 设置窗（五页、即时生效），翻页复用静态壁纸或极光背景缓存 | `ui/mw_settings.py` |
 | `settings_widgets.py` | 设置页自绘控件（分段/滑条/步进/选项卡 + 分区卡） | `utils/helpers.py` 那套 |
-| `settings_bg.py` | 设置窗静态玻璃极光背景，档位控制装饰密度和光晕 | 无；见 `docs/HANDOFF-settings-bg.md` |
+| `settings_bg.py` | 未设置壁纸时使用的静态极光背景，档位控制装饰密度和光晕 | 无，见 `docs/HANDOFF-settings-bg.md` |
 | `backdrop.py` | 主窗口背景图：铺在 central widget 最底层、cover 裁切 + 暗纱，配置键 `main_bg_image`（见 §17） | 无（Tk 侧没有背景图） |
+| `popup_backdrop.py` | 弹窗共享主窗口的模糊静帧，支持取景、主题与圆角（见 §17.12） | `ui/qt_host.py` 复用 |
 | `messages.py` | 消息中心悬浮抽屉（`MessageDock`） | `ui/message_center.py` |
 | `precheck.py` | 迁移前自检 + 二次确认（`show_precheck`/`ask_errors`/`ask_warnings`/`ask_migrate_confirm`） | `ui/precheck_dialog.py` + `ui/dialogs.ask_migrate_confirm` |
 | `folder_picker.py` | 可多选文件夹（树形勾选，返回相对 base 的路径） | Tk「原生多选失败后的自绘树形多选」 |
@@ -397,8 +398,8 @@ PySide6 缺失时打印安装提示返回 1（`:32-34`）；正式入口则是**
   `:1323`（world）。理由（`rounded_edit.py:3-19`）：QSS 的 `border-width`/`border-radius`/`padding` 都按**逻辑**像素取整，
   125% 缩放下描边四边厚度不等（实测左右 1.39、上下 1.24 设备像素），所以描边/圆角/内边距全在 `paintEvent` 里按物理像素画，
   `setFrame(False)` 在 `:43`；QSS 里留了 `[roundedEdit="true"]` 规则让出背景/边框（见 `look.build_qss`）。
-- **设置窗静态背景** `SettingsBg`（`settings_bg.py:44`）：`settings.py` 首次绘制后缓存整窗背景快照，
-  主题、档位、尺寸和设备像素比变化时重建。没有背景计时器或 OpenGL 子画布，控件动画和页签翻页复用静态图层。
+- **设置窗静态背景** 优先使用主窗口的模糊壁纸。没有可用壁纸时回退到 `SettingsBg`（`settings_bg.py`）。
+  主题、尺寸和设备像素比变化时重建缓存，页签翻页复用整窗底图。
   `fx_level` 控制静态装饰密度。设计记录与性能回归见 `docs/HANDOFF-settings-bg.md` 和 `tools/test_qt_settings_bg.py`。
 - `_toggle_theme`（`window.py:666`）：换 theme → `_apply_theme` → `_after_theme_change:895` → 600ms 圆形揭示
   `_play_theme_reveal:693` → `save_raw_config({"theme": ...})`（`:686`）→ toast。
@@ -581,7 +582,7 @@ PySide6 缺失时打印安装提示返回 1（`:32-34`）；正式入口则是**
 - `buttons.py:113 ButtonPrefsDialog` 与 `window.py:1959 _open_button_prefs` 全仓无调用点（真入口在设置窗第 4 页）。
 - `star_slider.py` / `pulse_demo.py` 是独立可预览控件，**主界面未 import**（`pulse_demo` 只被 `flip_button.py:85` 注明同曲线），用途待定。
 - `ui/mw_qt.py:118-179` 的 `_pump_qt`/`_flush_qt_deletes` 空转（见 §7）。
-- `backdrop.py`（§17）现已改用 `is_active_for(win)` 按窗口判断背景图，但 `grad_button.py` 的 `_corner_paint_color` 仍读全局 `is_active()`（目前只有主窗装背景图，影响仅限于同进程多窗并存场景）。
+- `grad_button.py` 的 `_corner_paint_color` 按 `backdrop.is_active_for(self.window())` 判断当前窗口。主窗和弹窗的壁纸都需要让出按钮圆角。
 - 未亲读、只按结构推断的项：`star_slider` 的预期用途、`pulse_demo` 是否会挂到「开始迁移」按钮。
 
 ---
@@ -648,7 +649,7 @@ PySide6 缺失时打印安装提示返回 1（`:32-34`）；正式入口则是**
 ——**整块矩形**先铺主题底色，理由是「圆角外露出来的应该是容器底色」。纯色窗口下它与背景同色，看不见；
 窗口后面一旦是照片，它就变成一圈**不跟随圆角的深色方块**（实测整屏 7767 个像素受影响）。
 
-修法：新增 `_corner_paint_color()` —— `backdrop.is_active()` 为真时返回 `QColor(0, 0, 0, 0)`，否则照旧。
+当前实现中，`_corner_paint_color()` 在 `backdrop.is_active_for(self.window())` 为真时返回透明色。
 **禁用态不能用它**：`disabled_colors(self._theme, self._corner_color())`（`grad_button.py:395`）要的是实色。
 `_corner_color()` 返回的是**字符串**（如 `"#2e2e2e"`），要 `.alpha()` 得先 `QColor(...)` 包一层。
 
@@ -666,15 +667,15 @@ PySide6 缺失时打印安装提示返回 1（`:32-34`）；正式入口则是**
 Tk 侧只在 `ui/main_window.py` 的 `save_config()` 里加了这个键（`self.main_bg_image`），不认也不画——
 它的作用是**别让 Tk 保存时把它抹掉**。
 
-### 17.5 没做的（需要时再说）
+### 17.5 主窗口与弹窗的区别
 
-- `bottom_bar.py:58`、`ui/qt_tabs.py:214`、`ui/qt_big_view.py:858` 仍有预铺主题底色的逻辑（`main_tabs.py` 的 `_Bar` / `_SnapSlide` / `_Pages` 已在 §17.6 / §17.10 改为有图时让路）。若将来把图铺进子窗或更深层，这些也要按同样方式处理。
-- 没做模糊/毛玻璃（`QGraphicsBlurEffect` 太贵），也没做整窗半透明 ——
-  `winstyle.py:7-8` 那条警告仍然有效：窗口一旦 layered，DWM 会跳过自己的弹出/关闭/最小化动画。
-- 图像来源只有本地文件（`QFileDialog`），没有内置图库/在线图。
+主窗口直接绘制原始图片、动图或视频。弹窗绘制单独缓存的模糊静帧（见 §17.12）。
+带标题栏的窗口保留原生边框和缩放手柄，Windows 上通过 DWM 申请圆角，支持情况由系统决定。
+给整窗开启半透明会影响系统弹出、关闭和最小化动画，详见 `winstyle.py`。
 
-回归测试：`tools/test_qt_backdrop.py`（10 个用例，覆盖图能透出、清掉回纯色底、四角透明而禁用态仍实色、配置与快照同步、`_GlassLayer` 圆角底、区段标题跳过边线、取景偏移、切页透明快照）。
-注意它**不在** `python tools/run_all.py qt_main` 的筛选里（文件名没有 `qt_main`），全量 `run_all.py` 或 `python tools/run_all.py backdrop` 才会跑到。
+主窗回归见 `tools/test_qt_backdrop.py` 和 `tools/test_qt_backdrop_fixes.py`。
+`python tools/run_all.py backdrop` 会同时检查主窗口和弹窗。
+
 ### 17.6 面板半透明（2026-12-06 补，当天改了两轮）
 
 第一版只做了「图从卡片缝隙里透出来」，用户看完的反馈是**「没做到半透明」**：清单编辑器和日志框
@@ -840,6 +841,18 @@ Windows 主窗口默认尝试桌面 OpenGL 3.3。后台解码线程复制 NV12 /
 - 原生验证用 `$env:QT_QPA_PLATFORM='windows'` 后运行 `python tools/test_qt_video_gl.py -v`。
   默认离屏测试跳过依赖真实显卡的用例。
 
+### 17.12 弹窗的静态模糊背景与圆角
+
+- `backdrop.install()` 为每个主窗口创建一个 `popup_backdrop.Source`。首次需要时取壁纸源图或当前视频、动图帧。视频尚未就绪时等待一次有效的 `videoFrameReady`，取到后断开。只取媒体画面，避免把主界面的清单、路径和文字带入弹窗。
+- 长边最多 512 像素的预乘 RGBA 画面做一次高斯模糊。每个弹窗沿用主窗取景，按自己的尺寸、设备像素比和明暗主题缓存合成图。平移取景只更新构图，隐藏释放窗口缓存。换文件、清除或视频失效时清掉旧帧。设置页翻页共用这张图。
+- `QtMainWindow.eventFilter` 在菜单首次初始化时准备透明外沿，在显示对话框、菜单时接入背景。嵌套弹窗沿父链找来源。独立 `qt_host` 的卡片窗从本地文件读取图片或静音解码一帧视频，成功、失败、超时或关窗即释放播放器，`HostFilter` 负责附属对话框与菜单。系统文件选择框保持原生。
+- 无边框确认卡、常用目录、消息抽屉和提示消息用 `popup_backdrop.brush()` 填原有圆角轮廓。菜单使用临时透明样式，悬停提示通过 `look.tooltip_body()` 留出阴影区域。历史动画快照和延迟图表用 `paint_under()` 对齐底图。诊断结果的过渡仅覆盖滚动视口，存档编辑器的菜单、区块编辑表格和地图分别在自身轮廓内绘制。
+- 回归见 `tools/test_qt_popup_backdrop.py`、`tools/test_qt_card_surface.py`、`tools/test_qt_crash_page.py`。可在 Windows 使用 `QT_SCALE_FACTOR=1.25` 检查分数缩放，`MCTOOL_TEST_CARD_GPU=1` 启用桌面卡片用例。
+
+历史窗口只截取档案和日志的前景，滑入、放大与还原时把静帧固定在原位置。右栏快照需保留透明角，渲染时只传 `DrawChildren`。长日志测试在动画结束且追加批次完成后核对内容，避免把长帧补偿误判为丢行。
+
+Windows 上父窗口的 `grab()` 可能读到已经丢弃的 OpenGL 子画布内容。诊断结果入场途中切换模式时，从已有的卡片切片和进度合成当前帧。检查 GPU 过渡时，使用子画布的 `grabFramebuffer()` 对照实际绘制。
+
 ## 18. 放大查看的存在性检测（2026-12-16）
 
 - `ui/qt_big_view.py` 先在后台分批返回文件状态，再由 `core/scanner.iter_mod_details` 处理详情和图标。16 个及以上现存 JAR 复用差异扫描的 spawn 进程逻辑，每批 8 个，进程不可用时在工作线程续扫。联网标签放在本地详情之后。关闭或重检会取消旧轮次，已经发出的旧信号也按取消标记丢弃。
@@ -865,8 +878,8 @@ Qt 主界面直接建窗时，应用双击间隔可能沿用系统值（本机 5
 - 放大查看和差异扫描共用 `qt_big_view.DetailStack`。右键、双击和信息图标在原窗展开，返回按钮或 Esc 收回。保留列表实例、筛选、勾选和滚动位置。标准档展开 230 ms，收回 170 ms。只截取离开的页面，目标页实时绘制。展开时通过遮罩减少不可见区域重绘，中途返回前必须先清掉遮罩。差异行的 `path` 是备注，详情定位要用 `jar_of`。
 - `SmoothCards.enable_card_surface()` 在 `stack.addWidget(cards)` 之后调用。Qt Quick 子窗和列表共用父控件，按 viewport 的位置和大小对齐，避免把滚动区的祖先和其他控件升级为原生窗口。列表处理命中、滚动条和模型。原生子窗转发鼠标和滚轮，快照期间由原委托绘制，结束时只恢复当前过渡暂停的子窗。直达搜索时要兼顾结果比展开动画先到的情况。
 - `ui/qt_card_surface.py` 的 `CardMotion` 每格 78 逻辑像素，默认曲线 130 ms，连续输入叠加，反向立即清除余速。跨行时才补充新纹理。`ui/CardSurface.qml` 按纹理实际像素尺寸显示，运动时保留小数偏移，停稳后将行顶对齐设备像素并关闭平滑采样。卡片常态和悬停描边 1 物理像素，选中 2 物理像素。
-- 卡片视图复用 `main_bg_image` 和 `main_bg_offset`。`backdrop.apply_to_all()`、`set_offset_all()` 同步已打开的卡片窗口，调整取景时仅平移当前画面，不重启解码。图片或视频铺满放大查看窗口客户区，含标题、工具条、卡片区和底栏。`qt_main.backdrop.Backdrop` 负责后台解码和 GPU 视频合成。Direct3D 11 子窗的 alpha 通道达到 8 位时通过 DirectComposition 叠加透明卡片，沿用垂直同步。其他后端启用壁纸时隐藏 Quick 子窗，由透明视口绘制缓存行。
-- 视频背景下，Quick 惯性滚动每帧更新内容偏移与滚动条值。差异窗口在按下时先停住惯性，再按当前位置判断图标点击。`_CardScrollBar` 将滑块、进度和总览的重绘合并到本窗的 `videoFrameReady`，停稳、取消和手动拖动立即刷新。失焦主窗的按钮待机装饰也等本窗视频帧，两处均有 24 ms 定时器兜底。卡片滚动不会降低其他窗口的视频帧率。回归见 `tools/test_qt_card_surface.py`、`tools/test_qt_scroll_regressions.py` 和 `tools/test_qt_backdrop.py`。
+- 放大查看和差异窗口共用 `CardWindow`。壁纸与 `main_bg_offset` 来自 §17.12 的静帧。详情、联网搜索和迁移档案沿用该来源。内嵌详情、搜索和项目页面透出外层底图。卡片展开、返回与页签切换用 `popup_backdrop.page_snapshot()` 只移动前景，避免重复裁剪壁纸和短暂的矩形纯色底。Direct3D 11 子窗的 alpha 通道达到 8 位时用 DirectComposition 叠加透明卡片。其他后端启用壁纸时隐藏 Quick 子窗，由透明视口绘制缓存行。
+- Quick 惯性滚动每帧更新内容偏移、滚动条值与进度。差异窗口在按下时先停住惯性，再按当前位置判断图标点击。弹窗不等待主窗口的视频帧。失焦主窗口的按钮待机装饰仍与本窗视频帧合并刷新，另有 24 ms 定时器兜底。回归见 `tools/test_qt_card_surface.py`、`tools/test_qt_scroll_regressions.py` 和 `tools/test_qt_backdrop.py`。
 - 缺 Qt Quick、离屏运行或 `MCTOOL_CARD_GPU=0` 时由 QWidget 绘制。打包仍需包含 QML 文件和 Qt Quick 模块。设置 `MCTOOL_TEST_CARD_GPU=1` 后运行 `python tools/test_qt_card_surface.py` 可验证桌面路径。另见 `tools/test_qt_big_view_clicks.py`。
 - Qt 模组差异窗口默认 1040×580，最小 900×480，`fit_window` 按鼠标所在屏幕的可用区域限制尺寸。搜索框随宽度伸缩，差异统计可换行。
 - `qt_big_view.CardDelegate` 的静态行图在 QWidget 和 Qt Quick 间复用。放大查看首屏与搜索结果整行错峰上移淡入，每帧只改位置与透明度。滚动时结束入场动画。惯性滚动期间 Quick 只记录最新的悬停位置，停稳后重新命中一次，按下和拖动仍实时转发。悬停时底板和文字同步上移，图标放大回弹，点击区域仍在 `action_rect()`。

@@ -153,21 +153,23 @@ class ProductionCards(unittest.TestCase):
             self.skipTest("仓库未提供默认视频背景")
         set_background_for_all(str(video))
         self.addCleanup(set_background_for_all, "")
-        wait(250)
-        surface = self.view.surface
-        backdrop = self.win._card_window_backdrop
-        self.assertTrue(backdrop.is_video())
-        self.assertTrue(backdrop.is_playing())
-        self.assertEqual(backdrop.path(), str(video))
-        self.assertEqual(backdrop.geometry(), self.win.rect())
         from ui.qt_main.backdrop import set_offset_all
-        with patch.object(backdrop, "stop_media", wraps=backdrop.stop_media) as stop:
-            set_offset_all(-35, 50)
-            self.assertEqual(backdrop.offset(), (-35, 50))
-            self.assertTrue(backdrop.is_playing())
-            set_offset_all(0, 0)
-            self.assertEqual(backdrop.offset(), (0, 0))
-            stop.assert_not_called()
+        surface = self.view.surface
+        bg = self.win._popup_bg
+        for _ in range(100):
+            if bg.has_image():
+                break
+            wait(50)
+        self.assertTrue(bg.has_image())
+        self.assertIsNone(bg.source._player)
+        self.assertFalse(self.bar.video)
+        self.assertEqual(bg.source.path, str(video))
+        frame = bg.source.image.cacheKey()
+        set_offset_all(-35, 50)
+        self.assertEqual(bg.source.offset, (-35, 50))
+        set_offset_all(0, 0)
+        self.assertEqual(bg.source.offset, (0, 0))
+        self.assertEqual(frame, bg.source.image.cacheKey())
         if self.assert_wallpaper_surface(self.view):
             for row in range(3):
                 item = self.win.store.at(row)
@@ -181,10 +183,9 @@ class ProductionCards(unittest.TestCase):
             wheel(self.view)
             self.assertTrue(self.bar.quick_glide)
             self.assertTrue(positions)
-            self.assertFalse(progress)
+            # 静态背景的进度和滚动条同步刷新，无须等待主窗口下一帧。
+            self.assertEqual(progress, positions)
             self.assertEqual(round(surface.root.property("offset")), self.bar.value())
-            backdrop.videoFrameReady.emit()
-            self.assertEqual(progress, [self.bar.value()])
             wait(300)
             self.assertFalse(self.bar.quick_glide)
             self.assertEqual(self.bar.value(), CARD_H)
@@ -196,7 +197,8 @@ class ProductionCards(unittest.TestCase):
             self.assert_gliding_card_edges()
         self.win.resize(self.win.width() + 40, self.win.height() + 40)
         wait(100)
-        self.assertEqual(backdrop.geometry(), self.win.rect())
+        self.assertEqual(self.win.grab().size(), bg.pixmap.size())
+        self.assertEqual(frame, bg.source.image.cacheKey())
         surface.suspend()
         surface.resume()
         wait(60)
@@ -237,14 +239,14 @@ class ProductionCards(unittest.TestCase):
             wait(120)
             before = self.win.grab()
             set_background_for_all(str(path))
-            backdrop = self.win._card_window_backdrop
-            self.assertEqual(backdrop.path(), str(path))
-            self.assertFalse(backdrop._src.isNull())
+            backdrop = self.win._popup_bg
+            self.assertEqual(backdrop.source.path, str(path))
+            self.assertFalse(backdrop.source.image.isNull())
             from ui.qt_main.backdrop import set_offset_all
             set_offset_all(130, -45)
-            self.assertEqual(backdrop.offset(), (100, -45))
+            self.assertEqual(backdrop.source.offset, (100, -45))
             set_offset_all(0, 0)
-            self.assertEqual(backdrop.geometry(), self.win.rect())
+            self.assertEqual(self.win.grab().size(), backdrop.pixmap.size())
             self.assertTrue(self.view.wallpaper)
             wait(120)
             after = self.win.grab()

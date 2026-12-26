@@ -649,15 +649,33 @@ class _ResultTransition(qt_gpu.PaintWidget):
         scroll.installEventFilter(self)
         scroll.viewport().installEventFilter(self)
 
+    def _cover_viewport(self):
+        # 动画仅覆盖实际内容，圆角外框和滚动条保持静止。
+        viewport = self.scroll.viewport()
+        origin = viewport.mapTo(self.parentWidget(), QtCore.QPoint())
+        self.setGeometry(QtCore.QRect(origin, viewport.size()))
+        return viewport
+
+    def _current_frame(self):
+        if self.isVisible() and (self.preparing or self.slices):
+            # 连点时直接按当前进度合成实底帧。父窗 grab 可能读到已丢弃的 GL 缓冲区。
+            dpr = self.devicePixelRatioF()
+            frame = QtGui.QPixmap(self.size() * dpr)
+            frame.setDevicePixelRatio(dpr)
+            with QtGui.QPainter(frame) as painter:
+                self.draw_content(painter)
+            return frame
+        # 普通切换有透明柔边，要连同下方实时内容一起截取。
+        return self.parentWidget().grab(self.geometry())
+
     def begin(self, opening=False, preparing=False):
         scale = fx.anim_scale()
         if not self.scroll.isVisible() or scale <= 0:
             self.cancel()
             return
         self.anim.stop()
-        self.setGeometry(self.scroll.geometry())
-        # 父窗口的局部快照包含未播完的过渡，连点时从当前画面接续。
-        self.before = None if opening else self.parentWidget().grab(self.geometry())
+        self._cover_viewport()
+        self.before = None if opening else self._current_frame()
         self.preparing = preparing
         self.departure = 0.0
         self.slices.clear()
@@ -679,9 +697,7 @@ class _ResultTransition(qt_gpu.PaintWidget):
             return
         self.anim.stop()
         self.preparing = False
-        viewport = self.scroll.viewport()
-        origin = viewport.mapTo(self.parentWidget(), QtCore.QPoint())
-        self.setGeometry(QtCore.QRect(origin, viewport.size()))
+        viewport = self._cover_viewport()
         # 共用视口的像素原点。逐卡 grab 在非整数缩放下会让文字在落定时跳半个像素。
         snapshot = viewport.grab()
         dpr = snapshot.devicePixelRatioF()
@@ -923,6 +939,7 @@ class CrashWindow(QtWidgets.QDialog):
 
         # ---- 结论卡片（可滚动；滚轮平滑，同设置窗） ----
         self.scroll = _ReportScroll(self)
+        self.scroll.setObjectName("crashResults")
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
@@ -1082,7 +1099,9 @@ class CrashWindow(QtWidgets.QDialog):
                 selection-background-color: {sel_bg}; selection-color: {sel_fg};
             }}
             QLineEdit:focus {{ border-color: {c["accent"]}; }}
-            QScrollArea {{ background: transparent; }}
+            QScrollArea#crashResults {{
+                background: {bg}; border: 1px solid {edge}; border-radius: 12px; padding: 6px;
+            }}
             QScrollArea QScrollBar:vertical {{ background: transparent; width: 10px; margin: 0; }}
             QScrollArea QScrollBar::handle:vertical {{
                 background: {muted}; border-radius: 3px; min-height: 30px; margin: 0 0 0 4px;
@@ -1099,7 +1118,7 @@ class CrashWindow(QtWidgets.QDialog):
                 selection-background-color: {sel_bg}; selection-color: {sel_fg};
             }}
         """)
-        # 与窗口同色的实底允许 Qt 滚动时复用已画好的富文本。
+        # 内容区与结果面板同色，保留实底让 Qt 滚动时复用已画好的富文本。
         palette = self.inner.palette()
         palette.setColor(self.inner.backgroundRole(), QtGui.QColor(bg))
         self.inner.setPalette(palette)

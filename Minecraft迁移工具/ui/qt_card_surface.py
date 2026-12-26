@@ -16,13 +16,12 @@ _CARD_WINDOWS = weakref.WeakSet()
 
 
 def register_window(win):
-    from ui.qt_main.backdrop import current_path
     _CARD_WINDOWS.add(win)
-    win.set_card_background(current_path())
+    win.set_card_background()
 
 
 def _open_windows():
-    """包括未启用 Qt Quick 的放大查看窗口。"""
+    """包括未启用 Qt Quick 的放大查看和差异窗口。"""
     return (win for win in tuple(_CARD_WINDOWS) if isValid(win) and win._alive)
 
 
@@ -33,9 +32,9 @@ def set_background_for_all(path):
 
 def set_offset_for_all(x, y):
     for win in _open_windows():
-        backdrop = getattr(win, "_card_window_backdrop", None)
-        if backdrop is not None:
-            backdrop.set_offset(x, y)
+        source = win._popup_bg.source
+        if source.media is None:  # 使用主窗画面时，取景已经由主窗同步。
+            source.set_offset(x, y)
 
 
 class CardMotion:

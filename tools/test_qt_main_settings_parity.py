@@ -165,7 +165,8 @@ class SettingsNavigationTests(_Base):
         from ui import qt_card_surface
         from ui.qt_main import backdrop
         d = self.dialog()
-        self.assertIn("主窗口和卡片视图共用背景与取景位置", d.bg_pick_btn.toolTip())
+        self.assertIn("弹窗沿用主窗口取景", d.bg_pick_btn.toolTip())
+        self.assertIn("视频和动图取一帧模糊显示", d.bg_pick_btn.toolTip())
         for path in ("custom-card-backdrop.png", "custom-card-video.mp4", ""):
             with (self.subTest(path=path),
                   mock.patch.object(backdrop, "can_load", return_value=True),

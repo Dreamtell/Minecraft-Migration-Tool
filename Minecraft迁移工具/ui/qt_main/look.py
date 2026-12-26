@@ -304,6 +304,13 @@ def button_rules(theme):
 
 _TIP_BLUR = 10
 _TIP_OFFSET = 2
+_TIP_RADIUS = 9
+
+
+def tooltip_body(tip):
+    """提示正文外框与 QSS 共用圆角及阴影留白。"""
+    return (QtCore.QRectF(tip.rect()).adjusted(
+        _TIP_BLUR, _TIP_BLUR - _TIP_OFFSET, -_TIP_BLUR, -_TIP_BLUR - _TIP_OFFSET), _TIP_RADIUS)
 
 
 def _fade_tooltip(tip):
@@ -364,6 +371,9 @@ def decorate_tooltip(tip, window):
     shadow.setOffset(0, _TIP_OFFSET)
     shadow.setColor(QtGui.QColor(0, 0, 0, 95))
     tip.setGraphicsEffect(shadow)
+    if getattr(window, "_popup_source", None) is not None:
+        from ui.qt_main.popup_backdrop import attach
+        attach(tip, source=window._popup_source)
     if QtWidgets.QApplication.platformName() == "windows":
         _fade_tooltip(tip)
 
@@ -571,7 +581,7 @@ def build_qss(theme):
             background: {g("entry_bg", "#fff")};
             color: {g("entry_fg", "#000")};
             border: 1px solid {lighten(bd, 10)};
-            border-radius: 9px;
+            border-radius: {_TIP_RADIUS}px;
             margin: {_TIP_BLUR - _TIP_OFFSET}px {_TIP_BLUR}px {_TIP_BLUR + _TIP_OFFSET}px;
             padding: 5px 9px;
         }}

@@ -2372,6 +2372,13 @@ class QtMainWindow(QtWidgets.QMainWindow):
             self._press_origin = obj
             QtCore.QTimer.singleShot(0, self._clear_press_origin)
             self._on_real_press(obj)
+        elif kind == QtCore.QEvent.Polish and isinstance(obj, QtWidgets.QMenu):
+            from ui.qt_main.popup_backdrop import prepare_menu
+            prepare_menu(obj)
+        elif kind == QtCore.QEvent.Show and isinstance(obj, (QtWidgets.QDialog, QtWidgets.QMenu)):
+            # 复用应用现有过滤器，兼顾临时创建的消息框及嵌套对话框。
+            from ui.qt_main.popup_backdrop import on_show
+            on_show(obj)
         elif (kind in (QtCore.QEvent.StyleChange, QtCore.QEvent.Resize)
               and isinstance(obj, QtWidgets.QLabel) and obj.windowType() == QtCore.Qt.ToolTip):
             look.decorate_tooltip(obj, self)

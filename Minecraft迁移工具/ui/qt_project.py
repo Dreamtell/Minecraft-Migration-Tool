@@ -884,7 +884,7 @@ class ProjectPage(W.QWidget):
         for browser in (self.body, self.log):
             browser.set_link_color(th.get("data_fg", active))
         self.setStyleSheet(f"""
-            QWidget#projectPage {{background:{bg}}}
+            QWidget#projectPage {{background:{"transparent" if not self.isWindow() else bg}}}
             QLabel, QTextBrowser, QTableWidget, QPushButton {{color:{fg}}}
             QLabel {{background:transparent}}
             QLabel#title {{font-size:21px;font-weight:bold}}

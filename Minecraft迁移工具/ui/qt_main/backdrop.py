@@ -439,6 +439,9 @@ def is_active_for(win) -> bool:
     自绘/快照类逻辑不要读全局 `is_active()`：它表示「任意窗口有图」，
     同进程里还有别的窗口(设置窗、大视图、测试里的替身)时会误判。
     """
+    popup = getattr(win, "_popup_bg", None)
+    if popup is not None:
+        return popup.has_image()
     _prune()
     try:
         return any(bd.has_image() for w, bd, _f in _INSTALLED if w is win)
@@ -1303,6 +1306,8 @@ class Backdrop(QtWidgets.QWidget):
         self.stop_media()
         self._video_failed = True
         self.update()
+        if hasattr(self, "_popup_source"):
+            self._popup_source.reset()
         _refresh_active()
 
     def _should_play(self) -> bool:
@@ -1414,6 +1419,8 @@ class Backdrop(QtWidgets.QWidget):
                 if not pm.isNull() and pm.width() > _MAX_SRC_W:
                     pm = pm.scaledToWidth(_MAX_SRC_W, QtCore.Qt.SmoothTransformation)
                 self._src = pm
+        if hasattr(self, "_popup_source"):
+            self._popup_source.reset()
         self.update()
         return self.has_image()
 
@@ -1432,6 +1439,8 @@ class Backdrop(QtWidgets.QWidget):
         off = [_clamp_off(x), _clamp_off(y)]
         if off != self._off:
             self._off = off
+            if hasattr(self, "_popup_source"):
+                self._popup_source.set_offset(*off)
             if self._video_layer is not None:
                 self._video_layer.request_frame()
             self.update()
@@ -1686,6 +1695,8 @@ def install(win, path=None) -> "Backdrop | None":
     fit = _Fitter(win, bd)
     host.installEventFilter(fit)
     win.installEventFilter(fit)
+    from ui.qt_main.popup_backdrop import Source
+    win._popup_source = bd._popup_source = Source(bd, bd)
     _INSTALLED.append((win, bd, fit))
     _refresh_active()
     _set_panels(win, _ACTIVE)
@@ -2048,6 +2059,8 @@ def uninstall(win):
                 bd.stop_media()
             except Exception:
                 pass
+            bd.set_path("")
+            win._popup_source = None
             bd.setParent(None)
             bd.deleteLater()
             _INSTALLED.pop(i)

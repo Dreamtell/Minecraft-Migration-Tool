@@ -199,6 +199,16 @@ class _WinBase(unittest.TestCase):
         self.w.show()
         pump(30)
 
+    def _wait_for_log(self, dialog):
+        # FrameAnim 遇到长帧可平移时间轴，日志也会在最后一帧之后分批排版。
+        deadline = time.perf_counter() + 1.0
+        while (dialog.right_host._sliding or dialog._zoom_transition.isVisible()
+               or dialog._log_timer.isActive()):
+            if time.perf_counter() > deadline:
+                self.fail("历史窗口动画或日志分批加载未结束")
+            pump(5)
+        self.assertEqual(dialog._log_offset, len(dialog._log_lines))
+
     def _clean(self):
         root = history_store._root()
         for p in (root.glob("*.json") if root.exists() else []):
@@ -773,8 +783,9 @@ class HistoryDialogScrollResetTests(_WinBase):
         d.list_widget.setCurrentRow(1)
         self.assertEqual(d.log_count.text(), "400 行")
         self.assertIn("A-行-0", d.log_view.toPlainText())
-        # 等滑入动画结束
-        pump(260)
+        self.assertTrue(d.right_host._sliding)
+        self.assertNotIn("A-行-399", d.log_view.toPlainText())
+        self._wait_for_log(d)
         self.assertFalse(d.right_host._sliding)
         text = d.log_view.toPlainText()
         self.assertIn("A-行-399", text)
@@ -784,7 +795,7 @@ class HistoryDialogScrollResetTests(_WinBase):
         # 快速连续切 b → a：不能把 b 的剩余日志误插进 a
         d.list_widget.setCurrentRow(0)
         d.list_widget.setCurrentRow(1)
-        pump(260)
+        self._wait_for_log(d)
         final_text = d.log_view.toPlainText()
         self.assertIn("A-行-399", final_text)
         self.assertNotIn("B-行-", final_text)
@@ -859,7 +870,7 @@ class HistoryDialogZoomTests(_WinBase):
         self.assertFalse(d.issues_btn.isEnabled())
         d.list_widget.setCurrentRow(1)
         d.issues_btn.click()
-        pump(260)
+        self._wait_for_log(d)
         self.assertEqual(d.log_view.toPlainText().splitlines(), ["warn", "error"])
         self.assertEqual(d.log_count.text(), "2 行")
         d.issues_btn.click()
@@ -867,7 +878,7 @@ class HistoryDialogZoomTests(_WinBase):
         d.list_widget.setCurrentRow(0)
         d.list_widget.setCurrentRow(1)
         d.zoom_btn.click()
-        pump(260)
+        self._wait_for_log(d)
         self.assertIn("399", d.log_view.toPlainText())
         d.issues_btn.click()
         d.search.setText("no-match")
