@@ -688,7 +688,7 @@ class _PlatformCard(QtWidgets.QFrame):
         value = QtWidgets.QHBoxLayout()
         value.setSpacing(5)
         self.current = QtWidgets.QLabel()
-        self.current.setMinimumHeight(34)
+        self.current.setMinimumHeight(36)  # 覆盖 26px 读数字高，等待、断线时曲线位置也不变
         self.current.setObjectName("reading")
         self.unit = QtWidgets.QLabel("ms")
         value.addWidget(self.current)
@@ -759,8 +759,27 @@ def _curve(points):
     return path
 
 
+class _HoverTween:
+    """沿用图表帧时钟。滑过多个点或中途折返时，从当前显示位置接续。"""
+
+    def __init__(self, value=None):
+        self.value = self.target = value
+
+    def follow(self, target, tick, duration):
+        # 先走完上一目标到当前时刻的位移。高频鼠标事件不能反复把首帧重置成零。
+        if self.value != self.target and duration:
+            progress = (tick - self.since) / duration
+            self.value = (self.target if progress >= 1 else
+                          self.start + (self.target - self.start) * _ease_out(progress))
+        if self.target != target:
+            self.start, self.target, self.since = self.value, target, tick
+        if self.value is None or not duration:
+            self.value = target
+        return self.value
+
+
 class _Chart(QtWidgets.QWidget):
-    """横轴始终以当前时刻为右端。曲线、提示和统计使用同一轮探测。"""
+    """从首轮探测向右生长，填满时间窗后连续滚动。曲线、提示和统计共用实测数据。"""
 
     def __init__(self, theme, window_s=120, parent=None):
         super().__init__(parent)
@@ -768,12 +787,13 @@ class _Chart(QtWidgets.QWidget):
         self.names = mw_net.hosts()
         self.samples = []
         self._prefix = []
+        self._origin = None
         self.now = time.time()
         self._epoch = self.now - time.perf_counter()
         self._frames = FrameTimer(self)
         self._frames.timeout.connect(self._advance)
         self._phase = 1.
-        self._hover = None
+        self._clear_hover()
         self._cap = 0
         # 网格缓存连同四角的窗口底色一起覆盖，滚动时无需父窗口先擦一遍背景。
         self.setAttribute(QtCore.Qt.WA_OpaquePaintEvent)
@@ -783,7 +803,7 @@ class _Chart(QtWidgets.QWidget):
 
     def set_theme(self, theme):
         self.colors = _chart_colors(theme)
-        self._bg_key = self._layer_key = None
+        self._bg_key = self._layer_key = self._tip_key = None
         self.update()
 
     def plot_rect(self):
@@ -797,14 +817,24 @@ class _Chart(QtWidgets.QWidget):
         if reset:
             self._epoch = now - tick
             self.now = now
-            self._hover = None
+            self._clear_hover()
         samples = [r for r in history if now - window_s <= r[0] <= now]
         if self.samples == samples and self.window_s == window_s and (not reset or not self._cap):
             return
 
+        # 只有间隔超过整个时间窗才从左边重新开始。扩大范围时可以重新纳入更早的记录，
+        # 环形队列正常淘汰旧点时则保留原来的时间基准。
+        prefix = [r for r in history if r[0] < now - window_s][-2:]
+        if not samples:
+            self._origin = None
+        elif prefix and samples[0][0] - prefix[-1][0] > window_s:
+            self._origin = samples[0][0]
+        elif (self._origin is None or samples[0][0] < self._origin
+              or not self.samples or self.samples[-1] not in history):
+            self._origin = history[0][0]
+
         # 左缘留一段跨界曲线和一个计算切线用的点。24 条环形队列刚好滚满时，
         # 从上次画面补回刚出队的点。它们只用于裁切，不进入统计和悬停。
-        prefix = [r for r in history if r[0] < now - window_s][-2:]
         if not reset and samples and samples[0] in self.samples:
             old = [r for r in self._prefix + self.samples if r[0] < samples[0][0]]
             if len(old) > len(prefix):
@@ -818,6 +848,7 @@ class _Chart(QtWidgets.QWidget):
         self._cap = self._scale_limit(0 if reset else old_cap)
         if not self._cap:
             self._phase = 1.
+            self._clear_hover()
             self._frames.stop()
             self.update()
             return
@@ -866,6 +897,7 @@ class _Chart(QtWidgets.QWidget):
         if self._phase < 1:
             u = min(1., max(0., (tick - self._started) / self._duration))
             self._phase = u * u * (3. - 2. * u)
+        self._track_hover(tick)
         self.update()
 
     def _y(self, plot, name, stamp, value):
@@ -897,44 +929,80 @@ class _Chart(QtWidgets.QWidget):
         plot = self.plot_rect()
         if pos is None or not self._cap:
             return None
-        # 指向右端读数圆点时，提示最近一次的实际值和时间。
+        # 指向线头圆点时，提示最近一次的实际值和时间。
         last, row = self.samples[-1]
-        dx = plot.right() - pos.x()
+        dx = self._front(plot) - pos.x()
         if self.now - last <= _STALE_S and abs(dx) <= 8:
             for name in self.names:
                 if row.get(name) is None:
                     continue
                 if math.hypot(dx, pos.y() - self._y(plot, name, last, row[name])) <= 8:
                     return self.samples[-1]
-        if not plot.contains(pos):
+        if not plot.contains(pos) or dx < 0:
             return None
         target = self.now - dx * self.window_s / plot.width()
+        if last <= target and self.now - last <= _STALE_S and any(row.get(n) is not None for n in self.names):
+            return self.samples[-1]
         near = min(self.samples, key=lambda row: abs(row[0] - target))
         if abs(near[0] - target) <= mw_net.INTERVAL_MS / 1000. * .75:
             return near
         return None
 
+    def _clear_hover(self):
+        self._hover = self._tip = None
+        self._focus = _HoverTween()
+        self._opacity = _HoverTween(0.)
+        self._side = _HoverTween()
+
+    def _track_hover(self, tick):
+        if self._hover is None and self._tip is None:
+            return
+        probe = self.probe_at(self._hover)
+        duration = fx.ms(125, floor=0) / 1000.
+        self._opacity.follow(1. if probe else 0., tick, duration)
+        if probe is not None:
+            self._tip = probe
+            plot = self.plot_rect()
+            x = max(plot.left(), min(self._front(plot), self._hover.x()))
+            self._focus.follow(x, tick, duration)
+        elif self._tip is not None and not self._opacity.value:
+            self._tip = None
+            self._focus = _HoverTween()
+            self._side = _HoverTween()
+
     def mouseMoveEvent(self, ev):
+        if ev.source() == QtCore.Qt.MouseEventSynthesizedByQt:
+            return
+        # 每秒数百次鼠标事件只改变目标位置，统一在下一次屏幕刷新时绘制。
         self._hover = ev.position()
-        self.update()
+        self._track_hover(time.perf_counter())
 
     def leaveEvent(self, ev):
         self._hover = None
-        self.update()
+        self._track_hover(time.perf_counter())
+        super().leaveEvent(ev)
 
     def hideEvent(self, ev):
         self._frames.stop()
-        self._hover = None
+        self._clear_hover()
         super().hideEvent(ev)
 
+    def _left_time(self):
+        cutoff = self.now - self.window_s
+        return max(self._origin, cutoff) if self._origin is not None else cutoff
+
     def _x(self, plot, stamp):
-        return plot.right() - (self.now - stamp) * plot.width() / self.window_s
+        return plot.left() + (stamp - self._left_time()) * plot.width() / self.window_s
+
+    def _front(self, plot):
+        return max(plot.left(), min(plot.right(), self._x(plot, self.now)))
 
     def _grid(self, plot):
         """缓存面板和坐标文字。悬停和时间轴滚动只需重绘数据层。"""
         dpr = self.devicePixelRatioF()
         cap = self._from_cap if self._phase < .5 else self._cap
-        key = (self.size(), dpr, self.window_s, cap, self.font())
+        filling = self._origin is not None and self.now - self._origin < self.window_s
+        key = (self.size(), dpr, self.window_s, cap, self.font(), filling)
         if self._bg_key == key:
             return self._bg
         c = self.colors
@@ -963,14 +1031,19 @@ class _Chart(QtWidgets.QWidget):
                 if 0 < i < count:
                     q.setPen(QtGui.QPen(QtGui.QColor(c["grid"]), 1, QtCore.Qt.DotLine))
                     q.drawLine(QtCore.QPointF(x, plot.top()), QtCore.QPointF(x, plot.bottom()))
-                ago = round(self.window_s * (count - i) / count)
+                elapsed = round(self.window_s * i / count)
+                if filling:
+                    label = trp("{0} 秒", elapsed)
+                else:
+                    label = tr("现在") if i == count else trp("{0} 秒前", self.window_s - elapsed)
                 q.setPen(QtGui.QColor(c["muted"]))
                 q.drawText(QtCore.QRectF(x - 42, plot.bottom() + 6, 84, 22),
-                           QtCore.Qt.AlignCenter, trp("{0} 秒前", ago) if ago else tr("现在"))
+                           QtCore.Qt.AlignCenter, label)
         self._bg, self._bg_key = pm, key
         return pm
 
     def _draw_series(self, p, plot, live):
+        self._hover_paths = {name: [] for name in self.names}
         last = self.samples[-1][0]
         # 把引线和渐变铺到下次探测可能到达的位置，统一裁到「现在」。
         # 这样滚动时不必重画，新增实测段时填色也不会突然多出一块。
@@ -988,6 +1061,7 @@ class _Chart(QtWidgets.QWidget):
                     continue
                 points = [QtCore.QPointF(self._x(plot, t), self._y(plot, name, t, v)) for t, v in run]
                 path = _curve(points)
+                self._hover_paths[name].append((run, path))
                 tail = live and run[-1][0] == last
                 if len(points) > 1 or tail:
                     area = QtGui.QPainterPath(path)
@@ -1015,7 +1089,9 @@ class _Chart(QtWidgets.QWidget):
         last, row = self.samples[-1]
         live = self.now - last <= _STALE_S
         p.save()
-        p.setClipRect(plot.adjusted(0, -6, 0, 6))
+        front = self._front(plot)
+        p.setClipRect(QtCore.QRectF(plot.left() - 3, plot.top() - 6,
+                                   front - plot.left() + 3, plot.height() + 12))
         if self._phase < 1:
             self._draw_series(p, plot, live)
         else:
@@ -1030,16 +1106,16 @@ class _Chart(QtWidgets.QWidget):
                 with QtGui.QPainter(layer) as q:
                     q.setRenderHint(QtGui.QPainter.Antialiasing)
                     self._draw_series(q, plot, live)
-                self._layer, self._layer_key, self._layer_time = layer, key, self.now
-            shift = (self._layer_time - self.now) * plot.width() / self.window_s
+                self._layer, self._layer_key, self._layer_time = layer, key, self._left_time()
+            shift = (self._layer_time - self._left_time()) * plot.width() / self.window_s
             draw_slide(p, self._layer, QtCore.QPointF(shift, 0.))
         p.restore()
         if live:
-            # 右端大圆点指示当前读数，只有随时间左移的小点才是实际探测。
+            # 线头大圆点指示当前读数，沿线的小点是实际探测。
             for i, name in enumerate(self.names):
                 if row.get(name) is None:
                     continue
-                head = QtCore.QPointF(plot.right(), self._y(plot, name, last, row[name]))
+                head = QtCore.QPointF(front, self._y(plot, name, last, row[name]))
                 color = QtGui.QColor(self.colors["lines"][i])
                 halo = QtGui.QColor(color)
                 halo.setAlpha(50)
@@ -1050,44 +1126,102 @@ class _Chart(QtWidgets.QWidget):
                 p.setBrush(color)
                 p.drawEllipse(head, 4.5, 4.5)
 
-    def _draw_hover(self, p, plot, stamp, row):
+    def _marker_y(self, name, stamp):
+        """只让亮点沿已画出的贝塞尔段滑动。断线处不插点，读数也不参与插值。"""
+        plot = self.plot_rect()
+        # 坐标换算到时间戳时允许半个逻辑像素的舍入误差，孤立的实测点也能命中。
+        tolerance = .5 * self.window_s / plot.width()
+        if self.now - self.samples[-1][0] <= _STALE_S:
+            stamp = min(stamp, self.samples[-1][0])
+        for run, path in self._hover_paths[name]:
+            if not run[0][0] - tolerance <= stamp <= run[-1][0] + tolerance:
+                continue
+            stamp = max(run[0][0], min(stamp, run[-1][0]))
+            for i, (t, value) in enumerate(run):
+                if t == stamp:
+                    return self._y(plot, name, t, value)
+                if t > stamp:
+                    t0 = run[i - 1][0]
+                    # _curve 的两个横向控制点在 1/3 和 2/3，参数正好是时间比例。
+                    u = (stamp - t0) / (t - t0)
+                    v = 1. - u
+                    a, b, c, d = (path.elementAt(3 * (i - 1) + j).y for j in range(4))
+                    return a * v**3 + 3 * b * u * v**2 + 3 * c * u**2 * v + d * u**3
+        return None
+
+    def _draw_hover(self, p, plot):
+        if self._tip is None or not self._opacity.value:
+            return
         c = self.colors
-        x = self._x(plot, stamp)
+        x = max(plot.left(), min(self._front(plot), self._focus.value))
+        focus_time = self._left_time() + (x - plot.left()) * self.window_s / plot.width()
+        stamp, row = self.probe_at(QtCore.QPointF(x, plot.center().y())) or self._tip
+        p.save()
+        p.setOpacity(self._opacity.value)
         p.setPen(QtGui.QPen(QtGui.QColor(c["muted"]), 1, QtCore.Qt.DashLine))
         p.drawLine(QtCore.QPointF(x, plot.top()), QtCore.QPointF(x, plot.bottom()))
-        f = self.font()
-        f.setPixelSize(12)
-        p.setFont(f)
-        fm = p.fontMetrics()
-        title = trp("{0} 秒前", round(self.now - stamp))
-        values = []
         for i, name in enumerate(self.names):
-            value = row.get(name)
-            if value is not None:
-                y = self._y(plot, name, stamp, value)
+            y = self._marker_y(name, focus_time)
+            if y is not None:
                 p.setBrush(QtGui.QColor(c["lines"][i]))
                 p.setPen(QtGui.QPen(QtGui.QColor(c["surface"]), 1.5))
                 p.drawEllipse(QtCore.QPointF(x, y), 5., 5.)
-            values.append("%d ms" % round(value) if value is not None else tr("未连通"))
+
+        pm, width = self._tooltip(stamp, row)
+        # 能放下就留在原侧，避免边界附近反复翻转。换边也使用同一个帧时钟。
+        side = self._side.target or 0.
+        target_x = self._focus.target
+        # 小屏上两侧都放不下时选空间较大的一侧，中心留出防抖区。
+        middle = self.width() / 2
+        if target_x > max(middle + 8, self.width() - width - 20):
+            side = 1.
+        elif target_x < min(middle - 8, plot.left() + width + 14):
+            side = 0.
+        mix = self._side.follow(side, time.perf_counter(), fx.ms(125, floor=0) / 1000.)
+        left = min(self.width() - width - 6, max(6., x + 14 - mix * (width + 28)))
+        top = plot.top() + 1 + (1 - self._opacity.value) * 4
+        p.drawPixmap(QtCore.QPointF(left - 1, top - 1), pm)
+        p.restore()
+
+    def _tooltip(self, stamp, row):
+        """读数和秒数不变时复用已排版的提示框，移动和淡入淡出只合成一次。"""
+        age = max(0, round(self.now - stamp))
+        dpr = self.devicePixelRatioF()
+        f = self.font()
+        f.setPixelSize(12)
+        key = (age, row, dpr, f)
+        if self._tip_key == key:
+            return self._tip_image
+        c = self.colors
+        fm = QtGui.QFontMetrics(f, self)
+        title = trp("{0} 秒前", age)
+        values = ["%d ms" % round(row[name]) if row.get(name) is not None else tr("未连通")
+                  for name in self.names]
         width = max(fm.horizontalAdvance(name) for name in self.names) + 58
-        width += max(fm.horizontalAdvance(text) for text in values)
-        left = x + 14 if x + width + 14 <= plot.right() else x - width - 14
-        top = plot.top() + 1
-        box = QtCore.QRectF(max(4., left), top, width, 78)
-        p.setPen(QtGui.QColor(c["edge"]))
-        p.setBrush(QtGui.QColor(c["tip"]))
-        p.drawRoundedRect(box, 10, 10)
-        p.setPen(QtGui.QColor(c["muted"]))
-        p.drawText(box.adjusted(12, 4, -12, -52), QtCore.Qt.AlignVCenter, title)
-        for i, (name, text) in enumerate(zip(self.names, values)):
-            y = top + 37 + 22 * i
-            p.setPen(QtCore.Qt.NoPen)
-            p.setBrush(QtGui.QColor(c["lines"][i]))
-            p.drawEllipse(QtCore.QPointF(box.left() + 15, y), 3.5, 3.5)
-            line = QtCore.QRectF(box.left() + 26, y - 10, width - 38, 20)
-            p.setPen(QtGui.QColor(c["ink"]))
-            p.drawText(line, QtCore.Qt.AlignVCenter, name)
-            p.drawText(line, QtCore.Qt.AlignVCenter | QtCore.Qt.AlignRight, text)
+        width += max(fm.horizontalAdvance(text) for text in (*values, "88888 ms", tr("未连通")))
+        pm = QtGui.QPixmap(math.ceil((width + 2) * dpr), math.ceil(80 * dpr))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(QtCore.Qt.transparent)
+        with QtGui.QPainter(pm) as p:
+            p.setRenderHint(QtGui.QPainter.Antialiasing)
+            p.setFont(f)
+            box = QtCore.QRectF(1, 1, width, 78)
+            p.setPen(QtGui.QColor(c["edge"]))
+            p.setBrush(QtGui.QColor(c["tip"]))
+            p.drawRoundedRect(box, 10, 10)
+            p.setPen(QtGui.QColor(c["muted"]))
+            p.drawText(box.adjusted(12, 4, -12, -52), QtCore.Qt.AlignVCenter, title)
+            for i, (name, text) in enumerate(zip(self.names, values)):
+                y = box.top() + 37 + 22 * i
+                p.setPen(QtCore.Qt.NoPen)
+                p.setBrush(QtGui.QColor(c["lines"][i]))
+                p.drawEllipse(QtCore.QPointF(box.left() + 15, y), 3.5, 3.5)
+                line = QtCore.QRectF(box.left() + 26, y - 10, width - 38, 20)
+                p.setPen(QtGui.QColor(c["ink"]))
+                p.drawText(line, QtCore.Qt.AlignVCenter, name)
+                p.drawText(line, QtCore.Qt.AlignVCenter | QtCore.Qt.AlignRight, text)
+        self._tip_image, self._tip_key = (pm, width), key
+        return self._tip_image
 
     def _empty(self, p):
         c = self.colors
@@ -1114,9 +1248,7 @@ class _Chart(QtWidgets.QWidget):
                 p.fillRect(QtCore.QRectF(3, plot.top() - 10, plot.left() - 8,
                                          plot.height() + 20), cover)
             self._draw_history(p, plot)
-            hover = self.probe_at(self._hover)
-            if hover is not None:
-                self._draw_hover(p, plot, *hover)
+            self._draw_hover(p, plot)
 
 
 class NetChartDialog(QtWidgets.QDialog):

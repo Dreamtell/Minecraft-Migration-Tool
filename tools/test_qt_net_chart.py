@@ -85,7 +85,7 @@ class LatencyTests(unittest.TestCase):
         plot = self.chart.plot_rect()
 
         def hit(stamp):
-            x = plot.right() - (self.now - stamp) * plot.width() / self.chart.window_s
+            x = plot.left() + (stamp - 960.) * plot.width() / self.chart.window_s
             return self.chart.probe_at(QtCore.QPointF(x, plot.center().y()))
 
         self.assertEqual(hit(985.6), self.samples[2])
@@ -100,7 +100,7 @@ class LatencyTests(unittest.TestCase):
         plot = self.chart.plot_rect()
         handle = self.dialog.windowHandle()
         for stamp, row in self.samples:
-            x = plot.right() - (self.now - stamp) * plot.width() / self.chart.window_s
+            x = plot.left() + (stamp - 960.) * plot.width() / self.chart.window_s
             point = QtCore.QPointF(x, plot.center().y()).toPoint()
             QTest.mouseMove(handle, self.chart.mapTo(self.dialog, point))
             self.assertEqual(self.chart.probe_at(self.chart._hover), (stamp, row))
@@ -108,7 +108,184 @@ class LatencyTests(unittest.TestCase):
         QTest.mouseMove(handle, self.dialog.title.geometry().center())
         self.assertIsNone(self.chart._hover)
 
+    def test_first_probe_grows_from_zero_and_empty_future_has_no_hover(self):
+        self.samples.clear()
+        self.dialog._tick()
+        APP.processEvents()
+        empty_rect = self.chart.geometry()
+        self.samples.append((self.now, {MOD: 110, CURSE: 190}))
+        self.dialog._tick()
+        APP.processEvents()
+        self.assertEqual(self.chart.geometry(), empty_rect)
+        chart = self.chart
+        plot = chart.plot_rect()
+        self.assertAlmostEqual(chart._front(plot), plot.left())
+        self.assertIsNone(chart.probe_at(plot.center()))
+        self.assertEqual(chart.probe_at(plot.topLeft()), self.samples[0])
+        self.elapsed = 2
+        chart._advance()
+        self.assertAlmostEqual(chart._front(plot), plot.left() + plot.width() * 2 / 120)
+        self.assertAlmostEqual(chart._x(plot, self.now), plot.left())
+        self.assertIsNone(chart.probe_at(QtCore.QPointF(chart._front(plot) + 2, plot.center().y())))
+        self.assertIsNone(chart.probe_at(plot.topRight()))
+
+    def test_first_point_stays_put_until_full_then_scrolls_without_a_jump(self):
+        self.dialog.range_bar.setValue(60, emit=True)
+        chart = self.chart
+        plot = chart.plot_rect()
+        self.assertEqual(chart._left_time(), 960.)
+        for elapsed in (0., 10., 19.999, 20., 20.001, 21.):
+            self.elapsed = elapsed
+            chart._advance()
+            self.assertAlmostEqual(chart._x(plot, 960.),
+                                   plot.left() - max(0., elapsed - 20) / 60 * plot.width())
+            self.assertAlmostEqual(chart._front(plot),
+                                   plot.left() + min(60., 40 + elapsed) / 60 * plot.width())
+            self.assertFalse(chart.grab().isNull())
+        self.now += self.elapsed
+        self.elapsed = 0.
+        self.dialog.range_bar.setValue(120, emit=True)
+        self.assertEqual(chart._x(plot, 960.), plot.left())
+        self.dialog.range_bar.setValue(30, emit=True)
+        self.assertEqual(chart._front(plot), plot.right())
+
+    def test_first_probe_after_idle_starts_left_and_wider_range_keeps_history(self):
+        chart = self.chart
+        plot = chart.plot_rect()
+        self.now = 1035.
+        self.samples.append((self.now, {MOD: 103, CURSE: 147}))
+        self.dialog._tick()
+        chart._advance()
+        self.dialog.range_bar.setValue(30, emit=True)
+        self.assertAlmostEqual(chart._front(plot), plot.left())
+        self.dialog.range_bar.setValue(120, emit=True)
+        self.assertAlmostEqual(chart._x(plot, 960.), plot.left())
+        self.assertAlmostEqual(chart._front(plot), plot.left() + 75 * plot.width() / 120)
+        self.now += 130.
+        self.dialog._tick()
+        self.assertFalse(chart.samples)
+        self.samples.append((self.now, {MOD: 106, CURSE: 150}))
+        self.dialog._tick()
+        self.assertAlmostEqual(chart._front(plot), plot.left())
+        self.assertIsNone(chart.probe_at(plot.center()))
+
+    def test_hover_fades_tracks_curve_reverses_and_exits(self):
+        chart = self.chart
+        plot = chart.plot_rect()
+
+        def move(stamp):
+            point = QtCore.QPointF(chart._x(plot, stamp), plot.center().y()).toPoint()
+            QTest.mouseMove(self.dialog.windowHandle(), chart.mapTo(self.dialog, point))
+
+        def advance(elapsed):
+            self.elapsed = elapsed
+            chart._advance()
+            chart.grab()
+
+        move(990.)
+        advance(.04)
+        self.assertGreater(chart._opacity.value, 0.)
+        self.assertLess(chart._opacity.value, 1.)
+        advance(.15)
+        self.assertEqual(chart._opacity.value, 1.)
+        start = chart._focus.value
+        self.assertAlmostEqual(start, chart._x(plot, 990.), delta=.5)
+        move(995.)
+        advance(.19)
+        mid = chart._focus.value
+        self.assertGreater(mid, start)
+        self.assertLess(mid, chart._x(plot, 995.))
+        self.assertEqual(chart._tip, self.samples[-1])
+        t = 960. + (mid - plot.left()) * chart.window_s / plot.width()
+        self.assertIsNone(chart._marker_y(CURSE, t))
+        self.assertLess(chart._marker_y(MOD, t), chart._y(plot, MOD, 990., 144))
+        self.assertGreater(chart._marker_y(MOD, t), chart._y(plot, MOD, 995., 158))
+        move(990.)
+        self.assertEqual(chart._focus.value, mid)
+        advance(.23)
+        self.assertLess(chart._focus.value, mid)
+        self.assertGreater(chart._focus.value, start)
+        APP.sendEvent(chart, QtCore.QEvent(QtCore.QEvent.Leave))
+        advance(.27)
+        self.assertGreater(chart._opacity.value, 0.)
+        self.assertLess(chart._opacity.value, 1.)
+        advance(.45)
+        self.assertIsNone(chart._tip)
+        self.assertEqual(chart._opacity.value, 0.)
+
+    def test_pointer_moves_between_samples_even_with_repeated_retargeting(self):
+        self.dialog.range_bar.setValue(30, emit=True)
+        chart = self.chart
+        plot = chart.plot_rect()
+        points = []
+        for i in range(25):
+            self.elapsed = i / 144
+            x = chart._x(plot, 990. + 2. * i / 24)
+            chart._hover = QtCore.QPointF(x, plot.center().y())
+            chart._advance()
+            self.assertEqual(chart._tip, self.samples[-2])
+            points.append(chart._focus.value)
+        self.assertTrue(all(b > a for a, b in zip(points[1:], points[2:])))
+        self.assertLess(points[-1], x)
+        self.elapsed += .16
+        chart._advance()
+        self.assertAlmostEqual(chart._focus.value, x)
+
+    def test_tooltip_moves_across_edges_and_reuses_the_same_reading(self):
+        self.samples.insert(1, (972., {MOD: 105, CURSE: 120}))
+        self.dialog.range_bar.setValue(30, emit=True)
+        chart = self.chart
+        plot = chart.plot_rect()
+
+        def hover(stamp, elapsed):
+            self.elapsed = elapsed
+            chart._hover = QtCore.QPointF(chart._x(plot, stamp), plot.center().y())
+            chart._advance()
+            chart.grab()
+
+        hover(972., 0.)
+        hover(972., .15)
+        self.assertEqual(chart._side.value, 0.)
+        image, width = chart._tip_image
+        hover(973., .18)
+        self.assertEqual(image.cacheKey(), chart._tip_image[0].cacheKey())
+        hover(995., .2)
+        hover(995., .24)
+        self.assertGreater(chart._side.value, 0.)
+        self.assertLess(chart._side.value, 1.)
+        hover(995., .36)
+        self.assertEqual(chart._side.value, 1.)
+        self.assertEqual(width, chart._tip_image[1])
+        self.assertNotEqual(image.cacheKey(), chart._tip_image[0].cacheKey())
+        hover(985., .38)
+        self.assertEqual(chart._side.target, 1.)  # 回到绘图区中央时不反复翻转
+        hover(972., .40)
+        hover(972., .55)
+        self.assertEqual(chart._side.value, 0.)
+        before = chart._tip_image[0].cacheKey()
+        self.dialog.set_theme(LIGHT_THEME)
+        chart.grab()
+        self.assertNotEqual(before, chart._tip_image[0].cacheKey())
+
+    def test_hover_with_effects_off_and_range_change(self):
+        chart = self.chart
+        plot = chart.plot_rect()
+        with patch("ui.qt_main.net_float.fx.anim_scale", return_value=0):
+            chart._hover = QtCore.QPointF(chart._x(plot, 990.), plot.center().y())
+            chart._advance()
+            self.assertEqual(chart._focus.value, chart._hover.x())
+            self.assertEqual(chart._opacity.value, 1.)
+            chart._hover = None
+            chart._advance()
+            self.assertIsNone(chart._tip)
+        chart._hover = QtCore.QPointF(chart._x(plot, 995.), plot.center().y())
+        chart._advance()
+        self.dialog.range_bar.setValue(30, emit=True)
+        self.assertIsNone(chart._tip)
+        self.assertIsNone(chart._hover)
+
     def test_frames_follow_the_display_without_rereading_history(self):
+        self.dialog.range_bar.setValue(30, emit=True)  # 40 秒历史已填满 30 秒，测试滚动阶段。
         chart = self.chart
         plot = chart.plot_rect()
         start = chart._x(plot, 980.)
