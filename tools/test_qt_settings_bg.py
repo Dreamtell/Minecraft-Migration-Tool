@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""设置窗动态背景（ui/qt_main/settings_bg.py）的回归测试。
+"""设置窗静态背景（ui/qt_main/settings_bg.py）的回归测试。
 
 钉的是「接进设置窗之后」的行为，不是像素级美术：
   · 档位 off 完全不起表；开窗起表、关窗停表（设置窗是单例，最容易漏停）
@@ -84,95 +84,62 @@ class SettingsBgTests(unittest.TestCase):
         pump(20)
 
     # ---------------------------------------------------------------- 定时器
-    def test_show_starts_and_hide_stops_the_timer(self):
+    def test_show_move_and_hide_keep_the_static_background_timer_stopped(self):
         d = self.d
-        self.assertFalse(d._bg_timer.isActive(), "还没显示就不该跑")
+        self.assertFalse(hasattr(d, "_bg_timer"), "静态背景不应创建动画定时器")
         d.show()
         pump(60)
-        self.assertTrue(d._bg_timer.isActive(), "开着就该按刷新率跑")
+        d.move(50, 70)
+        pump(40)
+        self.assertFalse(hasattr(d, "_bg_timer"), "窗口移动不应触发背景动画")
         d.hide()
         pump(30)
-        self.assertFalse(d._bg_timer.isActive(), "藏起来必须停表")
+        self.assertIsNone(d._bg_frame_pm, "隐藏后释放对话框级缓存快照")
 
-    def test_screen_change_updates_running_background_and_respects_hide(self):
+    def test_screen_change_invalidates_cache_without_starting_a_timer(self):
+        d = self.d
+        d.show()
+        d._raster_background()
+        self.assertIsNotNone(d._bg_frame_pm)
+        d._bg_on_screen()
+        self.assertIsNone(d._bg_frame_pm)
+        self.assertFalse(hasattr(d, "_bg_timer"))
+        d.hide()
+
+    def test_background_raster_is_built_once_and_reused(self):
         from unittest.mock import patch
         d = self.d
         d.show()
-        with patch("utils.anim.refresh_hz", return_value=60) as hz:
-            d._bg_cost_ms = 0
-            d._bg_on_screen()
-            self.assertEqual(d._bg_timer.interval(), 17)
-            hz.return_value = 165
-            d._bg_on_screen()
-            self.assertEqual(d._bg_timer.interval(), 6)
-            d._bg_cost_ms = 10
-            d._bg_tick()
-            self.assertEqual(d._bg_timer.interval(), 20)
-            d.hide()
-            d._bg_on_screen()
-            self.assertFalse(d._bg_timer.isActive())
-
-    def test_only_own_playing_video_splits_raster_work_across_ticks(self):
-        from unittest.mock import Mock, patch
-        from ui.qt_main import backdrop
-        d = self.d
-        d.show()
-        pump(60)
-        video = Mock()
-        video.is_video.return_value = True
-        video.is_playing.return_value = True
-        installed = [(self.host, video, None)]
-        with patch.object(backdrop, "_INSTALLED", installed), \
-                patch("ui.qt_gpu.active", return_value=False), \
-                patch.object(d._bg, "paint", wraps=d._bg.paint) as paint, \
-                patch.object(d, "update") as update:
-            d._bg_tick()
-            self.assertTrue(d._bg_frame_ready)
-            self.assertIsNotNone(d._bg_frame_pm)
-            update.assert_not_called()
-            d._bg_tick()
-            d._raster_background()
-            update.assert_called_once()
+        with patch.object(d._bg, "paint", wraps=d._bg.paint) as paint:
+            first = d._raster_background()
+            for _ in range(8):
+                self.assertIs(first, d._raster_background())
             self.assertEqual(paint.call_count, 1)
-            video.is_playing.return_value = False
-            d._bg_tick()
-            self.assertFalse(d._bg_frame_ready)
-            installed[0] = (object(), video, None)
-            video.is_playing.return_value = True
-            d._bg_tick()
-            self.assertFalse(d._bg_frame_ready)
+        self.assertFalse(hasattr(d, "_bg_timer"))
 
-    def test_moving_freezes_starfield_until_last_move_settles(self):
+    def test_moving_does_not_change_static_background(self):
         d = self.d
         d.show()
         pump(50)
-        before = d._bg._t
+        before = d._raster_background().cacheKey()
         for x in (12, 31, 57):
             d.move(x, 50)
-            self.assertFalse(d._bg_timer.isActive())
-            self.assertTrue(d._move_settled.isActive())
             d._bg_on_screen()
-            d._bg_tick()
-            self.assertEqual(d._bg._t, before)
+            self.assertIsNone(d._bg_frame_pm)
         pump(200)
-        self.assertTrue(d._bg_timer.isActive())
-        self.assertFalse(d._move_settled.isActive())
-        self.assertGreater(d._bg._t, before)
+        self.assertNotEqual(d._raster_background().cacheKey(), before)
 
-    def test_move_resume_does_not_restart_hidden_or_disabled_background(self):
+    def test_move_hide_and_off_level_need_no_resume_timer(self):
         d = self.d
         d.show()
         d.move(40, 50)
-        self.assertTrue(d._move_settled.isActive())
+        self.assertFalse(hasattr(d, "_bg_timer"))
         d.hide()
-        self.assertFalse(d._move_settled.isActive())
         d.show()
         d.move(80, 50)
-        self.assertTrue(d._move_settled.isActive())
         d._live({"fx_level": "off"})
         pump(150)
-        self.assertFalse(d._move_settled.isActive())
-        self.assertFalse(d._bg_timer.isActive())
+        self.assertFalse(hasattr(d, "_bg_timer"))
 
     def test_restore_after_move_resumes_only_visible_background(self):
         d = self.d
@@ -180,11 +147,10 @@ class SettingsBgTests(unittest.TestCase):
         d.move(33, 77)
         d.showMinimized()
         pump(150)
-        self.assertFalse(d._bg_timer.isActive())
-        self.assertFalse(d._move_settled.isActive())
+        self.assertFalse(hasattr(d, "_bg_timer"))
         d.showNormal()
         pump(200)
-        self.assertTrue(d._bg_timer.isActive())
+        self.assertFalse(hasattr(d, "_bg_timer"))
 
     def test_tab_slide_yields_background_and_releases_stale_snapshot(self):
         from unittest.mock import patch
@@ -198,9 +164,7 @@ class SettingsBgTests(unittest.TestCase):
                 self.assertTrue(slide.isVisible())
                 self.assertEqual(d._tabs.currentWidget().y(), 0)
                 self.assertFalse(slide.pix.isNull())
-                before = d._bg._t
-                d._bg_tick()
-                self.assertEqual(before, d._bg._t)
+                self.assertIsNotNone(d._raster_background())
             d.search.setText("test")
             self.assertIsNone(slide.pix)
             d.search.clear()
@@ -211,7 +175,7 @@ class SettingsBgTests(unittest.TestCase):
             pump(300)
             self.assertIsNone(slide.pix)
             self.assertFalse(slide.isVisible())
-            self.assertTrue(d._bg_timer.isActive())
+            self.assertFalse(hasattr(d, "_bg_timer"))
 
     def test_pixel_wheel_dismisses_slide_before_background_tick(self):
         from unittest.mock import patch
@@ -237,67 +201,75 @@ class SettingsBgTests(unittest.TestCase):
         self.d._live({"fx_level": "off"})
         self.d.show()
         pump(60)
-        self.assertFalse(self.d._bg_timer.isActive(), "off 档不许空转")
+        self.assertFalse(hasattr(self.d, "_bg_timer"), "off 档不应创建计时器")
         self.d._live({"fx_level": "standard"})
         pump(40)
-        self.assertTrue(self.d._bg_timer.isActive(), "切回标准档要重新起表")
+        self.assertFalse(hasattr(self.d, "_bg_timer"), "静态背景在其它档位也不应起表")
 
     def test_closing_stops_the_timer(self):
         self.d.show()
         pump(50)
         self.d.close()
         pump(30)
-        self.assertFalse(self.d._bg_timer.isActive())
+        self.assertIsNone(self.d._bg_frame_pm)
 
     # ---------------------------------------------------------------- 档位
-    def test_levels_change_segment_and_star_counts(self):
+    def test_levels_change_static_decoration_counts(self):
         from ui.qt_main.settings_bg import SettingsBg, LEVEL_PARAMS
         bg = SettingsBg(DARK_THEME, "standard", 1.0)
         for level in ("light", "standard", "full"):
             bg.set_level(level)
             want = LEVEL_PARAMS[level]
-            self.assertEqual(len(bg._segs), want["segs"])
+            self.assertEqual(len(bg._lines), want["lines"])
             self.assertEqual(len(bg._stars), want["stars"])
         bg.set_level("off")
         self.assertTrue(bg.is_off())
-        self.assertEqual(len(bg._segs), 0)
+        self.assertEqual(len(bg._lines), 0)
 
     def test_dialog_level_follows_the_setting(self):
         self.d._live({"fx_level": "light"})
         pump(20)
         self.assertEqual(self.d._bg.level(), "light")
-        self.assertEqual(len(self.d._bg._segs), 60)
+        self.assertEqual(len(self.d._bg._lines), 8)
+        self.assertFalse(hasattr(self.d, "_bg_timer"))
 
-    # ---------------------------------------------------------------- 鼠标
-    def test_neighbor_cells_match_pair_distance_and_retention_rules(self):
+    # ---------------------------------------------------------------- 静态画面
+    def test_static_decoration_cache_is_stable(self):
         from ui.qt_main.settings_bg import SettingsBg
         bg = SettingsBg(DARK_THEME, "full", 1.)
-        # 跨格、负位置、等距及恰好到保留距离的边界。每点最多连两条。
-        bg._segs = [dict(x=x / 100, y=0.) for x in (-1, 1, 3, 69, 71, 130, 200)]
-        bg._pairs = {(4, 5): 50., (5, 6): 50.}
-        bg._update_pairs(100, 100)
-        self.assertEqual(set(bg._pairs), {(0, 1), (1, 2), (0, 2), (3, 4), (4, 5)})
-        bg._pairs.clear()
-        bg._update_pairs(100, 100)
-        self.assertNotIn((4, 5), bg._pairs)
+        img = QtGui.QImage(260, 180, QtGui.QImage.Format_ARGB32)
+        img.fill(QtGui.QColor("#000000"))
+        with QtGui.QPainter(img) as painter:
+            bg.paint(painter, 260, 180)
+        first = bg._bg_pm.cacheKey()
+        self.assertGreater(len(bg._lines), 0)
+        self.assertEqual(bg._bg_pm.cacheKey(), first)
 
-    def test_mouse_attracts_lines(self):
-        """鼠标停在中间若干帧后，应当有几条线被牵住（demo 的核心手感）。"""
-        bg = self.d._bg
-        mouse = QtCore.QPointF(300, 260)
-        for _ in range(240):                     # 4 秒、每帧 1/60
-            bg.step(1.0 / 60.0, mouse, 720, 560)
-        self.assertGreater(len(bg._mouse_links), 0, "鼠标在窗内应当牵出连线")
-        self.assertLessEqual(len(bg._mouse_links), 6)
+    def test_cached_backdrop_is_not_redrawn_for_control_animation(self):
+        from unittest.mock import patch
+        d = self.d
+        d.resize(760, 560)
+        d.show()
+        pump(30)
+        d._raster_background()
+        button = d.link_buttons["minecraft"]
+        with patch.object(d._bg, "paint", wraps=d._bg.paint) as paint:
+            button._anim(button._a, 1.0, 90, QtCore.QEasingCurve.OutBack)
+            pump(130)
+            for _ in range(4):
+                d.grab()
+            self.assertEqual(paint.call_count, 0,
+                             "按钮动画和整窗重画应复用背景快照")
 
-    def test_mouse_leaving_releases_the_lines(self):
-        bg = self.d._bg
-        mouse = QtCore.QPointF(300, 260)
-        for _ in range(240):
-            bg.step(1.0 / 60.0, mouse, 720, 560)
-        for _ in range(120):                     # 鼠标离开 2 秒
-            bg.step(1.0 / 60.0, None, 720, 560)
-        self.assertEqual(len(bg._mouse_links), 0)
+    def test_cached_backdrop_respects_high_dpi(self):
+        from unittest.mock import patch
+        d = self.d
+        d.resize(400, 280)
+        with patch.object(d, "devicePixelRatioF", return_value=1.5):
+            pm = d._raster_background()
+        self.assertEqual(pm.devicePixelRatioF(), 1.5)
+        self.assertEqual(pm.width(), round(d.width() * 1.5))
+        self.assertEqual(pm.height(), round(d.height() * 1.5))
 
     # ---------------------------------------------------------------- 主题/绘制
     def test_theme_change_invalidates_the_cache(self):
@@ -320,7 +292,7 @@ class SettingsBgTests(unittest.TestCase):
         self.d._bg.paint(p, 400, 300)
         p.end()
         colors = {img.pixel(x, y) for x in range(0, 400, 7) for y in range(0, 300, 7)}
-        self.assertGreater(len(colors), 3, "背景应当有星云/星星/线段，不该是纯色")
+        self.assertGreater(len(colors), 20, "背景应当有静态渐变、网格和星点，不该是纯色")
 
     def test_off_level_paints_nothing(self):
         from ui.qt_main.settings_bg import SettingsBg
@@ -333,8 +305,8 @@ class SettingsBgTests(unittest.TestCase):
         self.assertEqual(img.pixel(10, 10), img.pixel(150, 100))
         self.assertEqual(QtGui.QColor(img.pixel(10, 10)).alpha(), 255)
 
-    def test_link_buttons_transparent_corner_over_dynamic_bg(self):
-        """设置窗开动态背景时，快捷链接渐变按钮四角必须透明，不能露出黑方块；关掉背景后退回实色角底。"""
+    def test_link_buttons_transparent_corner_over_static_bg(self):
+        """设置窗的静态背景下快捷链接角落透底，关闭背景后恢复实色。"""
         btn = self.d.link_buttons["minecraft"]
         self.assertEqual(btn._corner_paint_color().alpha(), 0)
         self.d._live({"fx_level": "off"})
@@ -345,20 +317,18 @@ class SettingsBgTests(unittest.TestCase):
         self.assertEqual(btn._corner_paint_color().alpha(), 0)
 
     def test_bg_yields_and_caches_frame_while_page_scrolling(self):
-        """设置页平滑滚动期间，动态背景必须让路并复用缓存帧，防止每 4ms 整窗重绘把滚动拖到 60fps。"""
+        """设置页滚动期间重复复用静态背景缓存，不额外绘制背景。"""
         self.d.resize(760, 620)
         self.d.show()
         pump(60)
+        cached = self.d._raster_background()
         scroll = self.d._tabs.widget(0)
         scroll._sw_active = True
         try:
-            self.assertTrue(self.d._is_scrolling())
-            before_t = self.d._bg._t
-            self.d._bg_tick()
-            self.assertEqual(self.d._bg._t, before_t, "滚动期间 _bg_tick 应当让路不推物理")
+            for _ in range(6):
+                self.assertIs(cached, self.d._raster_background())
         finally:
             scroll._sw_active = False
-        self.assertFalse(self.d._is_scrolling())
 
 
 if __name__ == "__main__":

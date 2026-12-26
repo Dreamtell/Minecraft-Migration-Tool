@@ -210,10 +210,12 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "GPU 加速": "GPU acceleration",
     "自动": "Auto",
     "优先 GPU": "Prefer GPU",
-    "重启后生效。自动加速地图、视频背景和卡片，优先 GPU 还会加速日志、切换动画和设置窗背景。":
-        "After restart, Auto accelerates maps, videos and cards. Prefer GPU adds logs, transitions and the settings background.",
+    "重启后生效。自动加速地图、视频背景和卡片，优先 GPU 还会加速日志、切换动画。设置窗背景使用静态缓存，不占用背景动画帧。":
+        "After restart, Auto accelerates maps, video backgrounds and cards. Prefer GPU also accelerates logs and transitions. The settings background is cached and static.",
     # 设置 → 外观与启动 → 主窗口背景图
     "主窗口背景图：": "Window background:",
+    "支持 PNG / JPG / GIF / WebP 图片和 MP4 / WebM / MOV 等视频。主窗口和卡片视图共用背景与取景位置。":
+        "Supports PNG, JPG, GIF, and WebP images and MP4, WebM, and MOV videos. The main window and card view share the background and framing.",
     "选择图片…": "Choose image…",
     "选择文件…": "Choose file…",
     "支持 PNG / JPG / GIF / WebP 与 MP4 / WebM / MOV 等动态视频":
@@ -408,6 +410,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "网络已连接": "Network connected",
     "网络部分不通": "Network partially reachable",
     "网络未连接": "Network offline",
+    "点击查看连接延迟曲线": "Click to view network latency",
     # 左下角的流量显示
     "↑ {0}  ↓ {1}  ∑ {2}": "↑ {0}  ↓ {1}  ∑ {2}",
     "%d 个请求 / %s": "%d requests / %s",

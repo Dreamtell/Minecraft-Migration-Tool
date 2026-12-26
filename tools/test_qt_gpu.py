@@ -145,64 +145,31 @@ class GpuTests(unittest.TestCase):
         delegate.set_records([])
         self.assertFalse(delegate._tiles)
 
-    @unittest.skipUnless(DESKTOP, "需要 Windows 桌面 OpenGL")
-    def test_auto_settings_use_canvas_with_hardware_video_only(self):
-        win = self.own(W.QWidget())
-        with patch.object(gpu, "_startup_mode", return_value="auto"), \
-                patch.object(settings.backdrop, "gpu_video_for", return_value=False) as video:
-            cfg = {"theme": "dark", "fx_level": "full"}
-            plain = self.own(settings.SettingsDialog(win, cfg))
-            self.assertIsNone(plain._bg_canvas)
-            video.return_value = True
-            dialog = self.own(settings.SettingsDialog(win, cfg))
-            dialog.show()
-            pump(100)
-            self.assertTrue(gpu.active(dialog._bg_canvas))
-            dialog.move(50, 70)
-            self.assertFalse(dialog._bg_timer.isActive())
-            pump(200)
-            self.assertTrue(dialog._bg_timer.isActive())
-            self.assertFalse(dialog._bg_canvas.grabFramebuffer().isNull())
-
-    @unittest.skipUnless(DESKTOP, "需要 Windows 桌面 OpenGL")
-    def test_settings_uses_one_canvas_and_can_fall_back_during_slide(self):
+    def test_settings_background_is_static_and_does_not_need_canvas(self):
         win = self.own(window.QtMainWindow())
         dialog = self.own(settings.SettingsDialog(win, win.config))
         dialog.show()
-        pump(100)
-        canvas, slide = dialog._bg_canvas, dialog._page_slide
-        self.assertTrue(gpu.active(canvas))
-        self.assertTrue(canvas.isVisible())
-        self.assertIsNone(dialog._bg_frame_pm)
-        dialog.resize(760, 600)
-        pump()
-        self.assertEqual(canvas.geometry(), dialog.rect())
+        pump(60)
+        self.assertFalse(hasattr(dialog, "_bg_canvas"))
+        self.assertFalse(hasattr(dialog, "_bg_timer"))
+        self.assertFalse(dialog._raster_background().isNull())
         dialog._live({"fx_level": "off"})
-        self.assertTrue(canvas.isHidden())
-        self.assertFalse(dialog._bg_timer.isActive())
+        self.assertFalse(hasattr(dialog, "_bg_timer"))
         dialog._live({"fx_level": "standard"})
-        pump()
-        self.assertTrue(canvas.isVisible())
-        with patch.object(settings.fx, "anim_scale", return_value=1), \
-                patch.object(canvas, "grabFramebuffer", wraps=canvas.grabFramebuffer) as readback:
+        self.assertFalse(hasattr(dialog, "_bg_timer"))
+
+    def test_settings_page_slide_remains_widget_backed(self):
+        win = self.own(window.QtMainWindow())
+        dialog = self.own(settings.SettingsDialog(win, win.config))
+        dialog.show()
+        pump(60)
+        with patch.object(settings.fx, "anim_scale", return_value=1):
             dialog._tabs.setCurrentIndex(1)
+            slide = dialog._page_slide
             self.assertTrue(slide.isVisible())
-            self.assertIs(slide._surface(), canvas)
+            self.assertIs(slide.parentWidget(), dialog)
             self.assertIsNotNone(slide.pix)
-            before = dialog._bg._t
-            dialog._bg_tick()
-            self.assertEqual(before, dialog._bg._t)
-            readback.assert_not_called()
-            canvas.fail()
-            pump(100)
-            self.assertIs(slide._surface(), slide)
-            self.assertFalse(dialog._bg_frame_pm.isNull())
-            pump(250)
-            self.assertIsNone(slide.pix)
-            self.assertFalse(slide.isVisible())
-        dialog.hide()
-        self.assertFalse(dialog._bg_timer.isActive())
-        self.assertIsNone(dialog._bg_frame_pm)
+            self.assertFalse(hasattr(dialog, "_bg_timer"))
 
     @unittest.skipUnless(DESKTOP, "需要 Windows 桌面 OpenGL")
     def test_map_hardware_resize_and_failure(self):

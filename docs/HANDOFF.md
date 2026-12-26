@@ -418,7 +418,7 @@ Qt 和 Tk 共用 `ui/migration_notice.py`。任务启动时记录模拟运行和
 | `list_progress.py` | 401 | 清单文本框下面的液态滚动进度条（Tk `LiquidProgress` 的 Qt 版） |
 | `preset_menu.py` | 779 | Qt 版「＋ 常用目录 ▾」分组卡片弹窗，对齐 `ui/preset_menu.py` |
 | `rounded_edit.py` | 140 | 按物理像素自绘的圆角单行输入框 `RoundedLineEdit`（见文末 2026-12-05 交接） |
-| `settings_bg.py` | 609 | 设置窗动态背景（星云 + 星空 + 软线，见第五节末） |
+| `settings_bg.py` | 265 | 设置窗静态玻璃极光背景（缓存渐变、细网格与固定装饰线） |
 
 ---
 
@@ -666,24 +666,20 @@ CoarseTimer 与 PreciseTimer 都能排到 4ms（p50 4.00 / 4.01）。选 Precise
 
 ---
 
-### 设置窗动态背景（2026-12，`ui/qt_main/settings_bg.py`）
+### 设置窗静态背景（2026-12-21，`ui/qt_main/settings_bg.py`）
 
-设置窗（`SettingsDialog`）背后是星空 + 漂浮线段，鼠标靠近时牵出紫→蓝的软线。
-效果参数在 `settings_bg_demo.py` 里调定，搬进 `settings_bg.py` 时**一个数值都没改**。
+为避免背景动画与设置控件共享 GUI 线程、造成开关和分段控件动画掉帧，设置窗改用
+**静态玻璃极光**：主题底色的低对比渐变、稀疏光晕、细网格和固定星点/线条。背景不跟随
+鼠标或时间变化，视觉密度由已有 `fx_level` 档位决定。
 
-- **受 `utils/fx.py` 四档控制**：`off` 不画也不起表；`light` 60 线段 / 60 星星；
-  `standard` 150 / 140；`full` 200 / 180 且更亮。档位在设置窗里改会立刻生效。
-- **不可见就必须停表**：设置窗是 `WA_DeleteOnClose` 的单例，定时器挂在对话框上，
-  `hideEvent` / `closeEvent` 都要 `stop()` 并作废 `QPixmap` 缓存，否则关窗后还在烧 CPU。
-- **排帧按屏幕刷新率**：`_bg_refresh_interval()` 取 `screen().refreshRate()`，夹 24–240Hz。
-- **鼠标用全局坐标**：设置窗里全是子控件，`mouseMoveEvent` 收不到；每帧
-  `QCursor.pos()` → `mapFromGlobal()` 再判是否在窗内。
-- **两只缓存**：星云 + 暗角烘进 `QPixmap`（0.35 s 重烘）；**星星必须每帧现画** ——
-  放进缓存会变成 10Hz 跳帧，看起来在闪。换主题/换档位/跨屏缩放都必须作废缓存。
-- **透出方式**：页容器 `holder` 与其 viewport 设成**全透明**（`background: transparent` +
-  `setAutoFillBackground(False)`），分区卡 `QFrame#sectionBody` 只留 1px 主色描边、**不铺
-  底色**（266f933）—— 否则不透明底色会把背景整块盖住（先试过只留四周边距，几乎看不见）。
-- 回归：`tools/test_qt_settings_bg.py`（档位数量、起停表、鼠标牵线、缓存作废、off 不画）。
+- `SettingsBg.paint()` 第一次绘制后缓存整层 `QPixmap`。设置窗另持有按设备像素比建立的背景快照，
+  后续控件动画、窗口重绘和页签快照都复用它。仅尺寸、主题、跨屏缩放或档位变化时失效。
+- 不创建背景 `QTimer` 或 OpenGL 子画布。窗口移动不会触发背景重绘。控件动画仅重绘前景，
+  与设置窗背景没有逐帧同步关系。
+- 档位 `off` 不绘装饰层；`light`、`standard`、`full` 逐级增加静态线条/星点密度与光晕强度。
+- 透出方式保持不变：页容器和 viewport 透明，分区卡仅描边、不铺实底色。
+- 回归：`tools/test_qt_settings_bg.py` 20 项覆盖缓存复用、控件动画、DPI、主题/档位、翻页和窗口生命周期；
+  `tools/test_qt_gpu.py` 12 项验证设置背景不再需要 GPU 画布。
 
 ## 六、待办
 

@@ -155,36 +155,80 @@ class QssTests(unittest.TestCase):
                 self.assertIn("1px", body)
                 self.assertNotIn("2px", body)
 
-    def test_list_edit_border_width_is_the_same_in_both_states(self):
-        """三个清单的描边宽度必须常态/聚焦一致 —— 只许换颜色。
-
-        聚焦时把宽度 +1px 会让框的内沿往里让 1 逻辑像素；125% 缩放下取整成
-        1~2 个设备像素，半透明面板内侧的分界跟着挪，看起来像「整个框向右移了
-        一点」（见 look.build_qss 里那段注释）。
-        """
-        import re
+    def test_only_editors_with_a_painted_border_reserve_a_transparent_frame(self):
         from ui.qt_main import look
         from utils.theme import DARK_THEME, LIGHT_THEME
+
         for theme in (DARK_THEME, LIGHT_THEME):
-            qss = look.build_qss(theme)
-            # 同一组选择器在 QSS 里可能出现多次（字体、描边…），只取带 border 的那条
-            def border_rule(selector_re):
-                for m in re.finditer(selector_re + r"\s*\{([^}]*)\}", qss):
-                    hit = re.search(r"border:\s*(\d+)px", m.group(1))
-                    if hit:
-                        return hit.group(1), m.group(1)
-                return None, None
-            w_normal, body_normal = border_rule(
-                r"(?m)^\s*QTextEdit#modListEdit,\s*QTextEdit#configListEdit,"
-                r"\s*QTextEdit#extraListEdit")
-            w_focus, body_focus = border_rule(
-                r"(?m)^\s*QTextEdit#modListEdit:focus,\s*QTextEdit#configListEdit:focus,"
-                r"\s*QTextEdit#extraListEdit:focus")
-            self.assertIsNotNone(w_normal, "缺少三个清单的常态描边规则")
-            self.assertIsNotNone(w_focus, "缺少三个清单的聚焦描边规则")
-            self.assertEqual(w_normal, w_focus, "聚焦不许改描边宽度")
-            self.assertNotIn("padding", body_focus,
-                             "聚焦规则不该再动 padding（那会改内容盒）")
+            host = QtWidgets.QWidget()
+            self.addCleanup(host.deleteLater)
+            self.addCleanup(host.close)
+            host.theme = theme
+            host.setStyleSheet(look.build_qss(theme))
+            lay = QtWidgets.QVBoxLayout(host)
+            plain = QtWidgets.QTextEdit()
+            custom = QtWidgets.QTextEdit()
+            look.attach_edit_border(custom)
+            lay.addWidget(plain)
+            lay.addWidget(custom)
+            host.show()
+            host.activateWindow()
+            APP.processEvents()
+            for edit in (plain, custom):
+                edit.setFocus()
+                APP.processEvents()
+                self.assertTrue(edit.hasFocus())
+                image = edit.grab().toImage()
+                accent = look.entry_border(theme, focus=True)
+                self.assertEqual(_px(image, image.width() // 2, 0), accent)
+                if edit is custom:
+                    self.assertEqual(_px(image, image.width() // 2, 1), accent)
+                before = edit.viewport().geometry()
+                edit.clearFocus()
+                APP.processEvents()
+                self.assertEqual(edit.viewport().geometry(), before)
+                image = edit.grab().toImage()
+                self.assertEqual(_px(image, image.width() // 2, 0), look.entry_border(theme))
+
+    def test_physical_rounded_border_is_integer_device_pixels_at_fractional_dpr(self):
+        """描边四边在 100/125/150/175/200% 下都是同样的整设备像素（1 或 2）。"""
+        from ui.qt_main import look
+        fg = QtGui.QColor("#4a90d9").getRgb()[:3]
+        bg = QtGui.QColor("#ffffff").getRgb()[:3]
+
+        def coverage(px):
+            parts = [(w - val) / float(w - f)
+                     for val, f, w in zip(px[:3], fg, bg) if f != w]
+            return max(0.0, min(1.0, sum(parts) / max(1, len(parts))))
+
+        for dpr in (1.0, 1.25, 1.5, 1.75, 2.0):
+            for width in (1, 2):
+                W, H = 80, 50
+                img = QtGui.QImage(round(W * dpr), round(H * dpr),
+                                   QtGui.QImage.Format_ARGB32)
+                img.setDevicePixelRatio(dpr)
+                img.fill(QtGui.QColor("#ffffff"))
+                painter = QtGui.QPainter(img)
+                look.draw_physical_rounded_border(
+                    painter, QtCore.QRectF(0, 0, W, H), 8, "#4a90d9", width)
+                painter.end()
+                iw, ih = img.width(), img.height()
+                midx, midy = iw // 2, ih // 2
+
+                def total(pts):
+                    return sum(coverage(QtGui.QColor(img.pixel(x, y)).getRgb())
+                               for x, y in pts[:8])
+                edges = {
+                    "left": total([(x, midy) for x in range(8)]),
+                    "right": total([(iw - 1 - x, midy) for x in range(8)]),
+                    "top": total([(midx, y) for y in range(8)]),
+                    "bottom": total([(midx, ih - 1 - y) for y in range(8)]),
+                }
+                for side, got in edges.items():
+                    self.assertAlmostEqual(
+                        got, width, delta=0.12,
+                        msg="dpr=%.2f width=%d 时 %s 边实测 %.2f 个设备像素，%s"
+                            % (dpr, width, side, got, edges))
 
     def test_disabled_rule_comes_after_hover(self):
         """禁用必须排在悬停后面,否则灰按钮被鼠标一碰就亮起来。"""
@@ -309,12 +353,12 @@ class WindowLookTests(unittest.TestCase):
         d = w.devicePixelRatioF()
         for key in ("scan_diff", "clear_mods", "mod_magnify", "add_mods"):
             h = w._btn_widgets[key].geometry().height()
-            self.assertEqual(h, look.BTN_HEIGHT, (key, h))
-        self.assertEqual(w.source_edit.geometry().height(), look.ENTRY_HEIGHT)
-        self.assertEqual(w.world_edit.geometry().height(), look.ENTRY_HEIGHT)
-        # Tk 实测:15 号 ⚙ 因 max(44, 量宽) 变成 46×34,主题图标按钮 44×34
-        self.assertEqual((w.settings_btn.width(), w.settings_btn.height()), (46, 34))
-        self.assertEqual((w.theme_btn.width(), w.theme_btn.height()), (44, 34))
+            self.assertEqual(h, round(look.BTN_HEIGHT / d), (key, h))
+        self.assertEqual(w.source_edit.geometry().height(), round(look.ENTRY_HEIGHT / d))
+        self.assertEqual(w.world_edit.geometry().height(), round(look.ENTRY_HEIGHT / d))
+        # Tk 的 46×34 和 44×34 是物理像素，Qt 的 geometry 返回逻辑像素。
+        self.assertEqual((w.settings_btn.width(), w.settings_btn.height()), (round(46 / d), round(34 / d)))
+        self.assertEqual((w.theme_btn.width(), w.theme_btn.height()), (round(44 / d), round(34 / d)))
         self.assertGreaterEqual(d, 1.0)
 
     def test_path_edits_use_data_colors(self):
@@ -564,7 +608,7 @@ class WindowLookTests(unittest.TestCase):
         btn = w.crash_btn
         self.assertIsInstance(btn, RadarGradientButton)
         self.assertEqual(btn.property("kind"), "tool")
-        self.assertEqual(btn.height(), 34)
+        self.assertEqual(btn.height(), round(34 / w.devicePixelRatioF()))
         self.assertTrue(btn._radar_timer.isActive(), "可见且 fx=standard 时雷达扫描动画应运行")
 
         # 禁用态停表，恢复续播

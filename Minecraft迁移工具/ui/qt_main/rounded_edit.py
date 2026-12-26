@@ -11,9 +11,8 @@
     改小数没用：实测 QSS 会把 0.8px 取整回 1px，渲染结果完全一样。
 
 做法：
-    背景（圆角填充）和描边都在 paintEvent 里自己画。描边的中心线对准设备像素的整数
-    边界（逻辑坐标上偏移 bw/2/DPR），宽度取 物理像素/DPR，于是不管缩放多少（100% /
-    125% / 150% / 200%），描边都正好是 1 或 2 个设备像素，四边一样厚。
+    背景和描边共用父窗口里的设备像素外沿。仅按本控件宽高算线宽会遗漏父控件的
+    小数偏移，分数缩放时容易出现一边被裁掉、另一边混色。
 
     QSS 里给这类控件留了一条 [roundedEdit="true"] 规则，把背景/边框/内边距让出来
     （见 look.build_qss）。
@@ -77,40 +76,23 @@ class RoundedLineEdit(QtWidgets.QLineEdit):
         bg, corner, border = self._edge_colors()
         radius = self._radius_px / dpr          # 逻辑半径 = 物理半径 / DPR
 
-        p = QtGui.QPainter(self)
-        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
-        # 圆角外面露出的是容器底色（同 Tk 的 set_corner_bg）
-        p.setPen(QtCore.Qt.NoPen)
-        # 只看**本窗口**有没有图：全局 is_active() 在别的窗口装了图时会误判，
-        # 让这个输入框在没有图的窗口里也画成半透明。
-        if not backdrop.is_active_for(self.window()):
-            p.setBrush(QtGui.QColor(corner))
-            p.drawRect(self.rect())
-            # 输入框自己的圆角底
-            p.setBrush(QtGui.QColor(bg))
-            p.drawRoundedRect(QtCore.QRectF(self.rect()), radius, radius)
-        else:
-            # 圆角外透出背景，框内与清单、日志使用同一层半透明底。
-            p.setBrush(backdrop.panel_color(self.window()))
-            p.drawRoundedRect(QtCore.QRectF(self.rect()), radius, radius)
-        p.end()
+        with QtGui.QPainter(self) as p:
+            rect = look.aligned_panel_rect(p, self.rect())
+            if backdrop.is_active_for(self.window()):
+                fill = backdrop.panel_color(self.window())
+            else:
+                p.fillRect(rect, QtGui.QColor(corner))
+                fill = QtGui.QColor(bg)
+            p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+            p.setPen(QtCore.Qt.NoPen)
+            p.setBrush(fill)
+            p.drawRoundedRect(rect, radius, radius)
 
         super().paintEvent(e)                   # 文本 / 选区 / 光标
 
-        # 描边压在最上面：中心线落在设备像素的整数边界上，宽度正好是整设备像素
         bw = self.BORDER_FOCUS if self.hasFocus() else self.BORDER
-        inset = bw / 2.0 / dpr
-        rect = QtCore.QRectF(self.rect()).adjusted(inset, inset, -inset, -inset)
-        pen = QtGui.QPen(QtGui.QColor(border))
-        pen.setWidthF(bw / dpr)
-        pen.setJoinStyle(QtCore.Qt.RoundJoin)
-        p = QtGui.QPainter(self)
-        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
-        p.setPen(pen)
-        p.setBrush(QtCore.Qt.NoBrush)
-        r = max(0.0, radius - inset)
-        p.drawRoundedRect(rect, r, r)
-        p.end()
+        with QtGui.QPainter(self) as p:
+            look.draw_physical_rounded_border(p, self.rect(), radius, border, bw)
 
     # ---------------- 事件 ----------------
     def focusInEvent(self, e):

@@ -7,8 +7,8 @@
 
 | 档位 | Windows 上启用的绘制层 |
 |---|---|
-| 自动（`auto`，默认） | Qt Quick 合成大视图、差异、搜索及迁移档案卡片。OpenGL 绘制区块地图和视频背景；主窗已有硬件视频层时，新开的设置窗也用独立画布绘制星空。 |
-| 优先 GPU（`on`） | 另加主日志及放大日志的滚动和新行入场、设置窗动态背景、清单和设置切页、项目详情和诊断过渡、档案切换和放大还原、主题揭示。 |
+| 自动（`auto`，默认） | Qt Quick 合成大视图、差异、搜索及迁移档案卡片。OpenGL 绘制区块地图和视频背景。 |
+| 优先 GPU（`on`） | 另加主日志及放大日志的滚动和新行入场、清单和设置切页、项目详情和诊断过渡、档案切换和放大还原、主题揭示。 |
 | 关闭（`off`） | 关闭以上应用可选绘制层，保留 QWidget 绘制。系统桌面合成和媒体解码仍由系统和 Qt 管理。 |
 
 - `ui/qt_gpu.py` 集中判断是否启用。Windows 用离屏表面验证硬件桌面 OpenGL 3.3+，
@@ -203,9 +203,9 @@ PySide6 缺失时打印安装提示返回 1（`:32-34`）；正式入口则是**
 | `bottom_bar.py` | 底栏：网络延迟、火花线、置顶、铃铛、免责声明 | `ui/mw_pages` 里日志之后那一条 |
 | `history.py` | 历史与回滚窗（`HistoryDialog` + `RollbackWorker` + `PartPickerDialog`） | `ui/mw_migration.action_rollback` |
 | `crash_page.py` | 🩺 崩溃诊断独立窗（`CrashWindow` + `CrashWorker`，`QThread()` 不挂 parent）+ `make_crash_link` | 无（Tk 侧还没有这个功能） |
-| `settings.py` | 设置窗（五页、改完即生效、没有确定/取消）；持有 `SettingsBg` 画动态背景 | `ui/mw_settings.py` |
+| `settings.py` | 设置窗（五页、改完即生效、没有确定/取消）；持有缓存静态背景 | `ui/mw_settings.py` |
 | `settings_widgets.py` | 设置页自绘控件（分段/滑条/步进/选项卡 + 分区卡） | `utils/helpers.py` 那套 |
-| `settings_bg.py` | 设置窗动态背景（星云 + 星空 + 软线），档位跟 `fx_level` | 无；见 `docs/HANDOFF-settings-bg.md` |
+| `settings_bg.py` | 设置窗静态玻璃极光背景，档位控制装饰密度和光晕 | 无；见 `docs/HANDOFF-settings-bg.md` |
 | `backdrop.py` | 主窗口背景图：铺在 central widget 最底层、cover 裁切 + 暗纱，配置键 `main_bg_image`（见 §17） | 无（Tk 侧没有背景图） |
 | `messages.py` | 消息中心悬浮抽屉（`MessageDock`） | `ui/message_center.py` |
 | `precheck.py` | 迁移前自检 + 二次确认（`show_precheck`/`ask_errors`/`ask_warnings`/`ask_migrate_confirm`） | `ui/precheck_dialog.py` + `ui/dialogs.ask_migrate_confirm` |
@@ -251,8 +251,9 @@ PySide6 缺失时打印安装提示返回 1（`:32-34`）；正式入口则是**
 
 - **顺序要点**：`layout.addLayout(bottom)`（`:1587`）在 `layout.addWidget(log_group)`（`:1589`）**之前**，
   所以视觉上「开始迁移」那一排在日志卡**上面**（`:1588` 注释也这么写）。改布局别凭印象。
-- `BottomBar` 五件（`bottom_bar.py:100` 起）：`net_label:110`、`spark = SparkLine:119`（类 `:26`）、`pin_btn:124`、
-  `bell = QToolButton:131`、`decl`（绝对居中，`:136`）；整条高 22（`bottom_bar.py:19`）。
+- `BottomBar` 由 `net_badge` 状态胶囊、`spark = SparkLine`、`pin_btn`、`bell = QToolButton` 和绝对居中的 `decl` 组成。
+  整条高 30。网络探测经 `set_network_status()` 更新，图片/视频背景下状态胶囊切到暗色磨砂底。
+  延迟曲线按主题状态色绘制，并以单份历史快照判定曲线和连通状态。
 - **消息中心不是布局成员**，是 `QMainWindow` 右侧 dock：`addDockWidget(QtCore.Qt.RightDockWidgetArea, dock)`（`:2528`），
   快捷键 Ctrl+M（`:1632`）。
 
@@ -385,9 +386,9 @@ PySide6 缺失时打印安装提示返回 1（`:32-34`）；正式入口则是**
   `:1323`（world）。理由（`rounded_edit.py:3-19`）：QSS 的 `border-width`/`border-radius`/`padding` 都按**逻辑**像素取整，
   125% 缩放下描边四边厚度不等（实测左右 1.39、上下 1.24 设备像素），所以描边/圆角/内边距全在 `paintEvent` 里按物理像素画，
   `setFrame(False)` 在 `:43`；QSS 里留了 `[roundedEdit="true"]` 规则让出背景/边框（见 `look.build_qss`）。
-- **设置窗动态背景** `SettingsBg`（`settings_bg.py:44`）：`settings.py:32` 导入、`:407` 建实例，`SettingsDialog.paintEvent`（`:528`）
-  先画背景再 `super().paintEvent(e)`；起停表 `_bg_start:459` / `_bg_stop:469` / `_bg_tick:473` / `_bg_mouse:484` /
-  `_bg_refresh_interval:445`，档位跟随 `fx_level`。设计记录见 `docs/HANDOFF-settings-bg.md`，回归 `tools/test_qt_settings_bg.py`。
+- **设置窗静态背景** `SettingsBg`（`settings_bg.py:44`）：`settings.py` 首次绘制后缓存整窗背景快照，
+  主题、档位、尺寸和设备像素比变化时重建。没有背景计时器或 OpenGL 子画布，控件动画和页签翻页复用静态图层。
+  `fx_level` 控制静态装饰密度。设计记录与性能回归见 `docs/HANDOFF-settings-bg.md` 和 `tools/test_qt_settings_bg.py`。
 - `_toggle_theme`（`window.py:666`）：换 theme → `_apply_theme` → `_after_theme_change:895` → 600ms 圆形揭示
   `_play_theme_reveal:693` → `save_raw_config({"theme": ...})`（`:686`）→ toast。
 
@@ -516,7 +517,7 @@ PySide6 缺失时打印安装提示返回 1（`:32-34`）；正式入口则是**
   `test_qt_boot_splash`（闪屏时序/最短时长/开关关闭时不碰 Qt/预览入口顺序）、
   `test_qt_crash_page`（崩溃诊断窗与 `CrashWorker`）、`test_qt_list_progress`（清单液态进度条）、
   `test_qt_preset_menu`（「＋ 常用目录」）、`test_qt_rounded_edit`（圆角输入框，100/125/150/200% 下的描边厚度）、
-  `test_qt_settings_bg`（设置窗背景：档位/起停表/缓存作废）、`test_qt_click_guard`（`GradientButton` 连点守卫 300/650ms）。
+  `test_qt_settings_bg`（静态缓存复用、控件动画、DPI、主题、档位与翻页）、`test_qt_click_guard`（`GradientButton` 连点守卫 300/650ms）。
 
 ---
 
@@ -752,10 +753,12 @@ viewport 因此从 `(9, 3)` 才开始（实测 `modListEdit` 946×215、viewport
 
 **最终做法：垫一个自己的子控件**（`backdrop._GlassLayer`）。
 
-- `_ensure_glass(wdg, radius)` 在控件里放一个 `WA_TransparentForMouseEvents` 的子控件，
-  `setGeometry(host.rect().adjusted(1, 1, -1, -1))`（让开 1px 边框），`show()` 后 `lower()` —— 它就在
-  viewport **底下**；viewport 设成 `background: transparent;` + `autoFillBackground(False)`，于是
-  「边框内侧整块圆角底色」都是这个子控件画的。它有自己的绘图引擎，不会撞上面那个错误。
+- `_ensure_glass(wdg, radius)` 在 viewport 下方放置不接收鼠标事件的 `_GlassLayer`，几何范围与
+  `host.rect()` 一致。viewport 设透明并关闭自动填充，面板底色延伸到边框下方。
+- 清单和日志的 QSS 只用透明边框占位，`_EditBorder` 负责实际描边。路径和存档名输入框
+  先画底色和文字，再画边框。`look.aligned_panel_rect` 用画笔的设备变换分别取整两端，
+  让底色和描边共用同一外沿。常态 1 物理像素，聚焦 2 物理像素。分数缩放下要从父窗口
+  截图检查四条边，单独截控件会丢失布局带来的小数偏移。回归见 `tools/test_qt_rounded_edit.py`。
 - 圆角半径按控件类型取：文本区 8（`look.AREA_RADIUS`）、列表/树 10（`look.build_qss` 里硬写的）。
   `_radius_of` 必须按**基类** `isinstance` 判断 —— 主界面真正用的是 `SmoothList` / `SmoothTree` /
   `ListEdit` 这些子类，拿 `type(wdg).__name__` 查表会是 0。
@@ -850,10 +853,12 @@ Qt 主界面直接建窗时，应用双击间隔可能沿用系统值（本机 5
 
 - 放大查看和差异扫描共用 `qt_big_view.DetailStack`。右键、双击和信息图标在原窗展开，返回按钮或 Esc 收回。保留列表实例、筛选、勾选和滚动位置。标准档展开 230 ms，收回 170 ms。只截取离开的页面，目标页实时绘制。展开时通过遮罩减少不可见区域重绘，中途返回前必须先清掉遮罩。差异行的 `path` 是备注，详情定位要用 `jar_of`。
 - `SmoothCards.enable_card_surface()` 在 `stack.addWidget(cards)` 之后调用。Qt Quick 子窗和列表共用父控件，按 viewport 的位置和大小对齐，避免把滚动区的祖先和其他控件升级为原生窗口。列表处理命中、滚动条和模型。原生子窗转发鼠标和滚轮，快照期间由原委托绘制，结束时只恢复当前过渡暂停的子窗。直达搜索时要兼顾结果比展开动画先到的情况。
-- `ui/qt_card_surface.py` 的 `CardMotion` 每格 78 逻辑像素，默认曲线 130 ms，连续输入叠加，反向立即清除余速。`ui/CardSurface.qml` 采用浮点偏移，停止时对齐滚动条，跨行时才补充新纹理。Direct3D 11 子窗申请 8 位 alpha 以便 Windows 使用 DirectComposition 合成，卡片背景仍不透明。保留垂直同步和系统选择的图形后端。
+- `ui/qt_card_surface.py` 的 `CardMotion` 每格 78 逻辑像素，默认曲线 130 ms，连续输入叠加，反向立即清除余速。跨行时才补充新纹理。`ui/CardSurface.qml` 按纹理实际像素尺寸显示，运动时保留小数偏移，停稳后将行顶对齐设备像素并关闭平滑采样。卡片常态和悬停描边 1 物理像素，选中 2 物理像素。
+- 卡片视图复用 `main_bg_image` 和 `main_bg_offset`。`backdrop.apply_to_all()`、`set_offset_all()` 同步已打开的卡片窗口，调整取景时仅平移当前画面，不重启解码。图片或视频铺满放大查看窗口客户区，含标题、工具条、卡片区和底栏。`qt_main.backdrop.Backdrop` 负责后台解码和 GPU 视频合成。Direct3D 11 子窗的 alpha 通道达到 8 位时通过 DirectComposition 叠加透明卡片，沿用垂直同步。其他后端启用壁纸时隐藏 Quick 子窗，由透明视口绘制缓存行。
+- 视频背景下，Quick 惯性滚动每帧更新内容偏移与滚动条值。差异窗口在按下时先停住惯性，再按当前位置判断图标点击。`_CardScrollBar` 将滑块、进度和总览的重绘合并到本窗的 `videoFrameReady`，停稳、取消和手动拖动立即刷新。失焦主窗的按钮待机装饰也等本窗视频帧，两处均有 24 ms 定时器兜底。卡片滚动不会降低其他窗口的视频帧率。回归见 `tools/test_qt_card_surface.py`、`tools/test_qt_scroll_regressions.py` 和 `tools/test_qt_backdrop.py`。
 - 缺 Qt Quick、离屏运行或 `MCTOOL_CARD_GPU=0` 时由 QWidget 绘制。打包仍需包含 QML 文件和 Qt Quick 模块。设置 `MCTOOL_TEST_CARD_GPU=1` 后运行 `python tools/test_qt_card_surface.py` 可验证桌面路径。另见 `tools/test_qt_big_view_clicks.py`。
 - Qt 模组差异窗口默认 1040×580，最小 900×480，`fit_window` 按鼠标所在屏幕的可用区域限制尺寸。搜索框随宽度伸缩，差异统计可换行。
-- `qt_big_view.CardDelegate` 的静态行图在 QWidget 和 Qt Quick 间复用。放大查看首屏与搜索结果整行错峰上移淡入，每帧只改位置与透明度。滚动即结束，悬停时底板和文字同步上移，图标放大回弹，点击区域仍在 `action_rect()`。
+- `qt_big_view.CardDelegate` 的静态行图在 QWidget 和 Qt Quick 间复用。放大查看首屏与搜索结果整行错峰上移淡入，每帧只改位置与透明度。滚动时结束入场动画。惯性滚动期间 Quick 只记录最新的悬停位置，停稳后重新命中一次，按下和拖动仍实时转发。悬停时底板和文字同步上移，图标放大回弹，点击区域仍在 `action_rect()`。
 - Qt 和 Tk 设置页已移除特效强度选项，仍兼容历史配置。工具栏渐变按钮的扫光、按压回弹使用固定时长。`ModTabBar` 选中底色滑动跟随特效档位，键盘选页直接落位。页签静止时按 `tabRect` 定位，中途反向从当前矩形接续。Qt 主界面可直接构造放大查看、详情和搜索窗，各窗显式设置 `1.ico`。
 - `ui/qt_mod_style.py` 负责缺图占位、像素山景、页签指示条和搜索空态。搜索只创建卡片视图，排序和下载信息由 `SearchModel` 管理。首次切到联网搜索须先显示并排版新增的面板再截取画面。搜索进度和放大镜共用帧时钟，切走暂停。Tk 叫起的 `--qt-host` 仍需在子进程初始化 `utils.fx` 档位。
 - 搜索有结果时再次查询保留旧列表，空结果可放宽 MC 版本重试一次。来源计数按当前结果计算，图标、版本和下载链接按批次更新。回归见 `tools/test_qt_mod_style.py`，使用模拟响应。后续实机验收可用真实整合包和两个平台的在线数据检查长文本与图标。

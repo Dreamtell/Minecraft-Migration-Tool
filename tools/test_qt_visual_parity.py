@@ -684,7 +684,7 @@ class ThemeSyncTests(_Win):
             w._switch_theme(LIGHT_THEME)
             scan.assert_not_called()
             self.probe.assert_not_called()
-        self.assertIn(LIGHT_THEME["ok_fg"], w.net_label.styleSheet())
+        self.assertIn(LIGHT_THEME["ok_fg"], w.bottom_bar.net_dot.styleSheet())
         self.assertIn(LIGHT_THEME["warn_fg"], w.world_status.styleSheet())
         for box in (w.mod_text, w.config_text, w.extra_text):
             marks = box.extraSelections()

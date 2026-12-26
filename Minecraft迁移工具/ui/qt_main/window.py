@@ -84,6 +84,7 @@ class ListEdit(_SmoothWheel, QtWidgets.QTextEdit):
         self._last = ""
         self._restoring = False
         self.textChanged.connect(self._snapshot)
+        look.attach_edit_border(self)
 
     def wheel_px(self) -> float:
         try:
@@ -226,6 +227,7 @@ class LogEdit(_SmoothWheel, QtWidgets.QTextEdit):
         self.motion = LogMotion(self)
         self.selectionChanged.connect(self.finish_arrivals)
         self._target_height = None
+        look.attach_edit_border(self)
 
     def set_target_height(self, height):
         if self._target_height != height:
@@ -900,9 +902,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         if bar is not None:
             bar.set_dark(look.is_dark(self.theme))
             self._layout_pack_warning()
-        # 只重绘上一次探测的状态。真实探测由原有定时器调度。
-        key = getattr(self, "_net_color_key", "muted_fg")
-        self.net_label.setStyleSheet(f"color: {self.theme.get(key, '#888')};")
+        # BottomBar 在 set_theme() 中按上次状态重建状态胶囊和对比度。
 
     def _open_settings(self):
         """打开设置窗。设置窗是「改完即生效」（同 Tk），这里不再需要取返回值。
@@ -1558,8 +1558,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         # 网络连通性复用 ui/mw_net 的纯函数探测,不消耗 API 配额
         self.bottom_bar = BottomBar(self.theme, tr("本工具完全免费，仅供个人学习交流使用。严禁倒卖或用于商业目的。"))
         self.net_label = self.bottom_bar.net_label
-        self.net_label.setText(tr("● 正在检测网络…"))
-        self.net_label.setStyleSheet(f"color: {self.theme.get('muted_fg', '#888')};")
+        self.bottom_bar.set_network_status(tr("正在检测网络…"), "muted_fg")
         self.bottom_bar.spark.setToolTip(tr("最近几次探测的连接延迟（双击看完整折线图）"))
         self.bottom_bar.spark.doubleClicked.connect(self._open_net_chart)
         # 📌:Tk 也是渐变按钮(create_gradient_button,灰蓝 #90a4ae→#607d8b、8 号字),
@@ -1605,7 +1604,17 @@ class QtMainWindow(QtWidgets.QMainWindow):
         QtCore.QTimer.singleShot(300, self._probe_network)
         # 状态栏的网络灯可点:打开延迟曲线(浮标关着的时候也能看)
         self.net_label.setCursor(QtCore.Qt.PointingHandCursor)
-        self.net_label.mousePressEvent = lambda _e: self._open_net_chart()
+        self.bottom_bar.net_badge.setCursor(QtCore.Qt.PointingHandCursor)
+        self.bottom_bar.net_badge.setToolTip(tr("点击查看连接延迟曲线"))
+
+        def open_network_chart(event):
+            if event.button() == QtCore.Qt.LeftButton:
+                event.accept()
+                self._open_net_chart()
+
+        # 整个状态胶囊都可点，不必精准点中小字。
+        self.net_label.mousePressEvent = open_network_chart
+        self.bottom_bar.net_badge.mousePressEvent = open_network_chart
         self._net_float = None
         self._net_chart = None
         self._net_last = None
@@ -2662,11 +2671,11 @@ class QtMainWindow(QtWidgets.QMainWindow):
             text, key = tr("● 网络部分不通"), "warn_fg"
         else:
             text, key = tr("● 网络未连接"), "fail_fg"
-        self.net_label.setText(text)
         self._net_color_key = key
-        self.net_label.setStyleSheet(f"color: {self.theme.get(key, '#888')};")
-        self.net_label.setToolTip("\n".join(
-            "%s:%s" % (k, ("%d ms" % v) if v else tr("不通")) for k, v in res.items()))
+        details = "\n".join(
+            "%s:%s" % (k, ("%d ms" % v) if v else tr("不通")) for k, v in res.items())
+        self.net_label.setToolTip(details)
+        self.bottom_bar.set_network_status(text, key)
 
     def _import_changelog(self):
         """粘贴整合包变更日志 → 提取 Added/Updated 模组 → 替换模组清单(同 Tk 版)。"""

@@ -10,7 +10,6 @@
 """
 import sys
 import threading
-import time
 import webbrowser
 from pathlib import Path
 
@@ -23,7 +22,6 @@ from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 from core.config_schema import normalize_ui_gpu
 from utils import i18n  # noqa: E402
 from ui.qt_win import fit_window
-from ui import qt_gpu
 from utils.i18n import tr, trp  # noqa: E402
 from utils import history_store  # noqa: E402
 from utils import fx  # noqa: E402
@@ -33,7 +31,7 @@ from ui.qt_main.dialog_style import apply_button_styles, set_button_kind, set_mu
 from ui.qt_main.grad_button import GradientButton, tk as _tk  # noqa: E402
 from ui.qt_main.smooth import SmoothScrollArea, SmoothTree  # noqa: E402
 from ui.qt_main.settings_bg import SettingsBg  # noqa: E402
-from ui.qt_frame_anim import FrameAnim, TransitionInput, _frame_ms, draw_slide  # noqa: E402
+from ui.qt_frame_anim import FrameAnim, TransitionInput, draw_slide  # noqa: E402
 from ui.qt_button_icons import IconButton  # noqa: E402
 from ui.qt_main.switch_row import SwitchRow  # noqa: E402
 from ui.qt_main.settings_widgets import (  # noqa: E402
@@ -517,32 +515,23 @@ class _PageSlide(QtWidgets.QWidget):
         self.offset = float(_PAGE_SLIDE_DY)
         self.show()
         self.raise_()
-        self._surface().update()
+        self.update()
         self.anim.start()
-
-    def _surface(self):
-        canvas = self.parentWidget()._bg_canvas
-        return canvas if qt_gpu.active(canvas) and canvas.isVisible() else self
 
     def _move(self, offset):
         self.offset = float(offset)
-        self._surface().update()
+        self.update()
 
     def cancel(self):
         self.anim.stop()
         if self.pix is not None:
-            self._surface().update()
+            self.update()
         self.hide()
         self.pix = None
 
     def paintEvent(self, event):
-        dialog = self.parentWidget()
         with QtGui.QPainter(self) as p:
-            if self._surface() is not self:
-                # 清掉真实页面在 backing store 中的像素，露出下层已合成的快照。
-                p.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
-                p.fillRect(self.rect(), QtCore.Qt.transparent)
-                return
+            dialog = self.parentWidget()
             if dialog._bg_frame_pm is not None:
                 p.drawPixmap(-self.pos(), dialog._bg_frame_pm)
             else:
@@ -566,31 +555,11 @@ class SettingsDialog(QtWidgets.QDialog):
         self._theme = theme_for(self, str(cfg.get("theme", "light") or "light"))
         self._building = True                 # 构建期间不要触发「改了就落地」
         self._applying = False                # 防止 _live → 控件回写 → _live 递归
-        # 动态背景（星云 + 星空 + 线段吸引）。只负责持有状态，定时器在 show/hide 里起停。
+        # 静态玻璃极光背景只在缓存失效时绘制。前景控件动画不再和背景共用刷新预算。
         self._bg = SettingsBg(self._theme, fx.normalize(cfg.get("fx_level")),
                               self.devicePixelRatioF())
-        self._bg_last = 0.0
-        self._bg_interval = 33
-        self._bg_cost_ms = 0.0
         self._bg_frame_pm = None
         self._bg_frame_dirty = True
-        self._bg_frame_ready = False
-        # 主窗已在用硬件播放视频时，避免每帧星空都带着设置页全部控件重画。
-        self._bg_canvas = qt_gpu.attach(self, self._paint_gl_background, "ANIMATION",
-                                        allow_auto=backdrop.gpu_video_for(parent))
-        if self._bg_canvas is not None:
-            fmt = self._bg_canvas.format()
-            fmt.setSamples(4)
-            self._bg_canvas.setFormat(fmt)
-            self._bg_canvas.lower()
-            self._bg_canvas.setHidden(self._bg.is_off())
-        self._bg_timer = QtCore.QTimer(self)
-        self._bg_timer.setTimerType(QtCore.Qt.PreciseTimer)
-        self._bg_timer.timeout.connect(self._bg_tick)
-        self._move_settled = QtCore.QTimer(self)
-        self._move_settled.setSingleShot(True)
-        self._move_settled.setInterval(100)
-        self._move_settled.timeout.connect(self._bg_start)
         fit_window(self, 660, 460, 960, 720)
 
         self._search_origin = None
@@ -663,8 +632,8 @@ class SettingsDialog(QtWidgets.QDialog):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if qt_gpu.active(getattr(self, "_bg_canvas", None)):
-            self._bg_canvas.setGeometry(self.rect())
+        self._bg_frame_pm = None
+        self._bg_frame_dirty = True
         if hasattr(self, "_page_slide"):
             self._page_slide.cancel()
         if hasattr(self, "_tabs"):
@@ -672,11 +641,7 @@ class SettingsDialog(QtWidgets.QDialog):
 
     def moveEvent(self, event):
         super().moveEvent(event)
-        # 让系统直接平移已有画面；连续移动只延后一次恢复，不积压背景帧。
-        if self.isVisible() and (self._bg_timer.isActive() or self._move_settled.isActive()):
-            if self._bg_timer.isActive():
-                self._bg_stop()
-            self._move_settled.start()
+        # 背景是缓存贴图，移动窗口时不触发任何背景计算。
 
     def keyPressEvent(self, event):
         if event.key() == QtCore.Qt.Key_Escape and self.search.text():
@@ -731,139 +696,39 @@ class SettingsDialog(QtWidgets.QDialog):
             for i, offset in enumerate(offsets):
                 self._tabs.widget(i).verticalScrollBar().setValue(offset)
 
-    # ================= 动态背景 =================
-    def _bg_refresh_interval(self):
-        # 背景绘制昂贵时给前景留时间。只限制装饰帧，低负载时跟随屏幕。
-        interval = max(_frame_ms(self), min(50, round(self._bg_cost_ms * 2)))
-        if backdrop.video_playing_for(self._parent_win):
-            # 两个窗口共享 GUI 线程。硬件只提交纹理，软件分两拍绘制，见 _bg_tick。
-            # 只调整星空的节奏，不限制前景滚动和切页。
-            return max(8 if qt_gpu.active(self._bg_canvas) else 20, interval)
-        return interval
-
-    def _sync_bg_interval(self):
-        self._bg_interval = self._bg_refresh_interval()
-        if self._bg_timer.interval() != self._bg_interval:
-            self._bg_timer.setInterval(self._bg_interval)
-
-    def _bg_start(self):
-        """起表。off 档不起；已经在跑就不重起（重起会让 dt 断档、动画顿一下）。"""
-        if qt_gpu.active(self._bg_canvas):
-            self._bg_canvas.setHidden(self._bg.is_off())
+    # ================= 静态背景 =================
+    def _redraw_static_bg(self):
+        """只在窗口打开、主题或屏幕缩放变化时重建一次背景缓存。"""
         if not self.isVisible() or self.isMinimized() or self._bg.is_off():
-            self._bg_stop()
             return
-        if self._move_settled.isActive():
-            return
-        self._sync_bg_interval()
-        if not self._bg_timer.isActive():
-            self._bg_last = 0.0
-            self._bg_timer.start(self._bg_interval)
-
-    def _bg_stop(self):
-        self._move_settled.stop()
-        self._bg_timer.stop()
-        self._bg_last = 0.0
-        self._bg_frame_ready = False
-
-    def _is_scrolling(self):
-        """当前页的平滑滚动区（或页内平滑列表/树）是否正在滚轮缓动。"""
-        try:
-            page = self._tabs.currentWidget()
-        except Exception:
-            page = None
-        if page is not None and getattr(page, "_sw_active", False):
-            return True
-        if getattr(self, "btn_tree", None) is not None and getattr(self.btn_tree, "_sw_active", False):
-            return True
-        return False
-
-    def _bg_tick(self):
-        """一帧：推进物理并请求重绘。不可见时立刻停表。"""
-        if not self.isVisible() or self.isMinimized() or self._bg.is_off():
-            self._bg_stop()
-            return
-        if self._move_settled.isActive():
-            return
-        # 滚动和切页期间复用上一帧背景，避免整窗重绘挤占前景动画。
-        self._sync_bg_interval()
-        if self._is_scrolling():
-            if self._page_slide.isVisible():
-                self._page_slide.cancel()
-            self._bg_last = 0.0
-            return
-        if (self._page_slide.isVisible()
-                or self._tabs.tabBar()._anim.state() == QtCore.QAbstractAnimation.Running):
-            self._bg_last = 0.0
-            return
-        if self._bg_frame_ready:
-            self._bg_frame_ready = False
-            self.update()
-            return
-        now = time.perf_counter()
-        dt = 0.0 if not self._bg_last else min(0.05, now - self._bg_last)
-        self._bg_last = now
-        self._bg.step(dt, self._bg_mouse(), self.width(), self.height())
+        self._bg_frame_pm = None
         self._bg_frame_dirty = True
-        if qt_gpu.active(self._bg_canvas):
-            # 只刷新背景纹理，不触发前景文字、分区卡和按钮整窗重绘。
-            self._bg_canvas.update()
-        elif backdrop.video_playing_for(self._parent_win):
-            # 软件回退时先烘星空，下一拍只贴图和画控件，避免两份耗时连起来
-            # 超过视频帧间隔。仍只有一个定时器，不排队积压旧帧。
-            self._raster_background()
-            self._bg_frame_ready = True
-        else:
-            self.update()
-
-    def _paint_gl_background(self, painter):
-        start = time.perf_counter()
-        painter.save()
-        painter.setRenderHint(QtGui.QPainter.Antialiasing)
-        self._bg.paint(painter, self.width(), self.height())
-        painter.restore()
-        # 翻页时冻结星空时间，直接在同一画布合成透明页面，避免读回整窗纹理。
-        slide = self._page_slide
-        if slide.isVisible() and slide.pix is not None:
-            painter.translate(slide.pos())
-            painter.setClipRect(slide.rect())
-            draw_slide(painter, slide.pix, slide.offset)
-        cost = (time.perf_counter() - start) * 1000
-        self._bg_cost_ms += .15 * (cost - self._bg_cost_ms)
-
-    def _bg_mouse(self):
-        """鼠标位置：设置窗里全是子控件，mouseMoveEvent 收不到，每帧问一次全局坐标。"""
-        try:
-            pt = self.mapFromGlobal(QtGui.QCursor.pos())
-        except Exception:
-            return None
-        if not self.rect().contains(pt):
-            return None
-        return QtCore.QPointF(pt)
+        self.update()
 
     def _bg_on_screen(self):
-        """拖到另一块屏幕：缩放可能变了，线段的领地半径要按新缩放重算。"""
+        """拖到另一块屏幕时按新缩放重建静态缓存。"""
         try:
             self._bg.set_scale(self.devicePixelRatioF())
         except Exception:
             pass
+        self._bg_frame_pm = None
         self._bg_frame_dirty = True
         self._page_slide.cancel()
         if self.isVisible():
-            self._bg_start()
+            self._redraw_static_bg()
 
     def changeEvent(self, e):
         super().changeEvent(e)
         # Windows 还原时有时只清除最小化标志，不会再发送 showEvent。
-        if e.type() == QtCore.QEvent.WindowStateChange and hasattr(self, "_bg_timer"):
-            self._bg_start()
+        if e.type() == QtCore.QEvent.WindowStateChange:
+            self._redraw_static_bg()
 
     def showEvent(self, e):
         super().showEvent(e)
         if getattr(self, "_bg", None) is not None:
             self._bg.set_scale(self.devicePixelRatioF())
             self._bg.set_theme(self._theme)
-            self._bg_start()
+            self._redraw_static_bg()
         try:
             wh = self.windowHandle()
             if wh is not None and not getattr(self, "_bg_scr_hooked", False):
@@ -874,14 +739,12 @@ class SettingsDialog(QtWidgets.QDialog):
 
     def hideEvent(self, e):
         self._page_slide.cancel()
-        self._bg_stop()
         if getattr(self, "_bg", None) is not None:
             self._bg.invalidate()          # 下次打开按新尺寸/主题重烘
         self._bg_frame_pm = None
         super().hideEvent(e)
 
     def closeEvent(self, e):
-        self._bg_stop()
         if getattr(self, "_bg", None) is not None:
             self._bg.invalidate()
         self._bg_frame_pm = None
@@ -893,8 +756,7 @@ class SettingsDialog(QtWidgets.QDialog):
         pw, ph = max(1, round(w * dpr)), max(1, round(h * dpr))
         pm = self._bg_frame_pm
         resized = pm is None or pm.width() != pw or pm.height() != ph or pm.devicePixelRatioF() != dpr
-        if resized or (self._bg_frame_dirty and not self._is_scrolling()):
-            start = time.perf_counter()
+        if resized or self._bg_frame_dirty:
             if resized:
                 pm = QtGui.QPixmap(pw, ph)
                 pm.setDevicePixelRatio(dpr)
@@ -904,14 +766,12 @@ class SettingsDialog(QtWidgets.QDialog):
                 self._bg.paint(bp, w, h)
             self._bg_frame_pm = pm
             self._bg_frame_dirty = False
-            cost = (time.perf_counter() - start) * 1000
-            self._bg_cost_ms += 0.15 * (cost - self._bg_cost_ms)
         return pm
 
     def paintEvent(self, e):
-        """先画动态背景，再让对话框/子控件照常画 —— 只有页签圆角与卡片缝隙会透出它。"""
+        """先贴静态背景缓存，再让对话框和子控件正常绘制。"""
         bg = getattr(self, "_bg", None)
-        if bg is not None and not bg.is_off() and not qt_gpu.active(self._bg_canvas):
+        if bg is not None and not bg.is_off():
             pm = self._raster_background()
             with QtGui.QPainter(self) as p:
                 p.drawPixmap(0, 0, pm)
@@ -1076,10 +936,6 @@ class SettingsDialog(QtWidgets.QDialog):
                     self._bg.set_level(fx.normalize(values.get("fx_level")))
                     self._bg_frame_pm = None
                     self._bg_frame_dirty = True
-                    if self.isVisible():
-                        self._bg_start()
-                    else:
-                        self._bg_stop()
                     self.update()
         finally:
             self._applying = False
@@ -1206,7 +1062,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self.gpu_seg.valueChanged.connect(lambda v: self._live({"ui_gpu": v}))
         row, _ = make_row(tr("GPU 加速"), self.gpu_seg, self._theme)
         sec.add(row, spacing=6)
-        self._muted(sec, tr("重启后生效。自动加速地图、视频背景和卡片，优先 GPU 还会加速日志、切换动画和设置窗背景。"))
+        self._muted(sec, tr("重启后生效。自动加速地图、视频背景和卡片，优先 GPU 还会加速日志、切换动画。设置窗背景使用静态缓存，不占用背景动画帧。"))
 
         sec = self._add_section(lay, "look", "", tr("背景与取景"))
         # 主窗口背景图:键 main_bg_image,和 Tk 侧共用(那边只负责保存时不丢)。
@@ -1216,7 +1072,8 @@ class SettingsDialog(QtWidgets.QDialog):
         bgl.setContentsMargins(0, 0, 0, 0)
         bgl.setSpacing(8)
         self.bg_pick_btn = QtWidgets.QPushButton(tr("选择文件…"))
-        self.bg_pick_btn.setToolTip(tr("支持 PNG / JPG / GIF / WebP 与 MP4 / WebM / MOV 等动态视频"))
+        self.bg_pick_btn.setToolTip(tr(
+            "支持 PNG / JPG / GIF / WebP 图片和 MP4 / WebM / MOV 等视频。主窗口和卡片视图共用背景与取景位置。"))
         set_button_kind(self.bg_pick_btn, "neutral")
         self.bg_pick_btn.clicked.connect(self._pick_background)
         self.bg_clear_btn = QtWidgets.QPushButton(tr("清除"))

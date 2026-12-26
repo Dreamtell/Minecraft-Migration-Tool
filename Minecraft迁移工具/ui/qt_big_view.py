@@ -35,6 +35,7 @@ if not _HAS_PYSIDE:                          # pragma: no cover
             break
 
 from PySide6 import QtCore, QtGui, QtWidgets   # noqa: E402
+from shiboken6 import isValid                                   # noqa: E402
 
 from core.scanner import (iter_mod_details,                      # noqa: E402
                           guess_tags, split_cn_name,
@@ -82,6 +83,11 @@ RADIUS = 12
 # Qt 主界面直接建窗时可能沿用系统双击间隔。卡片单独使用项目设定的上限。
 DOUBLE_CLICK_MS = 175
 DOUBLE_CLICK_SLOP = 6       # 两次点击的位移阈值（px），超过就不算同一次双击
+
+
+def _qt_valid(obj):
+    # shiboken6.isValid(None) 也返回 True。构造和销毁期间子控件可能还没有或已经清空。
+    return obj is not None and isValid(obj)
 
 
 # ---- 关于拖入：Qt 窗口上做不了（三种接法都实测会偶发崩解释器） ----
@@ -1571,19 +1577,21 @@ class _SmoothWheel:
 class _SolidListView(_SmoothWheel):
     """表格与卡片使用纯色底。恢复被样式表关闭的视口填充，让 Qt 只补画新露出的行。"""
 
+    wallpaper = False
+
     def showEvent(self, event):
         super().showEvent(event)
-        self.viewport().setAutoFillBackground(True)
+        self.viewport().setAutoFillBackground(not self.wallpaper)
 
     def changeEvent(self, event):
         super().changeEvent(event)
         if event.type() == QtCore.QEvent.StyleChange:
-            self.viewport().setAutoFillBackground(True)
+            self.viewport().setAutoFillBackground(not self.wallpaper)
 
     def scrollContentsBy(self, dx, dy):
         # 动态样式重新 polish 时也会关闭视口填充，不一定发送 StyleChange。
-        if not self.viewport().autoFillBackground():
-            self.viewport().setAutoFillBackground(True)
+        if self.viewport().autoFillBackground() == self.wallpaper:
+            self.viewport().setAutoFillBackground(not self.wallpaper)
         super().scrollContentsBy(dx, dy)
 
 
@@ -1604,6 +1612,42 @@ class SmoothTable(_SolidListView, QtWidgets.QTableView):
             return max(18, self.verticalHeader().defaultSectionSize()) * 3.0
         except Exception:
             return 78.0
+
+
+class _CardScrollBar(QtWidgets.QScrollBar):
+    """卡片位置逐帧更新，只合并视频上方的滑块和进度指示器重绘。"""
+    progressChanged = QtCore.Signal()
+
+    def __init__(self, view):
+        super().__init__(QtCore.Qt.Vertical, view)
+        self.video = self.quick_glide = False
+        self._pending = QtCore.QTimer(self)
+        self._pending.setTimerType(QtCore.Qt.PreciseTimer)
+        self._pending.setSingleShot(True)
+        # 低帧率或暂停的视频不能拖住滑块。
+        self._pending.setInterval(24)
+        self._pending.timeout.connect(self._repaint_progress)
+
+    def sliderChange(self, change):
+        if change == self.SliderChange.SliderValueChange:
+            if self.video and self.quick_glide and not self.isSliderDown():
+                # QAbstractSlider 的值和 valueChanged 照常生效，QListView 的
+                # indexAt、滚动信号与 Quick 偏移始终一致。略过的只是 update()。
+                if not self._pending.isActive():
+                    self._pending.start()
+                return
+            self._pending.stop()
+            self.progressChanged.emit()
+        super().sliderChange(change)
+
+    def _repaint_progress(self):
+        self.update()
+        self.progressChanged.emit()
+
+    def flush(self):
+        if self._pending.isActive():
+            self._pending.stop()
+            self._repaint_progress()
 
 
 class SmoothCards(_SolidListView, QtWidgets.QListView):
@@ -1643,6 +1687,9 @@ class SmoothCards(_SolidListView, QtWidgets.QListView):
     def _sw_ensure_timer(self):
         if (self.surface is not None and self.surface.widget.isVisible()
                 and self.surface.scene.isExposed()):
+            bar = self.verticalScrollBar()
+            if isinstance(bar, _CardScrollBar):
+                bar.quick_glide = True
             self.surface.root.setProperty("moving", True)
         else:
             super()._sw_ensure_timer()
@@ -1651,6 +1698,10 @@ class SmoothCards(_SolidListView, QtWidgets.QListView):
         if self.surface is not None:
             self.surface.root.setProperty("moving", False)
             self.surface.root.setProperty("offset", self.verticalScrollBar().value())
+        bar = self.verticalScrollBar()
+        if isinstance(bar, _CardScrollBar):
+            bar.quick_glide = False
+            bar.flush()
         super()._sw_stop_timer()
 
     def _sw_cancel(self, *_):
@@ -1813,7 +1864,9 @@ class ScrollProgress(QtWidgets.QWidget):
             self._job = None
             return
         self._flow = (self._flow + 0.018) % 1.0
-        self.update()
+        # 运动中的 set_range 已在刷新进度条，流光复用这次绘制即可。
+        if not getattr(getattr(self.window(), "cards", None), "_sw_active", False):
+            self.update()
         try:
             self._job = self._after(33, self._step) if self._after is not None else None
         except Exception:
@@ -2223,21 +2276,23 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
 
     def _on_scroll(self):
         self._finish_intro()
-        surface = getattr(self.parent(), "surface", None)
-        # 滚动时旧按钮已离开指针；等滚动停止后只重新命中一次。
+        view = self.parent()
+        surface = getattr(view, "surface", None)
+        # 起滚时退出旧卡片的悬停，滑动期间不逐行启动弹跳或图标动画。
+        if getattr(view, "_sw_active", False) and self.hover_row >= 0:
+            self.hover_row = -1
         if self.hover_action is not None:
             self.hover_action = None
-            self.parent().setCursor(QtCore.Qt.ArrowCursor)
-        if surface is not None and surface.pointer is not None:
-            surface.scene.setCursor(QtCore.Qt.ArrowCursor)
-            self._rehit.start(70)
-        elif self.parent().viewport().underMouse():
+            view.setCursor(QtCore.Qt.ArrowCursor)
+            if surface is not None:
+                surface.scene.setCursor(view.cursor())
+        if (surface is not None and surface.pointer is not None) or view.viewport().underMouse():
             self._rehit.start(70)
 
     def _refresh_hover(self):
         viewport = self.parent().viewport()
         surface = getattr(self.parent(), "surface", None)
-        if surface is not None:
+        if surface is not None and not surface.widget.isHidden():
             if surface.pointer is not None and surface.scene.isExposed():
                 self.hover_at(surface.pointer)
                 surface.scene.setCursor(self.parent().cursor())
@@ -2256,6 +2311,11 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
 
     def hover_at(self, pos):
         view = self.parent()
+        if getattr(view, "_sw_active", False):
+            # Quick 已保存最新指针位置，普通视口会在停稳后读取系统光标位置。
+            if not self._rehit.isActive():
+                self._rehit.start(70)
+            return
         row, action = self.target_at(pos)
         if (row, action) != (self.hover_row, self.hover_action):
             self.hover_row = row
@@ -2391,6 +2451,7 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
                 and option.rect.isValid()):
             device = painter.device()
             dpr = device.devicePixelRatioF()
+            # 离屏画布(测试替身、导出)仍走实画，避免静态缓存绕过它的绘制设备。
             if not dpr.is_integer() or device is view.viewport():
                 tile = self.row_tile(option, it, row, dpr, lift, sel, pop)
                 painter.drawPixmap(option.rect.topLeft(), tile)
@@ -2448,9 +2509,12 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
             dpr = painter.device().devicePixelRatioF()
             painter.translate(0, -round(2 * hover * dpr) / dpr)
         border = _mix(edge, accent, max(.55 * hover, sel))
-        painter.setPen(QtGui.QPen(QtGui.QColor(border), 1 + sel * .6))
-        painter.setBrush(QtGui.QColor(fill))
-        painter.drawRoundedRect(rect, RADIUS, RADIUS)
+        # 底色与描边对齐同一外沿，壁纸只改变卡片底色透明度。
+        # 常态/悬停 1 物理像素、选中 2 物理像素，和清单聚焦框同一规格。
+        from ui.qt_main import look
+        panel = _qcolor(fill, 205 if getattr(self.parent(), "wallpaper", False) else 255)
+        look.draw_physical_rounded_border(painter, rect, RADIUS, border,
+                                          2 if sel >= .5 else 1, fill=panel)
 
         icon = QtCore.QRectF(rect.left() + 13, rect.center().y() - ICON_PX / 2,
                              ICON_PX, ICON_PX)
@@ -2709,10 +2773,14 @@ class DetailStack(QtWidgets.QStackedWidget):
 
     def _warm_detail(self):
         # 字体和样式缓存由同进程的放大窗口、差异窗口共用，只离屏绘制一次。
-        if (DetailStack._detail_warmed or not self.host.cards.isVisible()
+        host = getattr(self, "host", None)
+        cards = getattr(host, "cards", None) if host is not None else None
+        if not _qt_valid(host) or not _qt_valid(cards):
+            return
+        if (DetailStack._detail_warmed or not cards.isVisible()
                 or self.detail is not None or fx.anim_scale() <= 0):
             return
-        if self.host.cards._sw_busy() or QtWidgets.QApplication.mouseButtons():
+        if cards._sw_busy() or QtWidgets.QApplication.mouseButtons():
             QtCore.QTimer.singleShot(300, self, self._warm_detail)
             return
         page = DetailDialog(Entry(""), self.host.theme, None, self, back=self.back)
@@ -2724,6 +2792,12 @@ class DetailStack(QtWidgets.QStackedWidget):
             page.deleteLater()
 
     def eventFilter(self, obj, ev):
+        if not _qt_valid(self):
+            return False
+        host = getattr(self, "host", None)
+        cards = getattr(host, "cards", None) if _qt_valid(host) else None
+        if not _qt_valid(cards):
+            return False
         if ev.type() == QtCore.QEvent.Show and not DetailStack._detail_warmed:
             QtCore.QTimer.singleShot(400, self, self._warm_detail)
         # 吃掉按下和系统随后生成的菜单事件，避免勾选或重复打开。
@@ -2732,7 +2806,7 @@ class DetailStack(QtWidgets.QStackedWidget):
         if ev.type() in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonDblClick,
                          QtCore.QEvent.MouseButtonRelease) and ev.button() == QtCore.Qt.RightButton:
             if ev.type() == QtCore.QEvent.MouseButtonRelease:
-                index = self.host.cards.indexAt(ev.position().toPoint())
+                index = cards.indexAt(ev.position().toPoint())
                 if index.isValid() and self.detail is None:
                     self.open_row(index.row())
             return True
@@ -3796,7 +3870,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
 
     def eventFilter(self, obj, ev):
         if obj is self.cards.viewport():
-            if ev.type() == QtCore.QEvent.MouseMove:
+            if ev.type() == QtCore.QEvent.MouseMove and not self.cards._sw_busy():
                 self._card_hover(self.cards.indexAt(ev.position().toPoint()).row())
             elif ev.type() == QtCore.QEvent.Leave:
                 self._card_hover(-1)
@@ -4398,6 +4472,7 @@ class QtBigView(QtWidgets.QWidget):
 
         self.card_model = CardModel(self.store, self)
         self.cards = SmoothCards()
+        self.cards.setVerticalScrollBar(_CardScrollBar(self.cards))
         self.cards.setModel(self.card_model)
         self.cards.setUniformItemSizes(True)
         self.cards.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
@@ -4443,8 +4518,9 @@ class QtBigView(QtWidgets.QWidget):
         lay.addLayout(列表行, 1)
         self.overview.jumped.connect(self._jump_to_overview)
         self._refresh_overview()        # 打开就有，不等 200ms 那次摘要刷新
+        self.table.verticalScrollBar().valueChanged.connect(self._update_scroll_progress)
+        self.cards.verticalScrollBar().progressChanged.connect(self._update_scroll_progress)
         for sb in (self.table.verticalScrollBar(), self.cards.verticalScrollBar()):
-            sb.valueChanged.connect(self._update_scroll_progress)
             sb.rangeChanged.connect(lambda *_a: self._update_scroll_progress())
         self.stack.currentChanged.connect(lambda *_a: self._update_scroll_progress())
         # 只保留卡片视图；表格模型暂时保留用于兼容内部排序/滚动代码。
@@ -4477,16 +4553,76 @@ class QtBigView(QtWidgets.QWidget):
         self._sum_timer.timeout.connect(self._on_sum_tick)
         self._sum_timer.start()
         self.store.reset.connect(self._on_reset_view)
+        from ui.qt_card_surface import register_window
+        register_window(self)
         self._apply_style()
         self._update_summary()
         self._refresh_failed()               # 打开时先把主界面记着的出错条目标出来
         self.store.scan_all()
 
     # ---------------- 主题 ----------------
+    def set_card_background(self, path):
+        from ui.qt_main.backdrop import Backdrop, current_offset
+        bd = getattr(self, "_card_window_backdrop", None)
+        if bd is None:
+            if not path:
+                return
+            bd = self._card_window_backdrop = Backdrop(self, self.theme)
+            bd.videoFrameReady.connect(self.cards.verticalScrollBar().flush)
+            bd.setGeometry(self.rect())
+            bd.lower()
+        active = bd.set_path(path)
+        bd.set_offset(*current_offset())
+        bd.setVisible(active)
+        bar = self.cards.verticalScrollBar()
+        bar.video = bd.is_video()
+        bar.flush()
+        if active == self.cards.wallpaper:
+            return
+        # 底板透明度变化时，两层行缓存都要作废，避免新旧卡片混用。
+        cards = self.cards
+        cards._sw_cancel()
+        cards.wallpaper = active
+        self.card_delegate._row_tiles.clear()
+        self._style_card_background()
+        if cards.surface is not None:
+            cards.surface.wallpaper_changed()
+        cards.viewport().update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        bd = getattr(self, "_card_window_backdrop", None)
+        if bd is not None:
+            bd.setGeometry(self.rect())
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        bd = getattr(self, "_card_window_backdrop", None)
+        if bd is not None and event.type() == QtCore.QEvent.WindowStateChange:
+            bd.sync_playback()
+
+    def _style_card_background(self):
+        th = self.theme
+        bg = "transparent" if self.cards.wallpaper else th["bg"]
+        frame_bg = th["bg"]
+        if self.cards.wallpaper:
+            # 标题和底栏压暗/提亮，卡片区仍保留原视频色彩。
+            r, g, b, _ = QtGui.QColor(frame_bg).getRgb()
+            shade = f"rgba({r},{g},{b},175)"
+            frame_bg = ("qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+                        f"stop:0 {shade},stop:0.16 {shade},stop:0.28 transparent,"
+                        f"stop:0.91 transparent,stop:0.97 {shade},stop:1 {shade})")
+        self.frame.setStyleSheet("#root{background:%s;}" % frame_bg)
+        self.cards.setStyleSheet(mod_style.cards_qss(dict(th, bg=bg), _mix(th["bg"], th["fg"], .3)))
+        self.cards.viewport().setAutoFillBackground(not self.cards.wallpaper)
+
     def _apply_style(self):
         """所有 QSS 集中在这里，主题切换时重跑一遍即可（自绘控件读 self.theme）。"""
         th = self.theme
-        self.frame.setStyleSheet("#root{background:%s;}" % th.get("bg", "#ffffff"))
+        self._style_card_background()
+        card_backdrop = getattr(self, "_card_window_backdrop", None)
+        if card_backdrop is not None:
+            card_backdrop.set_theme(th)
         self.scene.set_theme(th)
         self.title_label.setStyleSheet("color:%s;" % th.get("fg"))
         for button in self.frame.findChildren(AnimButton):
@@ -4509,7 +4645,6 @@ class QtBigView(QtWidgets.QWidget):
         # 表格配色走调色板，**绝不能**给它设 QSS（见 _style_view_palette 的注释）
         _style_view_palette(self.table, th)
         self.table.horizontalHeader().setStyleSheet(_header_qss(th))
-        self.cards.setStyleSheet(mod_style.cards_qss(th, _mix(th["bg"], th["fg"], .3)))
         self.update()
 
     def set_theme(self, theme: dict):
@@ -4551,11 +4686,16 @@ class QtBigView(QtWidgets.QWidget):
         视图的 leaveEvent()。也就是说那个替换版永远不会被执行 —— 鼠标移出列表以后，
         最后划过的那一行/那张卡片会一直亮着。过滤器则一定看得到 Leave。
         """
+        if not _qt_valid(self):
+            return False
+        table = getattr(self, "table", None)
+        if not _qt_valid(table):
+            return False
         t = ev.type()
-        if t == QtCore.QEvent.Wheel and obj is self.table.horizontalHeader():
-            self.table.wheelEvent(ev)
+        if t == QtCore.QEvent.Wheel and obj is table.horizontalHeader():
+            table.wheelEvent(ev)
             return True
-        if obj is self.table.viewport():
+        if obj is table.viewport():
             if t == QtCore.QEvent.MouseMove:
                 self._table_mouse_move(ev)
             elif t == QtCore.QEvent.Leave:
@@ -4563,7 +4703,7 @@ class QtBigView(QtWidgets.QWidget):
         else:
             # getattr：表格的过滤器装得比卡片早，建窗口期间就可能进来事件
             cards = getattr(self, "cards", None)
-            if cards is not None and obj is cards.viewport():
+            if _qt_valid(cards) and obj is cards.viewport():
                 if t == QtCore.QEvent.MouseMove:
                     self._card_mouse_move(ev)
                 elif t == QtCore.QEvent.Leave:
@@ -5543,6 +5683,8 @@ class QtBigView(QtWidgets.QWidget):
 
     def closeEvent(self, ev):
         self._alive = False
+        if getattr(self, "_card_window_backdrop", None) is not None:
+            self._card_window_backdrop.stop_media()
         self.pages.setCurrentIndex(0)
         self.pages.finish()
         try:

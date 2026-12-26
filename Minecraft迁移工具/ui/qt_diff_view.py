@@ -722,9 +722,13 @@ class QtDiffView(QtWidgets.QWidget):
             # getattr：表格的过滤器装得比卡片早，建窗口期间就可能进来事件
             cards = getattr(self, "cards", None)
             if cards is not None and isValid(cards) and obj is cards.viewport():
-                # 滚动刚停就点击时，不能等延迟的悬停命中，否则会误切换行勾选。
-                if t in (QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonPress,
-                         QtCore.QEvent.MouseButtonDblClick):
+                # 过滤器先于 SmoothCards.mousePressEvent 执行。按下时先停住，
+                # 让图标立即命中，避免惯性期间延后的悬停把点击误判为勾选。
+                if t in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonDblClick):
+                    if cards._sw_busy():
+                        cards._sw_cancel()
+                    self._card_mouse_move(ev)
+                elif t == QtCore.QEvent.MouseMove:
                     self._card_mouse_move(ev)
                 elif t == QtCore.QEvent.Leave:
                     self._card_leave(ev)

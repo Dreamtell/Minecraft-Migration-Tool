@@ -341,13 +341,15 @@ class GradientButton(QtWidgets.QPushButton):
         inactive = win.isVisible() and not win.isActiveWindow()
         scanning = (getattr(self, "_holo_scanning", False)
                     or getattr(self, "_radar_scanning", False))
-        if (not self.isDown() and not scanning
-                and (inactive or not self.underMouse())
-                and (inactive or main_list_scrolling(win))):
+        idle = not self.isDown() and not scanning and not self.underMouse()
+        if idle and (inactive or main_list_scrolling(win)):
             if now - getattr(self, "_last_decoration", 0.0) < 1 / 30:
                 return
         self._last_decoration = now
-        self.update()
+        if idle and inactive:
+            backdrop.update_idle_decoration(self)
+        else:
+            self.update()
 
     def _on_sweep(self, v):
         self._sweep = float(v)

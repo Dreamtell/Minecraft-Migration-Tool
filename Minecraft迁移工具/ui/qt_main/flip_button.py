@@ -18,6 +18,7 @@ import time
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ui import qt_button_icons as icons
+from ui.qt_main import backdrop
 from utils import fx
 
 # ---- 配色（与 ui/flip_button.py 同值）----
@@ -449,7 +450,13 @@ class FlipButton(QtWidgets.QPushButton):
                 self._shown_side = "back" if self._anim_dir > 0 else "front"
                 if self._anim_dir < 0:
                     self._finish_cb()
-        self.update()
+        # 仅待机文字波浪可随失焦窗口的视频一起重画，翻转和交互仍逐帧响应。
+        if (self._wave and self._shown_side == "front" and self._anim_t0 is None
+                and not self._hv and not self._hv_target and not self.isDown()
+                and not self.window().isActiveWindow()):
+            backdrop.update_idle_decoration(self)
+        else:
+            self.update()
         want = self._wanted_interval()
         if want is None:
             self._timer.stop()

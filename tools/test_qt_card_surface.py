@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -16,7 +17,7 @@ CFG = use_temp_config("mctool-card-surface-")
 install_qt_autorelease()
 from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 from PySide6.QtTest import QTest
-from ui.qt_big_view import QtBigView, OnlineSearchDialog
+from ui.qt_big_view import CARD_H, CARD_MARGIN, QtBigView, OnlineSearchDialog
 from ui.qt_diff_view import QtDiffView
 from utils.theme import DARK_THEME, LIGHT_THEME
 
@@ -41,6 +42,10 @@ class ProductionCards(unittest.TestCase):
     def show(self, win):
         self.addCleanup(win.deleteLater)
         self.addCleanup(win.close)
+        if GPU:
+            # 实机像素取样期间隔离外部输入，合成事件仍通过实际的 Quick 子窗转发。
+            win.setWindowFlag(C.Qt.WindowTransparentForInput)
+            win.setAttribute(C.Qt.WA_ShowWithoutActivating)
         win.show()
         wait(350 if GPU else 30)
         return win.cards
@@ -80,6 +85,209 @@ class ProductionCards(unittest.TestCase):
                     frames.append(i)
             self.assertGreater(frames[0], frames[1])
             self.assertGreater(frames[1], frames[2])
+
+    def assert_wallpaper_surface(self, cards):
+        surface = cards.surface
+        scene = surface.scene
+        transparent = (scene.rendererInterface().graphicsApi().name == "Direct3D11"
+                       and scene.format().alphaBufferSize() >= 8)
+        self.assertEqual(surface.widget.isHidden(), not transparent)
+        if transparent:
+            self.assertTrue(surface.widget.isVisible())
+            self.assertTrue(scene.isExposed())
+            self.assertEqual(scene.color().alpha(), 0)
+        return transparent
+
+    def assert_selected_card_edges(self):
+        # 从合成后的子窗取样。只测行纹理看不出分数缩放时的二次采样。
+        scene = self.view.surface.scene
+        dpr = scene.devicePixelRatio()
+        image = scene.grabWindow()
+        self.assertFalse(image.isNull())
+        accent = G.QColor(DARK_THEME["card_sel_bar"])
+        width = self.view.viewport().width()
+        start = C.QPoint(CARD_MARGIN, 4) * dpr
+        end = C.QPoint(width - CARD_MARGIN, CARD_H - 4) * dpr
+        x = image.width() // 2
+        for row in (0, 1):
+            top = (C.QPoint(0, row * CARD_H) * dpr).y()
+            y = top + (start.y() + end.y()) // 2
+            self.assertEqual(image.pixelColor(x, top).alpha(), 0)
+            self.assertIn(image.pixelColor(x, top + start.y() + 4).alpha(), range(1, 255))
+            for edge, ax, ay, dx, dy in (
+                    ("top", x, top + start.y(), 0, 1),
+                    ("bottom", x, top + end.y() - 1, 0, -1),
+                    ("left", start.x(), y, 1, 0),
+                    ("right", end.x() - 1, y, -1, 0)):
+                with self.subTest(edge=edge, row=row, dpr=dpr):
+                    samples = [image.pixelColor(ax + dx * i, ay + dy * i) for i in (-1, 0, 1, 2)]
+                    self.assertEqual(samples[1:3], [accent, accent])
+                    self.assertNotIn(accent, (samples[0], samples[3]))
+
+    def assert_gliding_card_edges(self):
+        # 固定在第二行内的小数偏移上，从实际呈现的帧检查两条相邻边及透明间隙。
+        s = self.view.surface
+        wheel(self.view)
+        offset = CARD_H + 12.375
+        self.view.motion.advance(offset - self.view.motion.position)
+        self.assertTrue(s.root.property("moving"))
+        self.assertAlmostEqual(s.root.property("offset"), offset)
+        with patch.object(self.view.motion, "tick", return_value=True):
+            frame = s.scene.grabWindow()
+        dpr = s.scene.devicePixelRatio()
+        gap = round((2 * CARD_H - offset) * dpr)
+        x = frame.width() // 2
+        accent = G.QColor(DARK_THEME["card_sel_bar"])
+        self.assertEqual(frame.pixelColor(x, gap).alpha(), 0)
+        for edge in (gap - round(4 * dpr) - 1, gap + round(4 * dpr)):
+            self.assertIn(accent, [frame.pixelColor(x, edge + i) for i in (-1, 0, 1)])
+        self.view._sw_cancel()
+        self.assertFalse(s.root.property("moving"))
+        self.assertEqual(s.root.property("offset"), round(offset))
+
+    @unittest.skipUnless(GPU, "需要桌面渲染")
+    def test_custom_video_background_covers_card_window(self):
+        from ui.qt_card_surface import set_background_for_all
+        video = Path(__file__).resolve().parents[1] / "Minecraft迁移工具" / "assets" / "backgrounds" / "main.mp4"
+        if not video.is_file():
+            self.skipTest("仓库未提供默认视频背景")
+        set_background_for_all(str(video))
+        self.addCleanup(set_background_for_all, "")
+        wait(250)
+        surface = self.view.surface
+        backdrop = self.win._card_window_backdrop
+        self.assertTrue(backdrop.is_video())
+        self.assertTrue(backdrop.is_playing())
+        self.assertEqual(backdrop.path(), str(video))
+        self.assertEqual(backdrop.geometry(), self.win.rect())
+        from ui.qt_main.backdrop import set_offset_all
+        with patch.object(backdrop, "stop_media", wraps=backdrop.stop_media) as stop:
+            set_offset_all(-35, 50)
+            self.assertEqual(backdrop.offset(), (-35, 50))
+            self.assertTrue(backdrop.is_playing())
+            set_offset_all(0, 0)
+            self.assertEqual(backdrop.offset(), (0, 0))
+            stop.assert_not_called()
+        if self.assert_wallpaper_surface(self.view):
+            for row in range(3):
+                item = self.win.store.at(row)
+                item.sel_t, item.checked = 1., True
+            self.win.card_delegate.settle()
+            surface.sync()
+            self.assert_selected_card_edges()
+            positions, progress = [], []
+            self.bar.valueChanged.connect(positions.append)
+            self.bar.progressChanged.connect(lambda: progress.append(self.bar.value()))
+            wheel(self.view)
+            self.assertTrue(self.bar.quick_glide)
+            self.assertTrue(positions)
+            self.assertFalse(progress)
+            self.assertEqual(round(surface.root.property("offset")), self.bar.value())
+            backdrop.videoFrameReady.emit()
+            self.assertEqual(progress, [self.bar.value()])
+            wait(300)
+            self.assertFalse(self.bar.quick_glide)
+            self.assertEqual(self.bar.value(), CARD_H)
+            self.assertEqual(progress[-1], CARD_H)
+            self.assertAlmostEqual(self.win.scroll_progress._fill, CARD_H / self.bar.maximum())
+            self.win.card_delegate.settle()
+            surface.sync()
+            self.assert_selected_card_edges()
+            self.assert_gliding_card_edges()
+        self.win.resize(self.win.width() + 40, self.win.height() + 40)
+        wait(100)
+        self.assertEqual(backdrop.geometry(), self.win.rect())
+        surface.suspend()
+        surface.resume()
+        wait(60)
+        self.assert_wallpaper_surface(self.view)
+        self.bar.setValue(90)
+        self.assertFalse(self.view.viewport().autoFillBackground())
+
+    def test_initial_window_background_and_missing_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "initial.png"
+            image = G.QImage(32, 32, G.QImage.Format_RGB32)
+            image.fill(G.QColor("#ff0000"))
+            self.assertTrue(image.save(str(path)))
+            with patch("ui.qt_main.backdrop.current_path", return_value=str(path)):
+                win = QtBigView(["demo.jar"], True, "", "mods", DARK_THEME, online_tags=False)
+            cards = self.show(win)
+            win.set_theme(LIGHT_THEME)
+            self.assertTrue(cards.wallpaper)
+            self.assertFalse(cards.viewport().autoFillBackground())
+            if GPU:
+                self.assert_wallpaper_surface(cards)
+            shot = win.grab()
+            point = cards.viewport().mapTo(win, cards.viewport().rect().center())
+            color = shot.toImage().pixelColor(point * shot.devicePixelRatio())
+            self.assertGreater(color.red(), color.green() + 50)
+            win.set_card_background(str(path.with_name("missing.png")))
+            self.assertFalse(cards.wallpaper)
+            self.assertTrue(cards.viewport().autoFillBackground())
+
+    def test_custom_background_updates_open_card_surfaces(self):
+        from ui.qt_card_surface import set_background_for_all
+        with tempfile.TemporaryDirectory(prefix="mctool-card-bg-live-") as temp:
+            path = Path(temp) / "backdrop.png"
+            image = G.QImage(320, 180, G.QImage.Format_ARGB32_Premultiplied)
+            image.fill(G.QColor("#d02040"))
+            self.assertTrue(image.save(str(path)))
+            set_background_for_all("")
+            wait(120)
+            before = self.win.grab()
+            set_background_for_all(str(path))
+            backdrop = self.win._card_window_backdrop
+            self.assertEqual(backdrop.path(), str(path))
+            self.assertFalse(backdrop._src.isNull())
+            from ui.qt_main.backdrop import set_offset_all
+            set_offset_all(130, -45)
+            self.assertEqual(backdrop.offset(), (100, -45))
+            set_offset_all(0, 0)
+            self.assertEqual(backdrop.geometry(), self.win.rect())
+            self.assertTrue(self.view.wallpaper)
+            wait(120)
+            after = self.win.grab()
+            self.assertFalse(before.isNull())
+            self.assertFalse(after.isNull())
+            self.assertNotEqual(before.toImage(), after.toImage())
+            set_background_for_all("")
+            self.assertFalse(backdrop.has_image())
+            self.assertFalse(self.view.wallpaper)
+            self.assertTrue(self.view.viewport().autoFillBackground())
+            if GPU:
+                self.assertTrue(self.view.surface.widget.isVisible())
+
+    def test_pointer_movement_during_glide_only_lights_the_final_target(self):
+        view, delegate = self.view, self.win.card_delegate
+        vp = view.viewport()
+        target = view.surface.scene if view.surface else vp
+        pos = delegate.action_rect(view.visualRect(view.model().index(0, 0)), 0).center()
+        delegate.hover_at(pos)
+        self.assertEqual(delegate.hover_action, delegate.actions[0][0])
+        vp.setAttribute(C.Qt.WA_UnderMouse)
+        wheel(view)
+        with (patch.object(delegate, "target_at", wraps=delegate.target_at) as hit,
+              patch.object(self.win, "_card_mouse_move", wraps=self.win._card_mouse_move) as moved):
+            for dy in (0, CARD_H, 2 * CARD_H):
+                pt = C.QPointF(pos + C.QPoint(0, dy))
+                APP.sendEvent(target, G.QMouseEvent(C.QEvent.MouseMove, pt, target.mapToGlobal(pt),
+                              C.Qt.NoButton, C.Qt.NoButton, C.Qt.NoModifier))
+            if view.surface:
+                moved.assert_not_called()
+                self.assertEqual(view.surface.pointer, pt.toPoint())
+                APP.sendEvent(target, G.QMouseEvent(C.QEvent.MouseMove, pt, target.mapToGlobal(pt),
+                              C.Qt.NoButton, C.Qt.LeftButton, C.Qt.NoModifier))
+                moved.assert_called_once()
+            self.assertEqual(delegate.hover_row, -1)
+            self.assertIsNone(delegate.hover_action)
+            hit.assert_not_called()
+            with patch.object(G.QCursor, "pos", return_value=vp.mapToGlobal(pt.toPoint())):
+                wait(320)
+            self.assertEqual(self.bar.value(), CARD_H)
+            self.assertEqual(delegate.hover_row, 3)
+            self.assertEqual(delegate.hover_action, delegate.actions[0][0])
+            hit.assert_called_once_with(pt.toPoint())
 
     def test_glide_decelerates_and_press_stops_it(self):
         v = self.view
@@ -139,6 +347,22 @@ class ProductionCards(unittest.TestCase):
         if GPU:
             self.assertEqual(v.surface.root.property("rowsCount"), 1)
 
+    def test_diff_action_clicked_during_glide_does_not_toggle_the_row(self):
+        diff = QtDiffView([(f"{i}.jar", "新增", "", "1", "note", "", "", "", "")
+                           for i in range(50)], DARK_THEME)
+        cards = self.show(diff)
+        wheel(cards)
+        self.assertTrue(cards._sw_busy())
+        rect = cards.visualRect(cards.model().index(1, 0))
+        pos = diff.card_delegate.action_rect(rect, 0).center()
+        target = cards.surface.scene if cards.surface else cards.viewport()
+        before = diff.store.at(1).checked
+        with patch.object(diff, "_card_action") as action:
+            QTest.mouseClick(target, C.Qt.LeftButton, pos=pos)
+            self.assertFalse(cards._sw_busy())
+            action.assert_called_once_with(1, "info")
+        self.assertEqual(diff.store.at(1).checked, before)
+
     def test_other_windows(self):
         diff = QtDiffView([(f"{i}.jar", "新增", "", "1", "note", "", "", "", "")
                            for i in range(50)], DARK_THEME)
@@ -150,7 +374,11 @@ class ProductionCards(unittest.TestCase):
         for win in (diff, search):
             cards = self.show(win)
             wheel(cards)
-            wait(300)
+            for _ in range(60):
+                if not cards._sw_busy():
+                    break
+                wait(10)
+            self.assertFalse(cards._sw_busy())
             self.assertEqual(cards.verticalScrollBar().value(), 78)
             if GPU:
                 self.assertEqual(cards.surface.root.property("offset"), 78)

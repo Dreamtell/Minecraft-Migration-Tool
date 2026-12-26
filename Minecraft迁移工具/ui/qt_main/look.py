@@ -157,6 +157,109 @@ def entry_border(theme, focus=False):
     return "#4a4a4a" if dark else (theme or {}).get("border", "#c8c8c8")
 
 
+def aligned_panel_rect(painter, rect):
+    """让底色与描边共用 QWidget 裁剪边界，包括父控件的分数像素偏移。"""
+    xf = painter.deviceTransform()
+    bounds = xf.mapRect(QtCore.QRectF(rect))
+    # Qt 分别取整起点和终点。向内取整会在下沿或右沿留下半透明的余色，
+    # 只舍入宽高也会在原点落在半像素时差一行。
+    start = bounds.topLeft().toPoint()
+    end = bounds.bottomRight().toPoint()
+    device = painter.device()
+    if isinstance(device, (QtGui.QImage, QtGui.QPixmap)):
+        # 离屏画布常按 round(逻辑尺寸 * DPR) 分配，恰好半像素时可能比 Qt 少一列或行。
+        if 0 < bounds.right() - device.width() <= .5:
+            end.setX(device.width())
+        if 0 < bounds.bottom() - device.height() <= .5:
+            end.setY(device.height())
+    inverse, ok = xf.inverted()
+    if not ok:
+        return QtCore.QRectF()
+    return inverse.mapRect(QtCore.QRectF(QtCore.QPointF(start), QtCore.QPointF(end)))
+
+
+def draw_physical_rounded_border(painter, rect, radius, color, width=1, *, fill=None):
+    """在对齐的外沿内画整设备像素的描边，可同时填充卡片底色。"""
+    bounds = aligned_panel_rect(painter, rect)
+    if bounds.isEmpty():
+        return
+    xf = painter.deviceTransform()
+    stroke = max(1, round(width)) / math.hypot(xf.m11(), xf.m12())
+    inner = bounds.adjusted(stroke, stroke, -stroke, -stroke)
+    # 用内外两圈相减，避开细画笔的半像素中心线在分数缩放下产生的混色。
+    ring = QtGui.QPainterPath()
+    ring.addRoundedRect(bounds, radius, radius)
+    painter.save()
+    try:
+        painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        if fill is not None:
+            painter.fillPath(ring, fill)
+        if not inner.isEmpty():
+            r = max(0.0, radius - stroke)
+            ring.addRoundedRect(inner, r, r)
+        painter.fillPath(ring, QtGui.QColor(color))
+    finally:
+        painter.restore()
+
+
+class _EditBorder(QtWidgets.QWidget):
+    """QTextEdit 的描边覆盖层：QAbstractScrollArea 自己的 paintEvent 画不到边框区，
+    所以单独垫一层子控件放在 viewport 下面。"""
+
+    def __init__(self, host):
+        super().__init__(host)
+        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(QtCore.Qt.WA_NoSystemBackground, True)
+        self.setAutoFillBackground(False)
+        host.installEventFilter(self)
+        vp = host.viewport() if hasattr(host, "viewport") else None
+        if vp is not None:
+            vp.installEventFilter(self)
+        self.sync()
+        self.show()
+        self.lower()
+
+    def sync(self):
+        host = self.parentWidget()
+        if host is not None and self.geometry() != host.rect():
+            self.setGeometry(host.rect())
+
+    def eventFilter(self, obj, event):
+        t = event.type()
+        if t in (QtCore.QEvent.Resize, QtCore.QEvent.Show):
+            self.sync()
+            self.update()
+        elif t in (QtCore.QEvent.FocusIn, QtCore.QEvent.FocusOut,
+                   QtCore.QEvent.StyleChange, QtCore.QEvent.PaletteChange,
+                   QtCore.QEvent.DevicePixelRatioChange):
+            self.update()
+        return False
+
+    def paintEvent(self, event):
+        host = self.parentWidget()
+        if host is None:
+            return
+        th = getattr(host.window(), "theme", None)
+        focus = host.hasFocus()
+        p = QtGui.QPainter(self)
+        try:
+            draw_physical_rounded_border(p, QtCore.QRectF(self.rect()), AREA_RADIUS,
+                                         entry_border(th, focus=focus), 2 if focus else 1)
+        finally:
+            p.end()
+
+
+def attach_edit_border(widget):
+    """给 QTextEdit 挂上物理像素描边覆盖层（失焦 1px、聚焦 2px）。幂等。"""
+    layer = getattr(widget, "_bd_border", None)
+    if layer is not None:
+        return layer
+    widget.setProperty("physicalBorder", True)
+    layer = _EditBorder(widget)
+    widget._bd_border = layer
+    return layer
+
+
 # ======================================================================
 # QSS
 # ======================================================================
@@ -337,9 +440,6 @@ def build_qss(theme):
             selection-background-color: {sel_bg};
             selection-color: {sel_fg};
         }}
-        QTextEdit:focus {{
-            border: 1px solid {bd_focus};
-        }}
         QTextEdit#modListEdit, QTextEdit#configListEdit, QTextEdit#extraListEdit {{
             font-family: "Microsoft YaHei Light";   /* Tk: ("微软雅黑 Light", 10) */
         }}
@@ -472,21 +572,9 @@ def build_qss(theme):
             /* 宽度与失焦态保持一致（1px），只换颜色 —— 理由同上一条。 */
             border: 1px solid {bd_focus};
         }}
-        /* 清单（三个列表）的描边**常态就按 2px 画**，聚焦只换颜色。
-           为什么不能只在聚焦时 +1px：QSS 的 border 画在控件内部，聚焦时把 1px 改成
-           2px 会让框的内沿往里让 1px。125% 缩放下这 1 逻辑像素取整成 1~2 设备像素，
-           半透明面板内侧那条交界跟着挪 —— 看起来就像「整个框连同里面的图一起向右
-           移动了一点」（Windows 125% 笔记本上肉眼可见，100% 的两公分屏看不出来）。
-           常态 2px + 聚焦只换色：两种状态边框盒完全一致，任何缩放下都不跳。
-           上/左内边距同步 −1px，内容盒（border+padding）与通用 QTextEdit 规则一致。 */
-        QTextEdit#modListEdit, QTextEdit#configListEdit, QTextEdit#extraListEdit {{
-            border: 2px solid {bd};
-            padding: 1px {AREA_RADIUS - 1}px {AREA_RADIUS - 1}px {AREA_RADIUS - 1}px;
-        }}
-        QTextEdit#modListEdit:focus,
-        QTextEdit#configListEdit:focus,
-        QTextEdit#extraListEdit:focus {{
-            border: 2px solid {bd_focus};
+        /* 仅挂了 _EditBorder 的清单和日志使用透明占位，普通文本框保留焦点提示。 */
+        QTextEdit[physicalBorder="true"], QTextEdit[physicalBorder="true"]:focus {{
+            border: 1px solid transparent;
         }}
         /* 顶层窗口外的阴影会被裁掉，在透明外沿给 decorate_tooltip 留出空间。 */
         QToolTip {{

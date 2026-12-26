@@ -776,10 +776,33 @@ class BottomBarTests(unittest.TestCase):
 
     def test_height_and_background_follow_tk(self):
         b = self.make()
-        self.assertEqual(b.height(), 22)
+        self.assertEqual(b.height(), 30)
         self.assertEqual(px(grab(b), 500, 1), DARK_THEME["bottom_bg"])
         b.set_theme(LIGHT_THEME)
         self.assertEqual(px(grab(b), 500, 1), LIGHT_THEME["bottom_bg"])
+
+    def test_network_badge_has_theme_aware_status_and_readable_backdrop_style(self):
+        from ui.qt_main import backdrop
+        b = self.make(LIGHT_THEME)
+        b.set_network_status("● 网络已连接", "ok_fg")
+        self.assertEqual(b.net_label.text(), "网络已连接")
+        self.assertEqual(b.net_label.accessibleName(), "网络已连接")
+        self.assertIn(LIGHT_THEME["ok_fg"], b.net_dot.styleSheet())
+        self.assertIn(LIGHT_THEME["fg"], b.net_label.styleSheet())
+        self.assertIn("border-radius:10px", b.net_badge.styleSheet())
+
+        b.set_network_status("● 网络部分不通", "warn_fg")
+        self.assertIn(LIGHT_THEME["warn_fg"], b.net_dot.styleSheet())
+        b.set_network_status("● 网络未连接", "fail_fg")
+        self.assertIn(LIGHT_THEME["fail_fg"], b.net_dot.styleSheet())
+
+        with mock.patch.object(backdrop, "is_active_for", return_value=True):
+            # paintEvent 会在图片背景启用后检测状态变化并切到磨砂高对比样式。
+            grab(b)
+            self.assertIn("rgba(20,27,38,218)", b.net_badge.styleSheet())
+            self.assertIn("#f5f8fc", b.net_label.styleSheet())
+            active_dot = QtGui.QColor(b.net_dot.styleSheet().split("color:", 1)[1].split(";", 1)[0])
+            self.assertGreaterEqual(active_dot.lightness(), 150)
 
     def test_declaration_is_centered_on_the_whole_bar(self):
         """声明要在整条底栏居中,不是「左边控件之后的剩余空间」里居中(那样会偏右)。"""
@@ -792,7 +815,7 @@ class BottomBarTests(unittest.TestCase):
 
     def test_spark_size_and_placeholder(self):
         b = self.make()
-        self.assertEqual((b.spark.width(), b.spark.height()), (84, 16))
+        self.assertEqual((b.spark.width(), b.spark.height()), (92, 18))
         with mock.patch.object(b.spark, "_history", return_value=[]):
             img = grab(b.spark)
         self.assertEqual(px(img, 1, 1), DARK_THEME["bottom_bg"])
@@ -805,9 +828,18 @@ class BottomBarTests(unittest.TestCase):
         def colors(hist):
             with mock.patch.object(b.spark, "_history", return_value=hist):
                 img = grab(b.spark)
-            return {px(img, x, y) for x in range(84) for y in range(16)}
-        self.assertTrue(any(c.startswith("#81") or c == "#81c784" for c in colors(up)))
-        self.assertTrue(any(c in ("#c62828",) or c.startswith("#c6") for c in colors(down)))
+            return {px(img, x, y) for x in range(b.spark.width())
+                    for y in range(b.spark.height())}
+        self.assertTrue(any(c.lower() == DARK_THEME["ok_fg"].lower() for c in colors(up)))
+        self.assertTrue(any(c.lower() == DARK_THEME["fail_fg"].lower() for c in colors(down)))
+
+    def test_spark_uses_one_history_snapshot_per_paint(self):
+        b = self.make()
+        now = time.time()
+        samples = [(now - 10 + i, 30 + i, 2, 2) for i in range(8)]
+        with mock.patch.object(b.spark, "_history", return_value=samples) as history:
+            grab(b.spark)
+        self.assertEqual(history.call_count, 1)
 
     def test_spark_y_max_only_rises_quickly(self):
         """上限只升不骤降:新目标比旧上限小时只往下走 10%,曲线不会忽大忽小。"""
@@ -949,8 +981,20 @@ class WindowWiringTests(unittest.TestCase):
         self.assertIs(w.net_label, w.bottom_bar.net_label)
         self.assertIs(w.msg_bell, w.bottom_bar.bell)
         self.assertEqual(w.bottom_bar.decl.text(), "本工具完全免费，仅供个人学习交流使用。严禁倒卖或用于商业目的。")
-        self.assertEqual(w.bottom_bar.height(), 22)
+        self.assertEqual(w.bottom_bar.height(), 30)
         self.assertFalse(w.statusBar().isVisible())               # 不再另造一条状态栏
+        w._on_net_result('{"Modrinth":42,"CurseForge":null}')
+        self.assertIn("Modrinth:42 ms", w.bottom_bar.net_badge.toolTip())
+        self.assertIn("CurseForge:不通", w.bottom_bar.net_badge.toolTip())
+
+    def test_network_badge_click_opens_latency_chart(self):
+        w = self.make()
+        QtTest = __import__("PySide6.QtTest", fromlist=["QTest"]).QTest
+        for target in (w.bottom_bar.net_badge, w.net_label):
+            with mock.patch.object(w, "_open_net_chart") as open_chart:
+                QtTest.mouseClick(target, QtCore.Qt.LeftButton,
+                                  pos=QtCore.QPoint(target.width() // 2, target.height() // 2))
+                self.assertEqual(open_chart.call_count, 1)
 
     def test_pin_toggles_the_float_and_persists(self):
         w = self.make()

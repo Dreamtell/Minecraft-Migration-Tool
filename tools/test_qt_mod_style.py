@@ -112,11 +112,6 @@ class ModStyleTests(unittest.TestCase):
 
     def test_hover_moves_card_and_text_together(self):
         class TextPainter(view.QtGui.QPainter):
-            def drawRoundedRect(self, rect, *args):
-                if rect.width() > 800:
-                    positions["surface"] = self.transform().mapRect(rect)
-                super().drawRoundedRect(rect, *args)
-
             def drawText(self, rect, alignment, text):
                 positions[text] = self.transform().mapRect(rect)
                 super().drawText(rect, alignment, text)
@@ -130,19 +125,30 @@ class ModStyleTests(unittest.TestCase):
         option.rect = view.QtCore.QRect(0, 0, 920, view.CARD_H)
         canvas = view.QtGui.QPixmap(option.rect.size())
         positions = {}
-        with TextPainter(canvas) as painter, patch.object(view.mod_style, "draw_icon") as draw:
-            delegate.paint(painter, option, p.card_model.index(0, 0))
+        def paint_card():
+            positions.clear()
+            canvas.fill(view.QtCore.Qt.transparent)
+            with TextPainter(canvas) as painter:
+                delegate.paint(painter, option, p.card_model.index(0, 0))
+            # 在中线取实际卡片的不透明像素，避免把向下扩展的阴影当成卡片。
+            image = canvas.toImage()
+            x = image.width() // 2
+            rows = [y for y in range(image.height()) if image.pixelColor(x, y).alpha() == 255]
+            self.assertTrue(rows)
+            self.assertEqual(len(rows), view.CARD_H - 8)
+            return rows[0]
+
+        with patch.object(view.mod_style, "draw_icon") as draw:
+            top = paint_card()
             rest = draw.call_args.args[1]
             self.assertIn("Example", positions)
             before = positions.copy()
             delegate.hover_row = 0
             frames = []
             for progress in (.08, .5, 1.0):
-                positions.clear()
                 delegate._hover_frame(progress)
-                delegate.paint(painter, option, p.card_model.index(0, 0))
+                dy = paint_card() - top
                 frames.append(draw.call_args.args[1])
-                dy = positions["surface"].top() - before["surface"].top()
                 self.assertLess(dy, 0)
                 for key, rect in before.items():
                     self.assertEqual(positions[key], rect.translated(0, dy), key)
@@ -152,8 +158,7 @@ class ModStyleTests(unittest.TestCase):
             self.assertGreater(settled.width(), rest.width())
             delegate.hover_row = -1
             delegate._hover_frame(1.0)
-            positions.clear()
-            delegate.paint(painter, option, p.card_model.index(0, 0))
+            self.assertEqual(paint_card(), top)
             self.assertEqual(positions, before)
 
     def test_reverse_hover_continues_both_rows(self):

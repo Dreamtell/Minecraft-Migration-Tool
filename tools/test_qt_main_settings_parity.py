@@ -161,6 +161,20 @@ class DialogThemeAndButtonsTests(_Base):
 
 
 class SettingsNavigationTests(_Base):
+    def test_main_background_selection_also_updates_card_view_backgrounds(self):
+        from ui import qt_card_surface
+        from ui.qt_main import backdrop
+        d = self.dialog()
+        self.assertIn("主窗口和卡片视图共用背景与取景位置", d.bg_pick_btn.toolTip())
+        for path in ("custom-card-backdrop.png", "custom-card-video.mp4", ""):
+            with (self.subTest(path=path),
+                  mock.patch.object(backdrop, "can_load", return_value=True),
+                  mock.patch.object(backdrop, "save_raw_config"),
+                  mock.patch.object(qt_card_surface, "set_background_for_all") as card_bg):
+                d._set_background(path)
+                self.assertEqual(d._cfg["main_bg_image"], path)
+                card_bg.assert_called_once_with(path)
+
     def test_resize_keeps_page_and_long_background_name_does_not_widen_form(self):
         name = "scene" * 38 + ".mp4"
         d = self.dialog(main_bg_image=name)

@@ -12,6 +12,32 @@ from utils import anim
 from utils.helpers import trace_exc
 
 
+_CARD_WINDOWS = weakref.WeakSet()
+
+
+def register_window(win):
+    from ui.qt_main.backdrop import current_path
+    _CARD_WINDOWS.add(win)
+    win.set_card_background(current_path())
+
+
+def _open_windows():
+    """包括未启用 Qt Quick 的放大查看窗口。"""
+    return (win for win in tuple(_CARD_WINDOWS) if isValid(win) and win._alive)
+
+
+def set_background_for_all(path):
+    for win in _open_windows():
+        win.set_card_background(path)
+
+
+def set_offset_for_all(x, y):
+    for win in _open_windows():
+        backdrop = getattr(win, "_card_window_backdrop", None)
+        if backdrop is not None:
+            backdrop.set_offset(x, y)
+
+
 class CardMotion:
     """每格短促起步、匀减速滑停。同向输入叠加，反向立即清掉余速。"""
     _ramp = .014
@@ -127,7 +153,7 @@ def attach(view, pitch, *, surface_type=None):
         scene = QtQuick.QQuickView()
         if QtQuick.QQuickWindow.graphicsApi() == QtQuick.QSGRendererInterface.Direct3D11:
             # 带 alpha 的 D3D11 子窗可由 DirectComposition 合成。普通 HWND 交换链
-            # 嵌入 QWidget 后在部分高刷屏上会隔帧提交。只改这个子窗，底色仍不透明。
+            # 嵌入 QWidget 后在部分高刷屏上会隔帧提交。只改这个子窗。
             fmt = scene.format()
             fmt.setAlphaBufferSize(8)
             scene.setFormat(fmt)
@@ -164,6 +190,7 @@ class Surface(QtCore.QObject):
         self.keys = {}
         self.pointer = None
         self.suspended = False
+        self._wallpaper_fallback = False
         self._first = -1
         self.root.setProperty("pitch", pitch)
         self.root.pulse.connect(view.tick_scroll)
@@ -175,7 +202,23 @@ class Surface(QtCore.QObject):
         scene.setColor(self._background())
 
     def _background(self):
+        if getattr(self.view, "wallpaper", False):
+            return QtGui.QColor(QtCore.Qt.transparent)
         return QtGui.QColor(self.view.itemDelegate().theme["bg"])
+
+    def wallpaper_changed(self):
+        """D3D11 的透明子窗可以直接叠在整窗背景上，其他后端由原视口绘制。"""
+        from PySide6 import QtQuick
+        self._wallpaper_fallback = self.view.wallpaper and not (
+            self.scene.rendererInterface().graphicsApi() == QtQuick.QSGRendererInterface.Direct3D11
+            and self.scene.format().alphaBufferSize() >= 8)
+        self.keys.clear()
+        self._first = -1
+        self.scene.setColor(self._background())
+        if self._wallpaper_fallback:
+            self.widget.hide()
+        elif not self.suspended:
+            self.resume()
 
     def failed(self, *_):
         if isValid(self.widget) and self.view.surface is self:
@@ -196,6 +239,10 @@ class Surface(QtCore.QObject):
                 self.pointer = event.position().toPoint()
             elif t in (QtCore.QEvent.Leave, QtCore.QEvent.Hide):
                 self.pointer = None
+            # 惯性滚动只记录悬停位置，避免底层列表重绘经过的行。按键拖动照常转发。
+            if (t == QtCore.QEvent.MouseMove and not event.buttons()
+                    and getattr(self.view, "CARD_SCROLL", False) and getattr(self.view, "_sw_active", False)):
+                return True
             # 原生窗口和视口坐标一致，交给原来的点击、双击和菜单过滤器。
             if t in (QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonPress,
                      QtCore.QEvent.MouseButtonRelease, QtCore.QEvent.MouseButtonDblClick,
@@ -209,7 +256,8 @@ class Surface(QtCore.QObject):
             self._place()
         elif t == QtCore.QEvent.Hide:
             self.widget.hide()
-        elif t == QtCore.QEvent.Show and obj is self.view.viewport() and not self.suspended:
+        elif (t == QtCore.QEvent.Show and obj is self.view.viewport()
+              and not self.suspended and not self._wallpaper_fallback):
             self._place()
             self.widget.show()
         return False
@@ -227,7 +275,7 @@ class Surface(QtCore.QObject):
 
     def resume(self):
         self.suspended = False
-        if not self.view.viewport().isVisible():
+        if self._wallpaper_fallback or not self.view.viewport().isVisible():
             return
         self._place()
         self.sync()

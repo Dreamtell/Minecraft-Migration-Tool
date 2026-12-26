@@ -79,6 +79,8 @@ class BackdropTest(unittest.TestCase):
         cls.win = cls._make_window()
 
     def setUp(self):
+        # 单个用例单独跑时 test_01 不会先执行；先幂等装上一次，后面的用例才找得到面板层。
+        self.bd.install(self.win, "")
         self.bd.apply_to_all("")      # 每个用例从「没有图」开始
         pump(60)
         self.plain = self.win.grab().toImage()
@@ -188,10 +190,8 @@ class BackdropTest(unittest.TestCase):
             self.assertFalse(ed.viewport().autoFillBackground(), name)
             layer = ed.findChild(QtWidgets.QWidget, "_bdGlassLayer")
             self.assertIsNotNone(layer, "%s 没有面板底子控件" % name)
-            # 从边框内侧开始铺 —— 从 viewport 起点(9,3)铺的话 padding 那圈会露底图
-            g = layer.geometry()
-            self.assertEqual((g.left(), g.top()), (1, 1), name)
-            self.assertGreaterEqual(g.width(), max(0, ed.rect().width() - 2), name)
+            # 同一层画底色和描边，覆盖整个边框盒，包括 viewport 外的 padding。
+            self.assertEqual(layer.geometry(), ed.rect(), name)
         on = _reddish(_grid(self.win.grab().toImage()))
         self.bd._set_panels(self.win, False)      # 临时还原成不透明
         pump(80)
@@ -235,6 +235,41 @@ class BackdropTest(unittest.TestCase):
                 if key.startswith("log_") and key.endswith("_fg"):
                     base = theme["danger_bg"] if key == "log_error_fg" else bg
                     self.assertGreaterEqual(_contrast(color, base), 4.5, (key, base))
+
+    def test_idle_updates_share_only_their_own_video_frame(self):
+        from unittest.mock import patch
+        bd = self.bd.install(self.win, "")
+        button = QtWidgets.QWidget(self.win)
+        other = QtWidgets.QWidget()
+        self.addCleanup(button.deleteLater)
+        self.addCleanup(other.deleteLater)
+        idle = self.bd.update_idle_decoration
+        with (patch.object(bd, "is_video", return_value=True),
+              patch.object(bd, "is_playing", return_value=True) as playing,
+              patch.object(button, "update") as redraw,
+              patch.object(other, "update") as separate):
+            idle(button)
+            idle(button)
+            idle(other)
+            separate.assert_called_once_with()
+            redraw.assert_not_called()
+            bd.videoFrameReady.emit()
+            bd.videoFrameReady.emit()
+            redraw.assert_called_once_with()
+            self.assertFalse(bd._decoration_timer.isActive())
+
+            # 末帧后暂停也要补画，已经销毁的控件不能再访问。
+            removed = QtWidgets.QWidget(self.win)
+            idle(removed)
+            idle(button)
+            removed.deleteLater()
+            QtCore.QCoreApplication.sendPostedEvents(removed, QtCore.QEvent.DeferredDelete)
+            playing.return_value = False
+            pump(70)
+            self.assertEqual(redraw.call_count, 2)
+            self.assertFalse(bd._decorations)
+            idle(button)
+            self.assertEqual(redraw.call_count, 3)
 
     def test_log_video_shows_motion_and_keeps_text_legible(self):
         from unittest.mock import patch

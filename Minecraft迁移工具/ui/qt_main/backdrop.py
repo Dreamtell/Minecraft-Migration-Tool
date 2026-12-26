@@ -421,6 +421,18 @@ def video_playing_for(win) -> bool:
     return any(w is win and bd.is_video() and bd.is_playing() for w, bd, _ in _INSTALLED)
 
 
+def update_idle_decoration(widget):
+    """失焦主窗的待机动画随本窗视频重绘，避免另起一次整窗交换。"""
+    win = widget.window()
+    for window, bd, _ in _INSTALLED:
+        if window is win and bd.is_video() and bd.is_playing():
+            bd._decorations.add(widget)
+            if not bd._decoration_timer.isActive():
+                bd._decoration_timer.start()
+            return
+    widget.update()
+
+
 def is_active_for(win) -> bool:
     """这个窗口自己有没有背景图。
 
@@ -862,9 +874,18 @@ class _VideoWorker(QtCore.QObject):
 class Backdrop(QtWidgets.QWidget):
     """铺满父控件的背景（静态图 / 动图 / 视频）+ 纱。不接收鼠标事件,永远压在兄弟控件最下面。"""
 
+    # GUI 线程准备提交一帧，允许同窗口的小控件把待绘内容并入这次合成。
+    videoFrameReady = QtCore.Signal()
+
     def __init__(self, parent=None, theme=None):
         super().__init__(parent)
         self._theme = dict(theme or {})
+        self._decorations = set()
+        self._decoration_timer = QtCore.QTimer(self)
+        self._decoration_timer.setSingleShot(True)
+        self._decoration_timer.setInterval(24)  # 暂停或低帧率视频仍要刷新装饰
+        self._decoration_timer.timeout.connect(self._flush_decorations)
+        self.videoFrameReady.connect(self._flush_decorations)
         self._path = ""
         self._off = [0, 0]
         # 静态图缓存（保留 _src / _cache / _scaled 供现有逻辑与测试使用）
@@ -893,6 +914,16 @@ class Backdrop(QtWidgets.QWidget):
         self.setAttribute(QtCore.Qt.WA_NoSystemBackground, True)
         self.setAutoFillBackground(False)
         self.setFocusPolicy(QtCore.Qt.NoFocus)
+
+    def _flush_decorations(self):
+        if not self._decorations:
+            return
+        from shiboken6 import isValid
+        self._decoration_timer.stop()
+        for widget in self._decorations:
+            if isValid(widget):
+                widget.update()
+        self._decorations.clear()
 
     # -- 对外 --
     def path(self) -> str:
@@ -1207,6 +1238,7 @@ class Backdrop(QtWidgets.QWidget):
                 self._drop_video_layer()
             else:
                 self._video_layer.request_frame()
+        self.videoFrameReady.emit()
         if self._want_first_frame:
             self._want_first_frame = False
             if not self._should_play():
@@ -1235,6 +1267,7 @@ class Backdrop(QtWidgets.QWidget):
             if img.isNull():
                 return
             self._video_img = img
+            self.videoFrameReady.emit()
             if self._want_first_frame:
                 self._want_first_frame = False
                 # 如果窗口此刻正处于暂停/fx=off 状态，拿到首帧后立刻定格暂停
@@ -1744,8 +1777,8 @@ class _GlassLayer(QtWidgets.QWidget):
     def sync(self):
         host = self.parentWidget()
         if host is not None:
-            # 让开 1px 边框,自己再按内圆角画
-            self.setGeometry(host.rect().adjusted(1, 1, -1, -1))
+            # 与 _EditBorder 共用完整边框盒，绘制时再对齐设备像素。
+            self.setGeometry(host.rect())
 
     def paintEvent(self, event):
         if not _ACTIVE:
@@ -1754,19 +1787,23 @@ class _GlassLayer(QtWidgets.QWidget):
         # 画之前对一次几何比事后修便宜得多。
         host = self.parentWidget()
         if host is not None:
-            want = host.rect().adjusted(1, 1, -1, -1)
+            want = host.rect()
             if want != self.rect():
                 self.setGeometry(want)
-        p = QtGui.QPainter(self)
-        try:
+        from ui.qt_main import look
+        is_log = host is not None and host.objectName() == "logEdit"
+        fill = panel_color(self.window(), log=is_log)
+        with QtGui.QPainter(self) as p:
+            if host is not None and getattr(host, "_bd_border", None) is None:
+                th = getattr(self.window(), "theme", None)
+                focus = isinstance(host, (QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit)) and host.hasFocus()
+                look.draw_physical_rounded_border(p, self.rect(), self._radius,
+                                                  look.entry_border(th, focus), 2 if focus else 1, fill=fill)
+                return
             p.setRenderHint(QtGui.QPainter.Antialiasing, True)
             p.setPen(QtCore.Qt.NoPen)
-            is_log = host is not None and host.objectName() == "logEdit"
-            p.setBrush(panel_color(self.window(), log=is_log))
-            r = QtCore.QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-            p.drawRoundedRect(r, self._radius, self._radius)
-        finally:
-            p.end()
+            p.setBrush(fill)
+            p.drawRoundedRect(look.aligned_panel_rect(p, self.rect()), self._radius, self._radius)
 
 
 class _GlassFitter(QtCore.QObject):
@@ -1774,12 +1811,17 @@ class _GlassFitter(QtCore.QObject):
 
     def __init__(self, host, layer):
         super().__init__(host)
-        self._host = host
         self._layer = layer
 
     def eventFilter(self, obj, ev):
-        if obj is self._host and ev.type() in (QtCore.QEvent.Resize, QtCore.QEvent.Show):
+        # 过滤器只装在宿主和它的 viewport 上。析构时不能再查询宿主的 viewport。
+        t = ev.type()
+        if t in (QtCore.QEvent.Resize, QtCore.QEvent.Show):
             self._layer.sync()
+            self._layer.update()
+        elif t in (QtCore.QEvent.FocusIn, QtCore.QEvent.FocusOut, QtCore.QEvent.StyleChange,
+                   QtCore.QEvent.PaletteChange, QtCore.QEvent.DevicePixelRatioChange):
+            self._layer.update()
         return False
 
 
@@ -1792,6 +1834,9 @@ def _ensure_glass(wdg, radius):
         # 用普通属性而不是 setProperty:QVariant 存 Qt 对象时 Python 包装可能被回收
         wdg._bd_glass = layer
         wdg._bd_glass_fit = _GlassFitter(wdg, layer)
+        vp = wdg.viewport() if hasattr(wdg, "viewport") else None
+        if vp is not None:
+            vp.installEventFilter(wdg._bd_glass_fit)
         # 必须真的装上：只建不装的话面板底只在创建那一刻 sync 一次，
         # 之后窗口/列表变宽变高就露着半条没压暗的图（用户看到的就是
         # 「灰色背景没覆盖全」——2026-12-06 报的清单+执行日志都这样）。
@@ -1808,6 +1853,9 @@ def _drop_glass(wdg):
     if fit is not None:
         try:
             wdg.removeEventFilter(fit)
+            vp = wdg.viewport() if hasattr(wdg, "viewport") else None
+            if vp is not None:
+                vp.removeEventFilter(fit)
         except Exception:
             pass
         # fit 的父对象就是这个控件,不删就永远挂在原地:设置里每来一轮
@@ -1876,7 +1924,7 @@ def _set_panels(win, on):
                     wdg.setStyleSheet("%s { background: transparent; }" % cls)
                     vp.setAutoFillBackground(False)
                     vp.setStyleSheet("background: transparent;")
-                    _ensure_glass(wdg, max(1, _radius_of(wdg) - 1))
+                    _ensure_glass(wdg, max(1, _radius_of(wdg)))
                 else:
                     wdg.setStyleSheet("%s { background: %s; border-radius: %dpx; }"
                                       % (cls, fill, _ENTRY_RADIUS))
@@ -1945,6 +1993,9 @@ def apply_to_all(path):
         bd.sync_from_window()
         bd.update()
     _refresh_active()
+    # 放大查看有独立的卡片合成层，不在主窗的 _INSTALLED 里。
+    from ui.qt_card_surface import set_background_for_all
+    set_background_for_all(path)
 
 
 def set_offset_all(x, y):
@@ -1961,6 +2012,8 @@ def set_offset_all(x, y):
             pass
         bd.set_offset(x, y)
         bd.update()
+    from ui.qt_card_surface import set_offset_for_all
+    set_offset_for_all(x, y)
 
 
 def apply_offset(x, y):

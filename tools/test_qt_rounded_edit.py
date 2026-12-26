@@ -183,5 +183,143 @@ class RoundedEditTests(unittest.TestCase):
         self.assertEqual(before[1], after[1])
 
 
+class ListEditBorderTests(unittest.TestCase):
+    """清单 QTextEdit 的聚焦框同样必须是整设备像素：失焦 1、聚焦 2。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.qt_main.window import ListEdit
+        cls.ListEdit = ListEdit
+
+    def setUp(self):
+        from ui.qt_main import look
+        self.host = QtWidgets.QWidget()
+        self.host.setObjectName("listProbeHost")
+        self.host.theme = LIGHT_THEME
+        self.host.setStyleSheet(
+            look.build_qss(LIGHT_THEME)
+            + "QWidget#listProbeHost { background: %s; }" % LIGHT_THEME["bg"])
+        lay = QtWidgets.QVBoxLayout(self.host)
+        lay.setContentsMargins(10, 10, 10, 10)
+        self.edit = self.ListEdit(parent=self.host)
+        self.edit.setObjectName("modListEdit")
+        self.edit.setPlainText("alpha.jar\nbeta.jar")
+        lay.addWidget(self.edit)
+        self.host.resize(360, 180)
+        self.host.show()
+        self.edit.setFocus()
+        pump(80)
+
+    def tearDown(self):
+        self.host.hide()
+        self.host.deleteLater()
+        pump(20)
+
+    @staticmethod
+    def _edges(img, border_hex, bg_hex):
+        fg = QtGui.QColor(border_hex).getRgb()[:3]
+        bg = QtGui.QColor(bg_hex).getRgb()[:3]
+
+        def cov(x, y):
+            return _coverage(QtGui.QColor(img.pixel(x, y)).getRgb(), fg, bg)
+
+        W, H = img.width(), img.height()
+        midx, midy = W // 2, H // 2
+        return {
+            "left": sum(cov(x, midy) for x in range(8)),
+            "right": sum(cov(W - 1 - x, midy) for x in range(8)),
+            "top": sum(cov(midx, y) for y in range(8)),
+            "bottom": sum(cov(midx, H - 1 - y) for y in range(8)),
+        }
+
+    def _img(self):
+        pump(80)
+        return self.edit.grab().toImage().convertToFormat(QtGui.QImage.Format_ARGB32)
+
+    def test_focused_list_edit_border_is_two_physical_pixels(self):
+        img = self._img()
+        edges = self._edges(img, "#4a90d9", LIGHT_THEME["text_bg"])
+        for side, got in edges.items():
+            self.assertAlmostEqual(got, 2, delta=0.12,
+                                   msg="聚焦时 %s 边应为 2 个设备像素，实测 %.2f（%s）"
+                                       % (side, got, edges))
+
+    def test_unfocused_list_edit_border_is_one_physical_pixel(self):
+        self.edit.clearFocus()
+        self.host.setFocus()
+        pump(80)
+        img = self._img()
+        edges = self._edges(img, "#c8c8c8", LIGHT_THEME["text_bg"])
+        for side, got in edges.items():
+            self.assertAlmostEqual(got, 1, delta=0.12,
+                                   msg="失焦时 %s 边应为 1 个设备像素，实测 %.2f（%s）"
+                                       % (side, got, edges))
+
+
+class PanelPixelTests(unittest.TestCase):
+    """从父窗口取样。单独 grab 编辑器会丢掉它在 backing store 里的小数偏移。"""
+
+    def test_panel_fill_ends_at_the_highlight_on_all_four_sides(self):
+        from ui.qt_main import backdrop
+        from ui.qt_main.rounded_edit import RoundedLineEdit
+        from ui.qt_main.window import ListEdit, LogEdit
+        from ui.qt_main import look
+        from utils.theme import DARK_THEME
+
+        host = QtWidgets.QMainWindow()
+        self.addCleanup(host.deleteLater)
+        self.addCleanup(host.close)
+        host.theme = DARK_THEME
+        host.setStyleSheet(look.build_qss(host.theme))
+        host.setCentralWidget(QtWidgets.QWidget())
+        parent = host.centralWidget()
+        host.resize(260, 165)
+        entries = (ListEdit(parent=parent), LogEdit(parent=parent),
+                   RoundedLineEdit(theme=host.theme, parent=parent))
+        for edit, name in zip(entries, ("modListEdit", "logEdit", "pathEdit")):
+            edit.setObjectName(name)
+            edit.hide()
+        picture = QtGui.QImage(32, 32, QtGui.QImage.Format_RGB32)
+        picture.fill(QtGui.QColor("#efacbd"))
+        path = os.path.join(_tmp.name, "panel.png")
+        self.assertTrue(picture.save(path))
+        backdrop.install(host, path)
+        self.addCleanup(backdrop.uninstall, host)
+        host.show()
+        host.activateWindow()
+        pump(30)
+        for edit in entries:
+            edit.show()
+            for focused in (True, False):
+                (edit if focused else host).setFocus()
+                APP.processEvents()
+                self.assertEqual(edit.hasFocus(), focused)
+                color = look.entry_border(host.theme, focused)
+                width = 2 if focused else 1
+                for i in range(4):
+                    edit.setGeometry(9 + i, 11 + i, 197 + i, 89 + i)
+                    APP.processEvents()
+                    img = host.grab().toImage()
+                    scale = img.devicePixelRatio()
+                    start = edit.mapTo(host, QtCore.QPoint())
+                    end = start + QtCore.QPoint(edit.width(), edit.height())
+                    l, t = (start * scale).toTuple()
+                    r, b = (end * scale).toTuple()
+                    x, y = (l + r) // 2, (t + b) // 2
+                    for edge, dx, dy, ax, ay in (
+                            ("top", 0, 1, x, t), ("bottom", 0, -1, x, b - 1),
+                            ("left", 1, 0, l, y), ("right", -1, 0, r - 1, y)):
+                        with self.subTest(edit=edit.objectName(), focus=focused,
+                                          offset=i, edge=edge, dpr=scale):
+                            def sample(n):
+                                return img.pixelColor(ax + n * dx, ay + n * dy).name()
+
+                            self.assertEqual(sample(-1), sample(-3))
+                            self.assertEqual([sample(n) for n in range(width)], [color] * width)
+                            self.assertEqual(sample(width), sample(width + 1))
+                            self.assertNotIn(sample(width), (color, sample(-1)))
+            edit.hide()
+
+
 if __name__ == "__main__":
     unittest.main()

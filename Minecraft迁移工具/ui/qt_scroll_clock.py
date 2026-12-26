@@ -9,9 +9,14 @@ from utils import anim
 
 
 def main_list_scrolling(window):
-    """只让本窗口的空闲动效让路，不能根据全进程的滚动状态判断。"""
+    """只有本窗口里会触发 QWidget 合成的滚动才需要给前景让帧。"""
+    cards = getattr(window, "cards", None)
+    if getattr(cards, "_sw_active", False):
+        surface = getattr(cards, "surface", None)
+        if surface is None or surface.widget.isHidden():
+            return True
     return any(getattr(getattr(window, name, None), "_sw_active", False)
-               for name in ("mod_text", "config_text", "extra_text", "log_text"))
+               for name in ("mod_text", "config_text", "extra_text", "log_text", "table"))
 
 
 def _waitable_timer(parent):
