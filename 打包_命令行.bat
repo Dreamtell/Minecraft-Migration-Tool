@@ -21,24 +21,30 @@ rem         打包_命令行.bat nopause         (no pause, for scripts)
 rem         打包_命令行.bat keyonly         (only write/refresh the built-in key)
 rem         打包_命令行.bat keyonly nopause
 rem
-rem  Built-in CurseForge API key (see utils/secrets.py):
-rem    The key is NEVER in this repository. It is injected at build time
-rem    from the env var MCTOOL_CF_KEY by 生成内置Key.py into a gitignored
-rem    module (Minecraft迁移工具\utils\_build_seed.py), stored as an
-rem    obfuscated BLOB (XOR + base64) so that `strings` on the built exe
-rem    does not reveal it. That is NOT encryption - see utils/secrets.py.
-rem    The Git URL a reviewer clicks therefore stays clean, while the
-rem    released exe ships with a working default.
-rem    Set it for one build:
-rem        set MCTOOL_CF_KEY=your-key-here
+rem  Built-in CurseForge settings (see utils/secrets.py):
+rem    Nothing secret is EVER in this repository. Two kinds of values can be
+rem    injected at build time from env vars by 生成内置Key.py into a gitignored
+rem    module (Minecraft迁移工具\utils\_build_seed.py), stored as obfuscated
+rem    BLOBs (XOR + base64) so that `strings` on the built exe does not reveal
+rem    them. That is NOT encryption - see utils/secrets.py.
+rem    1) MCTOOL_CF_KEY - a raw CurseForge API key. Maintainer's private build
+rem       only. A key is issued to a person, so baking one into a distributed
+rem       .exe hands the same credential to every downloader (shared quota, no
+rem       attribution, gets throttled or revoked). Do NOT distribute such a build.
+rem    2) MCTOOL_CF_PROXY_URL + MCTOOL_CF_PROXY_TOKEN - Cloudflare Worker proxy
+rem       URL and APP_TOKEN. Safe to ship in a release build: the real CurseForge
+rem       key stays in the Worker's Secret, the app only sends APP_TOKEN in a
+rem       request header (X-MCT-App-Token). The Worker whitelists just
+rem       /mods/search and /mods/{id}/files. The app is open source, so the token
+rem       can be extracted by anyone who cares; it only stops casual abuse.
+rem       Set BOTH vars; setting only one injects neither.
+rem    Set them for one build:
+rem        set MCTOOL_CF_PROXY_URL=https://xxx.workers.dev
+rem        set MCTOOL_CF_PROXY_TOKEN=your-app-token
+rem        set MCTOOL_CF_KEY=your-key-here        (optional, private build only)
 rem        打包_命令行.bat
-rem    Not set -> the build has no built-in key; users can still paste
+rem    Not set -> the build has no built-in key/proxy; users can still paste
 rem    their own key in Settings -> Migration & Categories.
-rem    ! RELEASES SHIP WITHOUT A KEY. The built-in path exists only so the
-rem    maintainer can make a private build for their own machine - a key is
-rem    issued to a person, so baking one into a distributed .exe hands the same
-rem    credential to every downloader (shared quota, no attribution, and it gets
-rem    throttled or revoked). Do not distribute a build made with MCTOOL_CF_KEY set.
 rem ============================================================
 set "ROOT=%~dp0"
 set "PROJ=%ROOT%Minecraft迁移工具"
@@ -65,9 +71,10 @@ if not defined KEYONLY (
   )
 )
 
-rem ---- inject (or clear) the built-in CurseForge key ----
-rem The helper writes an obfuscated BLOB from MCTOOL_CF_KEY, or deletes a stale
-rem seed file when the variable is not set (so a previous build can never leak
+rem ---- inject (or clear) the built-in CurseForge key / proxy defaults ----
+rem The helper writes obfuscated BLOBs from MCTOOL_CF_KEY and
+rem MCTOOL_CF_PROXY_URL / MCTOOL_CF_PROXY_TOKEN, or deletes a stale
+rem seed file when none of them are set (so a previous build can never leak
 rem into this one). It also self-checks that encode/decode round-trips.
 py -3.12 "%ROOT%生成内置Key.py"
 if errorlevel 1 echo [key] WARNING: key injection failed -- continuing anyway

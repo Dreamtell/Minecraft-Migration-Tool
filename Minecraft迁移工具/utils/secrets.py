@@ -58,6 +58,15 @@ ENV_KEY = "MCTOOL_CURSEFORGE_KEY"
 ENV_BUILD_KEY = "MCTOOL_CF_KEY"
 FIELD = "curseforge_api_key"
 
+# Cloudflare 中转（可选）：真实 CurseForge Key 只存在 Worker 的 Secret 里，
+# 程序只拿着中转地址 + APP_TOKEN 去问中转，本地可以完全不存 CF Key。
+# 配置优先级：环境变量 > 本地密钥文件里同名字段 > 打包时注入的内置默认值
+# （env 排前面是为了自动化/测试能临时覆盖；内置默认值让发布版开箱即用）。
+ENV_PROXY_URL = "MCTOOL_CF_PROXY_URL"
+ENV_PROXY_TOKEN = "MCTOOL_CF_PROXY_TOKEN"
+FIELD_PROXY_URL = "curseforge_proxy_url"
+FIELD_PROXY_TOKEN = "curseforge_proxy_token"
+
 # 构建时注入的"内置 Key"：
 #   · 源码仓库里**永远没有真值** —— 那是个占位文件，由打包脚本在构建那一刻从本机
 #     环境变量生成，且已被 .gitignore 挡住（审核人要点的 Git URL 上干干净净）；
@@ -72,9 +81,12 @@ FIELD = "curseforge_api_key"
 # 搜不到东西。**再强调一次这不是加密** —— 仓库是开源的，_解() 就在下面，
 # 谁愿意读一眼代码就能还原。它挡的是"搜一下就完事"的那一档。
 try:
-    from utils._build_seed import BLOB as _BUILTIN_BLOB          # noqa: F401
+    from utils import _build_seed as _seed                 # noqa: F401
 except Exception:
-    _BUILTIN_BLOB = ""
+    _seed = None
+_BUILTIN_BLOB = getattr(_seed, "BLOB", "") if _seed else ""
+_BUILTIN_PROXY_URL_BLOB = getattr(_seed, "PROXY_URL_BLOB", "") if _seed else ""
+_BUILTIN_PROXY_TOKEN_BLOB = getattr(_seed, "PROXY_TOKEN_BLOB", "") if _seed else ""
 
 # 内置 key 的混淆用的固定盐（改它会让旧构建解不出来，别乱动）
 _SEED_MASK = "MinecraftMigrateTool/builtin-seed-v1::"
@@ -82,7 +94,7 @@ _SEED_MASK = "MinecraftMigrateTool/builtin-seed-v1::"
 MASK = "***"
 # 兜底：key 被写进 header 文本或查询串时也要认出来（防的是"以后有人图省事这么写"）。
 # 值太短或有中文的不动它 —— 免得把"请在设置里填 api_key: 你的密钥"这种说明文字抹了。
-_RE_HEADER = re.compile(r"(?i)((?:x-api-key|api[-_]?key)\s*[:=]\s*)([^\s,;'\"&]+)")
+_RE_HEADER = re.compile(r"(?i)((?:x-api-key|x-mct-app-token|api[-_]?key)\s*[:=]\s*)([^\s,;'\"&]+)")
 _RE_QUERY = re.compile(r"(?i)((?:api[-_]?key|cf[-_]?key)=)([^\s&'\"]+)")
 
 
@@ -145,17 +157,87 @@ def 打包用_编码(key):
 
 # 内置 key：从构建时生成的那份 BLOB 还原出来（文件不在就是空）
 BUILTIN_KEY = _解(_BUILTIN_BLOB)
+# 内置中转默认值（发布版开箱即用）：同样来自构建时的 _build_seed.py；
+# 它不是 CurseForge Key —— 真实 Key 只在 Worker 的 Secret 里，这里只是
+# Worker 地址 + APP_TOKEN。程序开源、exe 可反编译，它挡不住有心人，只挡顺手滥用。
+BUILTIN_PROXY_URL = _解(_BUILTIN_PROXY_URL_BLOB)
+BUILTIN_PROXY_TOKEN = _解(_BUILTIN_PROXY_TOKEN_BLOB)
+
+
+def _读全部字段():
+    """读密钥文件的全部字段（文件不存在/损坏返回空 dict）。"""
+    try:
+        data = json.loads(SECRET_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def _从文件读字段(field):
+    return clean(_读全部字段().get(field) or "")
 
 
 def _从文件读():
     """读用户自己填的那份（文件不存在或读坏了都算空）。"""
-    try:
-        data = json.loads(SECRET_FILE.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            return clean(data.get(FIELD) or "")
-    except Exception:
-        pass
-    return ""
+    return _从文件读字段(FIELD)
+
+
+def _代理值(env名, field, 内置=""):
+    """中转配置：环境变量 > 密钥文件同名字段 > 构建时注入的内置默认值。"""
+    值 = clean(os.environ.get(env名) or "")
+    if 值:
+        return 值
+    值 = _从文件读字段(field)
+    if 值:
+        return 值
+    return clean(内置 or "")
+
+
+def get_proxy_url():
+    """Cloudflare 中转地址（带尾斜杠也统一去掉，方便后面拼路径）。"""
+    return _代理值(ENV_PROXY_URL, FIELD_PROXY_URL, BUILTIN_PROXY_URL).rstrip("/")
+
+
+def get_proxy_token():
+    """中转的 APP_TOKEN（只在调中转时放进请求头，其他地方一律脱敏）。"""
+    return _代理值(ENV_PROXY_TOKEN, FIELD_PROXY_TOKEN, BUILTIN_PROXY_TOKEN)
+
+
+def get_proxy_config():
+    """返回 (中转地址, APP_TOKEN)；没配全就给空串，调用方按 has_proxy() 判断。"""
+    return get_proxy_url(), get_proxy_token()
+
+
+def _代理单项来源(env名, field):
+    if clean(os.environ.get(env名) or ""):
+        return "环境变量"
+    if _从文件读字段(field):
+        return "用户设置"
+    return "内置"
+
+
+def proxy_source():
+    """中转配置从哪儿来：环境变量 / 用户设置 / 内置 / 空字符串。
+
+    只要地址或 TOKEN 有一半是用户自己配的，就算用户配置（内置默认值只是兜底）。
+    """
+    if not has_proxy():
+        return ""
+    url_src = _代理单项来源(ENV_PROXY_URL, FIELD_PROXY_URL)
+    tok_src = _代理单项来源(ENV_PROXY_TOKEN, FIELD_PROXY_TOKEN)
+    if "环境变量" in (url_src, tok_src):
+        return "环境变量"
+    if "用户设置" in (url_src, tok_src):
+        return "用户设置"
+    return "内置"
+
+
+def has_proxy():
+    """中转地址和 APP_TOKEN 都有才算配好（只配一半当没配，免得半路 401 让用户猜）。"""
+    url, tok = get_proxy_config()
+    return bool(url and tok)
 
 
 def get_key(默认=""):
@@ -195,6 +277,11 @@ def has_key():
     return bool(get_key())
 
 
+def has_user_key():
+    """用户自己配的 key（密钥文件或环境变量），不含构建时内置的那把。"""
+    return key_source() in ("用户设置", "环境变量")
+
+
 def set_key(raw):
     """保存 key（空字符串 = 删除）。返回 True/False。
 
@@ -206,9 +293,11 @@ def set_key(raw):
         return clear_key()
     try:
         SECRET_FILE.parent.mkdir(parents=True, exist_ok=True)
+        数据 = _读全部字段()
+        数据[FIELD] = 值
         fd = os.open(str(SECRET_FILE), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({FIELD: 值}, f, ensure_ascii=False, indent=2)
+            json.dump(数据, f, ensure_ascii=False, indent=2)
         try:
             os.chmod(SECRET_FILE, 0o600)
         except Exception:
@@ -220,9 +309,25 @@ def set_key(raw):
 
 
 def clear_key():
-    """删掉密钥文件。"""
+    """只删掉 CurseForge Key 本身；中转字段留着（文件里还有 TOKEN/URL 时不能连坐删掉）。
+
+    文件里只剩 Key 一个字段时按老行为删整个文件，
+    和"清掉 Key 就什么都不剩"的预期一致。
+    """
     try:
-        if SECRET_FILE.exists():
+        数据 = _读全部字段()
+        if FIELD in 数据:
+            del 数据[FIELD]
+        if 数据:
+            SECRET_FILE.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(SECRET_FILE), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(数据, f, ensure_ascii=False, indent=2)
+            try:
+                os.chmod(SECRET_FILE, 0o600)
+            except Exception:
+                pass
+        elif SECRET_FILE.exists():
             SECRET_FILE.unlink()
         _缓存["值"] = None
         return True
@@ -260,7 +365,10 @@ def redact(text, *额外):
         return "<无法显示的文本>"
     if not s:
         return s
-    for k in [get_key()] + [clean(x) for x in 额外 if x]:
+    # 快路径候选只读 env 里的 TOKEN（每行读盘太贵）；密钥文件里的 TOKEN 靠
+    # _RE_HEADER 的 ``x-mct-app-token`` 规则和调用点传入的额外值兜住。
+    候选 = [get_key(), clean(os.environ.get(ENV_PROXY_TOKEN) or "")]
+    for k in 候选 + [clean(x) for x in 额外 if x]:
         if k and len(k) >= 6 and k in s:
             s = s.replace(k, MASK)
     # 快路径：没有 "key" 字样就不必扫正则（log() 每行都走这里，省一点是一点）
@@ -270,10 +378,13 @@ def redact(text, *额外):
     return s
 
 
-def redact_exc(exc):
-    """异常 → 脱敏后的单行说明（异常里最可能夹着 URL / 请求头）。"""
+def redact_exc(exc, *额外):
+    """异常 → 脱敏后的单行说明（异常里最可能夹着 URL / 请求头）。
+
+    ``额外`` 用来把调用点手里的凭据也纳入打码（比如还没落进缓存的中转 TOKEN）。
+    """
     try:
-        return redact("%s: %s" % (type(exc).__name__, exc))
+        return redact("%s: %s" % (type(exc).__name__, exc), *额外)
     except Exception:
         from utils import i18n
         return i18n.trp("请求失败（细节已省略）")
@@ -297,6 +408,9 @@ def scrub_obj(值):
 def status_text():
     """设置页那一行状态（不含 key 本身，只说"从哪儿来的 + 末 4 位 + 指纹"）。"""
     from utils import i18n
+    if has_proxy() and (proxy_source() != "内置" or not has_user_key()):
+        return i18n.trf("已配 Cloudflare 中转（指纹 {fp}）—— CurseForge 搜索走中转，不用填 Key",
+                        fp=fingerprint(get_proxy_token()))
     if not has_key():
         return i18n.tr("未设置 —— 联网搜索仍然走 Modrinth，功能不受影响")
     前缀 = {"用户设置": "你自己填的",

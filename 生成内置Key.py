@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
-"""构建时把 MCTOOL_CF_KEY 写成 `Minecraft迁移工具/utils/_build_seed.py`。
+"""构建时把 MCTOOL_CF_KEY 与 CurseForge 中转默认值写成
+`Minecraft迁移工具/utils/_build_seed.py`。
 
 由 `打包_命令行.bat` 调用（也可以手动跑）：
 
     set MCTOOL_CF_KEY=你的key
+    set MCTOOL_CF_PROXY_URL=https://xxx.workers.dev
+    set MCTOOL_CF_PROXY_TOKEN=48位随机串
     python 生成内置Key.py
 
 写进去的**不是明文** —— 是 `utils.secrets.打包用_编码()` 编出来的 BLOB（XOR + base64），
@@ -12,8 +15,15 @@
 ⚠ 这不是加密：算法和盐都写在 utils/secrets.py 里、仓库也是公开的，读一眼代码就能还原。
 它挡的只是"搜一下就完事"的那一档，别把安全性寄托在它上面（详见 secrets.py 顶部）。
 
-没设 MCTOOL_CF_KEY 时会把旧文件删掉，也就是构建出一个"没有内置 key"的包 ——
-那种包要用户在设置里自己填 key 才能用 CurseForge。
+两类值：
+  · MCTOOL_CF_KEY        内置 CurseForge Key —— 只给维护者私有构建，**不要分发**；
+  · MCTOOL_CF_PROXY_URL + MCTOOL_CF_PROXY_TOKEN
+                          内置 Cloudflare 中转默认值 —— 可以随发布版分发：
+                          真实 Key 只存在 Worker 的 Secret 里，这里只是 Worker 地址
+                          和 APP_TOKEN（程序开源，它本来就能被反编译出来，只挡顺手滥用）。
+两个中转变量要一起设；只设一个视为没配，不注入。
+
+都没设时会把旧文件删掉，也就是构建出一个"既没有内置 key 也没有内置中转"的包。
 """
 import os
 import sys
@@ -27,33 +37,67 @@ sys.path.insert(0, str(项目))
 
 头部 = (
     "# 构建时自动生成，**不要提交**（已在 .gitignore 里）。\n"
-    "# 内容是内置 CurseForge API Key 的混淆形态，解码见 utils/secrets.py 的 _解()。\n"
-    "# 生成者：仓库根的 生成内置Key.py（打包_命令行.bat 会调它）；源头：环境变量 MCTOOL_CF_KEY。\n"
+    "# 内容是内置 CurseForge Key / 中转默认值的混淆形态，解码见 utils/secrets.py 的 _解()。\n"
+    "# 生成者：仓库根的 生成内置Key.py（打包_命令行.bat 会调它）；源头：环境变量\n"
+    "# MCTOOL_CF_KEY / MCTOOL_CF_PROXY_URL / MCTOOL_CF_PROXY_TOKEN。\n"
 )
 
 
-def main():
-    key = (os.environ.get("MCTOOL_CF_KEY") or "").strip()
-    if not key:
-        if 种子文件.exists():
-            种子文件.unlink()
-            print("[key] MCTOOL_CF_KEY 没设 —— 已删掉旧的 _build_seed.py")
-        else:
-            print("[key] MCTOOL_CF_KEY 没设 —— 这次构建不含内置 key")
-        return 0
+def 组装种子(key="", proxy_url="", proxy_token=""):
+    """返回 (种子文件文本, 摘要文字)；什么都没配返回 ("", "")。
+
+    每一段编码后都自检能解回原样，对不上就抛异常 —— 宁可不出包，
+    也别出一个"key/中转永远无效"的包。
+    """
     from utils import secrets                     # 编码/解码全项目只有这一份实现
-    try:
+    key = secrets.clean(key)
+    proxy_url = secrets.clean(proxy_url).rstrip("/")
+    proxy_token = secrets.clean(proxy_token)
+    行 = []
+    摘要 = []
+    if key:
         blob = secrets.打包用_编码(key)
+        if not blob or secrets._解(blob) != key:
+            raise ValueError("key 编码/解码自检失败")
+        行.append('BLOB = "%s"' % blob)
+        摘要.append("key 指纹 %s" % secrets.fingerprint(key))
+    if proxy_url and proxy_token:
+        url_blob = secrets.打包用_编码(proxy_url)
+        tok_blob = secrets.打包用_编码(proxy_token)
+        if not url_blob or secrets._解(url_blob) != proxy_url:
+            raise ValueError("中转地址编码/解码自检失败")
+        if not tok_blob or secrets._解(tok_blob) != proxy_token:
+            raise ValueError("中转 token 编码/解码自检失败")
+        行.append('PROXY_URL_BLOB = "%s"' % url_blob)
+        行.append('PROXY_TOKEN_BLOB = "%s"' % tok_blob)
+        摘要.append("中转 token 指纹 %s" % secrets.fingerprint(proxy_token))
+    if not 行:
+        return "", ""
+    return 头部 + "\n".join(行) + "\n", "，".join(摘要)
+
+
+def main():
+    from utils import secrets
+    key = os.environ.get("MCTOOL_CF_KEY") or ""
+    url = secrets.clean(os.environ.get("MCTOOL_CF_PROXY_URL") or "").rstrip("/")
+    tok = secrets.clean(os.environ.get("MCTOOL_CF_PROXY_TOKEN") or "")
+    if bool(url) != bool(tok):
+        print("[proxy] MCTOOL_CF_PROXY_URL 和 MCTOOL_CF_PROXY_TOKEN 必须一起设 —— 这次不注入中转默认值")
+        url = tok = ""
+    try:
+        文本, 摘要 = 组装种子(key, url, tok)
     except Exception as e:
         print("[key] 编码失败：%s" % (e,))
         return 1
-    # 自检：编出来必须能解回原样，否则宁可不出包也别出一个"key 永远无效"的包
-    if not blob or secrets._解(blob) != secrets.clean(key):
-        print("[key] 自检失败：编码/解码对不上，没有写文件")
-        return 1
-    种子文件.write_text(头部 + 'BLOB = "%s"\n' % blob, encoding="utf-8")
-    print("[key] 内置 key 已写入 utils/%s（指纹 %s，长度 %d，明文搜不到）"
-          % (种子文件.name, secrets.fingerprint(key), len(secrets.clean(key))))
+    if not 文本:
+        if 种子文件.exists():
+            种子文件.unlink()
+            print("[key] MCTOOL_CF_KEY 与中转变量都没设 —— 已删掉旧的 _build_seed.py")
+        else:
+            print("[key] MCTOOL_CF_KEY 与中转变量都没设 —— 这次构建不含内置 key/中转")
+        return 0
+    种子文件.write_text(文本, encoding="utf-8")
+    print("[key] 已写入 utils/%s（%s，明文搜不到）" % (种子文件.name, 摘要))
     return 0
 
 

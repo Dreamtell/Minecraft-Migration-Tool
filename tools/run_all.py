@@ -177,6 +177,8 @@ def 建环境(模块):
     环境.pop("MCTOOL_MAIN", None)              # 别把开发者的 Qt/Tk 选择带进去
     环境.pop("MCTOOL_CURSEFORGE_KEY", None)    # 密钥绝不外泄给子进程
     环境.pop("MCTOOL_CF_KEY", None)            # 打包脚本用的同性质 key，一并清掉
+    环境.pop("MCTOOL_CF_PROXY_URL", None)      # 中转默认值也别带进测试子进程
+    环境.pop("MCTOOL_CF_PROXY_TOKEN", None)
     return 环境
 
 

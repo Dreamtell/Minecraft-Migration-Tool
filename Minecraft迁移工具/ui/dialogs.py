@@ -1281,11 +1281,10 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
                 results.extend(search_modrinth(q, limit=8, mc_version=mc, loader=loader))
             except Exception as e:
                 错误.append(trp("Modrinth：{0}", e))
-            # 再搜 CurseForge（只有配了 Key 才搜；没 Key 就静默跳过，不打扰用户）
+            # 再搜 CurseForge（配了 Key 或中转才搜；都没有就静默跳过，不打扰用户）
             try:
-                from utils import secrets
-                if secrets.get_key():
-                    from core.mod_search import search_curseforge
+                from core.mod_search import curseforge_available, search_curseforge
+                if curseforge_available():
                     results.extend(search_curseforge(q, limit=8, mc_version=mc,
                                                      loader=loader))
                 else:

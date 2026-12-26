@@ -534,6 +534,12 @@ def tag_cache_size():
 #   3. **不落盘缓存**：ToS 3.1 明确禁止 save or cache API 数据，所以这里一次请求一次结果。
 #      （Modrinth 那套本地分类缓存保持原样，那是另一家的公开接口，不受这条约束。）
 # 另外：所有请求都是"用户点了搜索/详情"才发，没有后台轮询、没有批量爬。
+# 中转模式（可选）：配了 ``MCTOOL_CF_PROXY_URL`` + ``MCTOOL_CF_PROXY_TOKEN``
+# （或密钥文件里的 ``curseforge_proxy_url`` / ``curseforge_proxy_token`` 字段）时，
+# 请求改发往自建 Cloudflare Worker，真实 Key 只存在 Worker 的 Secret 里、
+# 程序只带 APP_TOKEN（``X-MCT-App-Token`` 请求头）。优先级：显式传入的 key
+# （设置页测未保存的 Key）> 中转 > 本地保存的 Key 直连。Worker 端只放行
+# ``/mods/search`` 与 ``/mods/{id}/files`` 两个接口，其余一律拒绝。
 CURSEFORGE_API = "https://api.curseforge.com/v1"
 CURSEFORGE_GAME_ID = 432          # 432 = Minecraft
 CURSEFORGE_MOD_CLASS = 6          # classId 6 = Mods
@@ -547,9 +553,9 @@ class CurseForgeNoKey(RuntimeError):
 
 
 def curseforge_available():
-    """配了 key 没有（界面据此决定显不显示 CurseForge 那一栏）。"""
+    """配了 key 或中转没有（界面据此决定显不显示 CurseForge 那一栏）。"""
     from utils import secrets
-    return secrets.has_key()
+    return secrets.has_key() or secrets.has_proxy()
 
 
 def _cf_get(路径, 参数=None, timeout=15, key=None):
@@ -559,24 +565,40 @@ def _cf_get(路径, 参数=None, timeout=15, key=None):
     请求信息，不能直接扔给界面或日志。
     """
     from utils import secrets
-    k = secrets.clean(key) if key is not None else secrets.get_key()
-    if not k:
-        raise CurseForgeNoKey(trp("未设置 CurseForge API Key"))
-    url = CURSEFORGE_API + 路径
+    显式 = secrets.clean(key) if key is not None else ""
+    代理地址, 代理令牌 = secrets.get_proxy_config()
+    走代理 = False
+    if 显式:
+        # 设置页测"还没保存"的输入框内容时走这条：只带这把 Key 直连官方，不经中转。
+        凭据头, 凭据值, 基址 = "x-api-key", 显式, CURSEFORGE_API
+    elif secrets.has_proxy() and (secrets.proxy_source() != "内置" or not secrets.has_user_key()):
+        # 用户自己配的中转优先；内置中转只是默认值，用户填了自己的 Key 就用用户的 Key。
+        if not 代理地址.startswith("https://"):
+            raise RuntimeError(trp(
+                "中转地址必须以 https:// 开头（当前：{0}），请检查 MCTOOL_CF_PROXY_URL",
+                secrets.redact(代理地址, 代理令牌)))
+        走代理 = True
+        凭据头, 凭据值, 基址 = "X-MCT-App-Token", 代理令牌, 代理地址
+    else:
+        凭据值 = secrets.get_key()
+        if not 凭据值:
+            raise CurseForgeNoKey(trp("未设置 CurseForge API Key"))
+        凭据头, 基址 = "x-api-key", CURSEFORGE_API
+    url = 基址 + 路径
     if 参数:
         url += "?" + urllib.parse.urlencode(参数)
     req = urllib.request.Request(url, headers={
-        "x-api-key": k,                      # ← 全项目唯一一处把 key 交出去的地方
+        凭据头: 凭据值,                       # ← 全项目唯一一处把凭据交出去的地方
         "Accept": "application/json",
         "User-Agent": USER_AGENT,
     })
     try:
-        # 顺带记流量（上行不含 key 本身：只按头名字长度算，值不参与统计）
+        # 顺带记流量（上行不含凭据本身：只按头名字长度算，值不参与统计）
         from utils import netmeter
         netmeter.add_request()
         上行 = len(url) + sum(len(kk) + len(str(vv))
                              for kk, vv in req.headers.items()
-                             if kk.lower() != "x-api-key")
+                             if kk.lower() not in ("x-api-key", "x-mct-app-token"))
         def 发():
             netmeter.add_sent(上行)     # 同 _json_get：按次记
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -588,6 +610,10 @@ def _cf_get(路径, 参数=None, timeout=15, key=None):
         原始 = _带重试(发, "CurseForge 请求")
         return json.loads(原始.decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as e:
+        if e.code in (401, 403) and 走代理:
+            raise RuntimeError(trp(
+                "中转拒绝了 APP_TOKEN（HTTP {0}）：请检查 MCTOOL_CF_PROXY_TOKEN "
+                "是否与 Cloudflare 上配置的一致", e.code))
         if e.code in (401, 403):
             raise RuntimeError(trp("CurseForge 拒绝了这个 API Key（HTTP {0}）", e.code))
         if e.code == 404:
@@ -605,28 +631,52 @@ def _cf_get(路径, 参数=None, timeout=15, key=None):
         # redact_exc 套一层"RuntimeError: "前缀。
         raise
     except Exception as e:
-        raise RuntimeError(secrets.redact_exc(e))
+        raise RuntimeError(secrets.redact_exc(e, 凭据值))
 
 
 def test_curseforge_key(key=None, timeout=12):
-    """试一下这个 key 能不能用（设置页的「测试」按钮）。返回 (ok, 说明文字)。
+    """试一下这个 key（或中转）能不能用（设置页的「测试」按钮）。返回 (ok, 说明文字)。
 
-    只发一次最小请求（搜索 limit=1），**不写入磁盘**；说明里也不含 key 本身。
-    传了 key 就测传进来的那一份（测"还没保存"的输入框内容），不传就测当前生效的。
+    只发一次最小请求（搜索 limit=1），**不写入磁盘**；说明里也不含凭据本身。
+    传了 key 就测传进来的那一份（测"还没保存"的输入框内容，直连官方、不经中转）；
+    不传就测当前生效的：配了中转先走中转可用性，没配才测本地 Key。
     """
     from utils import secrets
-    k = secrets.clean(key) if key is not None else secrets.get_key()
+    显式 = secrets.clean(key) if key is not None else ""
+    if 显式:
+        try:
+            _cf_get("/mods/search",
+                    {"gameId": CURSEFORGE_GAME_ID, "classId": CURSEFORGE_MOD_CLASS,
+                     "searchFilter": "jei", "pageSize": 1},
+                    timeout=timeout, key=显式)
+        except CurseForgeNoKey:
+            return False, "还没填 Key"
+        except Exception as e:
+            return False, secrets.redact_exc(e, 显式)
+        return True, trp("Key 可用（指纹 {0}）", secrets.fingerprint(显式))
+    if secrets.has_proxy() and (secrets.proxy_source() != "内置" or not secrets.has_user_key()):
+        try:
+            _cf_get("/mods/search",
+                    {"gameId": CURSEFORGE_GAME_ID, "classId": CURSEFORGE_MOD_CLASS,
+                     "searchFilter": "jei", "pageSize": 1},
+                    timeout=timeout)
+        except CurseForgeNoKey:
+            return False, "还没填 Key，也没配中转"
+        except Exception as e:
+            return False, secrets.redact_exc(e, secrets.get_proxy_token())
+        return True, trp("中转可用（指纹 {0}）", secrets.fingerprint(secrets.get_proxy_token()))
+    k = secrets.get_key()
     if not k:
-        return False, "还没填 Key"
+        return False, "还没填 Key，也没配中转"
     try:
         _cf_get("/mods/search",
                 {"gameId": CURSEFORGE_GAME_ID, "classId": CURSEFORGE_MOD_CLASS,
                  "searchFilter": "jei", "pageSize": 1},
                 timeout=timeout, key=k)
     except CurseForgeNoKey:
-        return False, "还没填 Key"
+        return False, "还没填 Key，也没配中转"
     except Exception as e:
-        return False, secrets.redact_exc(e)
+        return False, secrets.redact_exc(e, k)
     return True, trp("Key 可用（指纹 {0}）", secrets.fingerprint(k))
 
 

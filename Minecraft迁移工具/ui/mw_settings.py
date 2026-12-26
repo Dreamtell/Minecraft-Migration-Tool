@@ -1417,7 +1417,7 @@ class SettingsMixin:
         """测一下 Key 能不能用：后台线程发一次最小请求，别卡住设置窗口。"""
         框 = getattr(self, "settings_cf_key_var", None)
         待测 = secrets.clean(框.get()) if 框 is not None else ""
-        if not 待测 and not secrets.has_key():
+        if not 待测 and not secrets.has_key() and not secrets.has_proxy():
             self.toast("ℹ️ 先在输入框里粘一个 Key，或者先「保存」一个再测。",
                        level="warn")
             return

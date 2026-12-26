@@ -113,7 +113,11 @@ tools/
 | `MCTOOL_SECRET_FILE` | 指定 CurseForge 密钥文件 |
 | `MCTOOL_CURSEFORGE_KEY` | 运行时提供 CurseForge 密钥 |
 | `MCTOOL_CF_KEY` | 打包脚本使用的开发者密钥注入变量，仅在明确设置时生效 |
+| `MCTOOL_CF_PROXY_URL` | Cloudflare 中转地址（Worker 网址，如 `https://xxx.workers.dev`），与 `MCTOOL_CF_PROXY_TOKEN` 配对使用；运行时或打包注入时生效 |
+| `MCTOOL_CF_PROXY_TOKEN` | 中转 APP_TOKEN，须与 Worker 上配置的 `APP_TOKEN` 一致；也可写进密钥文件的 `curseforge_proxy_url` / `curseforge_proxy_token` 字段 |
 | `DSH_NO_QT_SPLASH=1` | 禁用独立 Qt 闪屏，改用进程内闪屏 |
+
+`打包_命令行.bat` 调用 `生成内置Key.py` 生成被 `.gitignore` 挡住的 `Minecraft迁移工具/utils/_build_seed.py`：显式设置 `MCTOOL_CF_KEY` 时注入内置 CurseForge Key（仅维护者私有构建，不要分发）；同时设置 `MCTOOL_CF_PROXY_URL` 和 `MCTOOL_CF_PROXY_TOKEN` 时把 Cloudflare 中转地址与 APP_TOKEN 注入为发布版默认值（可随发布版分发：真实 Key 只存在 Worker 的 Secret 里，Worker 只放行 `/mods/search` 与 `/mods/{id}/files`）。两个中转变量只设一个视为没配，不注入。三个变量都没设时不生成种子文件。
 
 以下文件属于本机数据，不应提交到仓库
 
