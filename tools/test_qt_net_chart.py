@@ -3,6 +3,7 @@ from collections import deque
 import os
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -39,7 +40,9 @@ class LatencyTests(unittest.TestCase):
                               (990., {MOD: 144, CURSE: 207}),
                               (995., {MOD: 158, CURSE: None})], maxlen=24)
         self.enterContext(patch.object(mw_net, "_rtt", self.samples))
-        self.enterContext(patch("ui.qt_main.net_float.time.time", side_effect=lambda: self.now))
+        self.elapsed = 0.
+        clock = SimpleNamespace(time=lambda: self.now, perf_counter=lambda: self.now + self.elapsed)
+        self.enterContext(patch("ui.qt_main.net_float.time", clock))
         self.dialog = NetChartDialog(None, DARK_THEME)
         self.addCleanup(self.dialog.deleteLater)
         self.addCleanup(self.dialog.close)
@@ -105,28 +108,133 @@ class LatencyTests(unittest.TestCase):
         QTest.mouseMove(handle, self.dialog.title.geometry().center())
         self.assertIsNone(self.chart._hover)
 
+    def test_frames_follow_the_display_without_rereading_history(self):
+        chart = self.chart
+        plot = chart.plot_rect()
+        start = chart._x(plot, 980.)
+        before = chart.grab().toImage()
+        layer = chart._layer.cacheKey()
+        self.assertTrue(chart._frames.isActive())
+        with patch("utils.anim.refresh_hz", return_value=144), patch.object(mw_net, "rtt_samples") as read:
+            self.elapsed = 1 / 144
+            chart._frames.timeout.emit()
+            self.assertEqual(chart._frames.interval(), round(1000 / 144))
+            step = start - chart._x(plot, 980.)
+            self.assertAlmostEqual(step, plot.width() / (144 * chart.window_s))
+            self.assertLess(step, 1.)
+            self.assertNotEqual(chart.grab().toImage(), before)
+            self.assertEqual(chart._layer.cacheKey(), layer)
+            self.elapsed = .825
+            chart._frames.timeout.emit()
+            self.assertAlmostEqual(start - chart._x(plot, 980.), plot.width() * .825 / chart.window_s)
+            read.assert_not_called()
+
+    def test_spike_and_scale_ease_together_without_changing_probe_values(self):
+        self.dialog.range_bar.setValue(30, emit=True)
+        plot = self.chart.plot_rect()
+        y = self.chart._y
+        previous = y(plot, MOD, 995., 158)
+        self.samples.append((self.now, {MOD: 1900, CURSE: 125}))
+        self.dialog._tick()
+        self.assertEqual(self.dialog.cards[MOD].current.text(), "1900")
+        self.assertEqual(self.chart.samples[-1][1][MOD], 1900)
+        self.assertAlmostEqual(y(plot, MOD, self.now, 1900), previous)
+        heights = []
+        for step in range(11):
+            self.elapsed = self.chart._duration * step / 10
+            self.chart._advance()
+            heights.append(y(plot, MOD, self.now, 1900))
+            self.assertFalse(self.chart.grab().isNull())
+        self.assertTrue(all(a > b for a, b in zip(heights, heights[1:])))
+        self.assertGreater(heights[-1], plot.top())
+        self.assertAlmostEqual(heights[-1], plot.bottom() - plot.height() * 1900 / self.chart._cap)
+        self.assertEqual(self.chart.samples[-1][1][MOD], 1900)
+
+    def test_ring_buffer_eviction_clips_the_left_segment_without_counting_it(self):
+        self.samples.clear()
+        self.samples.extend((882.5 + i * 5, {MOD: 100 + i, CURSE: 140}) for i in range(24))
+        self.dialog._tick()
+        self.now = 1002.6
+        self.samples.append((1002.5, {MOD: 124, CURSE: 140}))
+        self.dialog._tick()
+        self.chart._advance()
+        self.assertEqual(self.chart.samples, list(self.samples))
+        run = next(self.chart.runs(MOD, include_prefix=True))
+        self.assertEqual(run[:2], [(882.5, 100), (887.5, 101)])
+        plot = self.chart.plot_rect()
+        self.assertLess(self.chart._x(plot, run[0][0]), plot.left())
+        self.assertGreater(self.chart._x(plot, run[1][0]), plot.left())
+        self.assertIsNone(self.chart.probe_at(plot.topLeft()))
+        self.assertEqual(self.dialog.stats.text(), "24 次探测")
+
+    def test_disconnected_probe_does_not_tween_from_a_stale_value(self):
+        self.samples.append((self.now, {MOD: None, CURSE: 110}))
+        self.dialog._tick()
+        plot = self.chart.plot_rect()
+        self.assertEqual(self.dialog.cards[MOD].current.text(), "未连通")
+        self.assertEqual(list(self.chart.runs(CURSE))[-1], [(self.now, 110)])
+        self.assertEqual(self.chart._y(plot, CURSE, self.now, 110),
+                         plot.bottom() - plot.height() * (110 / self.chart._cap))
+
+    def test_new_peak_after_a_long_gap_stays_inside_the_plot(self):
+        self.dialog.range_bar.setValue(30, emit=True)
+        self.now += 9
+        self.samples.append((self.now, {MOD: 2600, CURSE: 85}))
+        self.dialog._tick()
+        plot = self.chart.plot_rect()
+        for elapsed in (0., .1, .2, .4, 4.5):
+            self.elapsed = elapsed
+            self.chart._advance()
+            y = self.chart._y(plot, MOD, self.now, 2600)
+            self.assertGreater(y, plot.top())
+            self.assertLess(y, plot.bottom())
+            for dx in (-4, 0, 4):
+                pos = QtCore.QPointF(plot.right() + dx, y)
+                self.assertEqual(self.chart.probe_at(pos), self.samples[-1])
+            self.assertIsNone(self.chart.probe_at(QtCore.QPointF(plot.right() + 12, y)))
+        self.assertEqual(list(self.chart.runs(MOD))[-1], [(self.now, 2600)])
+
+    def test_motion_disabled_and_theme_change_replace_the_data_layer(self):
+        self.assertEqual(self.chart.grab().toImage().pixelColor(0, 0).name(), self.chart.colors["bg"])
+        layer = self.chart._layer.cacheKey()
+        self.dialog.set_theme(LIGHT_THEME)
+        self.assertEqual(self.chart.grab().toImage().pixelColor(0, 0).name(), self.chart.colors["bg"])
+        self.assertNotEqual(self.chart._layer.cacheKey(), layer)
+        with patch("ui.qt_main.net_float.fx.anim_scale", return_value=0):
+            self.samples.append((self.now, {MOD: 2800, CURSE: 175}))
+            self.dialog._tick()
+        self.assertEqual(self.chart._phase, 1.)
+        self.assertEqual(self.dialog.cards[MOD].current.text(), "2800")
+
     def test_hidden_timer_stops_and_reopen_reloads_history(self):
         self.assertTrue(self.dialog._timer.isActive())
         self.dialog.hide()
         self.assertFalse(self.dialog._timer.isActive())
+        self.assertFalse(self.chart._frames.isActive())
         self.samples.append((self.now, {MOD: 99, CURSE: 180}))
         self.dialog.set_theme(LIGHT_THEME)
         self.dialog.show()
         APP.processEvents()
         self.assertTrue(self.dialog._timer.isActive())
+        self.assertTrue(self.chart._frames.isActive())
+        self.assertEqual(self.chart._phase, 1.)
         self.assertEqual(self.dialog.cards[MOD].current.text(), "99")
         self.assertEqual(self.dialog.cards[CURSE].current.text(), "180")
         self.dialog.close()
         self.assertFalse(self.dialog._timer.isActive())
+        self.assertFalse(self.chart._frames.isActive())
 
     def test_empty_disconnected_and_expired_samples(self):
         self.samples.clear()
         self.dialog._tick()
         self.assertFalse(self.chart.samples)
+        self.assertFalse(self.chart._frames.isActive())
         self.assertEqual(self.dialog.cards[MOD].current.text(), "等待探测")
+        self.assertEqual(self.chart.grab().toImage().pixelColor(0, 0).name(), self.chart.colors["bg"])
         self.samples.append((self.now, {MOD: None, CURSE: None}))
         self.dialog._tick()
         self.assertFalse(list(self.chart.runs(MOD)))
+        self.assertFalse(self.chart._frames.isActive())
         self.assertEqual(self.dialog.cards[MOD].current.text(), "未连通")
         self.assertEqual(self.dialog.cards[MOD].average.text(), "—")
         self.assertFalse(self.dialog.grab().isNull())
