@@ -368,6 +368,55 @@ def decorate_tooltip(tip, window):
         _fade_tooltip(tip)
 
 
+def _editor_scrollbars(theme):
+    """只改主清单和日志。滑块用内侧留白变细，鼠标仍可拖动完整的 12px 宽度。"""
+    def bars(*parts):
+        return ",\n        ".join(
+            f"QTextEdit#{name} QScrollBar{part}"
+            for name in ("modListEdit", "configListEdit", "extraListEdit", "logEdit")
+            for part in parts)
+
+    dark = is_dark(theme)
+    start, end = ("#bed8f3", "#87b7eb") if dark else ("#7795ba", "#567aa5")
+    accent = theme.get("card_sel_bar") or entry_border(theme, focus=True)
+    hover = mix_white(accent, .32 if dark else .12)
+    return f"""
+        {bars(":vertical")} {{
+            background: transparent;
+            border: none;
+            width: 12px;
+            /* 补齐 QTextEdit 上下内边距之差，让滑块两端都避开圆角。 */
+            margin: 6px 0 0 0;
+        }}
+        {bars(":horizontal")} {{
+            background: transparent;
+            border: none;
+            height: 12px;
+            margin: 0;
+        }}
+        {bars("::handle:vertical", "::handle:horizontal")} {{
+            background: {_grad(start, end)};
+            border-radius: 3px;
+        }}
+        {bars("::handle:vertical")} {{ margin: 0 3px; min-height: 26px; }}
+        {bars("::handle:horizontal")} {{ margin: 3px 0; min-width: 26px; }}
+        {bars("::handle:vertical:hover", "::handle:vertical:pressed")} {{ margin: 0 2px; }}
+        {bars("::handle:horizontal:hover", "::handle:horizontal:pressed")} {{ margin: 2px 0; }}
+        {bars("::handle:hover", "::handle:pressed")} {{
+            background: {hover};
+            border-radius: 4px;
+        }}
+        {bars("::handle:pressed")} {{ background: {accent}; }}
+        {bars("::add-line", "::sub-line")} {{
+            width: 0;
+            height: 0;
+            border: none;
+            background: transparent;
+        }}
+        {bars("::add-page", "::sub-page")} {{ background: transparent; }}
+    """
+
+
 def build_qss(theme):
     """主窗口的全局样式表。键名全部来自 utils/theme.py,缺键用浅色主题的值兜底。"""
     t = theme or {}
@@ -448,66 +497,7 @@ def build_qss(theme):
             color: {g("log_fg", g("text_fg", "#000"))};
             font-family: "Microsoft YaHei UI";      /* Tk log_font(): YaHei UI 10 */
         }}
-        QTextEdit#modListEdit QScrollBar:vertical,
-        QTextEdit#configListEdit QScrollBar:vertical,
-        QTextEdit#extraListEdit QScrollBar:vertical,
-        QTextEdit#logEdit QScrollBar:vertical {{
-            background: {g("bg", "#f0f0f0")};
-            width: 12px;
-            margin: 0;
-            border: none;
-        }}
-        QTextEdit#modListEdit QScrollBar:horizontal,
-        QTextEdit#configListEdit QScrollBar:horizontal,
-        QTextEdit#extraListEdit QScrollBar:horizontal,
-        QTextEdit#logEdit QScrollBar:horizontal {{
-            background: {g("bg", "#f0f0f0")};
-            height: 12px;
-            margin: 0;
-            border: none;
-        }}
-        QTextEdit#modListEdit QScrollBar::handle:vertical,
-        QTextEdit#configListEdit QScrollBar::handle:vertical,
-        QTextEdit#extraListEdit QScrollBar::handle:vertical,
-        QTextEdit#logEdit QScrollBar::handle:vertical,
-        QTextEdit#modListEdit QScrollBar::handle:horizontal,
-        QTextEdit#configListEdit QScrollBar::handle:horizontal,
-        QTextEdit#extraListEdit QScrollBar::handle:horizontal,
-        QTextEdit#logEdit QScrollBar::handle:horizontal {{
-            background: {g("button_bg", "#e0e0e0")};
-            border-radius: 5px;
-            min-height: 22px;
-            min-width: 22px;
-        }}
-        QTextEdit#modListEdit QScrollBar::handle:hover,
-        QTextEdit#configListEdit QScrollBar::handle:hover,
-        QTextEdit#extraListEdit QScrollBar::handle:hover,
-        QTextEdit#logEdit QScrollBar::handle:hover {{
-            background: {g("hover_bg", "#e9eef5")};
-        }}
-        QTextEdit#modListEdit QScrollBar::add-line,
-        QTextEdit#modListEdit QScrollBar::sub-line,
-        QTextEdit#configListEdit QScrollBar::add-line,
-        QTextEdit#configListEdit QScrollBar::sub-line,
-        QTextEdit#extraListEdit QScrollBar::add-line,
-        QTextEdit#extraListEdit QScrollBar::sub-line,
-        QTextEdit#logEdit QScrollBar::add-line,
-        QTextEdit#logEdit QScrollBar::sub-line {{
-            width: 0;
-            height: 0;
-            border: none;
-            background: transparent;
-        }}
-        QTextEdit#modListEdit QScrollBar::add-page,
-        QTextEdit#modListEdit QScrollBar::sub-page,
-        QTextEdit#configListEdit QScrollBar::add-page,
-        QTextEdit#configListEdit QScrollBar::sub-page,
-        QTextEdit#extraListEdit QScrollBar::add-page,
-        QTextEdit#extraListEdit QScrollBar::sub-page,
-        QTextEdit#logEdit QScrollBar::add-page,
-        QTextEdit#logEdit QScrollBar::sub-page {{
-            background: transparent;
-        }}
+        {_editor_scrollbars(t)}
         QPushButton {{
             background: {g("button_bg", "#e0e0e0")};
             color: {g("button_fg", "#000")};

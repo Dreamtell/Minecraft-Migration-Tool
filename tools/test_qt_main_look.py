@@ -190,6 +190,53 @@ class QssTests(unittest.TestCase):
                 image = edit.grab().toImage()
                 self.assertEqual(_px(image, image.width() // 2, 0), look.entry_border(theme))
 
+    def test_list_scrollbar_has_a_floating_thumb_and_full_width_hit_area(self):
+        from PySide6.QtTest import QTest
+        from ui.qt_main import look
+        from ui.qt_main.window import ListEdit
+        from utils.theme import DARK_THEME, LIGHT_THEME
+
+        host = QtWidgets.QWidget()
+        self.addCleanup(host.deleteLater)
+        self.addCleanup(host.close)
+        edit = ListEdit()
+        edit.setObjectName("modListEdit")
+        edit.setPlainText("sample.jar\n" * 400)
+        QtWidgets.QVBoxLayout(host).addWidget(edit)
+        host.resize(380, 190)
+        bar = edit.verticalScrollBar()
+        host.show()
+        for theme in (DARK_THEME, LIGHT_THEME):
+            host.setStyleSheet(look.build_qss(theme))
+            bar.setValue(0)
+            QTest.mouseMove(host, QtCore.QPoint(2, 2))
+            APP.processEvents()
+            self.assertEqual(bar.width(), 12)
+            opt = QtWidgets.QStyleOptionSlider()
+            bar.initStyleOption(opt)
+            style = QtWidgets.QStyle
+            thumb = bar.style().subControlRect(style.CC_ScrollBar, opt, style.SC_ScrollBarSlider, bar)
+            self.assertGreaterEqual(thumb.height(), 26)
+            self.assertGreater(thumb.top(), 0)
+            mid = thumb.center().y()
+            img = bar.grab().toImage()
+            dpr = img.devicePixelRatio()
+            y = round(mid * dpr)
+            self.assertEqual(_px(img, 0, y), _px(img, img.width() // 2, img.height() // 2))
+            self.assertNotEqual(_px(img, 0, y), _px(img, img.width() // 2, y))
+            # 在可见滑块之外按下仍能拖动，悬停与按下不改变内容区尺寸。
+            before = edit.viewport().geometry()
+            pos = QtCore.QPoint(1, mid)
+            QTest.mouseMove(bar, pos)
+            QTest.mousePress(bar, QtCore.Qt.LeftButton, pos=pos)
+            self.assertTrue(bar.isSliderDown())
+            self.assertEqual(_px(bar.grab().toImage(), img.width() // 2, y), theme["card_sel_bar"])
+            end = QtCore.QPoint(1, bar.height() - 1)
+            QTest.mouseMove(bar, end)
+            QTest.mouseRelease(bar, QtCore.Qt.LeftButton, pos=end)
+            self.assertEqual(bar.value(), bar.maximum())
+            self.assertEqual(edit.viewport().geometry(), before)
+
     def test_physical_rounded_border_is_integer_device_pixels_at_fractional_dpr(self):
         """描边四边在 100/125/150/175/200% 下都是同样的整设备像素（1 或 2）。"""
         from ui.qt_main import look
