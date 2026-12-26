@@ -73,7 +73,7 @@ class BigViewMixin:
         count_lbl = tk.Label(toolbar, text="", bg=self.theme["bg"],
                              fg=self.theme["muted_fg"], font=("微软雅黑", 9))
         self._log_big_count = count_lbl
-        count_lbl.pack(side="left", padx=4)
+        # 先让右侧按钮占位，窄窗口里宁可截断说明文字，也不能挤扁按钮。
         btn_close = create_gradient_button(
             toolbar, "❌ 关闭", win.destroy,
             colors=("#e53935", "#c62828"),
@@ -137,6 +137,7 @@ class BigViewMixin:
         self._log_big_full_button = create_log_button(
             toolbar, trp("打开完整日志"), self.open_full_log)
         self._log_big_full_button.pack(side="right", padx=4)
+        count_lbl.pack(side="left", padx=4)
         pack_scene(toolbar, "camp", 44)
 
         win.protocol("WM_DELETE_WINDOW", on_close)
