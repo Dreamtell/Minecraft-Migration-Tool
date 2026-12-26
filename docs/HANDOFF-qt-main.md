@@ -254,6 +254,10 @@ PySide6 缺失时打印安装提示返回 1（`:32-34`）；正式入口则是**
 - `BottomBar` 由 `net_badge` 状态胶囊、`spark = SparkLine`、`pin_btn`、`bell = QToolButton` 和绝对居中的 `decl` 组成。
   整条高 30。网络探测经 `set_network_status()` 更新，图片/视频背景下状态胶囊切到暗色磨砂底。
   延迟曲线按主题状态色绘制，并以单份历史快照判定曲线和连通状态。
+- 延迟窗口 `NetChartDialog` 用 `ui/mw_net.rtt_samples()` 读取同轮探测的完整结果，保留失败的
+  `None`。图线在失败或长期无探测处断开，当前值取最新一轮，均值和峰值只算所选时段内成功的数据。
+  30/60/120 秒切换只过滤内存里的记录，不触发网络请求。隐藏时停表，重开立即刷新。
+  旧的 `rtt_series()` 仍只返回成功值，供 Tk 曲线使用。回归见 `tools/test_qt_net_chart.py`。
 - **消息中心不是布局成员**，是 `QMainWindow` 右侧 dock：`addDockWidget(QtCore.Qt.RightDockWidgetArea, dock)`（`:2528`），
   快捷键 Ctrl+M（`:1632`）。
 

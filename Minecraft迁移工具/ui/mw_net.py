@@ -46,6 +46,11 @@ def record(结果):
         pass
 
 
+def rtt_samples():
+    """逐轮返回探测时间和各平台的结果，保留未连通的 None，不暴露队列内的字典。"""
+    return [(stamp, dict(values)) for stamp, values in _rtt.copy()]
+
+
 def rtt_history():
     """兼容旧接口：[(时间戳, 最慢的那个平台的耗时, 连通数, 总数), ...]。
 
