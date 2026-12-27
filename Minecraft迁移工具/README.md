@@ -78,29 +78,9 @@
 - **本工具不提供下载**：它只负责把**你已有的文件**从一个整合包搬到另一个。缺失的模组请用
   你自己的启动器（PCL / CurseForge App / HMCL 等）补装 —— 工具只告诉你缺哪些、并给出页面链接。
   （联网查询只是"取元数据来做匹配"，不下载、不镜像、不转发任何模组文件。）
-- **CurseForge（可选；发布版不带 Key，用你自己的）**：设置 →「🚚 迁移与分类」→「模组分类标签」
-  下面有一个 CurseForge API Key 输入框（**掩码显示**）。**发布版一个 Key 都不带** ——
-  联网搜索开箱能用是因为默认走 Modrinth 的公开接口（不需要 Key）。Key 的来源优先级是
-  **你自己填的 > 环境变量 > （仅开发者自用的内置 Key）**：
-  · 为什么不内置：**Key 是发给"某个人"的**，内置进分发给所有人的 exe 等于把同一把凭证
-    交给每个下载者 —— 配额被匿名用户分摊、出问题无法归因，最后多半被限流甚至吊销；
-  · 内置那条路**只给维护者自己机器用**：`set MCTOOL_CF_KEY=你的key` 然后
-    `打包_命令行.bat`（也可以 `打包_命令行.bat keyonly` 只刷新那一份，不跑打包）。
-    **不设这个环境变量，构建里就完全没有内置 Key**；带 Key 的那份构建别分发出去；
-  · **仓库里永远没有 Key**：注入的那份落在 `utils/_build_seed.py`（已被 `.gitignore`
-    挡住）✓ 正常 clone 下来开发 = 没有内置 Key；
-  · 那一份存的**不是明文** —— 是 XOR + base64 之后的 BLOB，`strings 你的exe` 搜不到 key。
-    说清楚：**这不是加密**，盐和算法都写在 `utils/secrets.py` 里、仓库还是开源的，
-    读一眼代码就能还原；它挡的只是"搜一下就完事"的那一档。（真要被扒，反编译 `.pyc`、
-    dump 内存、抓包都能拿到 —— 桌面程序里 key 藏不住，这是行业现状，Prism / PCL 同理。）
-  · 你填的那份存在 `~/.minecraft_migrate_secret.json`，**和主配置分开**（那份配置用户
-    报障时会贴进 issue，里面已经有模组清单和路径了）；填了就优先用你的配额 —— 万一
-    共享的那把被限流/封了，你还能自救；
-  · 它**不会**出现在日志、报错、崩溃记录、Qt 子进程的临时文件里；日志里要提到它时
-    只写「末 4 位 + 指纹 + 来源」，界面上永远只有 `••••••••1234`。
-  详见 `utils/secrets.py`（为什么"加密"没用、每条防线挡的是哪种泄露途径）。
-  验证脚本：`_dctest/验证Key不泄露.py` —— 让一个假 Key 在系统里走一圈，外加真跑一次
-  打包脚本确认注入路径、并确认 git 不跟踪那个文件（65 项断言）。
+- **CurseForge 设置**。在「设置 → 迁移与分类 → 模组分类标签」填写个人 Key，或展开「自定义中转」同时保存可信的 HTTPS 地址和 APP_TOKEN。个人 Key 输入框留空时，「测试」检查当前线路。有未保存的个人 Key 时只测试这把 Key。
+- **联网范围**。中转运营方能看到来源 IP、User-Agent、搜索词、筛选条件和项目 ID。按文件识别时，Modrinth 收到 SHA-512，支持指纹的 CurseForge 中转收到单个 32 位指纹。程序在本机核对大小与 SHA-1，不上传 JAR 内容或本地路径。改写搜索词后仅按关键词查。
+- **保存与清除**。自定义中转和个人 Key 存放在 `~/.minecraft_migrate_secret.json`，请勿分享此文件。清除其中一项保留另一项。输入的密钥和令牌保存后清空，不自动回填。
 
 ### 📁 清单管理与放大查看
 - **三个清单共用一个区**（标签页 `🧩 模组清单 / ⚙️ config 清单 / 📦 其它文件`）：
@@ -536,28 +516,17 @@ Minecraft迁移工具/
     └── tray.py                 # 系统托盘图标（后台运行）
 ```
 
-### 使用 auto-py-to-exe 打包（推荐）
+### 打包
 
-1. 安装：`pip install auto-py-to-exe`
-2. 运行：`python -m auto_py_to_exe`（或双击项目根目录下的 `打包.bat`）
-3. 配置要点：
-   - **脚本**：`app.py`
-   - **Onefile**：勾选（单文件）
-   - **Windowed (no console)**：勾选（无控制台窗口）
-   - **Icon**：`1.ico`
-   - **tkinterdnd2**：仅加 `--hidden-import tkinterdnd2` 不够——它还需要收集包里的 `tkdnd` 动态库和 tcl 脚本，否则打包后拖拽会失效。
+1. 在仓库根目录运行 `打包_命令行.bat nopause`，产物在 `dist/app`。命令行入口包含 Qt、QML、多媒体依赖检查和拖放资源收集。
+2. 需要图形界面时，安装 `auto-py-to-exe` 后双击 `打包.bat`。该入口共用同一套凭据准备与清理流程，资源、输出目录和打包选项仍由图形界面决定。选择 `app.py`、`--onedir`、`--windowed`，并对照命令行脚本核对资源与插件。
+3. 公开构建可以同时设置 `MCTOOL_CF_PROXY_URL` 和 `MCTOOL_CF_PROXY_TOKEN`。两个变量缺一项时脚本会停止，均未设置时不内置中转。`MCTOOL_CF_KEY` 只允许用于私有构建。具体处理见[开发说明](../docs/DEVELOPMENT.md#curseforge-连接和构建)。
 
 4. **让 PyInstaller 自动收集 tkinterdnd2 平台资源（重要）**
    因为 `tkinterdnd2` 除 Python 代码外，还带平台相关的 `tkdnd\win-x64\` 等目录（含 `libtkdnd2.10.1.dll` 和多个 `.tcl`），PyInstaller 默认不会收这些。项目已提供专用 hook：`hook_tkinterdnd2.py`。
 
    - **auto-py-to-exe**：在 **Advanced → `--additional-hooks-dir`** 填入本项目根目录（即 `hook_tkinterdnd2.py` 所在目录），并在 **`--collect-data`** 留空即可（hook 已代劳）。或者直接把项目根目录加到 **Additional Files / `--additional-hooks-dir`**。
-   - **命令行 PyInstaller**：
-     ```bash
-     pyinstaller --onefile --windowed --icon 1.ico \
-       --additional-hooks-dir . \
-       --hidden-import tkinterdnd2 \
-       app.py
-     ```
+   - **命令行入口**已传入 `--additional-hooks-dir`，默认使用本目录的 `hook-tkinterdnd2.py`。
    - 若两种方式都拿不到，可用 `--collect-data tkinterdnd2` 直接声明收集该包全部数据文件。
 
 5. **打包后务必自测**：拖几个 `.jar` 文件进窗口，确认拖拽可用（能添加、能响应）。若无效，多半是 `tkdnd` 资源没被打进去。
@@ -567,29 +536,13 @@ Minecraft迁移工具/
    Tk 闪屏只能在构建主界面"让帧"的间隙里刷新，实测构建 1.2s 期间有 4 段超过 100ms
    的停顿、最长 245ms —— 打包后看到的"开始/结束动画一顿一顿"就是这个。
 
-   而**打包时 PyInstaller 静态分析找不到 PySide6**（它不在 site-packages，而是仓库根的
-   `_qt` 目录，运行时靠 `sys.path` 兜底）→ 包里没有 Qt（打出来的 exe 只有 30MB 上下，
-   装不下 150MB 的 Qt）→ 打包后一定回落 Tk 闪屏。
-
-   所以：
-
-   ```bash
-   # 在项目根目录（app.py 所在处）执行；_qt 换成 PySide6 所在目录
-   pyinstaller --noconfirm --onedir --windowed \
-     --icon 1.ico --add-data "1.ico;." \
-     --add-data "assets\sfx;assets\sfx" \
-     --additional-hooks-dir . --hidden-import tkinterdnd2 \
-     --hidden-import matplotlib.backends.backend_tkagg \
-     --exclude-module cv2 \
-     --paths ..\_qt \
-     app.py
-   ```
+   脚本优先检查系统安装的 PySide6，必要时通过 `PYTHONPATH` 加载便携版 `_qt`。打包后检查
+   `dist/app` 中的 QML、Qt Quick、Qt Multimedia 和 FFmpeg 依赖。
 
    > 不要加 `--uac-admin`：迁移只写用户自己的实例目录，不需要管理员权限；带上它会让普通
    > 双击弹 UAC，快捷启动器 / 脚本 / 自动化测试这类非提权进程也根本拉不起来。
 
-   > 嫌麻烦就直接双击仓库根目录的 **`打包_命令行.bat`** —— 它做的就是这件事
-   > （`--paths ..\_qt`、`--onedir`、产物出到 `dist\app\`），加 `nopause` 参数可在脚本里调用。
+   > 直接双击仓库根目录的 `打包_命令行.bat` 会在完成时暂停，加 `nopause` 参数可用于脚本。
    > 注意这个 bat 必须保持 **UTF-8(无 BOM) + CRLF**，否则 cmd 会把里面的中文目录名读成乱码。
    > bat 里只带一条 `--exclude-module cv2`，并显式加了
    > `--hidden-import matplotlib.backends.backend_tkagg`。**不能排除 numpy**：
@@ -676,26 +629,8 @@ Minecraft迁移工具/
   `验证英文界面_日志.py` 7/7 + 7/7、`验证英文界面_窗口.py` 5/5 + 4/4。
   ⚠ 跑真入口（app.py / Qt 子进程）的验证脚本一律用**临时配置**（MCTOOL_CONFIG），
   免得测试改写用户真实配置、或反过来被用户的设置带偏。
-- **CurseForge API Key 的安全处理（`utils/secrets.py`）**：**发布版不带任何 Key**（联网搜索
-  默认走 Modrinth 公开接口，不需要 Key）。优先级是
-  **用户自己填的 > 环境变量 > （仅开发者自用的内置 Key）**。为什么不内置：Key 是发给个人的，
-  内置进分发给所有人的 exe 会把同一把凭证交给每个下载者 —— 配额被分摊、无法归因、容易被吊销。
-  **仓库里永远没有 Key** —— 内置那条路只在显式设了 `MCTOOL_CF_KEY` 时才注入到
-  `utils/_build_seed.py`（已被 .gitignore 挡住；不设就完全没有内置 Key，带 Key 的构建别分发），
-  而且存的是 **XOR + base64 的 BLOB**
-  而非明文：`strings 你的exe` 搜不到 key（**不是加密** —— 算法和盐都在
-  `utils/secrets.py` 里公开着，只挡"搜一下就完事"那一档）。
-  同时把"主动泄露"的路一条条堵上：日志（主界面 / `~/migration_logs/`）、
-  点击轨迹日志、报错与异常文字、Qt 子进程那份**落在临时目录的明文**请求 / 命令 / 结果 JSON
-  （`scrub_obj` 递归兜底）、命令行参数；请求走 `x-api-key` 请求头而**不放 URL**（URL 会进代理
-  日志和浏览器历史）。界面上掩码显示、粘完即清空，日志里只写"末 4 位 + 指纹 + 来源"。
-  配套 `core/mod_search.py` 的 CurseForge 客户端（搜索 / 取最新版本 / 测 Key）：刻意
-  **不用** API 返回的 CDN 直链、只给官网页面链接，也**不落盘缓存**（API ToS 3.1 明令禁止
-  save/cache）—— 这两条正好对着 Overwolf 审核关心的"作者收入 / 服务器压力"。
-  另外**每个请求都带可联系的 User-Agent**
-  （`MinecraftMigrateTool/1.0 (+https://github.com/Dreamtell/Minecraft-Migration-Tool)`）：
-  审核指南要求 UA 里能看出"谁在调、出问题找谁"，原来那个 `contact: local` 是占位符。
-  验证：`_dctest/验证Key不泄露.py`（假 Key 走一圈 + 真跑一次打包脚本的注入路径）72/72
+- **CurseForge 路由和凭据**。按环境变量中转、文件中转、已保存的个人 Key、运行时个人 Key、内置中转、私有内置 Key 的顺序选择。地址和令牌只取同一来源的完整一对。清除个人 Key 会保留自定义中转，反之亦然。
+  公开构建可带中转默认值，只有 Worker 保存上游 Key。内置内容可被提取，禁止分发含个人 Key 的构建。见[开发说明](../docs/DEVELOPMENT.md#curseforge-连接和构建)。
 - **主窗口拆细：`ui/main_window.py` 8134 行 → 348 行**（拆出 13 个模块；这里是拆分提交时的行数，该文件现在 823 行）。
   `MigrationGUI` 现在由 **12 个 mixin** 组装而成，另有 `mw_common.py` 装常量、模块级
   辅助函数和第三方导入：

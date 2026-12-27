@@ -90,7 +90,7 @@
 5. **配置和密钥不随仓库走**，在新机器上要么手动拷、要么重新设置：
 
    - `%USERPROFILE%\.minecraft_migrate_config.json` —— 主题、语言、各种开关
-   - `%USERPROFILE%\.minecraft_migrate_secret.json` —— CurseForge API Key，**永远不要提交**
+   - `%USERPROFILE%\.minecraft_migrate_secret.json` —— CurseForge 个人 Key 与自定义中转地址、APP_TOKEN，**永远不要提交**
    - `%USERPROFILE%\.minecraft_migrate_image_secret.json` —— 本地 AI 生图接口配置（含 `base_url`、`api_key`、`models`），**永远不要提交**，也不要把其中的接口域名/网站或 Key 写进仓库任何文件
    - `%USERPROFILE%\.minecraft_migrate_video_secret.json` —— 本地 AI 视频生成接口配置（含 `base_url`、`api_key`、`endpoint`、`models`），**永远不要提交**，也不要把其中的接口域名/网站或 Key 写进仓库任何文件
 
@@ -150,7 +150,9 @@ cmd //c 打包_命令行.bat nopause       # 打包（产物在 dist/app）
 | `MCTOOL_MAIN` | `tk` / `qt`，临时覆盖配置里的 `main_window_backend` |
 | `MCTOOL_LANG` | `zh` / `en`，优先于配置里的语言 |
 | `MCTOOL_UI_SCALE` | 强制界面缩放（测试按固定缩放断言时用） |
-| `MCTOOL_SECRET_FILE` / `MCTOOL_CURSEFORGE_KEY` | 密钥文件路径 / 运行时 key |
+| `MCTOOL_SECRET_FILE` / `MCTOOL_CURSEFORGE_KEY` | 密钥文件路径 / 运行时直连 Key |
+| `MCTOOL_CF_PROXY_URL` / `MCTOOL_CF_PROXY_TOKEN` | 同一来源的 HTTPS 中转地址与令牌。运行时半对跳过，打包时半对报错退出。中转部署及隐私见 [开发说明](docs/DEVELOPMENT.md#curseforge-连接和构建) |
+| `MCTOOL_CF_KEY` | 仅限维护者的私有构建，带直连 Key 的包禁止分发 |
 
 > `python -m unittest discover -s tools` 仍可用，但**不要拿它当 CI 信号**：
 > 所有测试挤在一个进程里时，Qt 窗口/定时器/全局补丁会互相漏，偶发随机失败。

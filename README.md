@@ -85,7 +85,7 @@ Two sources, both **read-only**:
 | Source | API key | Used for |
 |---|---|---|
 | [Modrinth](https://modrinth.com) public API | not needed | match a local jar to a project, show the latest version and a download link |
-| [CurseForge](https://www.curseforge.com) Core API | optional — see below | the same, for mods that only exist on CurseForge |
+| [CurseForge](https://www.curseforge.com) Core API | personal key or proxy | identify the same JAR independently and look up compatible releases |
 
 ### How the CurseForge API is used — metadata only
 
@@ -95,11 +95,10 @@ Two sources, both **read-only**:
   the **official CurseForge project / file page**, and the download happens there — on CurseForge,
   on the author's own page, with their monetisation untouched. The tool deliberately does **not**
   use the CDN `downloadUrl` returned by the API, because that would bypass the author's page.
-- Requests are **triggered by explicit user action only** (opening a mod's details or pressing
-  *search*). There is no background polling, no bulk crawling and no scheduled refresh.
-- Every request carries a **descriptive `User-Agent` with a contact URL**
-  (`MinecraftMigrateTool/1.0 (+https://github.com/Dreamtell/Minecraft-Migration-Tool)`), so the
-  API operator can always tell who is calling and reach the maintainer.
+- Searches, file identification and connection tests run on request. The network indicator
+  separately checks connectivity without calling the API or spending quota.
+- The desktop client identifies itself with a project contact URL. The Worker uses its own
+  User-Agent for requests to CurseForge.
 - Project **metadata** is **not cached on disk** — the 3rd-party API terms forbid saving or
   caching it. Project **icon images** are the exception: each one is downloaded once and cached
   under `~/.minecraft_migrate_icons/`.
@@ -112,34 +111,25 @@ Two sources, both **read-only**:
 
 ### API key handling
 
-**Released builds ship without any API key.** Online lookup works out of the box because it falls
-back to Modrinth's public API, which needs no key; the CurseForge endpoint is only used when *you*
-paste your own key (Settings → *Migration & Categories*).
+Modrinth needs no key. CurseForge is available with a personal key or a configured proxy.
+Release builds may include a default proxy. Only the Worker needs the upstream key in that mode.
 
-That is deliberate, for the API operator's sake as much as ours:
-
-- A key belongs to **the person it was issued to**. Baking one into a distributed `.exe` would hand
-  the same credential to every downloader — the quota gets shared with anonymous users, abuse
-  cannot be attributed to anyone, and the key would eventually be throttled or revoked.
-- So the resolution order is: **your own key → environment variable → (developer-only built-in key)**.
-  The third step exists purely so the maintainer can build a private copy for their own machine.
-  `打包_命令行.bat` injects it **only when you explicitly set `MCTOOL_CF_KEY`**; without that, the
-  build has no built-in key at all.
-- **The repository never contains a key.** If one is injected, it lands in a git-ignored module,
-  stored obfuscated (XOR + base64) so `strings` on the built exe will not reveal it.
-  To be explicit: **that is not encryption** — the algorithm and salt are in
-  [`utils/secrets.py`](Minecraft迁移工具/utils/secrets.py) and the repository is public. It only
-  defeats a casual string search. A key baked into any desktop application can always be
-  extracted; that is true of every launcher in this ecosystem — which is exactly why we don't ship
-  one.
-- **You can always use your own key** (Settings → *Migration & Categories*). It is stored in
-  `~/.minecraft_migrate_secret.json` — **separate from the config file**, because users paste that
-  config into bug reports.
-- The key is **never written to logs, error messages, crash reports, the Qt child process'
-  temporary request/result files, or URLs** (it travels in the `x-api-key` request header). Logs
-  mention it only as "last 4 characters + fingerprint + source".
-- The settings field is masked (`••••••••1234`), is cleared as soon as you save, and can be
-  deleted at any time.
+- In **Settings → Migration & Categories**, enter a personal key or expand **Custom proxy**
+  and save a trusted HTTPS base URL and APP_TOKEN together. Leave the personal key field empty
+  to test the active route. A pending key is tested directly against CurseForge.
+- The app checks the environment proxy first, then the saved proxy, your saved key,
+  `MCTOOL_CURSEFORGE_KEY`, the bundled proxy and finally a private build's key.
+  It never combines a URL and token from different sources. Removing one saved credential
+  leaves the other in place. Local values are stored in `~/.minecraft_migrate_secret.json`.
+  Keep this file private. Saved tokens are never filled back into the editor.
+- A proxy operator can see your IP address, User-Agent, search terms, filters and project IDs.
+  For a local JAR the app sends Modrinth a SHA-512 digest. A compatible CurseForge proxy
+  receives one 32-bit fingerprint. The client checks the file size and SHA-1 locally.
+  The app uploads neither the JAR nor its path. Editing the search text switches to a keyword search.
+- Empty results keep your selected game version and loader. File identity and the latest compatible
+  version are separate. A verified local release stays identifiable even if no update matches.
+- Never distribute a build containing `MCTOOL_CF_KEY`. Bundled values can be recovered.
+  See the [deployment and packaging guide](docs/DEVELOPMENT.md#部署-cloudflare-worker).
 
 ---
 
@@ -218,25 +208,24 @@ when PySide6 is unavailable):
 
 ## 🛠️ Build from source
 
-The build script is `打包_命令行.bat` (repository root):
+Run `打包_命令行.bat` in the repository root for a release build.
 
 ```bat
-打包_命令行.bat                 :: build (pause at the end) — no built-in key
-打包_命令行.bat nopause         :: build, no pause (for scripts)
-set MCTOOL_CF_KEY=... && 打包_命令行.bat   :: developer-only: also bake in *your* key
-打包_命令行.bat keyonly         :: only refresh the built-in key module
+打包_命令行.bat
+打包_命令行.bat nopause
+打包_命令行.bat keyonly
 ```
 
-It runs PyInstaller with `--onedir` (plus `--paths ..\_qt` when PySide6 lives in the repo's
-portable `_qt` folder):
+The first two commands run PyInstaller in `--onedir` mode, with and without a final pause.
+This avoids unpacking the archive again when the splash process starts. The third command
+only prepares the local build module.
 
-- **`--onedir`, not `--onefile`** — the app relaunches itself for the splash screen; a onefile
-  build would re-extract the whole archive every time and start noticeably slower.
-- **`--paths ..\_qt`** — only needed if PySide6 was installed into the repository's `_qt`
-  folder (the portable layout) instead of `site-packages`; the code searches both locations, so a
-  normal `pip install PySide6` works too.
-- The CurseForge key is injected at build time (see *API key handling*) and removed from the
-  source tree again when the build finishes.
+- The script checks the installed PySide6 first, then tries a portable `_qt` directory.
+- The alternative `打包.bat` opens auto-py-to-exe. It shares the credential checks and cleanup.
+  Its build options and output still depend on the settings in the GUI.
+- Both build entry points require a complete proxy pair when configured. Failed injection
+  stops the build. Normal builds remove the temporary module and its bytecode.
+  After `keyonly`, run `py -3.12 -B 生成内置Key.py --clean` when done.
 
 ---
 
@@ -282,7 +271,7 @@ Everything the tool writes stays on your machine:
 | File | Contents |
 |---|---|
 | `~/.minecraft_migrate_config.json` | paths, lists, preferences (safe to share) |
-| `~/.minecraft_migrate_secret.json` | your CurseForge API key, if you set one |
+| `~/.minecraft_migrate_secret.json` | personal CurseForge API key and optional custom proxy URL and token |
 | `~/migration_logs/` | one log file per run (the newest 30 are kept) |
 | `~/.minecraft_migrate_hang.log` | main-thread stack dumps when the UI freezes |
 | `~/.minecraft_migrate_clicks.log` | UI click trace, used to diagnose crashes |
@@ -293,8 +282,9 @@ Everything the tool writes stays on your machine:
 | `<target>/.migrate_backup/` | the backup taken before a migration |
 | `<target>/.migration_history.json` | legacy per-instance history file (still written for older installs) |
 
-There is **no telemetry and no analytics**. The only network traffic is the optional Modrinth /
-CurseForge lookup you trigger yourself, plus opening links in your browser.
+The app has no telemetry or analytics. Network features include connectivity checks, optional
+category and project lookups, images and links you open. See [API key handling](#api-key-handling)
+for the information shared during online mod identification.
 
 ---
 

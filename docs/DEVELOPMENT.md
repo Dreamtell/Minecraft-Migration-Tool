@@ -117,7 +117,24 @@ tools/
 | `MCTOOL_CF_PROXY_TOKEN` | 中转 APP_TOKEN，须与 Worker 上配置的 `APP_TOKEN` 一致；也可写进密钥文件的 `curseforge_proxy_url` / `curseforge_proxy_token` 字段 |
 | `DSH_NO_QT_SPLASH=1` | 禁用独立 Qt 闪屏，改用进程内闪屏 |
 
-`打包_命令行.bat` 调用 `生成内置Key.py` 生成被 `.gitignore` 挡住的 `Minecraft迁移工具/utils/_build_seed.py`：显式设置 `MCTOOL_CF_KEY` 时注入内置 CurseForge Key（仅维护者私有构建，不要分发）；同时设置 `MCTOOL_CF_PROXY_URL` 和 `MCTOOL_CF_PROXY_TOKEN` 时把 Cloudflare 中转地址与 APP_TOKEN 注入为发布版默认值（可随发布版分发：真实 Key 只存在 Worker 的 Secret 里，Worker 只放行 `/mods/search` 与 `/mods/{id}/files`）。两个中转变量只设一个视为没配，不注入。三个变量都没设时不生成种子文件。
+### CurseForge 连接和构建
+
+Qt 和 Tk 的「设置 → 迁移与分类 → 模组分类标签」都能保存个人 Key 或展开「自定义中转」。地址必须是 HTTPS 基址，可有路径前缀和端口，不能带用户名、密码、查询串或片段。保存中转时必须同时输入地址和 APP_TOKEN。清除时只删除密钥文件中的对应字段。密钥文件损坏时原样保留，先在本机修复 JSON。请勿在日志或问题报告中附上此文件。
+
+- 「测试」优先用输入框里尚未保存的个人 Key 直连。输入框留空可测当前线路。中转输入尚未保存时会提示先保存。
+- 正常查询依次选取环境变量中转、密钥文件中转、密钥文件个人 Key、`MCTOOL_CURSEFORGE_KEY`、内置中转、私有构建的内置 Key。中转按来源取完整一对，半对跳过，地址或令牌无效时提示修正。没有凭据时只查 Modrinth。
+- 使用中转时，运营方能看到来源 IP、User-Agent、搜索词、筛选参数和项目 ID。支持识别的中转还会收到单个 32 位文件指纹。文件长度和 SHA-1 在客户端核对，不上传 JAR 内容或本地路径。Modrinth 独立接收 SHA-512。
+- 网络状态灯跟随当前线路。直连探测目标 TCP 端口，经系统 HTTP 代理时建立 CONNECT 隧道并验证目标 TLS。探测不调用目标 API，也不发送个人 Key 或中转令牌。连接成功仅表示网络可达，凭据另用「测试」按钮验证。
+- 公开构建可同时设置 `MCTOOL_CF_PROXY_URL` 和 `MCTOOL_CF_PROXY_TOKEN`。只要缺一项就停止打包。`MCTOOL_CF_KEY` 只用于维护者私有构建，禁止分发含直连 Key 的产物。三个变量都不设，构建就没有默认凭据。桌面程序中的混淆内容可以还原，公开中转令牌要按可提取处理。
+- `打包_命令行.bat` 与 `打包.bat` 共用 `生成内置Key.py`。打包前清除旧的 `Minecraft迁移工具/utils/_build_seed.py` 和对应字节码。写入、校验或清理失败时返回非零。常规构建结束后再次清理。`keyonly` 专供手工生成，使用后执行 `py -3.12 -B 生成内置Key.py --clean` 清理。分发时只取构建产物，不附带构建缓存。
+
+### 部署 Cloudflare Worker
+
+1. 在 Cloudflare Workers 中新建或选择项目，使用模块模式部署 [worker.mjs](../tools/curseforge_proxy/worker.mjs)。在 Worker 的 Secrets 中配置 `CURSEFORGE_API_KEY` 和 `APP_TOKEN`。仅在受信的部署环境中填写真实值。不要将上游 Key 写入客户端或仓库。
+2. 在客户端配好同一对 Worker 基址和 APP_TOKEN，点击「测试」。Worker 在请求头中检查 `X-MCT-App-Token`，向上游仅使用服务端的 `x-api-key`。401/403 表示中转令牌被拒绝，502 且错误码为 `upstream_auth` 表示上游鉴权失败。429 可能来自中转或上游，先暂停查询。
+3. GET `/mods/search` 固定 Minecraft 游戏与模组类别，GET `/mods/{id}/files` 查询发布文件，两者每页最多 50 条。GET `/fingerprints/432` 返回能力标记，只有明确支持时客户端才向同一路径 POST 单个无符号 32 位指纹。仅对上游命中的项目由 Worker 内部补查 `/mods/{id}`，每次最多 3 个。旧中转可通过文字搜索与文件列表回退。
+4. 默认防护在每个 Worker 实例内按来源 IP 和自然分钟计数，每分钟允许 240 次通过鉴权的请求，最多保留 2048 个地址。实例重建、分流或记录淘汰都会影响计数。生产环境可配置名为 `RATE_LIMITER` 的 Cloudflare 限流绑定，启用后采用绑定的策略。轮换 APP_TOKEN 时须同步客户端和含内置中转的构建。
+5. 离线验证使用 `node --test tools/curseforge_proxy/worker.test.mjs` 和 `python tools/run_all.py curseforge identify settings_parity qt_mod_style search_icons`。搜索按 [官方枚举](https://docs.curseforge.com/rest-api/) 的 `TotalDownloads=6` 降序请求。仅筛选加载器时用 `modLoaderTypes`，同时指定游戏版本时用 `modLoaderType`。
 
 以下文件属于本机数据，不应提交到仓库
 

@@ -74,7 +74,7 @@ v5 之后**开发主线是 Qt 主界面**（`Minecraft迁移工具/ui/qt_main/`�
 | 远端 | `https://github.com/Dreamtell/Minecraft-Migration-Tool.git` |
 | 依赖 | `pip install -r requirements.txt`（必需 Pillow · winotify · comtypes；可选 tkinterdnd2 · matplotlib · numpy · pywin32 · pywinstyles；`core/mca` 另需 nbtlib · lz4 · xxhash；打包用 PyInstaller）；**PySide6 6.11.2 在 site-packages 或仓库根 `_qt\`（约 213 MB，不进 git）都行**，走 `_qt\` 要 `pip install "PySide6==6.11.2" --target _qt`（`requirements.txt` 注释里写的 6.12.0 没在本机验证过，按 6.11.2 装） |
 | 配置 | `~/.minecraft_migrate_config.json`；测试可用环境变量 `MCTOOL_CONFIG` 指向临时文件 |
-| 密钥 | `~/.minecraft_migrate_secret.json`（CurseForge Key，**永不提交**） |
+| 密钥 | `~/.minecraft_migrate_secret.json`（个人 CurseForge Key 和自定义中转地址、令牌，**永不提交**） |
 | 档案目录 | **`~/migration_history`**（= `Path(CONFIG_FILE).parent / "migration_history"`，见 `utils/history_store.py:_root()`） |
 | 打包 | `cmd //c 打包_命令行.bat nopause` → `dist/app`；**先 `taskkill /F /IM app.exe` 再删 `dist/app`**（否则 WinError 32） |
 
@@ -253,12 +253,13 @@ Qt 和 Tk 共用 `ui/migration_notice.py`。任务启动时记录模拟运行和
 - 删除整机流量统计（psutil），打包脚本去掉 `--hidden-import psutil`
 - CPU：迷你图 20fps→4fps，空闲 7.8%→4.3%
 - 从模组详情发起联网搜索时，Tk 和 Qt 都在后台调用 `core/mod_identify.search_projects`。
-  默认搜索词对应一个本地 JAR。Modrinth 用 SHA-512 核对发布文件，CurseForge 直连先查
-  MurmurHash2 指纹，再核对原始文件的 SHA-1。既有中转只查文字，从候选项目的
-  `latestFiles` 核对 SHA-1。未命中时只给最符合包内声明的一个候选补查一页发布记录，
-  不向中转发送指纹。不上传 JAR 和本地路径。
-  未核对到文件时保留元数据和名称候选。手动改词后只查关键词，不重新读包。
-  本地摘要按路径、设备、文件标识、大小、修改时间与直连模式保留最近 32 个结果。
+  默认搜索词对应一个本地 JAR。Modrinth 用 SHA-512 核对发布文件，CurseForge 直连用单个
+  MurmurHash2 指纹。中转通过 GET 探测 `/fingerprints/432`，仅在声明支持时发送一个指纹。
+  还须在本地核对大小、项目归属和原始 SHA-1，单靠指纹不标为精确匹配。旧中转通过文字候选的
+  `latestFiles` 或最可信项目的一页文件列表核对。凭据或限流错误会停止该平台的补查。
+  不上传 JAR 和路径。手动改词后只查关键词。无结果时保留用户筛选，已核实的本地文件身份独立于最新构建筛选。
+  本地摘要按路径、设备、文件标识、大小、修改时间与是否计算指纹保留最近 32 个结果。
+  中转部署、配置优先级和构建清理见 [开发说明](DEVELOPMENT.md#curseforge-连接和构建)。
   可选扩展 `murmurhash2` 加速不超过 64 MiB 的文件。缺少扩展或更大的文件使用分块实现。
 - `core/scanner.get_full_mod_metadata` 用于展示。同一 ID 的 Fabric 与 Forge 声明版本不一致时，
   保留两份声明。仅当主清单的 Implementation-Version 佐证 Forge 版本时优先展示它。
