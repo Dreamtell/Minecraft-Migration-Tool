@@ -100,14 +100,12 @@ _SENSITIVE = (r"x-api-key|x-mct-app-token|(?:curseforge[-_])?api[-_]?key|"
               r"(?:mctool[-_])?(?:cf|curseforge)[-_]?key|(?:mctool[-_]cf[-_]|curseforge[-_])?"
               r"(?:proxy[-_])?(?:app[-_])?token|authorization")
 _RE_FIELD = re.compile(_SENSITIVE, re.I)
+# 头名以 ASCII 标识符为界，值取可打印 ASCII 到分隔符为止。
+# 中文日志常在头名前紧接说明文字，或在令牌后直接加中文标点。
 _RE_HEADER = re.compile(
-    rf"""(?i)(?<![\w-])((?:{_SENSITIVE})["']?\s*[:=]\s*["']?(?:(?:bearer|basic)\s+)?)([^\s,;'"&}}]+)""")
+    rf"""(?i)(?<![a-z0-9_-])((?:{_SENSITIVE})["']?\s*[:=]\s*["']?(?:(?:bearer|basic)\s+)?)"""
+    r"""(?:(?![,;'"&}])[!-~])+""")
 _写锁 = threading.RLock()
-
-
-def _抹字段值(m):
-    v = m.group(2)
-    return m.group(1) + (MASK if v.isascii() else v)
 
 
 # 读了就缓存：log() 每行都要过 redact()，不能每次都去读盘。
@@ -412,7 +410,7 @@ def redact(text, *额外):
             s = s.replace(k, MASK)
     lower = s.lower()
     if "key" in lower or "token" in lower or "authorization" in lower:
-        s = _RE_HEADER.sub(_抹字段值, s)
+        s = _RE_HEADER.sub(r"\g<1>" + MASK, s)
     return s
 
 

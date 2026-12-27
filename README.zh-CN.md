@@ -445,10 +445,8 @@ cmd //c 打包_命令行.bat nopause   :: 打包，结束不暂停（脚本用�
   `量缺口_按文本API.py` 这几个"找缺口"的工具。
 - **CurseForge 路由和凭据**。按环境变量中转、文件中转、已保存的个人 Key、运行时个人 Key、内置中转、私有内置 Key 的顺序选择。地址和令牌只取同一来源的完整一对。清除个人 Key 会保留自定义中转，反之亦然。
   公开构建可带中转默认值，只有 Worker 保存上游 Key。内置内容可被提取，禁止分发含个人 Key 的构建。见[开发说明](docs/DEVELOPMENT.md#curseforge-连接和构建)。
-  **每个请求都带可联系的 User-Agent**（`MinecraftMigrateTool/1.0
-  (+https://github.com/Dreamtell/Minecraft-Migration-Tool)`）—— 审核指南明确要求
-  UA 里能看出"谁在调、怎么找他"，以前那个 `contact: local` 是个占位符，容易被追问。
-  验证：`_dctest/验证Key不泄露.py` 72/72
+  桌面端请求 API 时会在 User-Agent 中附带项目地址。Worker 转发到 CurseForge 时使用自己的 User-Agent。
+  离线检查可运行 `python tools/run_all.py curseforge` 和 `node --test tools/curseforge_proxy/worker.test.mjs`。
 - **主窗口拆细：`ui/main_window.py` 8134 行 → 348 行**（拆出 13 个模块）。
   `MigrationGUI` 现在由 **12 个 mixin** 组装而成，另有 `mw_common.py` 装常量、模块级
   辅助函数和第三方导入（日志 / 主题 / 按钮布局 / 设置 / Qt 宿主 / 路径 / 界面搭建 /

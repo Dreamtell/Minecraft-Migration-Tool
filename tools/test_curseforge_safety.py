@@ -79,6 +79,15 @@ class RelayTests(unittest.TestCase):
             clean = secrets.scrub_obj({self.token: [{"authorization": unknown, "msg": self.token}]})
         self.assertEqual(clean, {"***": [{"authorization": "***", "msg": "***"}]})
 
+    def test_unloaded_credentials_next_to_chinese_text_are_masked(self):
+        unknown = os.urandom(18).hex()
+        for message in ("请求头X-MCT-App-Token: {}，请求失败", "Authorization: Bearer {}。",
+                        "?token={}；已停止", "令牌app_token={}，x-api-key={}。"):
+            self.assertEqual(secrets.redact(message.format(unknown, unknown)),
+                             message.format("***", "***"))
+        for text in ("token: 未配置", "next_token=page2", "tokenizer: 正常"):
+            self.assertEqual(secrets.redact(text), text)
+
     def test_proxy_edits_keep_personal_key_and_unknown_fields(self):
         self.configure(curseforge_api_key="original", extra={"name": "keep"})
         initial = self.secret.read_bytes()

@@ -523,9 +523,9 @@ Minecraft迁移工具/
 3. 公开构建可以同时设置 `MCTOOL_CF_PROXY_URL` 和 `MCTOOL_CF_PROXY_TOKEN`。两个变量缺一项时脚本会停止，均未设置时不内置中转。`MCTOOL_CF_KEY` 只允许用于私有构建。具体处理见[开发说明](../docs/DEVELOPMENT.md#curseforge-连接和构建)。
 
 4. **让 PyInstaller 自动收集 tkinterdnd2 平台资源（重要）**
-   因为 `tkinterdnd2` 除 Python 代码外，还带平台相关的 `tkdnd\win-x64\` 等目录（含 `libtkdnd2.10.1.dll` 和多个 `.tcl`），PyInstaller 默认不会收这些。项目已提供专用 hook：`hook_tkinterdnd2.py`。
+   PyInstaller 默认不会收集 `tkinterdnd2` 的平台动态库和 Tcl 脚本。项目通过 [hook-tkinterdnd2.py](hook-tkinterdnd2.py) 收集这些资源。
 
-   - **auto-py-to-exe**：在 **Advanced → `--additional-hooks-dir`** 填入本项目根目录（即 `hook_tkinterdnd2.py` 所在目录），并在 **`--collect-data`** 留空即可（hook 已代劳）。或者直接把项目根目录加到 **Additional Files / `--additional-hooks-dir`**。
+   - 使用 **auto-py-to-exe** 时，将 **Advanced → `--additional-hooks-dir`** 设为仓库内的 `Minecraft迁移工具` 目录，`--collect-data` 可留空。
    - **命令行入口**已传入 `--additional-hooks-dir`，默认使用本目录的 `hook-tkinterdnd2.py`。
    - 若两种方式都拿不到，可用 `--collect-data tkinterdnd2` 直接声明收集该包全部数据文件。
 
