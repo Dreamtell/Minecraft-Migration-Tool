@@ -885,7 +885,13 @@ class ProjectPage(W.QWidget):
             button.setAutoDefault(False)
         self.tabs.tabBar().setCursor(Qt.PointingHandCursor)
         self.set_theme(theme)
-        self._request("project", partial(api.fetch_modrinth_project, self.pid))
+        # 按文件命中时已取到项目资料。留到切页后排版，避免重复请求和阻塞点击。
+        data = hit.get("project_data")
+        if data and data.get("id") == self.pid:
+            self.pending.add("project")
+            C.QTimer.singleShot(0, self, lambda: self._received("project", data))
+        else:
+            self._request("project", partial(api.fetch_modrinth_project, self.pid))
         self._render()
 
     def _stats(self, data):
@@ -1255,6 +1261,7 @@ class ProjectPage(W.QWidget):
                 updated = (self.project.get("updated") or "")[:10]
                 license_id = (self.project.get("license") or {}).get("id")
                 note = "    ·    ".join(filter(None, (
+                    trp("发布版本 {0}", self.hit["matched_version"]) if self.hit.get("matched_version") else "",
                     trp("作者 {0}", author) if author else "",
                     trp("更新于 {0}", updated) if updated else "",
                     trp("许可证 {0}", license_id) if license_id else "",

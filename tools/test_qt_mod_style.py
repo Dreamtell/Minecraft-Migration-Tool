@@ -871,8 +871,8 @@ class ModStyleTests(unittest.TestCase):
         p.entry.setText("missing")
         p.cb_mc.setEditText("1.20.4")
         with patch.object(view.QtCore.QThreadPool, "globalInstance") as pool, \
-                patch.object(view, "search_modrinth", return_value=[]), \
-                patch("utils.secrets.get_key", return_value=""):
+                patch("core.mod_search.search_modrinth", return_value=[]), \
+                patch("core.mod_search.curseforge_available", return_value=False):
             start = pool.return_value.start
             p.search()
             first = start.call_args.args[0]

@@ -252,6 +252,17 @@ Qt 和 Tk 共用 `ui/migration_notice.py`。任务启动时记录模拟运行和
 - 点空白只失焦，不再关「主界面编辑」开关
 - 删除整机流量统计（psutil），打包脚本去掉 `--hidden-import psutil`
 - CPU：迷你图 20fps→4fps，空闲 7.8%→4.3%
+- 从模组详情发起联网搜索时，Tk 和 Qt 都在后台调用 `core/mod_identify.search_projects`。
+  默认搜索词对应一个本地 JAR。Modrinth 用 SHA-512 核对发布文件，CurseForge 直连先查
+  MurmurHash2 指纹，再核对原始文件的 SHA-1。既有中转只查文字，从候选项目的
+  `latestFiles` 核对 SHA-1。未命中时只给最符合包内声明的一个候选补查一页发布记录，
+  不向中转发送指纹。不上传 JAR 和本地路径。
+  未核对到文件时保留元数据和名称候选。手动改词后只查关键词，不重新读包。
+  本地摘要按路径、设备、文件标识、大小、修改时间与直连模式保留最近 32 个结果。
+  可选扩展 `murmurhash2` 加速不超过 64 MiB 的文件。缺少扩展或更大的文件使用分块实现。
+- `core/scanner.get_full_mod_metadata` 用于展示。同一 ID 的 Fabric 与 Forge 声明版本不一致时，
+  保留两份声明。仅当主清单的 Implementation-Version 佐证 Forge 版本时优先展示它。
+  迁移和差异比对仍使用 `get_mod_metadata`。离线回归用 `python tools/run_all.py mod_identify`。
 - 联网搜索卡片图标：Modrinth 用命中里的 `icon_url`、CurseForge 用 `logo.thumbnailUrl`，
   结果落地后每条各起一个 `QThreadPool` 任务下载（一屏最多 24 个），按 URL 的 sha1
   缓存在 `~/.minecraft_migrate_icons/`（和配置同目录，删掉即清缓存），第二次搜索 0 请求。

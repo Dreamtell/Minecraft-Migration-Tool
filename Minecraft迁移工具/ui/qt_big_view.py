@@ -12,9 +12,8 @@ Qt 主界面直接建窗，Tk 主界面通过 --qt-host 子进程建窗。
 
 from __future__ import annotations
 
-import difflib
+from html import escape
 import importlib.util
-import re
 import sys
 import threading
 import time
@@ -39,13 +38,14 @@ from shiboken6 import isValid                                   # noqa: E402
 
 from core.scanner import (iter_mod_details,                      # noqa: E402
                           guess_tags, split_cn_name,
-                          compare_versions, detect_instance_env)
+                          detect_instance_env)
 from core.migrator import _is_safe_path                          # noqa: E402
+from core import mod_identify                                       # noqa: E402
 from core.mod_search import (fetch_icon,                                 # noqa: E402
                              fetch_project_latest,
                              fetch_project_latest_curseforge,
                              format_downloads,
-                             normalize_online_version, search_modrinth,
+                             normalize_online_version,
                              categories_cn)
 # 联网流量：本模块跑在 Qt **子进程**里，请求都发生在这里。
 # 显式 import 一次 —— netmeter 被 import 就会起上报线程，否则主界面看不到这边的流量。
@@ -1872,8 +1872,12 @@ class CardModel(QtCore.QAbstractListModel):
         return 0 if parent.isValid() else len(self.store.order)
 
     def data(self, index, role=QtCore.Qt.DisplayRole):
-        if index.isValid() and role == ROLE_ITEM:
-            return self.store.at(index.row())
+        if index.isValid() and role in (ROLE_ITEM, QtCore.Qt.ToolTipRole):
+            it = self.store.at(index.row())
+            if role == ROLE_ITEM:
+                return it
+            if isinstance(it, SearchCardItem):
+                return it.match_tip()
         return None
 
 
@@ -2626,7 +2630,9 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
         painter.setPen(QtGui.QColor(muted))
         if it.version and it.version not in ("?", "未知", tr("未知")):
             version = str(it.version)
-            if not version.lower().startswith("v"):
+            if isinstance(it, SearchCardItem):
+                version = it.version_text()
+            elif not version.lower().startswith("v"):
                 version = "v" + version
             version = self._elide(painter, version, (right - left) * .32)
             width = painter.fontMetrics().horizontalAdvance(version) + 2
@@ -2649,7 +2655,10 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
         right = rect.right() - 16 - len(self.actions) * self.ACTION_W
         status, color = self._status_chip(it)
         if status and isinstance(it, SearchCardItem):
-            status = ("★ " if it._r.get("is_match") else "⬆ ") + status
+            if it._r.get("match_kind") == "exact":
+                status = "✓ " + status
+            elif not it._r.get("is_match"):
+                status = "⬆ " + status
         chips = [(status, color)] if status else []
         for tag in it.tags or []:
             if tag and tag != it.status:
@@ -2912,7 +2921,7 @@ class DetailStack(QtWidgets.QStackedWidget):
             cards._sw_cancel()
         item = host.store.at(row)
         page = DetailDialog(display_item or item, host.theme, on_reveal, self,
-                            env=host.env, back=self.back)
+                            env=host.env, back=self.back, mods_dir=getattr(host.store, "mods_dir", None))
         if online:
             # 工具栏直达搜索时先在隐藏状态构造目标页。展开后再切页会占用前几帧，
             # 还会在整页移动的同时额外合成一层透明度动画。
@@ -3029,8 +3038,10 @@ class DetailDialog(QtWidgets.QDialog):
     「🌐 联网搜索」完全一样。
     """
 
-    def __init__(self, it: Entry, theme: dict, on_reveal, parent=None, env=None, back=None):
+    def __init__(self, it: Entry, theme: dict, on_reveal, parent=None, env=None, back=None,
+                 *, mods_dir=None):
         super().__init__(parent)
+        self._mods_dir = mods_dir
         self.theme = theme
         self.env = dict(env or {})
         self.setWindowTitle(tr("模组详情"))
@@ -3149,9 +3160,14 @@ class DetailDialog(QtWidgets.QDialog):
             return
         it = self._item
         try:
+            # 后台还没填充路径时，清单条目可能只是相对于实例 mods 目录的文件名。
+            path = it.path
+            if self._mods_dir and not it.scanned and not Path(path).is_absolute():
+                path = str(self._mods_dir / it.entry)
             panel = OnlineSearchDialog(it.title, guess_query(it), str(it.version or ""),
                                        str(it.modid or ""), self.theme,
-                                       self._search_tab if self._back else self, env=self.env, host=self)
+                                       self._search_tab if self._back else self, env=self.env, host=self,
+                                       jar_path=path)
             panel.btn_close.hide()
             if self._back:
                 panel.installEventFilter(self)
@@ -3261,51 +3277,15 @@ class DetailDialog(QtWidgets.QDialog):
 
 
 # --------------------------------------------------------------------------- #
-# 联网搜索（Modrinth + CurseForge）—— 和 Tk 版详情窗口同一套打分/置顶逻辑
+# 联网搜索（Modrinth + CurseForge）
 # --------------------------------------------------------------------------- #
-def _norm(s) -> str:
-    """归一化：小写、去括号内容、非字母数字合并为空格，便于相似度比较。"""
-    s = (str(s) or "").lower().strip()
-    s = re.sub(r"[\(\[].*?[\)\]]", " ", s)
-    s = re.sub(r"[^a-z0-9]+", " ", s)
-    return s.strip()
-
-
-def match_score(r: dict, modid: str, name: str) -> int:
-    """给小候选打分：slug 与本地 modid 完全相同 100 分，名称相同 90 分，其余按文本相似度。"""
-    mid, nm = _norm(modid), _norm(name)
-    slug, title = _norm(r.get("slug")), _norm(r.get("title"))
-    if mid and slug == mid:
-        return 100
-    if nm and slug == nm:
-        return 90
-
-    def ratio(a, b):
-        if not a or not b:
-            return 0.0
-        return difflib.SequenceMatcher(None, a, b).ratio()
-
-    best = 0.0
-    if mid:
-        best = max(best, ratio(slug, mid), ratio(title, mid))
-    if nm:
-        best = max(best, ratio(slug, nm), ratio(title, nm))
-    return int(best * 70)
-
-
 def guess_query(it: Entry) -> str:
     """给一条清单条目猜联网搜索词：优先模组自己的名字 / Mod ID，其次文件名去掉版本号。"""
     for cand in (getattr(it, "disp", ""), getattr(it, "modid", "")):
-        cand = str(cand or "").strip()
-        if cand and cand != "?":
+        cand = mod_identify.meta_text(cand)
+        if cand:
             return cand
-    stem = Path(it.name).stem
-    base = re.sub(r"[-_ ]?v?\d[\w.\-+]*$", "", stem).strip("-_ ")   # 粗略剥掉版本尾巴
-    # 剥完常剩一个残尾：iris-mc1.20.1-1.6.5 → "iris-mc"、AppleSkin-mc… → "AppleSkin-mc"。
-    # 顺手也把结尾的加载器去掉（sodium-fabric → sodium）：它只会缩小命中面。
-    base = re.sub(r"[-_ .]+(?:mc|fabric|forge|neoforge|quilt|beta|alpha|release)$",
-                  "", base, flags=re.I)
-    return base or stem
+    return mod_identify.filename_query(it.name)
 
 
 class _IconSignals(QtCore.QObject):
@@ -3337,60 +3317,28 @@ class _IconTask(QtCore.QRunnable):
 
 
 class _SearchSignals(QtCore.QObject):
-    results = QtCore.Signal(object, str, str)      # 结果列表, modid, 名称（用于打分）
+    results = QtCore.Signal(object, str, str, object)  # 结果列表、本地 ID、名称、部分来源的错误
     error = QtCore.Signal(str)
-    info = QtCore.Signal(str)                      # 非致命的提示（某个源没查成）
+    progress = QtCore.Signal(str)
     version = QtCore.Signal(int, int, str, str, str)  # 批次, 行号, 最新版本, 下载链接, 状态
 
 
 class _SearchTask(QtCore.QRunnable):
-    def __init__(self, query: str, limit: int, signals: _SearchSignals, modid="", name="",
-                 mc_version="", loader=""):
+    def __init__(self, query, limit, signals, modid="", mc_version="", loader="", jar_path=""):
         super().__init__()
-        self.query, self.limit = query, limit
-        self.signals = signals
-        self.modid, self.name = modid, name
+        self.query, self.limit, self.signals = query, limit, signals
+        self.modid, self.jar_path = modid, jar_path
         self.mc_version, self.loader = mc_version, loader
-        self.setAutoDelete(True)
 
-    def run(self):                                  # 工作线程：只做网络，不碰界面
-        res = []
-        responded = False
-        错误 = []
-        # 先搜 Modrinth（不需要 Key）
+    def run(self):
         try:
-            res.extend(search_modrinth(self.query, limit=self.limit,
-                                       mc_version=self.mc_version, loader=self.loader))
-            responded = True
-        except Exception as e:
-            错误.append("Modrinth：%s" % e)
-        # 再搜 CurseForge（配了 Key 才搜；没 Key 记一条提示，让用户知道为什么少了半边）
-        try:
-            from utils import secrets
-            if secrets.get_key():
-                from core.mod_search import search_curseforge
-                res.extend(search_curseforge(self.query, limit=self.limit,
-                                             mc_version=self.mc_version,
-                                             loader=self.loader))
-                responded = True
-            else:
-                错误.append("CurseForge：没配置 API Key（可在设置里填）")
-        except Exception as e:
-            错误.append("CurseForge：%s" % e)
-        # 至少一方成功返回空列表时，走空结果页以及放宽版本的逻辑。
-        if not responded:
-            self.signals.error.emit("；".join(错误))
+            rows, errors = mod_identify.search_projects(
+                self.query, jar_path=self.jar_path, limit=self.limit,
+                mc_version=self.mc_version, loader=self.loader, progress=self.signals.progress.emit)
+        except Exception as exc:
+            self.signals.error.emit(str(exc))
             return
-        try:
-            self.signals.results.emit(res, self.modid, self.name)
-        except RuntimeError:
-            pass
-        # 部分来源失败时补一条提示（结果已经发出去了，不打断展示）
-        if 错误:
-            try:
-                self.signals.info.emit("⚠ " + "；".join(错误))
-            except Exception:
-                pass
+        self.signals.results.emit(rows, self.modid, self.query, errors)
 
 
 class _VersionTask(QtCore.QRunnable):
@@ -3426,7 +3374,7 @@ class _VersionTask(QtCore.QRunnable):
 
 
 class SearchModel(QtCore.QAbstractTableModel):
-    """搜索结果表：0 列是名称，最相似项置顶并标绿；本地版本不一致的标黄（可更新）。"""
+    """搜索结果与版本状态。优先显示已核对的项目，用户自行选择。"""
     COLS = (("name", tr("📄 名称"), 225), ("source", tr("🏷️ 来源"), 100),
             ("author", tr("👤 作者"), 105),
             ("downloads", tr("⬇️ 下载量"), 90), ("version", tr("🔖 最新版本"), 215),
@@ -3443,23 +3391,8 @@ class SearchModel(QtCore.QAbstractTableModel):
     def set_results(self, results, modid: str, name: str):
         self.beginResetModel()
         self.hover_row = -1          # 上一次搜的悬停行号对新结果没意义，留着可能越界
-        scored = [(match_score(r, modid, name), i, r) for i, r in enumerate(results)]
-        scored.sort(key=lambda t: (-t[0], t[1]))
-        self.rows = []
-        best = scored[0][0] if scored else 0
-        # 每个来源各挑一条最相似的（阈值和 Tk 版一致）。
-        # 只标全局第一名的话，Modrinth 那条一旦命中，CurseForge 里**一模一样**的
-        # 那个项目就永远拿不到 ★（用户报的：「curseforge 平台也要筛出最相似一项」）。
-        各源最优 = {}
-        for pos, (score, _i, r) in enumerate(scored):
-            if score >= 20:
-                各源最优.setdefault(str(r.get("source") or "modrinth"), pos)
-        标记位 = set(各源最优.values())
-        for pos, (score, _i, r) in enumerate(scored):
-            r = dict(r)
-            r["score"] = score
-            r["is_match"] = pos in 标记位
-            self.rows.append(r)
+        self.rows = (list(results) if all("match_kind" in r for r in results) else
+                     mod_identify.rank_results(results, modid, name, limit=None))
         self.endResetModel()
 
     def apply_version(self, row: int, vnum: str, url: str, status: str = "ok"):
@@ -3468,24 +3401,9 @@ class SearchModel(QtCore.QAbstractTableModel):
         r = self.rows[row]
         r["latest_version"], r["download_url"] = vnum, url
         r["ver_status"] = status
-        r["updatable"] = self._is_updatable(vnum)
+        r["updatable"] = status == "ok" and mod_identify.has_update(r, vnum, self.local_version)
         idx = self.index(row, 0)
         self.dataChanged.emit(idx, self.index(row, self.columnCount() - 1))
-
-    def _is_updatable(self, vnum: str) -> bool:
-        """线上版本是不是比本地新（不是"字符串不一样"）。
-
-        Modrinth 的 version_number 带 MC 版本和加载器（`mc1.20.1-0.5.13-fabric`），
-        本地 jar 里只有 `0.5.13`。直接比字符串永远不相等 —— 过滤一开，每行都会标
-        "⬆ 可更新"，这个标记就等于废了。所以先归一化再按版本号比大小；
-        比不出大小时退回"字符串不等"，宁可多说一句也不漏掉真的更新。
-        """
-        local = str(self.local_version or "").strip()
-        if not vnum or not local:
-            return False
-        a, b = normalize_online_version(vnum), normalize_online_version(local)
-        c = compare_versions(a, b)
-        return (c == 1) if c is not None else (a != b)
 
     def filter_text(self) -> str:
         """当前过滤条件的人类可读写法（"1.20.1 · Fabric"），没过滤返回空串。"""
@@ -3513,7 +3431,7 @@ class SearchModel(QtCore.QAbstractTableModel):
         key = self.COLS[index.column()][0]
         if role == QtCore.Qt.DisplayRole:
             if key == "name":
-                return ("★ " + r.get("title", "")) if r.get("is_match") else r.get("title", "")
+                return "  ".join(filter(None, (tr(mod_identify.match_label(r)), r.get("title"))))
             if key == "author":
                 return r.get("author", "")
             if key == "source":
@@ -3602,12 +3520,16 @@ class SearchCardItem:
         self.title = str(r.get("title") or "")
         self.name = str(r.get("slug") or "")
         self.desc = str(r.get("description") or "")
-        self.subtitle = "%s · ⬇%s" % (r.get("author") or "?",
-                                      format_downloads(r.get("downloads") or 0))
-        v = str(r.get("latest_version") or "")
-        self.version = normalize_online_version(v) if v else ""
-        self.status = (tr("最相似") if r.get("is_match")
-                       else (tr("可更新") if r.get("updatable") else ""))
+        release = r.get("matched_version")
+        self.subtitle = "  ·  ".join(filter(None, (
+            trp("发布版本 {0}", release) if release else "", r.get("author"),
+            "⬇" + format_downloads(r.get("downloads") or 0))))
+        self.version = normalize_online_version(r.get("latest_version")) or ""
+        if r.get("ver_status") == "no_match":
+            self.version = tr("没有可用版本")
+        elif r.get("ver_status") == "error":
+            self.version = tr("获取失败")
+        self.status = tr(mod_identify.match_label(r)) or (tr("可更新") if r.get("updatable") else "")
         # Modrinth 的 categories 里混着加载器和分类：加载器单独拿出来（Fabric/NeoForge…），
         # 其余走中文分类映射。卡片上"这个项目支持哪些加载器"是最该一眼看到的信息。
         slugs = list(r.get("categories") or [])
@@ -3616,15 +3538,41 @@ class SearchCardItem:
         源 = "CurseForge" if str(r.get("source") or "").lower() == "curseforge" else "Modrinth"
         标签 = [源]
         标签 += ([self.status] if self.status else [])
-        标签 += [_loader_label(s) for s in slugs if str(s).lower() in _LOADER_LABELS]
+        # 精确命中展示该文件的加载器。项目分类可能同时包含其他构建的加载器。
+        loaders = slugs
+        if r.get("matched_file_id"):
+            loaders = r.get("matched_loaders") or r.get("matched_games")
+        标签 += [_loader_label(s) for s in (loaders or []) if str(s).lower() in _LOADER_LABELS]
         标签 += categories_cn(slugs)
         self.tags = list(dict.fromkeys(t for t in 标签 if t))[:6]
         self.theme = theme
         return self
 
+    def version_text(self):
+        if self._r.get("ver_status") in ("error", "no_match"):
+            return self.version
+        return trp("最新 {0}", self.version) + (" ↑" if self._r.get("updatable") else "")
+
+    def match_tip(self):
+        r = self._r
+        parts = [self.title]
+        if r.get("declared_versions"):
+            declarations = " · ".join(f"{loader} {version}" for loader, version in r["declared_versions"])
+            parts.append(trp("包内声明  {0}", declarations))
+        if r.get("matched_file_id"):
+            parts.extend([trp("本地文件对应的发布版本 {0}", r.get("matched_version") or "—"),
+                          r.get("matched_filename"), trp("文件或版本 ID  {0}", r["matched_file_id"]),
+                          " · ".join(r.get("matched_loaders", [])),
+                          ", ".join(r.get("matched_games", []))])
+        elif r.get("is_match"):
+            parts.append(tr("仅按模组信息或名称匹配，请核对项目。"))
+        parts.append(self.desc)
+        return "<p>" + "<br>".join(escape(str(s)) for s in parts if s) + "</p>"
+
     def dot_color(self, theme: dict) -> str:
-        """左边那个状态圆点的颜色。"""
-        if self.status == tr("最相似"):
+        if self._r.get("match_kind") == "exact":
+            return theme.get("ok_fg", "#2e7d32")
+        if self._r.get("is_match"):
             return theme.get("card_sel_bar", "#2f7fd1")
         if self.status == tr("可更新"):
             return theme.get("warn_fg", "#e65100")
@@ -3666,7 +3614,7 @@ class SearchCardStore(QtCore.QObject):
         return None
 
     def status_color(self, item):
-        """状态圆点色（CardDelegate 的钩子）：最相似=蓝、可更新=橙、其余灰。"""
+        """已核对文件用绿色，仅匹配信息的候选用蓝色。"""
         return item.dot_color(self.theme)
 
     def touch(self, row):
@@ -3686,12 +3634,14 @@ class OnlineSearchDialog(QtWidgets.QDialog):
     projectChanged = QtCore.Signal()
 
     def __init__(self, title: str, query: str, local_version: str, modid: str,
-                 theme: dict, parent=None, env=None, *, host=None):
+                 theme: dict, parent=None, env=None, *, host=None, jar_path=""):
         super().__init__(parent)
         self.theme = dict(theme)
         self.entrance = host.entrance if host is not None else PageEntrance(self)
         self._navigation = host.tabs if host is not None else None
         self.modid = modid
+        self._jar_path = jar_path
+        self._initial_query = query.strip()
         # env = {"mc": "1.20.1", "loader": "fabric", "src": "…"}，来自实例环境探测；
         # 没有就不过滤（认不出来宁可不猜，猜错会把本该搜到的模组挡掉）
         self.env = dict(env or {})
@@ -3716,7 +3666,8 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         self._icon_signals.done.connect(self._on_icon)
         self._build(title, query, local_version)
         self.cards.verticalScrollBar().valueChanged.connect(self._scroll_started)
-        self._signals.info.connect(self.status.setText)
+        self._signals.progress.connect(self.placeholder.message.setText)
+        self._source_warning = ""
         self.set_theme(self.theme)
         from ui.qt_main.popup_backdrop import attach
         attach(self, manual=host is not None)
@@ -3740,8 +3691,8 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         self._result_filters = ("", "")
         sources = QtWidgets.QHBoxLayout()
         context = title
-        if local_version and local_version != "?":
-            context += "   ·   " + trp("本地版本 {0}", local_version)
+        if mod_identify.meta_text(local_version):
+            context += "   ·   " + trp("包内版本 {0}", local_version)
         self.context_label = mod_style.SingleLineLabel(context)
         sources.addWidget(self.context_label, 1)
         self.btn_detail = AnimButton.secondary(tr("项目详情"), th)
@@ -3758,6 +3709,8 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(8)
         self.entry = QtWidgets.QLineEdit(query)
+        if self._jar_path:
+            self.entry.setToolTip(tr("默认按 JAR 文件识别。修改搜索词后只按关键词搜索。"))
         # 占位文字直接顶替原来那个"搜索词:"标签 —— 少一个控件，输入框还能宽 60 像素
         self.entry.setPlaceholderText(tr("搜模组名、Mod ID，或者 jar 文件名"))
         self.entry.setFixedHeight(38)
@@ -3856,7 +3809,8 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         self.cb_mc.setEditable(True)            # 探测不到 / 探测错了，自己敲一个
         self.cb_mc.setFixedHeight(26)
         self.cb_mc.setMinimumWidth(120)
-        self.cb_mc.setToolTip(tr("只搜支持这个 MC 版本的项目；清空或选「不限版本」就是不过滤"))
+        self.cb_mc.setToolTip(tr("筛选可用版本和候选项目，不影响本地 JAR 的精确识别。") if self._jar_path
+                              else tr("只搜支持这个 MC 版本的项目；清空或选「不限版本」就是不过滤"))
         self.cb_mc.addItem(tr("不限版本"), "")
         for v in ("1.21.4", "1.21.1", "1.20.6", "1.20.1", "1.19.2", "1.18.2", "1.16.5"):
             self.cb_mc.addItem(v, v)
@@ -3872,7 +3826,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         self.cb_loader = mod_style.FilterCombo()
         self.cb_loader.setView(FilterList())
         self.cb_loader.setFixedHeight(26)
-        self.cb_loader.setToolTip(tr("只搜这个加载器的项目"))
+        self.cb_loader.setToolTip(self.cb_mc.toolTip() if self._jar_path else tr("只搜这个加载器的项目"))
         for 显示, 值 in ((tr("不限加载器"), ""), ("Fabric", "fabric"), ("Forge", "forge"),
                         ("NeoForge", "neoforge"), ("Quilt", "quilt")):
             self.cb_loader.addItem(显示, 值)
@@ -4131,11 +4085,23 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         mc, loader = self._filters()
         self.model.filters = (mc, loader)
         过滤 = self.model.filter_text()
-        self.status.setText(tr("🔍 正在搜索…（Modrinth + CurseForge%s）")
-                            % (tr("，只看 %s") % 过滤 if 过滤 else ""))
+        jar_path = self._jar_path if q == self._initial_query else ""
+        if jar_path:
+            self.status.setText(tr("正在核对 JAR 文件指纹…"))
+        else:
+            self.status.setText(tr("🔍 正在搜索…（Modrinth + CurseForge%s）")
+                                % (tr("，只看 %s") % 过滤 if 过滤 else ""))
 
         self._searching = True
         self._开始搜索动画()
+        if jar_path and self.model.rows:
+            # 这次核对若遇到文件被替换或消失，不能重新展示上次的精确匹配。
+            self._search_gen += 1
+            self._sel_row = -1
+            self.model.set_results([], "", "")
+            self.card_store.rebuild()
+            for source, label in self.sources.items():
+                label.setText(source)
         # 记下这次搜索开始时的"本进程请求数 / 字节数"，结果出来时算差值显示
         try:
             from utils import netmeter
@@ -4153,7 +4119,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         except Exception:
             pass
         QtCore.QThreadPool.globalInstance().start(
-            _SearchTask(q, 8, self._signals, self.modid, q, mc, loader))
+            _SearchTask(q, 8, self._signals, self.modid if jar_path else "", mc, loader, jar_path))
 
     def _finish_search(self):
         self._searching = False
@@ -4166,9 +4132,10 @@ class OnlineSearchDialog(QtWidgets.QDialog):
                 return True
         return False
 
-    def _on_results(self, results, modid, name):
+    def _on_results(self, results, modid, name, errors=()):
         if self._finish_search():
             return
+        self._source_warning = ("  ⚠ " + "；".join(errors)) if errors else ""
         if self.isVisible() and self._project is None:
             self.entrance.finish()
         self._settle_selection()
@@ -4202,7 +4169,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         n = len(self.model.rows)
         if not n:
             过滤 = self.model.filter_text()
-            self.status.setText(备注)
+            self.status.setText(备注 + self._source_warning)
             self.placeholder.message.setText(
                 tr("没有找到相关模组%s，换个关键词试试。")
                 % (tr("（当前只看 %s）") % 过滤 if 过滤 else ""))
@@ -4211,9 +4178,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         self.stack.setCurrentWidget(self.cards)
         self.cards.scrollToTop()
         self.card_delegate.reveal()
-        best = self.model.rows[0].get("score", 0)
-        extra = (tr("★为各平台各自最相似的那条。") if best >= 20
-                 else tr("未找到相似度足够的候选。"))
+        extra = self._match_summary()
         过滤 = self.model.filter_text()
         前缀 = tr("（已按 %s 过滤）") % 过滤 if 过滤 else ""
         self.status.setText(("%s " % 备注 if 备注 else "")
@@ -4268,6 +4233,12 @@ class OnlineSearchDialog(QtWidgets.QDialog):
             self.placeholder.message.setText("❌ %s" % msg)
             self.stack.setCurrentWidget(self.placeholder)
 
+    def _match_summary(self):
+        summary = mod_identify.match_summary(self.model.rows)
+        if any(r.get("declared_versions") for r in self.model.rows):
+            summary += tr("包内版本声明不同，悬停查看。")
+        return summary + self._source_warning
+
     def _on_version(self, generation, row, vnum, url, status="ok"):
         if generation != self._search_gen:
             return
@@ -4276,12 +4247,10 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         self._versions_done += 1
         total = sum(1 for r in self.model.rows if r.get("project_id"))
         if total and self._versions_done >= total and not self._searching:
-            过滤 = self.model.filter_text()
-            self.status.setText(
-                tr("找到 %d 个结果。版本/下载链接已全部就绪%s（⬆ = 比本地新）。")
-                % (len(self.model.rows),
-                   tr("，按 %s 过滤") % 过滤 if 过滤 else "")
-                + self._net_usage_text())
+            summary = self._match_summary()
+            if not all(r.get("match_kind") == "exact" for r in self.model.rows):
+                summary += "  " + trp("共 {0} 个结果", len(self.model.rows))
+            self.status.setText(summary + self._net_usage_text())
 
     def _net_usage_text(self):
         """本次查询用掉的请求数和流量（子进程自己算的，精确）。

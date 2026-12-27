@@ -178,33 +178,34 @@ def search_modrinth(query, limit=8, mc_version="", loader=""):
     except Exception as e:
         raise RuntimeError(f"搜索请求失败: {e}")
 
-    results = []
-    for hit in data.get("hits", []):
-        pid = hit.get("project_id")
-        slug = hit.get("slug") or pid
-        kind = hit.get("project_type") or "mod"
-        results.append({
-            "title": hit.get("title", ""),
-            "project_type": kind,
-            "followers": hit.get("follows"),
-            "slug": slug,
-            "project_id": pid,
-            "author": hit.get("author", ""),
-            "description": (hit.get("description") or "")[:120],
-            "downloads": hit.get("downloads", 0),
-            "project_url": "https://modrinth.com/%s/%s" % (kind, slug),
-            # 卡片视图要拿它做标签 chip（列表视图不用，但顺手带上不额外花请求）
-            "categories": list(hit.get("categories") or []),
-            "latest_version": "",
-            "download_url": "",
-            # 来源：界面上要标出来，用户才能分清这条来自 Modrinth 还是 CurseForge
-            "source": "modrinth",
-            # 卡片视图要画项目图标：Modrinth 的搜索命中里直接带 icon_url，
-            # 不额外花请求。取不到就是空串，界面退回字母兜底。
-            "icon_url": hit.get("icon_url") or "",
-        })
+    return [modrinth_hit(hit) for hit in data.get("hits", [])]
 
-    return results
+
+def modrinth_hit(hit):
+    """搜索命中和按 ID 获取的项目共用一份展示字段。"""
+    pid = hit.get("project_id") or hit.get("id")
+    slug = hit.get("slug") or pid
+    kind = hit.get("project_type") or "mod"
+    return {
+        "title": hit.get("title", ""),
+        "project_type": kind,
+        "followers": hit.get("follows", hit.get("followers")),
+        "slug": slug,
+        "project_id": pid,
+        "author": hit.get("author", ""),
+        "description": (hit.get("description") or "")[:120],
+        "downloads": hit.get("downloads", 0),
+        "project_url": "https://modrinth.com/%s/%s" % (kind, slug),
+        # 卡片视图要拿它做标签 chip（列表视图不用，但顺手带上不额外花请求）
+        "categories": list(hit.get("categories") or []),
+        "latest_version": "",
+        "download_url": "",
+        # 来源：界面上要标出来，用户才能分清这条来自 Modrinth 还是 CurseForge
+        "source": "modrinth",
+        # 卡片视图要画项目图标：Modrinth 的搜索命中里直接带 icon_url，
+        # 不额外花请求。取不到就是空串，界面退回字母兜底。
+        "icon_url": hit.get("icon_url") or "",
+    }
 
 
 PROJECT_PAGE = 10
@@ -558,7 +559,13 @@ def curseforge_available():
     return secrets.has_key() or secrets.has_proxy()
 
 
-def _cf_get(路径, 参数=None, timeout=15, key=None):
+def curseforge_uses_proxy():
+    """已有中转只支持按名称搜索和项目文件列表，不向它发送文件指纹。"""
+    from utils import secrets
+    return secrets.has_proxy() and (secrets.proxy_source() != "内置" or not secrets.has_user_key())
+
+
+def _cf_get(路径, 参数=None, timeout=15, key=None, *, payload=None):
     """发一次 CurseForge 请求，返回解析后的 JSON。
 
     key **只出现在请求头里**。异常也一律脱敏后再往上抛：HTTPError 的原文可能回显
@@ -571,8 +578,11 @@ def _cf_get(路径, 参数=None, timeout=15, key=None):
     if 显式:
         # 设置页测"还没保存"的输入框内容时走这条：只带这把 Key 直连官方，不经中转。
         凭据头, 凭据值, 基址 = "x-api-key", 显式, CURSEFORGE_API
-    elif secrets.has_proxy() and (secrets.proxy_source() != "内置" or not secrets.has_user_key()):
+    elif curseforge_uses_proxy():
         # 用户自己配的中转优先；内置中转只是默认值，用户填了自己的 Key 就用用户的 Key。
+        if payload is not None:
+            # 本地计算指纹期间用户可能切换了凭据，发送前再核对一次路由。
+            raise ValueError("CurseForge proxy only supports GET")
         if not 代理地址.startswith("https://"):
             raise RuntimeError(trp(
                 "中转地址必须以 https:// 开头（当前：{0}），请检查 MCTOOL_CF_PROXY_URL",
@@ -587,18 +597,21 @@ def _cf_get(路径, 参数=None, timeout=15, key=None):
     url = 基址 + 路径
     if 参数:
         url += "?" + urllib.parse.urlencode(参数)
-    req = urllib.request.Request(url, headers={
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=body, headers={
         凭据头: 凭据值,                       # ← 全项目唯一一处把凭据交出去的地方
         "Accept": "application/json",
         "User-Agent": USER_AGENT,
     })
+    if body is not None:
+        req.add_header("Content-Type", "application/json")
     try:
         # 顺带记流量（上行不含凭据本身：只按头名字长度算，值不参与统计）
         from utils import netmeter
         netmeter.add_request()
-        上行 = len(url) + sum(len(kk) + len(str(vv))
-                             for kk, vv in req.headers.items()
-                             if kk.lower() not in ("x-api-key", "x-mct-app-token"))
+        上行 = len(url) + len(body or b"") + sum(
+            len(kk) + len(str(vv)) for kk, vv in req.headers.items()
+            if kk.lower() not in ("x-api-key", "x-mct-app-token"))
         def 发():
             netmeter.add_sent(上行)     # 同 _json_get：按次记
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -680,7 +693,37 @@ def test_curseforge_key(key=None, timeout=12):
     return True, trp("Key 可用（指纹 {0}）", secrets.fingerprint(k))
 
 
-def search_curseforge(query, limit=8, mc_version="", loader="", timeout=15):
+def curseforge_hit(m, *, include_files=False):
+    # slug 是接口返回的**顶层字段**；links 里那个只有少数项目才带。以前只看
+    # links，结果几乎全是空、退化成一串数字 id —— 界面上文件名那列显示
+    # "248787" 这种号码，拼出来的项目页 .../mc-mods/248787 还会 404。
+    slug = str(m.get("slug")
+               or (m.get("links") or {}).get("slug") or "").strip()
+    作者 = (m.get("authors") or [{}])[0].get("name", "")
+    result = {
+        "title": m.get("name", ""),
+        "slug": slug or str(m.get("id", "")),
+        "project_id": m.get("id"),
+        "author": 作者,
+        "description": (m.get("summary") or "")[:120],
+        "downloads": m.get("downloadCount", 0),
+        # 只用官网提供的地址或 slug，数字 ID 不能拼成项目页面。
+        "project_url": ((m.get("links") or {}).get("websiteUrl")
+                        or (_CURSEFORGE_SITE % slug if slug else "")),
+        "categories": [c.get("name", "") for c in (m.get("categories") or [])],
+        "latest_version": "",
+        "download_url": "",
+        "source": "curseforge",
+        # logo.thumbnailUrl 是 64px 小图，够卡片用；取不到再试 logo.url
+        "icon_url": ((m.get("logo") or {}).get("thumbnailUrl")
+                     or (m.get("logo") or {}).get("url") or ""),
+    }
+    if include_files:
+        result["_files"] = m.get("latestFiles") or []
+    return result
+
+
+def search_curseforge(query, limit=8, mc_version="", loader="", timeout=15, *, include_files=False):
     """搜 CurseForge 模组（只读元数据）。
 
     返回结构和 search_modrinth 一致（title / slug / project_id / author /
@@ -700,35 +743,9 @@ def search_curseforge(query, limit=8, mc_version="", loader="", timeout=15):
         参数["modLoaderType"] = lid
 
     def _解析(data):
-        结果 = []
-        for m in (data.get("data") or []):
-            # slug 是接口返回的**顶层字段**；links 里那个只有少数项目才带。以前只看
-            # links，结果几乎全是空、退化成一串数字 id —— 界面上文件名那列显示
-            # "248787" 这种号码，拼出来的项目页 .../mc-mods/248787 还会 404。
-            slug = str(m.get("slug")
-                       or (m.get("links") or {}).get("slug") or "").strip()
-            作者 = (m.get("authors") or [{}])[0].get("name", "")
-            结果.append({
-                "title": m.get("name", ""),
-                "slug": slug or str(m.get("id", "")),
-                "project_id": m.get("id"),
-                "author": 作者,
-                "description": (m.get("summary") or "")[:120],
-                "downloads": m.get("downloadCount", 0),
-                # ⚠ 用 API 给的 links.websiteUrl（官方页面地址）。之前写成
-            # 站点模板 % (slug or id)，slug 为空时退化成 .../mc-mods/248787 —— 那个
-            # 路径会 404（用户截图证实）。id 只有 /mods/{id}/files 这种 API 端点才认。
-            "project_url": ((m.get("links") or {}).get("websiteUrl")
-                             or (_CURSEFORGE_SITE % slug if slug else "")),
-                "categories": [c.get("name", "") for c in (m.get("categories") or [])],
-                "latest_version": "",
-                "download_url": "",
-                "source": "curseforge",
-                # logo.thumbnailUrl 是 64px 小图，够卡片用；取不到再试 logo.url
-                "icon_url": ((m.get("logo") or {}).get("thumbnailUrl")
-                             or (m.get("logo") or {}).get("url") or ""),
-            })
-        return 结果
+        return [curseforge_hit(m, include_files=include_files) for m in data.get("data") or []
+                if m.get("gameId", CURSEFORGE_GAME_ID) == CURSEFORGE_GAME_ID
+                and m.get("classId", CURSEFORGE_MOD_CLASS) == CURSEFORGE_MOD_CLASS]
 
     data = _cf_get("/mods/search", 参数, timeout=timeout)
     结果 = _解析(data)
