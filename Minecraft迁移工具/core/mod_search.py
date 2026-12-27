@@ -539,8 +539,8 @@ def tag_cache_size():
 # （或密钥文件里的 ``curseforge_proxy_url`` / ``curseforge_proxy_token`` 字段）时，
 # 请求改发往自建 Cloudflare Worker，真实 Key 只存在 Worker 的 Secret 里、
 # 程序只带 APP_TOKEN（``X-MCT-App-Token`` 请求头）。优先级：显式传入的 key
-# （设置页测未保存的 Key）> 中转 > 本地保存的 Key 直连。Worker 端只放行
-# ``/mods/search`` 与 ``/mods/{id}/files`` 两个接口，其余一律拒绝。
+# （设置页测未保存的 Key）> 用户中转 > 用户 Key > 内置中转 > 内置 Key。
+# Worker 仅提供搜索、项目文件列表和单个 Minecraft 指纹查询。
 CURSEFORGE_API = "https://api.curseforge.com/v1"
 CURSEFORGE_GAME_ID = 432          # 432 = Minecraft
 CURSEFORGE_MOD_CLASS = 6          # classId 6 = Mods
@@ -560,29 +560,61 @@ def curseforge_available():
 
 
 def curseforge_uses_proxy():
-    """已有中转只支持按名称搜索和项目文件列表，不向它发送文件指纹。"""
+    """用户配置的中转优先于本地 Key，内置中转让位给用户 Key。"""
     from utils import secrets
     return secrets.has_proxy() and (secrets.proxy_source() != "内置" or not secrets.has_user_key())
 
 
-def _cf_get(路径, 参数=None, timeout=15, key=None, *, payload=None):
-    """发一次 CurseForge 请求，返回解析后的 JSON。
+def _cf_exchange(url, 凭据头, 凭据值, timeout, body=None, *, bounded=False):
+    """只把凭据交给所选站点，禁止重定向带走请求头或指纹。"""
+    from utils import netmeter
+    req = urllib.request.Request(url, data=body, headers={
+        凭据头: 凭据值,
+        "Accept": "application/json",
+        "User-Agent": USER_AGENT,
+    })
+    if body is not None:
+        req.add_header("Content-Type", "application/json")
+    opener = urllib.request.build_opener(_NoRedirect())
+    netmeter.add_request()
+    上行 = len(url) + len(body or b"") + sum(
+        len(k) + len(str(v)) for k, v in req.headers.items()
+        if k.lower() not in ("x-api-key", "x-mct-app-token"))
 
-    key **只出现在请求头里**。异常也一律脱敏后再往上抛：HTTPError 的原文可能回显
-    请求信息，不能直接扔给界面或日志。
-    """
+    def 发():
+        netmeter.add_sent(上行)
+        with opener.open(req, timeout=timeout) as resp:
+            内容 = resp.read(1024 * 1024 + 1) if bounded else resp.read()
+        netmeter.add_recv(len(内容))
+        netmeter.add_event(上行, len(内容))
+        if bounded and len(内容) > 1024 * 1024:
+            raise ValueError("Oversized fingerprint response")
+        return 内容
+
+    return json.loads(_带重试(发, "CurseForge 请求").decode("utf-8", errors="replace"))
+
+
+def _cf_get(路径, 参数=None, timeout=15, key=None, *, payload=None):
+    """发一次 CurseForge 查询。中转只在同一路径的 GET 明确支持后才接收单个指纹。"""
     from utils import secrets
+    if payload is not None:
+        values = payload.get("fingerprints") if isinstance(payload, dict) else None
+        if (路径 != f"/fingerprints/{CURSEFORGE_GAME_ID}" or 参数
+                or not isinstance(values, list) or len(values) != 1 or len(payload) != 1
+                or type(values[0]) is not int or not 0 <= values[0] <= 0xffffffff):
+            raise ValueError("Expected a single Minecraft fingerprint")
+        body = json.dumps({"fingerprints": [values[0]]}).encode("utf-8")
+    else:
+        body = None
     显式 = secrets.clean(key) if key is not None else ""
-    代理地址, 代理令牌 = secrets.get_proxy_config()
     走代理 = False
     if 显式:
-        # 设置页测"还没保存"的输入框内容时走这条：只带这把 Key 直连官方，不经中转。
+        # 设置页测还没保存的 Key 时直连官方。
         凭据头, 凭据值, 基址 = "x-api-key", 显式, CURSEFORGE_API
     elif curseforge_uses_proxy():
-        # 用户自己配的中转优先；内置中转只是默认值，用户填了自己的 Key 就用用户的 Key。
-        if payload is not None:
-            # 本地计算指纹期间用户可能切换了凭据，发送前再核对一次路由。
-            raise ValueError("CurseForge proxy only supports GET")
+        代理地址, 代理令牌 = secrets.get_proxy_config()
+        if not 代理地址 or not 代理令牌:
+            raise ValueError("Incomplete CurseForge proxy configuration")
         if not 代理地址.startswith("https://"):
             raise RuntimeError(trp(
                 "中转地址必须以 https:// 开头（当前：{0}），请检查 MCTOOL_CF_PROXY_URL",
@@ -597,31 +629,14 @@ def _cf_get(路径, 参数=None, timeout=15, key=None, *, payload=None):
     url = 基址 + 路径
     if 参数:
         url += "?" + urllib.parse.urlencode(参数)
-    body = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req = urllib.request.Request(url, data=body, headers={
-        凭据头: 凭据值,                       # ← 全项目唯一一处把凭据交出去的地方
-        "Accept": "application/json",
-        "User-Agent": USER_AGENT,
-    })
-    if body is not None:
-        req.add_header("Content-Type", "application/json")
     try:
-        # 顺带记流量（上行不含凭据本身：只按头名字长度算，值不参与统计）
-        from utils import netmeter
-        netmeter.add_request()
-        上行 = len(url) + len(body or b"") + sum(
-            len(kk) + len(str(vv)) for kk, vv in req.headers.items()
-            if kk.lower() not in ("x-api-key", "x-mct-app-token"))
-        def 发():
-            netmeter.add_sent(上行)     # 同 _json_get：按次记
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                内容 = resp.read()
-            netmeter.add_recv(len(内容))
-            netmeter.add_event(上行, len(内容))
-            return 内容
-
-        原始 = _带重试(发, "CurseForge 请求")
-        return json.loads(原始.decode("utf-8", errors="replace"))
+        if 走代理 and body is not None:
+            # 两次请求使用同一份配置快照。旧版 404 或没有能力标记时不发 POST。
+            probe = _cf_exchange(url, 凭据头, 凭据值, timeout, bounded=True)
+            capabilities = probe.get("data") if isinstance(probe, dict) else None
+            if not isinstance(capabilities, dict) or capabilities.get("singleFingerprint") is not True:
+                return {"data": {"exactMatches": []}}
+        return _cf_exchange(url, 凭据头, 凭据值, timeout, body, bounded=body is not None)
     except urllib.error.HTTPError as e:
         if e.code in (401, 403) and 走代理:
             raise RuntimeError(trp(
@@ -639,10 +654,9 @@ def _cf_get(路径, 参数=None, timeout=15, key=None, *, payload=None):
         if 500 <= e.code < 600:
             raise RuntimeError(trp("CurseForge 服务端出错（HTTP {0}），稍后重试", e.code))
         raise RuntimeError(trp("CurseForge 请求失败（HTTP {0}）", e.code))
-    except RuntimeError:
-        # _带重试 拼好的文字已经是给人看的（也脱敏过了），别再用
-        # redact_exc 套一层"RuntimeError: "前缀。
-        raise
+    except RuntimeError as e:
+        # 重试失败时也要覆盖显式 Key、文件或内置中转令牌。
+        raise RuntimeError(secrets.redact(str(e), 凭据值)) from None
     except Exception as e:
         raise RuntimeError(secrets.redact_exc(e, 凭据值))
 

@@ -78,11 +78,11 @@ def _cf_fingerprint(stream, length):
 
 
 @lru_cache(maxsize=32)
-def _read_jar(path, stamp, direct):
+def _read_jar(path, stamp, with_fingerprint):
     # 仅缓存本机计算结果，切换游戏版本或加载器不必反复读大文件。
     sha512, sha1 = hashlib.sha512(), hashlib.sha1()
     # 原生库需要一段连续字节。大包或缺少扩展时用两遍流式处理，限制峰值内存。
-    buffer = io.BytesIO() if direct and _murmur2 and stamp[2] <= 64 * _CHUNK else None
+    buffer = io.BytesIO() if with_fingerprint and _murmur2 and stamp[2] <= 64 * _CHUNK else None
     length = 0
     with path.open("rb") as f:
         if _stamp(os.fstat(f.fileno())) != stamp:
@@ -93,7 +93,7 @@ def _read_jar(path, stamp, direct):
         for block in iter(lambda: f.read(_CHUNK), b""):
             sha512.update(block)
             sha1.update(block)
-            if direct:
+            if with_fingerprint:
                 filtered = block.translate(None, _WS)
                 if buffer is not None:
                     buffer.write(filtered)
@@ -101,7 +101,7 @@ def _read_jar(path, stamp, direct):
         fingerprint = None
         if buffer is not None:
             fingerprint = _murmur2(buffer.getvalue(), 1)
-        elif direct:
+        elif with_fingerprint:
             fingerprint = _cf_fingerprint(f, length)
         if _stamp(os.fstat(f.fileno())) != stamp or _stamp(path.stat()) != stamp:
             raise OSError("JAR changed")
@@ -110,13 +110,13 @@ def _read_jar(path, stamp, direct):
                        meta_text(info.get("version")), info.get("declared_versions", ()), stamp)
 
 
-def identify_jar(jar_path, *, direct=False):
+def identify_jar(jar_path, *, with_fingerprint=False):
     if not jar_path:
         return None
     try:
         path = Path(jar_path).absolute()
         if path.suffix.lower() == ".jar" and path.is_file():
-            return _read_jar(path, _stamp(path.stat()), direct)
+            return _read_jar(path, _stamp(path.stat()), with_fingerprint)
     except (OSError, ValueError, zipfile.BadZipFile):
         pass
     return None
@@ -151,10 +151,10 @@ def _modrinth_file(jar):
 
 def _matches_cf(jar, file, pid):
     # 32 位指纹本身不足以证明文件相同，必须再核对平台记录的原始文件 SHA-1。
-    return (isinstance(file, dict) and isinstance(pid, int) and pid > 0
-            and file.get("id") and file.get("modId") == pid
+    return (isinstance(file, dict) and type(pid) is int and pid > 0
+            and type(file.get("id")) is int and file["id"] > 0 and file.get("modId") == pid
             and file.get("gameId", api.CURSEFORGE_GAME_ID) == api.CURSEFORGE_GAME_ID
-            and file.get("fileLength", jar.size) == jar.size
+            and file.get("fileLength") == jar.size
             and any(isinstance(h, dict) and h.get("algo") == 1
                     and str(h.get("value")).lower() == jar.sha1
                     for h in file.get("hashes") or []))
@@ -172,12 +172,18 @@ def _curseforge_file(jar):
     reply = api._cf_get(f"/fingerprints/{api.CURSEFORGE_GAME_ID}", timeout=6,
                         payload={"fingerprints": [jar.fingerprint]})
     for match in (reply.get("data") or {}).get("exactMatches") or []:
-        file = match.get("file") or {}
-        pid = file.get("modId")
-        if file.get("fileFingerprint") != jar.fingerprint or not _matches_cf(jar, file, pid):
+        file = match.get("file") if isinstance(match, dict) else None
+        if not isinstance(file, dict) or file.get("fileFingerprint") != jar.fingerprint:
             continue
-        project = api._cf_get(f"/mods/{pid}", timeout=6).get("data") or {}
-        if (project.get("id") == pid and project.get("gameId") == api.CURSEFORGE_GAME_ID
+        pid = file.get("modId")
+        if not _matches_cf(jar, file, pid):
+            continue
+        # 中转仅为上游命中项附带项目资料，不开放任意 /mods/{id} 请求。
+        project = match.get("project")
+        if project is None and not api.curseforge_uses_proxy():
+            project = api._cf_get(f"/mods/{pid}", timeout=6).get("data")
+        if (isinstance(project, dict) and project.get("id") == pid
+                and project.get("gameId") == api.CURSEFORGE_GAME_ID
                 and project.get("classId") == api.CURSEFORGE_MOD_CLASS):
             return _cf_matched(api.curseforge_hit(project), file)
     return None
@@ -234,9 +240,8 @@ def _source_results(source, jar, query, limit, mc_version, loader):
             rows.append(hit)
         if not jar or any(r["metadata_match"] for r in rows):
             break
-    if source == "curseforge" and jar and jar.fingerprint is None:
-        # 中转没有指纹接口，latestFiles 经常为空。只为最符合包内声明的一个
-        # 项目读一页发布记录，避免对整批相似项目逐一发请求。
+    if source == "curseforge" and jar and api.curseforge_uses_proxy():
+        # 旧中转仅支持搜索和文件列表。指纹未命中时只补查最可信的一个项目。
         candidates = (r for r in rows if r.get("metadata_match"))
         best = max(candidates, key=lambda r: match_score(r, jar.modid, jar.name), default=None)
         pid = best and best.get("project_id")
@@ -313,7 +318,7 @@ def search_projects(query, *, jar_path="", mc_version="", loader="", limit=8, pr
     sources = ["modrinth"]
     if api.curseforge_available():
         sources.append("curseforge")
-    jar = identify_jar(jar_path, direct=len(sources) > 1 and not api.curseforge_uses_proxy())
+    jar = identify_jar(jar_path, with_fingerprint="curseforge" in sources)
     by_source, errors = {}, []
     with ThreadPoolExecutor(max_workers=len(sources), thread_name_prefix="mod-search") as pool:
         tasks = {pool.submit(_source_results, source, jar, query, limit, mc_version, loader): source

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """CurseForge Cloudflare 中转模式（core/mod_search._cf_get + utils/secrets）。
 
-全部用假环境变量 + 假 urlopen，不真联网：
+全部用假环境变量 + 假 HTTP 响应，不真联网：
   - 配了中转时请求发往 Worker、只带 APP_TOKEN 头、不带本地 Key；
   - 显式传入的 key（设置页测未保存内容）直连官方、不经中转；
   - 没中转时回退本地 Key 直连；两者皆无时明确报没配；
@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
@@ -36,7 +37,7 @@ _ENV名单 = ("MCTOOL_CURSEFORGE_KEY", "MCTOOL_CF_PROXY_URL", "MCTOOL_CF_PROXY_T
 
 
 class _假响应:
-    def read(self):
+    def read(self, size=-1):
         return b'{"data": []}'
 
     def __enter__(self):
@@ -70,7 +71,7 @@ class CurseforgeProxyTests(unittest.TestCase):
                 raise self._异常
             return _假响应()
 
-        self._补丁 = mock.patch.object(urllib.request, "urlopen", 假urlopen)
+        self._补丁 = mock.patch.object(urllib.request.OpenerDirector, "open", side_effect=假urlopen)
         self._补丁.start()
 
         # 流量统计只是计数器，测试里不需要也不想让它落任何东西
@@ -125,6 +126,82 @@ class CurseforgeProxyTests(unittest.TestCase):
         self.assertIn("searchFilter=jei", req.full_url)
         self.assertEqual(self._头(req, "X-MCT-App-Token"), _PROXY_TOKEN)
         self.assertIsNone(self._头(req, "x-api-key"))
+
+    def test_fingerprint_get_then_post_only_to_same_proxy(self):
+        os.environ["MCTOOL_CURSEFORGE_KEY"] = _LOCAL_KEY
+        self._设中转()
+        sent = []
+
+        def send(req, timeout):
+            sent.append(req)
+            self._设中转(url="https://changed.example.test", token="other")
+            return io.BytesIO(b'{"data":{"singleFingerprint":true}}' if req.data is None
+                              else b'{"data":{"exactMatches":[]}}')
+
+        with mock.patch.object(urllib.request.OpenerDirector, "open", side_effect=send):
+            reply = mod_search._cf_get("/fingerprints/432", payload={"fingerprints": [4294967295]})
+        self.assertEqual(reply["data"]["exactMatches"], [])
+        self.assertEqual([r.get_method() for r in sent], ["GET", "POST"])
+        self.assertIsNone(sent[0].data)
+        self.assertEqual(json.loads(sent[1].data), {"fingerprints": [4294967295]})
+        self.assertEqual(self._头(sent[1], "Content-Type"), "application/json")
+        for req in sent:
+            self.assertEqual(req.full_url, _PROXY_URL + "/fingerprints/432")
+            self.assertEqual(self._头(req, "X-MCT-App-Token"), _PROXY_TOKEN)
+            self.assertIsNone(self._头(req, "x-api-key"))
+
+    def test_proxy_discovery_rejects_unknown_capabilities_and_legacy_routes(self):
+        self._设中转()
+        for data in [None, [], {}, {"singleFingerprint": "yes"}, {"singleFingerprint": 1}]:
+            with mock.patch.object(urllib.request.OpenerDirector, "open",
+                                   return_value=io.BytesIO(json.dumps({"data": data}).encode())) as send:
+                mod_search._cf_get("/fingerprints/432", payload={"fingerprints": [0]})
+                self.assertEqual(send.call_count, 1)
+                self.assertIsNone(send.call_args.args[0].data)
+        for status in (401, 403, 404, 405, 429, 500):
+            self._异常 = urllib.error.HTTPError(_PROXY_URL, status, _PROXY_TOKEN, {}, None)
+            with self.assertRaisesRegex(RuntimeError, str(status)) as exc:
+                mod_search._cf_get("/fingerprints/432", payload={"fingerprints": [0]})
+            self.assertNotIn(_PROXY_TOKEN, str(exc.exception))
+        self.assertEqual([r.get_method() for r in self.请求], ["GET"] * 6)
+
+    def test_only_one_uint32_and_no_extra_parameters(self):
+        self._设中转()
+        good = {"fingerprints": [42]}
+        for payload in ([], {}, {"fingerprints": 0}, good | {"path": "x"},
+                        *({"fingerprints": values} for values in
+                          ([], [True], [1.0], [-1], [2**32], ["2"], [1, 2]))):
+            with self.assertRaises(ValueError):
+                mod_search._cf_get("/fingerprints/432", payload=payload)
+        for path in ("/mods/search", "/mods/3/files", "/fingerprints/1", "/fingerprints/432?x"):
+            with self.assertRaises(ValueError):
+                mod_search._cf_get(path, payload=good)
+        with self.assertRaises(ValueError):
+            mod_search._cf_get("/fingerprints/432", {"x": "1"}, payload=good)
+        self.assertEqual(self.请求, [])
+
+    def test_oversized_discovery_response_and_redirects_never_forward_token(self):
+        self._设中转()
+        with mock.patch.object(urllib.request.OpenerDirector, "open",
+                               return_value=io.BytesIO(b" " * (1024 * 1024) + b"{}")) as send:
+            with self.assertRaises(RuntimeError):
+                mod_search._cf_get("/fingerprints/432", payload={"fingerprints": [1]})
+            self.assertEqual(send.call_count, 1)
+        with mock.patch.object(urllib.request, "build_opener", wraps=urllib.request.build_opener) as built:
+            self._搜一次()
+            self.assertIsInstance(built.call_args.args[0], mod_search._NoRedirect)
+            self.assertIsNone(built.call_args.args[0].redirect_request(None))
+
+    def test_retry_error_redacts_token_loaded_from_file(self):
+        secrets.SECRET_FILE.write_text(json.dumps({
+            secrets.FIELD_PROXY_URL: _PROXY_URL, secrets.FIELD_PROXY_TOKEN: _PROXY_TOKEN
+        }), encoding="utf-8")
+        self._异常 = TimeoutError("temporary: " + _PROXY_TOKEN)
+        with mock.patch.object(mod_search, "_重试间隔", 0):
+            with self.assertRaises(RuntimeError) as ctx:
+                self._搜一次()
+        self.assertNotIn(_PROXY_TOKEN, str(ctx.exception))
+        self.assertEqual(len(self.请求), 2)
 
     def test_proxy_url_trailing_slash_normalised(self):
         self._设中转(url=_PROXY_URL + "/")

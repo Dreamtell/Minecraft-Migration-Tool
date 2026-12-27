@@ -20,10 +20,10 @@ from core import mod_identify as ident, mod_search as api, scanner
 
 
 class FingerprintRequestTests(unittest.TestCase):
-    def test_switching_to_proxy_before_send_cannot_forward_fingerprint(self):
+    def test_incomplete_proxy_before_send_cannot_forward_fingerprint(self):
         with patch("utils.secrets.get_proxy_config", return_value=("", "")), \
                 patch.object(api, "curseforge_uses_proxy", return_value=True), \
-                patch("urllib.request.urlopen") as send:
+                patch("urllib.request.OpenerDirector.open") as send:
             with self.assertRaises(ValueError):
                 api._cf_get("/fingerprints/432", payload={"fingerprints": [123]})
             send.assert_not_called()
@@ -31,7 +31,7 @@ class FingerprintRequestTests(unittest.TestCase):
     def test_request_contains_only_fingerprint_and_reports_redacted_errors(self):
         key = os.urandom(20).hex()
         with patch("utils.secrets.get_proxy_config", return_value=("", "")), \
-                patch("urllib.request.urlopen", return_value=io.BytesIO(b'{"data":{}}')) as send, \
+                patch("urllib.request.OpenerDirector.open", return_value=io.BytesIO(b'{"data":{}}')) as send, \
                 patch("utils.netmeter.add_event") as meter:
             api._cf_get("/fingerprints/432", payload={"fingerprints": [123]}, key=key)
             req = send.call_args.args[0]
@@ -53,10 +53,10 @@ class JarTests(unittest.TestCase):
         self.write_jar()
         self.enterContext(patch.object(api, "curseforge_available", return_value=True))
         self.enterContext(patch.object(api, "curseforge_uses_proxy", return_value=False))
-        self.net = self.enterContext(patch("urllib.request.urlopen", side_effect=AssertionError("network")))
+        self.net = self.enterContext(patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("network")))
         self.mr = self.enterContext(patch.object(api, "_json_get", return_value={}))
         self.cf = self.enterContext(patch.object(api, "_cf_get", return_value={"data": {}}))
-        self.jar = ident.identify_jar(self.path, direct=True)
+        self.jar = ident.identify_jar(self.path, with_fingerprint=True)
         self.release = {
             "id": "ver", "project_id": "pid", "version_number": "6.3.9",
             "loaders": ["forge"], "game_versions": ["1.20.1"],
@@ -112,12 +112,12 @@ class JarTests(unittest.TestCase):
         self.assertIsNone(ident.identify_jar(self.path).fingerprint)
         with patch.object(ident, "_murmur2", None):
             ident._read_jar.cache_clear()
-            self.assertEqual(ident.identify_jar(self.path, direct=True), self.jar)
+            self.assertEqual(ident.identify_jar(self.path, with_fingerprint=True), self.jar)
 
     def test_cache_reuse_replacement_and_invalid_files(self):
-        self.assertIs(ident.identify_jar(self.path, direct=True), self.jar)
+        self.assertIs(ident.identify_jar(self.path, with_fingerprint=True), self.jar)
         self.write_jar(other="different")
-        self.assertNotEqual(ident.identify_jar(self.path, direct=True).sha512, self.jar.sha512)
+        self.assertNotEqual(ident.identify_jar(self.path, with_fingerprint=True).sha512, self.jar.sha512)
         self.path.write_bytes(b"bad archive")
         self.assertIsNone(ident.identify_jar(self.path))
         self.path.unlink()
@@ -166,28 +166,52 @@ class JarTests(unittest.TestCase):
         self.assertNotIn("project_data", row)
         self.assertEqual((row["project_id"], row["matched_file_id"]), ("pid", "ver"))
 
-    def test_proxy_never_posts_and_uses_only_matching_project_file(self):
+    def test_proxy_resolves_renamed_file_with_project_in_one_reply(self):
+        with patch.object(api, "curseforge_uses_proxy", return_value=True):
+            self.cf.return_value = {"data": {"exactMatches": [
+                {"file": self.file, "project": self.cf_project}]}}
+            rows, errors = self.search()
+        self.assertFalse(errors)
+        self.assertEqual([(r["match_kind"], r["project_id"], r["matched_file_id"]) for r in rows],
+                         [("exact", 11, 31)])
+        self.cf.assert_called_once_with("/fingerprints/432", timeout=6,
+                                        payload={"fingerprints": [self.jar.fingerprint]})
+
+    def test_proxy_fingerprint_alone_cannot_prove_identity(self):
+        with patch.object(api, "curseforge_uses_proxy", return_value=True):
+            for project, file in [(None, self.file), (self.cf_project | {"id": 99}, self.file),
+                                  (self.cf_project | {"gameId": 8}, self.file),
+                                  (self.cf_project | {"classId": 12}, self.file),
+                                  (self.cf_project, self.file | {"fileLength": 1}),
+                                  (self.cf_project, self.file | {"hashes": []}),
+                                  (self.cf_project, self.file | {"hashes": [dict(algo=1, value="wrong")]})]:
+                self.cf.return_value = {"data": {"exactMatches": [{"file": file, "project": project}]}}
+                self.assertIsNone(ident._curseforge_file(self.jar))
+        self.assertTrue(all(c.args[0] == "/fingerprints/432" for c in self.cf.call_args_list))
+
+    def test_old_proxy_falls_back_to_latest_files_and_verifies_project(self):
         with patch.object(api, "curseforge_uses_proxy", return_value=True):
             for pid, expected in [(11, "exact"), (99, "metadata")]:
-                self.cf.return_value = {"data": [self.cf_project | {
-                    "slug": "example", "latestFiles": [self.file | {"modId": pid}]}]}
+                self.cf.side_effect = [RuntimeError("HTTP 404"), {"data": [self.cf_project | {
+                    "slug": "example", "latestFiles": [self.file | {"modId": pid}]}]}, {"data": []}]
                 rows, errors = self.search()
                 self.assertFalse(errors)
                 self.assertEqual(rows[0]["match_kind"], expected)
                 self.assertNotIn("_files", rows[0])
-        self.assertTrue(all(c.args[0] in ("/mods/search", "/mods/11/files") and "payload" not in c.kwargs
-                            for c in self.cf.call_args_list))
+        self.assertEqual([c.args[0] for c in self.cf.call_args_list], [
+            "/fingerprints/432", "/mods/search", "/fingerprints/432", "/mods/search", "/mods/11/files"])
 
     def test_proxy_only_checks_one_release_page_if_latest_files_are_missing(self):
         projects = [self.cf_project | {"id": 22, "name": "Example Name"},
                     self.cf_project | {"slug": "example"}]
         with patch.object(api, "curseforge_uses_proxy", return_value=True):
-            self.cf.side_effect = [{"data": projects}, {"data": [self.file]}]
+            self.cf.side_effect = [RuntimeError("HTTP 405"), {"data": projects}, {"data": [self.file]}]
             rows, errors = self.search()
             self.assertFalse(errors)
             self.assertEqual([(r["project_id"], r["match_kind"]) for r in rows], [(11, "exact")])
-            self.assertEqual([c.args[0] for c in self.cf.call_args_list], ["/mods/search", "/mods/11/files"])
-            self.cf.side_effect = [{"data": projects}, TimeoutError()]
+            self.assertEqual([c.args[0] for c in self.cf.call_args_list],
+                             ["/fingerprints/432", "/mods/search", "/mods/11/files"])
+            self.cf.side_effect = [{"data": {"exactMatches": []}}, {"data": projects}, TimeoutError()]
             rows, errors = self.search()
             self.assertFalse(errors)
             self.assertEqual(rows[0]["match_kind"], "metadata")
