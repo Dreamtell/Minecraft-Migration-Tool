@@ -2,6 +2,7 @@
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -131,6 +132,71 @@ class VideoTimingTests(unittest.TestCase):
             hover.return_value = False
             btn._update_decoration(1.012)
             self.assertEqual(update.call_count, 3)
+
+
+@unittest.skipUnless(mm, "未安装 QtMultimedia 或 QtOpenGL")
+class VideoQueueTests(unittest.TestCase):
+    def setUp(self):
+        self.worker = backdrop._VideoWorker(mm)
+        self.addCleanup(self.worker.deleteLater)
+        self.addCleanup(self.worker.shutdown)
+        self.worker._on_frame = mock.Mock()
+        for i in range(2):
+            player, sink = self.worker._make_pair(i, C.QUrl())
+            self.worker._players.append(player)
+            self.worker._sinks.append(sink)
+
+    def test_slow_consumer_queues_only_one_notification_per_sink(self):
+        worker = self.worker
+        notifications = []
+        worker._frameAvailable.connect(notifications.append, C.Qt.DirectConnection)
+
+        def decode():
+            for n in range(120):
+                for i, sink in enumerate(worker._sinks):
+                    frame = _frame(64)
+                    frame.setStartTime(n * 1000 + i)
+                    sink.setVideoFrame(frame)
+
+        # 模拟工作线程忙于读回纹理，解码器连续送帧。未处理的事件绝不能持有 240 张图。
+        thread = threading.Thread(target=decode)
+        thread.start()
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        worker._on_frame.assert_not_called()
+        self.assertEqual(notifications, [0, 1])
+        _pump(10)
+        self.assertEqual([(i, f.startTime()) for (i, f), _ in worker._on_frame.call_args_list],
+                         [(0, 119000), (1, 119001)])
+        self.assertFalse(any(worker._frame_pending))
+
+    def test_frame_arriving_during_conversion_is_delivered_and_shutdown_drops_pending(self):
+        worker = self.worker
+        sink = worker._sinks[0]
+        values = []
+
+        def consume(idx, frame):
+            values.append(frame.startTime())
+            if len(values) == 1:
+                for n in (2, 3):
+                    newer = _frame(100)
+                    newer.setStartTime(n)
+                    sink.setVideoFrame(newer)
+
+        worker._on_frame.side_effect = consume
+        first = _frame(50)
+        first.setStartTime(1)
+        sink.setVideoFrame(first)
+        _pump(15)
+        self.assertEqual(values, [1, 3])
+        worker._emit_latest(first.toImage())
+        sink.setVideoFrame(_frame(200))
+        self.assertTrue(worker._frame_pending[0])
+        worker.shutdown()
+        _pump(10)
+        self.assertEqual(values, [1, 3])
+        self.assertTrue(worker.take_latest()[0].isNull())
+        self.assertFalse(any(worker._frame_pending))
 
 
 class PlaneTests(unittest.TestCase):

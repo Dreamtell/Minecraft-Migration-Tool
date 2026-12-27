@@ -584,6 +584,7 @@ class _VideoWorker(QtCore.QObject):
 
     frameReady = QtCore.Signal()
     failed = QtCore.Signal()
+    _frameAvailable = QtCore.Signal(int)
 
     def __init__(self, mm):
         super().__init__()
@@ -600,6 +601,8 @@ class _VideoWorker(QtCore.QObject):
         self._blend_img = QtGui.QImage()
         self._blend_alpha = 0.0
         self._pending_notify = False
+        self._frame_pending = [False, False]
+        self._frameAvailable.connect(self._take_frame, QtCore.Qt.QueuedConnection)
         self._playing = False
         self._stopped = False
         self._primed = [False, False]
@@ -630,6 +633,24 @@ class _VideoWorker(QtCore.QObject):
             self._pending_notify = False
         return img, b_img, b_alpha
 
+    def _queue_frame(self, idx):
+        # 解码线程只发一次无帧数据的通知。若将 videoFrameChanged 逐帧排队，
+        # 转换稍慢就会让每个待处理事件都持有一个硬件解码缓冲。
+        with self._lock:
+            if self._stopped or self._frame_pending[idx]:
+                return
+            self._frame_pending[idx] = True
+        self._frameAvailable.emit(idx)
+
+    @QtCore.Slot(int)
+    def _take_frame(self, idx):
+        # 先放行下一次通知。转换期间到达的帧由 sink 保存最新的一张。
+        with self._lock:
+            self._frame_pending[idx] = False
+        if self._stopped or idx >= len(self._sinks):
+            return
+        self._on_frame(idx, self._sinks[idx].videoFrame())
+
     def _make_pair(self, idx, url):
         mm = self._mm
         sink = mm.QVideoSink(self)
@@ -643,7 +664,7 @@ class _VideoWorker(QtCore.QObject):
                 player.setLoops(-1)
             except Exception:
                 pass
-        sink.videoFrameChanged.connect(lambda fr, i=idx: self._on_frame(i, fr))
+        sink.videoFrameChanged.connect(lambda: self._queue_frame(idx), QtCore.Qt.DirectConnection)
         if hasattr(player, "errorOccurred"):
             player.errorOccurred.connect(lambda *a, i=idx: self._on_error(i, *a))
         if hasattr(player, "mediaStatusChanged"):
@@ -693,7 +714,9 @@ class _VideoWorker(QtCore.QObject):
 
     @QtCore.Slot()
     def shutdown(self):
-        self._stopped = True
+        with self._lock:
+            self._stopped = True
+            self._frame_pending = [False, False]
         self._playing = False
         self._preheating = False
         sinks = self._sinks
@@ -730,6 +753,11 @@ class _VideoWorker(QtCore.QObject):
                 sink.deleteLater()
             except Exception:
                 pass
+        with self._lock:
+            self._latest = self._blend_img = QtGui.QImage()
+            self._last_base = self._last_blend = QtGui.QImage()
+            self._blend_alpha = 0.0
+            self._pending_notify = False
         try:
             self._conv.close()
         except Exception:
@@ -1061,12 +1089,9 @@ class Backdrop(QtWidgets.QWidget):
             else:
                 try:
                     worker.shutdown()
+                    worker.deleteLater()
                 except Exception:
                     pass
-            try:
-                worker.deleteLater()
-            except Exception:
-                pass
         if thread is not None:
             try:
                 thread.deleteLater()
@@ -1174,6 +1199,7 @@ class Backdrop(QtWidgets.QWidget):
                 worker = _VideoWorker(mm)
                 self._start_video_layer(worker)
                 worker.moveToThread(thread)
+                thread.finished.connect(worker.deleteLater)
                 worker.frameReady.connect(self._on_worker_frame, QtCore.Qt.QueuedConnection)
                 worker.failed.connect(self._on_video_error, QtCore.Qt.QueuedConnection)
                 thread.start()
