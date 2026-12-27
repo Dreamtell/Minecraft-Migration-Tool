@@ -451,16 +451,23 @@ class ProductionCards(unittest.TestCase):
             self.assertFalse(surface.suspended)
             win.resize(win.width() + 15, win.height() + 22)
             wait(100)
-            self.assertEqual(surface.scene.size(), view.viewport().size())
-            self.assertEqual(surface.scene.mapToGlobal(C.QPoint()), view.viewport().mapToGlobal(C.QPoint()))
+            vp = view.viewport()
+            self.assertEqual(surface.scene.size(), vp.size())
+            # 分数缩放下，两个全局逻辑坐标各自取整可能相差 1。统一到客户区物理像素再比较。
+            origin = win.windowHandle().mapToGlobal(C.QPointF())
+            scene_pos = surface.scene.mapToGlobal(C.QPointF()) - origin
+            view_pos = vp.mapTo(win, C.QPointF())
+            dpr = win.devicePixelRatioF()
+            self.assertEqual((scene_pos * dpr).toPoint(), (view_pos * dpr).toPoint())
             p._open_detail(idx)
             p._project.back_button.click()
             # 从原生窗口分发首个像素事件。直接发给 viewport 会绕过 Qt 的命中过程。
-            vp = view.viewport()
-            point = vp.mapTo(win, vp.rect().center())
+            handle = win.windowHandle()
+            point = C.QPointF(vp.mapTo(win, vp.rect().center()))
             start = bar.value()
             self.assertIsNotNone(p.entrance.snapshot)
-            QTest.wheelEvent(win.windowHandle(), point, C.QPoint(), C.QPoint(0, 11))
+            APP.sendEvent(handle, G.QWheelEvent(point, handle.mapToGlobal(point), C.QPoint(0, 11),
+                          C.QPoint(), C.Qt.NoButton, C.Qt.NoModifier, C.Qt.NoScrollPhase, False))
             self.assertIsNone(p.entrance.snapshot)
             self.assertEqual(bar.value(), start - 11)
             p._open_detail(idx)

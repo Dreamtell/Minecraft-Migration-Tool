@@ -17,6 +17,10 @@
 - `ui/qt_card_surface.py` 复用现有 Qt Quick 场景，Windows 通常走 Direct3D 11。
   `history.py` 的档案卡片最多缓存 40 行，放大还原抓图前暂停子窗。单抓父窗口句柄可能漏掉
   原生子窗，验收需看实际桌面或 Quick 场景。卡片层故障时保留原列表和滚动条。
+- 模组放大查看与差异窗口在首次显示前通过 `DetailStack.bind_cards` 创建 `PageEntrance`，预热和实际详情
+  复用同一过渡层。配置清单没有详情入口，跳过创建。优先 GPU 时，若等到显示约 400 ms 后预热或首次
+  查看详情才添加第一个 `QOpenGLWidget`，Qt 会隐藏并重建原生窗口。桌面回归用 `MCTOOL_TEST_UI_GPU=1`
+  运行 `tools/test_qt_gpu.py`，检查窗口句柄、可见性和页签画布复用。
 - `ui/qt_main/log_motion.py` 滚动时复用 128 逻辑像素高的分片，缓存预算为每个日志视口
   24 MiB。静止、选区及交互时交还原生绘制。轻量界面单独合成可能多等一次垂直同步，
   因此日志和快照过渡默认沿用原绘制方式。

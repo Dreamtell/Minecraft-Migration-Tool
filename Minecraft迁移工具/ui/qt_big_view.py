@@ -2773,6 +2773,10 @@ class DetailStack(QtWidgets.QStackedWidget):
             self.back()
 
     def bind_cards(self, cards, callback):
+        # 显示后才添加第一个 QOpenGLWidget 会让 Qt 隐藏并重建顶层窗口。
+        # 仅在有详情入口的窗口提前创建，离屏预热和每次打开详情都复用它。
+        self.entrance = PageEntrance(self)
+        self.currentChanged.connect(self.entrance.finish)
         self.open_row = callback
         cards.viewport().installEventFilter(self)
 
@@ -2960,7 +2964,8 @@ class DetailDialog(QtWidgets.QDialog):
         outer = QtWidgets.QVBoxLayout(self)
         outer.setContentsMargins(16, 10, 16, 12)
         self.tabs = mod_style.ModTabs()
-        self.entrance = PageEntrance(self)
+        self.entrance = (parent.entrance if back is not None and isinstance(parent, DetailStack)
+                         else PageEntrance(self))
         outer.addWidget(self.tabs)
         page = QtWidgets.QWidget()
         self.tabs.addTab(page, tr("📋 详情"))

@@ -145,6 +145,64 @@ class GpuTests(unittest.TestCase):
         delegate.set_records([])
         self.assertFalse(delegate._tiles)
 
+    def test_card_window_survives_warmup_and_first_detail(self):
+        from PySide6.QtTest import QSignalSpy
+        from ui import qt_big_view as big
+        from ui.qt_diff_view import QtDiffView
+
+        self.enterContext(patch.object(big.fx, "anim_scale", return_value=1.))
+        self.enterContext(patch.object(big.DetailStack, "_detail_warmed", False))
+        self.enterContext(patch.object(big.OnlineSearchDialog, "_auto_searched", True, create=True))
+        entries = [("one.jar", "新增", "one.jar", "1", "", "", "", "", "")]
+        for cls in (big.QtBigView, QtDiffView):
+            with self.subTest(window=cls.__name__):
+                if cls is big.QtBigView:
+                    win = self.own(cls(["one.jar"], True, "", "mods", DARK_THEME, online_tags=False))
+                else:
+                    win = self.own(cls(entries, DARK_THEME))
+                win.show()
+                handle = win.winId()
+                visibility = QSignalSpy(win.windowHandle().visibleChanged)
+                pages = win.pages
+                original = win.findChild(big.PageEntrance)
+                self.assertIsNotNone(original)
+                # 首个窗口预热，之后的窗口不预热，直接创建第一个真实详情。
+                if cls is big.QtBigView:
+                    pages._warm_detail()
+                    self.assertTrue(pages._detail_warmed)
+                    self.assertEqual(win.winId(), handle)
+                self.assertIsNone(pages.detail)
+                for _ in range(2):
+                    page = pages.open_item(0, None)
+                    pages.finish()
+                    self.assertEqual(win.winId(), handle)
+                    self.assertIs(page.entrance, original)
+                    page.tabs.setCurrentIndex(1)
+                    self.assertIs(original.target, page._search_tab)
+                    if DESKTOP:
+                        self.assertTrue(gpu.active(original.canvas))
+                        self.assertTrue(original.canvas.isValid())
+                    pages.back()
+                    pages.finish()
+                    C.QCoreApplication.sendPostedEvents(None, C.QEvent.DeferredDelete)
+                    self.assertTrue(original.isHidden())
+                    self.assertIsNone(original.target)
+                    self.assertIsNone(original.snapshot)
+                    self.assertTrue(win.cards.isVisible())
+                    self.assertEqual(win.winId(), handle)
+                    self.assertEqual(visibility.count(), 0)
+                # 正在切页时直接关闭窗口，同样要释放快照和对页内控件的引用。
+                pages.open_item(0, None)
+                pages.finish()
+                pages.detail.tabs.setCurrentIndex(1)
+                self.assertIsNotNone(original.snapshot)
+                win.close()
+                self.assertIsNone(original.target)
+                self.assertIsNone(original.snapshot)
+
+        config = self.own(big.QtBigView(["a.cfg"], False, "", "config", DARK_THEME, online_tags=False))
+        self.assertIsNone(config.findChild(big.PageEntrance))
+
     def test_settings_background_is_static_and_does_not_need_canvas(self):
         win = self.own(window.QtMainWindow())
         dialog = self.own(settings.SettingsDialog(win, win.config))
