@@ -10,15 +10,40 @@ function json(status, obj) {
   });
 }
 
-function constantTimeEqual(a, b) {
-  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) {
-    return false;
-  }
+// Keep the application key on this Worker. Never log tokens or client addresses.
+async function constantTimeEqual(a, b) {
+  const digest = text => crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  const [left, right] = await Promise.all([digest(a), digest(b)]);
+  if (crypto.subtle.timingSafeEqual) return crypto.subtle.timingSafeEqual(left, right);
+  // Standard Web Crypto runtimes without the Workers extension.
+  const x = new Uint8Array(left);
+  const y = new Uint8Array(right);
   let diff = 0;
-  for (let i = 0; i < a.length; i++) {
-    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  }
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
   return diff === 0;
+}
+
+// Use a Cloudflare rate limit binding if configured. Otherwise this guard only
+// covers one isolate. Reset together each minute and bound transient addresses.
+const counts = new Map();
+let minute = -1;
+
+async function limited(request, env) {
+  const ip = request.headers.get("cf-connecting-ip");
+  if (!ip) return false;
+  if (env.RATE_LIMITER) {
+    const result = await env.RATE_LIMITER.limit({ key: ip });
+    return !result.success;
+  }
+  const now = Math.floor(Date.now() / 60000);
+  if (now !== minute) {
+    counts.clear();
+    minute = now;
+  }
+  if (counts.size >= 2048 && !counts.has(ip)) counts.delete(counts.keys().next().value);
+  const count = (counts.get(ip) || 0) + 1;
+  counts.set(ip, count);
+  return count > 240;
 }
 
 function cleanParams(url, allowed, fixed = {}) {
@@ -65,7 +90,11 @@ function upstream(env, path, body) {
 }
 
 function failure(response) {
-  return json(response.status === 429 ? 429 : 502, { error: "upstream_unavailable" });
+  if (response.status === 401 || response.status === 403) {
+    return json(502, { error: "upstream_auth" });
+  }
+  const status = response.status >= 400 && response.status <= 599 ? response.status : 502;
+  return json(status, { error: "upstream_unavailable" });
 }
 
 async function fingerprint(request, env) {
@@ -140,13 +169,15 @@ export default {
     }
 
     const token = request.headers.get("x-mct-app-token") || "";
-    if (!constantTimeEqual(token, env.APP_TOKEN)) {
+    if (!token || !(await constantTimeEqual(token, env.APP_TOKEN))) {
       return json(401, { error: "unauthorized" });
     }
 
     if (!env.CURSEFORGE_API_KEY) {
       return json(500, { error: "server_not_configured" });
     }
+
+    if (await limited(request, env)) return json(429, { error: "rate_limited" });
 
     if (isFingerprint) {
       if (url.search) return json(400, { error: "unexpected_parameters" });
@@ -177,6 +208,13 @@ export default {
           classId: "6"
         }
       );
+      const loaders = url.searchParams.get("modLoaderTypes");
+      if (loaders !== null) {
+        if (!/^\[[1456]\]$/.test(loaders) || params.has("modLoaderType")) {
+          return json(400, { error: "invalid_loader" });
+        }
+        params.set("modLoaderTypes", loaders);
+      }
     } else {
       const match = url.pathname.match(/^\/mods\/(\d+)\/files$/);
       if (!match) {
@@ -197,7 +235,7 @@ export default {
 
     try {
       const response = await upstream(env, path + "?" + params.toString());
-      if (!response.ok) return json(response.status, { error: "upstream_unavailable" });
+      if (!response.ok) return failure(response);
       return new Response(response.body, {
         status: response.status,
         headers: {

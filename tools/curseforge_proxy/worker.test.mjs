@@ -171,3 +171,53 @@ test("quota and upstream failures return small sanitized errors", async t => {
   }
   assert.equal(calls.length, 6);
 });
+
+test("loader-only search accepts a single known loader in the array", async t => {
+  const calls = stub(t, []);
+  const result = await call("/mods/search?modLoaderTypes=%5B4%5D&sortField=6&sortOrder=desc");
+  assert.equal(result.status, 200);
+  const query = new URL(calls[0].url).searchParams;
+  assert.equal(query.get("modLoaderTypes"), "[4]");
+  assert.equal(query.get("sortField"), "6");
+  for (const bad of ["[1,4]", "[7]", "0", "[4]&modLoaderType=1"]) {
+    assert.equal((await call("/mods/search?modLoaderTypes=" + bad)).status, 400);
+  }
+  assert.equal(calls.length, 1);
+});
+
+test("upstream auth cannot be mistaken for app token rejection", async t => {
+  const calls = stub(t, ...[401, 403, 401, 403].map(status => new Response("private", { status })));
+  for (const [route, body] of [["/mods/search"], ["/mods/11/files"], [path, payload()], [path, payload()]]) {
+    const result = await call(route, body);
+    assert.equal(result.status, 502);
+    assert.deepEqual(await result.json(), { error: "upstream_auth" });
+  }
+  assert.equal(calls.length, 4);
+});
+
+test("isolate limit resets every minute and separates clients", async t => {
+  const calls = stub(t);
+  const now = t.mock.method(Date, "now", () => 120000);
+  const headers = { "cf-connecting-ip": "192.0.2.1" };
+  for (let i = 0; i < 240; i++) {
+    assert.equal((await call(path, undefined, { headers })).status, 200);
+  }
+  assert.equal((await call(path, payload(), { headers })).status, 429);
+  assert.equal((await call(path, undefined, { headers: { "cf-connecting-ip": "192.0.2.2" } })).status, 200);
+  now.mock.mockImplementation(() => 180000);
+  assert.equal((await call(path, undefined, { headers })).status, 200);
+  assert.equal(calls.length, 0);
+});
+
+test("optional rate limiter runs after authentication and before the upstream call", async t => {
+  const calls = stub(t);
+  const limit = t.mock.fn(async () => ({ success: false }));
+  const bindings = { ...env, RATE_LIMITER: { limit } };
+  const headers = { "cf-connecting-ip": "192.0.2.3" };
+  const bad = { ...headers, "x-mct-app-token": "bad" };
+  assert.equal((await call(path, payload(), { headers: bad }, bindings)).status, 401);
+  assert.equal((await call("/mods/search", undefined, { headers }, bindings)).status, 429);
+  assert.equal(limit.mock.callCount(), 1);
+  assert.deepEqual(limit.mock.calls[0].arguments, [{ key: "192.0.2.3" }]);
+  assert.equal(calls.length, 0);
+});
