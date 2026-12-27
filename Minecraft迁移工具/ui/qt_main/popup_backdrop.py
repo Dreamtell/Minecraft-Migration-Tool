@@ -22,7 +22,7 @@ def _blur(image):
     image = image.convertToFormat(fmt)
     size = image.width(), image.height()
     small = Image.frombytes("RGBA", size, bytes(image.constBits()), "raw", "RGBA", image.bytesPerLine())
-    small = small.filter(ImageFilter.GaussianBlur(max(1., min(size) * .022)))
+    small = small.filter(ImageFilter.GaussianBlur(max(1., min(size) * .006)))
     return QtGui.QImage(small.tobytes(), *size, size[0] * 4, fmt).copy()
 
 
