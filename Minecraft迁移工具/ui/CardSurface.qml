@@ -6,6 +6,7 @@ Rectangle {
     signal pulse()
     FrameAnimation { running: root.moving; onTriggered: root.pulse() }
     property color background: "transparent"
+    property string wallpaper: ""
     property int pitch: 78
     readonly property real dpr: Screen.devicePixelRatio
     property int slotsCount: 0
@@ -14,6 +15,12 @@ Rectangle {
     property real intro: 1
     property var sources: ({})
     color: background
+    Image {
+        anchors.fill: parent
+        source: root.wallpaper
+        smooth: false
+        cache: false
+    }
     // 环形复用图像槽位。整行跨出视口时只有新进入的行需要上传纹理。
     Repeater {
         model: root.slotsCount

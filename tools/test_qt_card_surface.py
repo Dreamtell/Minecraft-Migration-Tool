@@ -98,6 +98,12 @@ class ProductionCards(unittest.TestCase):
             self.assertEqual(scene.color().alpha(), 0)
         return transparent
 
+    def assert_wallpaper_pixel(self, cards, image, x, y):
+        win = cards.window()
+        origin = cards.viewport().mapTo(win, C.QPoint()) * cards.devicePixelRatioF()
+        expected = win._popup_bg.render().toImage().pixelColor(origin + C.QPoint(x, y))
+        self.assertEqual(image.pixelColor(x, y), expected)
+
     def assert_selected_card_edges(self):
         # 从合成后的子窗取样。只测行纹理看不出分数缩放时的二次采样。
         scene = self.view.surface.scene
@@ -112,8 +118,10 @@ class ProductionCards(unittest.TestCase):
         for row in (0, 1):
             top = (C.QPoint(0, row * CARD_H) * dpr).y()
             y = top + (start.y() + end.y()) // 2
-            self.assertEqual(image.pixelColor(x, top).alpha(), 0)
-            self.assertIn(image.pixelColor(x, top + start.y() + 4).alpha(), range(1, 255))
+            self.assert_wallpaper_pixel(self.view, image, x, top)
+            tile = self.view.surface.keys[self.bar.value() // CARD_H + row][2].toImage()
+            self.assertEqual(tile.pixelColor(x, 0).alpha(), 0)
+            self.assertIn(tile.pixelColor(x, start.y() + 4).alpha(), range(1, 255))
             for edge, ax, ay, dx, dy in (
                     ("top", x, top + start.y(), 0, 1),
                     ("bottom", x, top + end.y() - 1, 0, -1),
@@ -125,7 +133,7 @@ class ProductionCards(unittest.TestCase):
                     self.assertNotIn(accent, (samples[0], samples[3]))
 
     def assert_gliding_card_edges(self):
-        # 固定在第二行内的小数偏移上，从实际呈现的帧检查两条相邻边及透明间隙。
+        # 固定在第二行内的小数偏移上，从实际呈现的帧检查两条相邻边及间隙中的壁纸。
         s = self.view.surface
         wheel(self.view)
         offset = CARD_H + 12.375
@@ -138,7 +146,7 @@ class ProductionCards(unittest.TestCase):
         gap = round((2 * CARD_H - offset) * dpr)
         x = frame.width() // 2
         accent = G.QColor(DARK_THEME["card_sel_bar"])
-        self.assertEqual(frame.pixelColor(x, gap).alpha(), 0)
+        self.assert_wallpaper_pixel(self.view, frame, x, gap)
         for edge in (gap - round(4 * dpr) - 1, gap + round(4 * dpr)):
             self.assertIn(accent, [frame.pixelColor(x, edge + i) for i in (-1, 0, 1)])
         self.view._sw_cancel()
@@ -177,6 +185,7 @@ class ProductionCards(unittest.TestCase):
             self.win.card_delegate.settle()
             surface.sync()
             self.assert_selected_card_edges()
+            background_key = surface.images.wallpaper.cacheKey()
             positions, progress = [], []
             self.bar.valueChanged.connect(positions.append)
             self.bar.progressChanged.connect(lambda: progress.append(self.bar.value()))
@@ -195,6 +204,7 @@ class ProductionCards(unittest.TestCase):
             surface.sync()
             self.assert_selected_card_edges()
             self.assert_gliding_card_edges()
+            self.assertEqual(surface.images.wallpaper.cacheKey(), background_key)
         self.win.resize(self.win.width() + 40, self.win.height() + 40)
         wait(100)
         self.assertEqual(self.win.grab().size(), bg.pixmap.size())
@@ -270,7 +280,7 @@ class ProductionCards(unittest.TestCase):
         vp.setAttribute(C.Qt.WA_UnderMouse)
         wheel(view)
         with (patch.object(delegate, "target_at", wraps=delegate.target_at) as hit,
-              patch.object(self.win, "_card_mouse_move", wraps=self.win._card_mouse_move) as moved):
+              patch.object(delegate, "hover_at", wraps=delegate.hover_at) as moved):
             for dy in (0, CARD_H, 2 * CARD_H):
                 pt = C.QPointF(pos + C.QPoint(0, dy))
                 APP.sendEvent(target, G.QMouseEvent(C.QEvent.MouseMove, pt, target.mapToGlobal(pt),
@@ -413,6 +423,55 @@ class ProductionCards(unittest.TestCase):
         self.assertFalse(s.root.property("moving"))
 
     @unittest.skipUnless(GPU, "需要桌面渲染")
+    def test_search_wallpaper_after_project_return_and_resize(self):
+        win = self.win
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(OnlineSearchDialog, "_auto_searched", True, create=True), \
+                patch.object(C.QThreadPool, "globalInstance"):
+            path = Path(temp) / "wallpaper.png"
+            pic = G.QImage(300, 240, G.QImage.Format_RGB32)
+            with G.QPainter(pic) as painter:
+                gradient = G.QLinearGradient(0, 0, pic.width(), pic.height())
+                gradient.setColorAt(0, G.QColor("#4060f0"))
+                gradient.setColorAt(1, G.QColor("#ffe010"))
+                painter.fillRect(pic.rect(), gradient)
+            self.assertTrue(pic.save(str(path)))
+            win.set_card_background(str(path))
+            win.btn_online.click()
+            win.pages.finish()
+            p = win.pages.detail._search_panel
+            p._on_results([dict(title="Mod", project_id="mod"), dict(title="Other")], "", "")
+            p.card_delegate.settle()
+            wait(120)
+            view, surface = p.cards, p.cards.surface
+            if not self.assert_wallpaper_surface(view):
+                return
+
+            def check_background():
+                self.assertTrue(surface.scene.isExposed())
+                frame = surface.scene.grabWindow()
+                self.assertFalse(frame.isNull())
+                x = frame.width() // 2
+                self.assert_wallpaper_pixel(view, frame, x, round(CARD_H * view.devicePixelRatioF()))
+                self.assert_wallpaper_pixel(view, frame, x, frame.height() - 3)
+
+            check_background()
+            p._open_detail(p.card_model.index(0, 0))
+            win.resize(win.width() + 7, win.height() + 21)
+            win.set_theme(LIGHT_THEME)
+            p._project.back_button.click()
+            p.entrance.finish()
+            wait(130)
+            check_background()
+            win.set_card_background("")
+            wait(80)
+            self.assertTrue(surface.images.wallpaper.isNull())
+            self.assertEqual(surface.root.property("wallpaper"), "")
+            win.set_card_background(str(path))
+            wait(130)
+            check_background()
+
+    @unittest.skipUnless(GPU, "需要桌面渲染")
     def test_inline_search_geometry_interrupted_return_and_surface_ownership(self):
         win = self.win
         with patch.object(OnlineSearchDialog, "_auto_searched", True, create=True), \
@@ -444,7 +503,11 @@ class ProductionCards(unittest.TestCase):
             pt = C.QPointF(40, 80)
             APP.sendEvent(view.viewport(), G.QWheelEvent(pt, pt, C.QPoint(), C.QPoint(0, 120),
                           C.Qt.NoButton, C.Qt.NoModifier, C.Qt.NoScrollPhase, False))
-            wait(300)
+            for _ in range(60):
+                if not view._sw_busy():
+                    break
+                wait(10)
+            self.assertFalse(view._sw_busy())
             self.assertEqual(bar.value(), pos - 78)
             self.assertIsNone(p.entrance.snapshot)
             self.assertTrue(surface.scene.isExposed())

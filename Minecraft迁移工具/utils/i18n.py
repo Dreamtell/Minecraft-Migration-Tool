@@ -684,6 +684,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "项目详情": "Project details",
     "← 返回搜索": "← Back to search",
     "查看外部图片 ↗": "View external image ↗",
+    "在 YouTube 观看视频 ↗": "Watch on YouTube ↗",
     "项目主页 ↗": "Project page ↗",
     "正在加载项目…": "Loading project…",
     "描述": "Description",

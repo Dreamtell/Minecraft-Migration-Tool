@@ -1736,6 +1736,84 @@ class SmoothCards(_SolidListView, QtWidgets.QListView):
         super().hideEvent(event)
 
 
+class _CardClicks(QtCore.QObject):
+    """放大清单和联网搜索共用抬手判定。原生双击只算第二次按下。"""
+
+    actionClicked = QtCore.Signal(int, str)
+
+    def __init__(self, view):
+        super().__init__(view)
+        self.cancel()
+        view.verticalScrollBar().valueChanged.connect(self.cancel)
+        view.model().modelAboutToBeReset.connect(self.cancel)
+        view.viewport().installEventFilter(self)
+
+    def cancel(self):
+        self.down = self.last = None
+
+    @staticmethod
+    def _near(pos, other):
+        delta = pos - other
+        return delta.x() ** 2 + delta.y() ** 2 < DOUBLE_CLICK_SLOP ** 2
+
+    def eventFilter(self, obj, ev):
+        t = ev.type()
+        if t in (QtCore.QEvent.Leave, QtCore.QEvent.Wheel, QtCore.QEvent.Hide,
+                 QtCore.QEvent.WindowDeactivate):
+            self.cancel()
+        elif t == QtCore.QEvent.MouseMove:
+            click = self.down or self.last
+            if click and not self._near(ev.position().toPoint(), click[2]):
+                self.cancel()
+        elif t in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonDblClick):
+            if ev.button() != QtCore.Qt.LeftButton:
+                self.cancel()
+                return t == QtCore.QEvent.MouseButtonDblClick
+            view = self.parent()
+            if view._sw_busy():
+                view._sw_cancel()
+            view.setFocus(QtCore.Qt.MouseFocusReason)
+            pos = ev.position().toPoint()
+            delegate = view.itemDelegate()
+            row, action = delegate.target_at(pos)
+            if row < 0:
+                self.cancel()
+            else:
+                # 队列积压时按实际输入时间判定。
+                stamp = ev.timestamp() or time.perf_counter() * 1000
+                self.down = (delegate.store.at(row), stamp, pos, action)
+            return True
+        elif t == QtCore.QEvent.MouseButtonRelease and ev.button() == QtCore.Qt.LeftButton:
+            self._release(ev.position().toPoint())
+            return True
+        return False
+
+    def _release(self, pos):
+        down, last = self.down, self.last
+        self.cancel()
+        if down is None:
+            return
+        view = self.parent()
+        delegate = view.itemDelegate()
+        item, stamp, start, action = down
+        row, target = delegate.target_at(pos)
+        if (row < 0 or delegate.store.at(row) is not item or action != target
+                or not self._near(pos, start)):
+            return
+        if action:
+            self.actionClicked.emit(row, action)
+            return
+        index = view.model().index(row, 0)
+        # 消费原生鼠标事件后仍要同步键盘焦点行，否则按方向键会跳回首行。
+        view.setCurrentIndex(index)
+        if (delegate.store.is_mod and last and last[0] is item
+                and 0 <= stamp - last[1] <= DOUBLE_CLICK_MS and self._near(start, last[2])):
+            view.doubleClicked.emit(index)
+        else:
+            self.last = (item, stamp, start)
+            view.clicked.emit(index)
+
+
 class SmoothTextEdit(_SmoothWheel, QtWidgets.QTextEdit):
     """只读描述框：滚轮也用主界面那套缓动。
 
@@ -3087,7 +3165,7 @@ class DetailDialog(QtWidgets.QDialog):
             else:
                 self.tabs.addTab(panel, tr("🌐 联网搜索"))
             self._search_panel = panel
-            panel.pages.currentChanged.connect(self._sync_navigation)
+            panel.projectChanged.connect(self._sync_navigation)
         except Exception as e:
             trace_exc(tr("DetailDialog/联网搜索标签"), e)
 
@@ -3605,6 +3683,8 @@ class OnlineSearchDialog(QtWidgets.QDialog):
     Tk 主界面会整块冻住（详情窗踩过这个坑，实测 549ms 里 Tk 心跳 0 次）。
     """
 
+    projectChanged = QtCore.Signal()
+
     def __init__(self, title: str, query: str, local_version: str, modid: str,
                  theme: dict, parent=None, env=None, *, host=None):
         super().__init__(parent)
@@ -3715,6 +3795,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         self.cards.setMouseTracking(True)
         self.card_delegate = CardDelegate(self.card_store, th, self.cards)
         self.cards.setItemDelegate(self.card_delegate)
+        self._card_clicks = _CardClicks(self.cards)
         self.cards.clicked.connect(self._on_card_click)
         self.cards.doubleClicked.connect(self._open_detail)
         self.cards.viewport().setMouseTracking(True)
@@ -4264,6 +4345,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         self._project.body.verticalScrollBar().valueChanged.connect(self._scroll_started)
         self.pages.addWidget(self._project)
         self.pages.setCurrentWidget(self._project)
+        self.projectChanged.emit()
         self._project.body.setFocus(QtCore.Qt.OtherFocusReason)
         self._navigate(1)
 
@@ -4280,6 +4362,9 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         self.entrance.finish()
         page = self._project
         self._project = None
+        # 先恢复外层页签的布局。若先显示结果再挪动原生 Quick 子窗，
+        # Windows 可能把子窗的透明区域合成为黑色，即使抓取的纹理仍然透明。
+        self.projectChanged.emit()
         self.pages.setCurrentWidget(self.results_page)
         self.pages.removeWidget(page)
         page.deleteLater()
@@ -4552,7 +4637,10 @@ class QtBigView(CardWindow):
         self.cards.setMouseTracking(True)
         self.card_delegate = CardDelegate(self.store, th, self.cards)
         self.cards.setItemDelegate(self.card_delegate)
-        # 卡片单击和双击统一由 viewport 过滤器处理，避免原生双击吞掉第二次 clicked。
+        self._card_clicks = _CardClicks(self.cards)
+        self._card_clicks.actionClicked.connect(lambda row, action: self._card_action(row, action))
+        self.cards.clicked.connect(lambda index: self._toggle_row(index.row()))
+        self.cards.doubleClicked.connect(self._on_card_double)
         self.cards.viewport().setMouseTracking(True)
         self.cards.viewport().installEventFilter(self)
         if self.store.is_mod:
@@ -4613,9 +4701,6 @@ class QtBigView(CardWindow):
         self._remove_left = 0           # 还有几条退场动画没播完
         self._dialogs = []              # 非模态对话框/菜单的引用（防回收）
         self._dc_row = None             # 表格双击后要吃掉一次 clicked
-        self._card_down = None
-        self._last_click = None
-        self.cards.verticalScrollBar().valueChanged.connect(self._cancel_card_click)
         # 摘要常驻 200ms 刷一次：扫描结果是分批回来的，如果只在 reset 时统计，
         # 扫描期间计数会一直停在 0。200ms 一次全量统计，三千条也只要 0.3ms。
         self._summary_text = ""
@@ -4623,7 +4708,7 @@ class QtBigView(CardWindow):
         self._sum_timer.setInterval(200)
         self._sum_timer.timeout.connect(self._on_sum_tick)
         self._sum_timer.start()
-        self.store.reset.connect(self._on_reset_view)
+        self.store.reset.connect(self._update_summary)
         from ui.qt_card_surface import register_window
         register_window(self)
         self._apply_style()
@@ -4719,18 +4804,10 @@ class QtBigView(CardWindow):
             cards = getattr(self, "cards", None)
             if _qt_valid(cards) and obj is cards.viewport():
                 if t == QtCore.QEvent.MouseMove:
-                    self._card_mouse_move(ev)
+                    self.card_delegate.hover_at(ev.position().toPoint())
                 elif t == QtCore.QEvent.Leave:
-                    self._card_leave(ev)
-                elif t in (QtCore.QEvent.Wheel, QtCore.QEvent.WindowDeactivate):
-                    self._cancel_card_click()
-                elif t in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonDblClick):
-                    if ev.button() == QtCore.Qt.LeftButton:
-                        self._card_press(ev)
-                    else:
-                        self._cancel_card_click()
-                elif t == QtCore.QEvent.MouseButtonRelease and ev.button() == QtCore.Qt.LeftButton:
-                    self._card_release(ev)
+                    self.card_delegate.hover_row = -1
+                    self.card_delegate.hover_action = None
         return super().eventFilter(obj, ev)
 
     def _table_mouse_move(self, ev):
@@ -4797,62 +4874,9 @@ class QtBigView(CardWindow):
         self.store.rebuild()
 
     # ---------------- 交互：卡片 ----------------
-    def _card_target(self, pos):
-        return self.card_delegate.target_at(pos)
-
-    def _card_mouse_move(self, ev):
-        pos = ev.position().toPoint()
-        click = self._card_down or self._last_click
-        if click and not self._near_click(pos, click[2]):
-            self._cancel_card_click()
-        self.card_delegate.hover_at(pos)
-
-    def _card_leave(self, ev=None):
-        self._cancel_card_click()
-        self.card_delegate.hover_row = -1
-        self.card_delegate.hover_action = None
-
-    def _cancel_card_click(self):
-        self._card_down = None
-        self._last_click = None
-
-    @staticmethod
-    def _near_click(pos, other):
-        delta = pos - other
-        return delta.x() ** 2 + delta.y() ** 2 < DOUBLE_CLICK_SLOP ** 2
-
-    def _card_press(self, ev):
-        pos = ev.position().toPoint()
-        row, action = self._card_target(pos)
-        if row < 0:
-            self._cancel_card_click()
-            return
-        # 队列积压时，两个按下事件可能被连续处理，按实际输入时间判定。
-        stamp = ev.timestamp() or time.perf_counter() * 1000
-        self._card_down = (self.store.at(row), stamp, pos, action)
-
-    def _card_release(self, ev):
-        down, last = self._card_down, self._last_click
-        self._cancel_card_click()
-        if down is None:
-            return
-        item, stamp, start, action = down
-        pos = ev.position().toPoint()
-        row, target = self._card_target(pos)
-        if (row < 0 or self.store.at(row) is not item or action != target
-                or not self._near_click(pos, start)):
-            return
-        if action:
-            self._card_action(row, action)
-            return
-        if (self.store.is_mod and last and last[0] is item
-                and 0 <= stamp - last[1] <= DOUBLE_CLICK_MS
-                and self._near_click(start, last[2])):
-            self._restore_row_instant(row)
-            self._open_detail(row)
-            return
-        self._last_click = (item, stamp, start)
-        self._toggle_row(row)
+    def _on_card_double(self, index):
+        self._restore_row_instant(index.row())
+        self._open_detail(index.row())
 
     def _on_card_menu(self, pos):
         idx = self.cards.indexAt(pos)
@@ -5394,7 +5418,7 @@ class QtBigView(CardWindow):
 
     def _open_detail(self, row, *, online=False):
         if self.store.is_mod:
-            self._cancel_card_click()
+            self._card_clicks.cancel()
             self._cur_row = row
             return self.pages.open_item(row, self._reveal, online=online)
 
@@ -5448,10 +5472,6 @@ class QtBigView(CardWindow):
         self._defer(_show)
 
     # ---------------- 状态 ----------------
-    def _on_reset_view(self):
-        self._cancel_card_click()
-        self._update_summary()
-
     def _active_view(self):
         """当前露在外面的是表格还是卡片（哪张看得见就按哪张算可见行）。"""
         return self.cards if self.stack.currentIndex() == 1 else self.table

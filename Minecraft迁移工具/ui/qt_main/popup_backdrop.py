@@ -211,12 +211,12 @@ class PopupBackdrop(QtCore.QObject):
             widget._popup_background_changed()
         widget.update()
 
-    def render(self, base):
+    def render(self, base=None):
         if not self.has_image():
             return None
         widget = self.parent()
         dpr = widget.devicePixelRatioF()
-        base = QtGui.QColor(base)
+        base = _tint(widget) if base is None else QtGui.QColor(base)
         key = widget.size(), dpr, base.rgba()
         if self.key == key:
             return self.pixmap
@@ -254,7 +254,7 @@ class PopupBackdrop(QtCore.QObject):
         elif kind == QtCore.QEvent.Show and (self.menu or self.tip):
             self.refresh()
         elif kind == QtCore.QEvent.Paint and not self.manual:
-            pm = self.render(_tint(widget))
+            pm = self.render()
             if pm is not None:
                 with QtGui.QPainter(widget) as p:
                     if self.menu or self.tip:
@@ -334,7 +334,7 @@ def paint_under(widget, painter, fallback):
     """不透明的图表和动画快照也要让圆角外沿与对话框壁纸对齐。"""
     window = widget.window()
     bg = getattr(window, "_popup_bg", None)
-    pm = bg.render(_tint(window)) if bg is not None else None
+    pm = bg.render() if bg is not None else None
     if pm is None:
         painter.fillRect(widget.rect().adjusted(0, 0, 1, 1), QtGui.QColor(fallback))
     else:

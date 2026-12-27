@@ -863,14 +863,15 @@ Windows 上父窗口的 `grab()` 可能读到已经丢弃的 OpenGL 子画布内
 - `app.py --qt-host` 在源码模式下必须检查 `__name__`。spawn 会继承命令行，以 `__mp_main__` 重放入口，不能重复启动宿主。卡片是 QListView，要用 `indexAt` 查视口，调用表格的 `rowAt` 会使原有异常兜底刷新整份清单。
 - 回归见 `tools/test_qt_big_view_scan.py`。离屏滚动探针（400 个各含 1200 个占位文件的 JAR、4 个缺失项，8ms 定时）间隔 p95 从约 70ms 降到约 9ms。真实整合包、动态背景开启时的桌面滚动手感仍待实机验收。
 
-### 放大查看卡片双击（2026-12-16）
+### 放大查看和联网搜索的卡片双击（2026-12-27）
 
-Qt 主界面直接建窗时，应用双击间隔可能沿用系统值（本机 500ms）。卡片用两次按下的事件时间戳判定，间隔 ≤175ms、位移 <6 个逻辑像素且同一模组，第二次松手确认后恢复勾选并打开详情。滚动、拖动或点击操作图标会中断配对。原生 DblClick 也走同一路径，避免重复处理 clicked。回归见 `tools/test_qt_big_view_clicks.py`。
+Qt 主界面可能沿用系统双击间隔（本机 500 ms）。`qt_big_view._CardClicks` 只把原生 DblClick 当作第二次按下。同一条目的两次按下间隔 ≤175 ms、位移 <6 个逻辑像素，且第二次仍在原卡片松手才打开详情。第一次单击立即切换选中状态，放大清单在双击成立时还原原有勾选。滚动、拖动、隐藏、刷新列表或点击操作图标会中断配对。回归见 `tools/test_qt_big_view_clicks.py` 和 `tools/test_qt_mod_style.py`。
 
 ## 19. Qt 卡片、模组详情和联网搜索（2026-12-16）
 
 - 放大查看工具栏的「联网搜索」与右键详情共用 DetailStack。双击 Modrinth 卡片或点击「项目详情」在搜索面板内切换到 `ui/qt_project.py` 的 ProjectPage，临时收起宿主导航。Esc 先返回搜索并保留筛选、选中和滚动位置，再返回列表。CurseForge 双击仍打开主页。
-- 从工具栏直达「联网搜索」时，`qt_big_view.DetailStack.open_item(online=True)` 在显示前选好目标页，避免卡片展开和内层淡入同时绘制。描述和图库共用项目数据。整篇 HTML 经允许列表过滤，Markdown 禁用原始 HTML。
+- 从工具栏直达「联网搜索」时，`qt_big_view.DetailStack.open_item(online=True)` 在显示前选好目标页，避免卡片展开和内层淡入同时绘制。返回搜索时，`OnlineSearchDialog.projectChanged` 先让宿主恢复页签和返回按钮的布局，再显示原生结果列表。
+- 描述和图库共用项目数据。`qt_project._ProjectTags` 统一处理 HTML 和 Markdown 混排中的嵌入内容。支持的 YouTube 视频显示为点击后才打开的链接，过滤脚本、样式和其他嵌入框，代码示例保留原文。外部横幅无法自动加载时保留可点击的链接，图片加载范围仍按下文限制。
 - `qt_project_versions.py` 的版本表和更新日志共用游戏版本、加载器两个筛选器。初始条件来自搜索，项目内调整不回写。请求键为 `("versions", page, (mc, loader))`，换条件清分页和阅读位置，丢弃旧条件的迟到响应。列表每页十条，往返恢复选中行和滚动位置，日志按版本顺序跨页。
 - 版本表点「查看日志」、双击一行或按回车进入相应日志，正文只在打开时排版。底栏展示唯一主文件（只有一个文件或只有一个 primary），仅支持复制 Modrinth CDN 的 HTTPS 文件链接，不自动下载。行图只缓存当前页，换列宽、数据、主题或缩放后重绘。描述、版本表、时间线和日志沿用 `_SolidListView` 的实底滚动优化，样式变更后需保留视口背景填充。
 - 项目图片只自动加载 Modrinth CDN 的 `/data/` 路径和 `i.imgur.com` 的 HTTPS 图片直链，禁止跳转，仍限制下载大小和解码像素。正文保留徽标外层的链接和作者指定的显示尺寸。图床不可用时显示可点击链接，重试成功后原位恢复。
@@ -882,7 +883,8 @@ Qt 主界面直接建窗时，应用双击间隔可能沿用系统值（本机 5
 - 放大查看和差异扫描共用 `qt_big_view.DetailStack`。右键、双击和信息图标在原窗展开，返回按钮或 Esc 收回。保留列表实例、筛选、勾选和滚动位置。标准档展开 230 ms，收回 170 ms。只截取离开的页面，目标页实时绘制。展开时通过遮罩减少不可见区域重绘，中途返回前必须先清掉遮罩。差异行的 `path` 是备注，详情定位要用 `jar_of`。
 - `SmoothCards.enable_card_surface()` 在 `stack.addWidget(cards)` 之后调用。Qt Quick 子窗和列表共用父控件，按 viewport 的位置和大小对齐，避免把滚动区的祖先和其他控件升级为原生窗口。列表处理命中、滚动条和模型。原生子窗转发鼠标和滚轮，快照期间由原委托绘制，结束时只恢复当前过渡暂停的子窗。直达搜索时要兼顾结果比展开动画先到的情况。
 - `ui/qt_card_surface.py` 的 `CardMotion` 每格 78 逻辑像素，默认曲线 130 ms，连续输入叠加，反向立即清除余速。跨行时才补充新纹理。`ui/CardSurface.qml` 按纹理实际像素尺寸显示，运动时保留小数偏移，停稳后将行顶对齐设备像素并关闭平滑采样。卡片常态和悬停描边 1 物理像素，选中 2 物理像素。
-- 放大查看和差异窗口共用 `CardWindow`。壁纸与 `main_bg_offset` 来自 §17.12 的静帧。详情、联网搜索和迁移档案沿用该来源。内嵌详情、搜索和项目页面透出外层底图。卡片展开、返回与页签切换用 `popup_backdrop.page_snapshot()` 只移动前景，避免重复裁剪壁纸和短暂的矩形纯色底。Direct3D 11 子窗的 alpha 通道达到 8 位时用 DirectComposition 叠加透明卡片。其他后端启用壁纸时隐藏 Quick 子窗，由透明视口绘制缓存行。
+- 放大查看和差异窗口共用 `CardWindow`。壁纸与 `main_bg_offset` 来自 §17.12 的静帧。详情、联网搜索和迁移档案沿用该来源。内嵌详情、搜索和项目页面透出外层底图。卡片展开、返回与页签切换用 `popup_backdrop.page_snapshot()` 只移动前景，避免重复裁剪壁纸和短暂的矩形纯色底。
+- Windows 的 Direct3D 11 原生子窗调整尺寸后，Quick 抓图仍透明，桌面却可能把卡片间隙合成为黑色。启用壁纸且子窗支持 8 位 alpha 时，`Surface._sync_wallpaper` 从 `PopupBackdrop.render()` 按视口物理坐标裁出固定底图。仅底图或取景矩形变化时更新，滚动只移动卡片行。其他后端启用壁纸时由原视口绘制。实机验收需在项目页调整窗口大小后返回搜索，检查卡片间隙和列表底部。
 - Quick 惯性滚动每帧更新内容偏移、滚动条值与进度。差异窗口在按下时先停住惯性，再按当前位置判断图标点击。弹窗不等待主窗口的视频帧。失焦主窗口的按钮待机装饰仍与本窗视频帧合并刷新，另有 24 ms 定时器兜底。回归见 `tools/test_qt_card_surface.py`、`tools/test_qt_scroll_regressions.py` 和 `tools/test_qt_backdrop.py`。
 - 缺 Qt Quick、离屏运行或 `MCTOOL_CARD_GPU=0` 时由 QWidget 绘制。打包仍需包含 QML 文件和 Qt Quick 模块。设置 `MCTOOL_TEST_CARD_GPU=1` 后运行 `python tools/test_qt_card_surface.py` 可验证桌面路径。另见 `tools/test_qt_big_view_clicks.py`。
 - Qt 模组差异窗口默认 1040×580，最小 900×480，`fit_window` 按鼠标所在屏幕的可用区域限制尺寸。搜索框随宽度伸缩，差异统计可换行。

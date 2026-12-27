@@ -348,6 +348,165 @@ class ModStyleTests(unittest.TestCase):
             self.dialog.hide()
             self.assertIsNone(p.entrance.snapshot)
 
+    def test_return_restores_navigation_before_showing_search_cards(self):
+        p, tabs = self.panel, self.dialog.tabs
+        tabs.setCurrentIndex(1)
+        c = view.QtCore
+        shown = []
+
+        class Observer(c.QObject):
+            def eventFilter(self, obj, event):
+                if event.type() == c.QEvent.Show:
+                    shown.append((tabs.tabBar().isVisible(), p.geometry()))
+                return False
+
+        watch = Observer(p.cards)
+        with patch.object(c.QThreadPool, "globalInstance"):
+            p._on_results([dict(title="Mod", project_id="a")], "", "")
+            app.processEvents()
+            expected = p.geometry()
+            p.cards.viewport().installEventFilter(watch)
+            p._open_detail(p.card_model.index(0, 0))
+            self.assertFalse(tabs.tabBar().isVisible())
+            p._project.back_button.click()
+            self.assertEqual(shown, [(True, expected)])
+            self.assertEqual(p.geometry(), expected)
+
+    def test_search_double_click_requires_two_fast_complete_clicks_on_same_result(self):
+        p = self.panel
+        self.dialog.tabs.setCurrentIndex(1)
+        c, g = view.QtCore, view.QtGui
+        self.addCleanup(app.setDoubleClickInterval, app.doubleClickInterval())
+        app.setDoubleClickInterval(500)
+        rows = [dict(title=f"Mod {i}", project_id=str(i)) for i in range(25)]
+        left = c.Qt.LeftButton
+
+        def send(kind, stamp, point):
+            buttons = c.Qt.NoButton if kind == c.QEvent.MouseButtonRelease else left
+            event = g.QMouseEvent(kind, c.QPointF(point), c.QPointF(vp.mapToGlobal(point)),
+                                  left, buttons, c.Qt.NoModifier)
+            event.setTimestamp(stamp)
+            app.sendEvent(vp, event)
+
+        def click(stamp, point, native=False):
+            send(c.QEvent.MouseButtonDblClick if native else c.QEvent.MouseButtonPress, stamp, point)
+            send(c.QEvent.MouseButtonRelease, stamp + 20, point)
+
+        with patch.object(c.QThreadPool, "globalInstance"), patch.object(view.webbrowser, "open") as browse:
+            p._on_results(rows, "", "")
+            app.processEvents()
+            vp = p.cards.viewport()
+            pos = p.cards.visualRect(p.card_model.index(0, 0)).center()
+            click(1000, pos)
+            self.assertEqual(p._sel_row, 0)
+            self.assertEqual(p.cards.currentIndex().row(), 0)
+            click(1260, pos, native=True)
+            self.assertIsNone(p._project)
+            self.assertEqual(p._sel_row, -1)
+            click(2000, pos)
+            click(2110, pos + c.QPoint(9, 0), native=True)
+            click(2210, pos + c.QPoint(0, view.CARD_H))
+            self.assertIsNone(p._project)
+            click(3000, pos)
+            p.cards.verticalScrollBar().setValue(3)
+            click(3100, pos, native=True)
+            self.assertIsNone(p._project)
+            click(4000, pos)
+            send(c.QEvent.MouseButtonDblClick, 4110, pos)
+            self.assertIsNone(p._project)
+            send(c.QEvent.MouseButtonRelease, 4130, pos + c.QPoint(0, view.CARD_H))
+            self.assertIsNone(p._project)
+            click(5000, pos)
+            send(c.QEvent.MouseButtonDblClick, 5130, pos)
+            self.assertIsNone(p._project)
+            send(c.QEvent.MouseButtonRelease, 5150, pos)
+            self.assertEqual(p._project.pid, p.model.item(0)["project_id"])
+            p._project.back_button.click()
+            click(6000, pos)
+            cf = dict(title="cf", project_id="2", source="curseforge", project_url="https://example.org/cf")
+            p._on_results([cf], "", "")
+            click(6100, pos, native=True)
+            browse.assert_not_called()
+            click(6220, pos)
+            browse.assert_called_once_with(cf["project_url"])
+            self.assertEqual(app.doubleClickInterval(), 500)
+
+    def test_project_description_embeds_links_and_code(self):
+        from ui import qt_project as project
+        body = project._Body()
+        self.addCleanup(body.deleteLater)
+        frame = ('<iframe width="560" height="315" src="https://www.youtube.com/embed/AbC_123-xyZ" '
+                 'allow="autoplay; encrypted-media" allowfullscreen></iframe>')
+        badge = 'https://i.imgur.com/Example.png'
+        with patch.object(project.webbrowser, "open") as browser:
+            body.markdown(frame + '\n\n**Requires [Core](https://example.org/core)**\n\n'
+                          'Text after video.\n\n[<img src="https://example.org/banner.png " width="250">\n]'
+                          '(https://example.org/support)\n\n'
+                          f'[<img src="{badge}" width="250">](https://example.org/badge)')
+            content = body.toPlainText()
+            self.assertNotIn("iframe", content)
+            self.assertNotIn("allowfullscreen", content)
+            self.assertIn("Text after video.", content)
+            links = {f.charFormat().anchorHref(): f.text() for f in body._fragments()
+                     if f.charFormat().anchorHref() and f.text().strip()}
+            video = "https://www.youtube.com/watch?v=AbC_123-xyZ"
+            self.assertIn("YouTube", links[video])
+            self.assertEqual(links["https://example.org/core"], "Core")
+            self.assertEqual(links["https://example.org/support"], "example.org")
+            self.assertEqual(body.urls, (badge,))
+            self.assertEqual(next(body.pictures())[1].anchorHref(), "https://example.org/badge")
+            browser.assert_not_called()
+            body._open(view.QtCore.QUrl(video))
+            browser.assert_called_once_with(video)
+
+        body.markdown("<p>Intro</p>" + frame + "<p>After</p>")
+        self.assertIn("YouTube", body.toPlainText())
+        self.assertIn("After", body.toPlainText())
+        body.markdown('**Before**\n\n<iframe src="file:///ignored"><img src="' + badge + '"></iframe>'
+                      '<script>ignored</script><style>ignored</style>\n\nAfter')
+        self.assertEqual(body.toPlainText().strip().splitlines(), ["Before", "After"])
+        self.assertFalse(body.urls)
+        body.markdown('**Example**\n\n`' + frame + '`\n\n```html\n' + frame + '\n```')
+        self.assertEqual(body.toPlainText().count("<iframe"), 2)
+        self.assertFalse(any(f.charFormat().anchorHref() for f in body._fragments()))
+
+    def test_markdown_preserves_code_and_ignores_embedded_markup(self):
+        from ui.qt_project import _Body
+        body = _Body()
+        self.addCleanup(body.deleteLater)
+        tag = '<iframe src="https://www.youtube-nocookie.com/embed/AbC_123-xyZ?autoplay=1"></iframe>'
+        body.markdown(tag + "\n\n**After**")
+        self.assertIn("YouTube", body.toPlainText())
+        self.assertIn("After", body.toPlainText())
+        self.assertNotIn("autoplay", body.document().toHtml())
+        body.markdown("    " + tag)
+        self.assertIn(tag, body.toPlainText())
+        body.markdown('Text\n\n<iframe src="https://example.org/embed/x">`hidden` ignored</iframe>'
+                      '<script>ignored `hidden`</script>\n\nMore')
+        self.assertEqual(body.toPlainText().splitlines(), ["Text", "More"])
+        body.markdown('<iframe src="https://www.youtube.com/embed/AbC_123-xyZ">\n\n**After**')
+        self.assertIn("After", body.toPlainText())
+        body.markdown(tag + "<ul><li>Second</li></ul>")
+        self.assertNotIn("<ul>", body.toPlainText())
+        self.assertIn("Second", body.toPlainText())
+        body.markdown(tag + '\n\n<iframe src="https://example.org/embed">\n\nAfter\n\n`</iframe>`')
+        self.assertEqual(body.toPlainText().splitlines()[-2:], ["After", "</iframe>"])
+
+    def test_external_banners_keep_label_and_link_without_network_images(self):
+        from ui.qt_project import _Body
+        body = _Body()
+        self.addCleanup(body.deleteLater)
+        img = "https://images.example.org/banner.png"
+        link = "https://example.org/support"
+        for text in (f'[![]({img})]({link})\n\n![Badge]({img})',
+                     f'<p><a href="{link}"><img src="{img}"></a></p><p><img src="{img}" alt="Badge"></p>'):
+            with self.subTest(text=text):
+                body.markdown(text)
+                self.assertEqual(body.toPlainText().splitlines(), ["example.org", "Badge"])
+                self.assertEqual([f.charFormat().anchorHref() for f in body._fragments()], [link, img])
+                self.assertFalse(list(body.pictures()))
+                self.assertFalse(body.urls)
+
     def test_project_html_article_and_log(self):
         from ui import qt_project as project
         body = project._Body()

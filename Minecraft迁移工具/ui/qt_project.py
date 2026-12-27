@@ -77,27 +77,38 @@ class _InlineImages:
             return min(1600, int(raw)) if re.fullmatch(r"[0-9]{1,4}", raw) else 0
 
         marker = f"\ue000{len(self.items)}\ue001"
-        self.items.append((marker, url, pixels("width"), pixels("height")))
+        label = (attrs.get("alt") or attrs.get("title") or "").strip()
+        self.items.append((marker, url, pixels("width"), pixels("height"), label))
         return marker
 
     def markdown(self, text):
         def replace(match):
             url = match["src"]
-            return self.add(url, {}) if api.project_image_url(url) else match[0]
+            return self.add(url, {"alt": match["alt"]}) if url else match[0]
 
         # 缩进代码与转义的叹号交给 Qt 按原文处理，不能触发额外图片请求。
-        return re.sub(r'(?m)^(?: {4}|\t)[^\n]*|(?<!\\)!\[[^\]\n]*\]\('
+        return re.sub(r'(?m)^(?: {4}|\t)[^\n]*|(?<!\\)!\[(?P<alt>[^\]\n]*)\]\('
                       r'<?(?P<src>https://[^\s<>()]+)>?(?:\s+"[^"\n]*")?\)', replace, text)
 
     def insert(self, doc):
         pos = 0
-        for marker, url, width, height in self.items:
+        for marker, url, width, height, label in self.items:
             cursor = doc.find(marker, pos)
             if cursor.isNull():
                 continue
+            href = cursor.charFormat().anchorHref()
+            if not api.project_image_url(url):
+                # 外部横幅经常没有 alt。保留包住图片的链接，避免只剩一条空白下划线。
+                target = href if href.startswith(("https://", "#")) else url
+                link = cursor.charFormat()
+                link.setAnchor(True)
+                link.setAnchorHref(target)
+                link.setToolTip(target)
+                cursor.insertText(label or C.QUrl(href).host() or tr("查看外部图片 ↗"), link)
+                pos = cursor.position()
+                continue
             fmt = G.QTextImageFormat()
             fmt.setName(url)
-            href = cursor.charFormat().anchorHref()
             if href.startswith(("https://", "#")):
                 fmt.setAnchor(True)
                 fmt.setAnchorHref(href)
@@ -111,7 +122,67 @@ class _InlineImages:
             pos = cursor.position()
 
 
-class _Article(HTMLParser):
+class _ProjectTags(HTMLParser):
+    """HTML 和 Markdown 混排共用嵌入内容规则，不创建浏览器、不自动加载视频。"""
+
+    _skip_tags = ("iframe", "script", "style")
+
+    def __init__(self, images, *, markdown=False):
+        super().__init__(convert_charrefs=not markdown)
+        self.images = images
+        self.markdown = markdown
+        self.parts = []
+        self.skip = 0
+        self.frame_ends = 0
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.parts.append(self.images.markdown(data) if self.markdown else escape(data))
+
+    def handle_startendtag(self, tag, attrs):
+        if tag == "iframe":
+            if not self.skip:
+                self._video(attrs)
+        else:
+            super().handle_startendtag(tag, attrs)
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self._skip_tags:
+            if tag == "iframe" and not self.skip:
+                self._video(attrs)
+                # 只考虑后续正文中的结束标签。最后一个视频缺闭合时不能吞掉整篇。
+                if not self.frame_ends:
+                    return
+            self.skip += 1
+        elif not self.skip and tag == "img":
+            attrs = dict(attrs)
+            src = (attrs.get("src") or "").strip()
+            if src.startswith("https://") and not any(c in src for c in "<>\r\n"):
+                self.parts.append(self.images.add(src, attrs))
+        elif not self.skip:
+            self._start(tag, attrs)
+
+    def handle_endtag(self, tag):
+        if tag in self._skip_tags:
+            if tag == "iframe":
+                self.frame_ends = max(0, self.frame_ends - 1)
+            self.skip = max(0, self.skip - 1)
+        elif not self.skip:
+            self._end(tag)
+
+    def _video(self, attrs):
+        src = (dict(attrs).get("src") or "").strip()
+        match = re.fullmatch(r"https://(?:www\.)?youtube(?:-nocookie)?\.com/embed/"
+                             r"([a-z0-9_-]{11})/?(?:[?#].*)?", src, re.I | re.ASCII)
+        if match:
+            # 仅从已识别的嵌入地址提取视频 ID，不转发自动播放等参数。
+            url = "https://www.youtube.com/watch?v=" + match[1]
+            label = tr("在 YouTube 观看视频 ↗")
+            self.parts.append(f"\n\n[{label}]({url})\n\n" if self.markdown else
+                              f'<p><a href="{url}">{escape(label)}</a></p>')
+
+
+class _Article(_ProjectTags):
     """整篇 HTML 仅保留文档结构和安全链接，不采纳来源的颜色、样式或外部资源。"""
 
     tags = {"p", "b", "strong", "i", "em", "u", "s", "del", "sub", "sup", "pre",
@@ -119,21 +190,10 @@ class _Article(HTMLParser):
             "h1", "h2", "h3", "h4", "h5", "h6", "div", "br", "hr"}
 
     def __init__(self, images):
-        super().__init__()
-        self.images = images
-        self.parts = []
-        self.skip = 0
+        super().__init__(images)
         self.anchor = ""
 
-    def handle_data(self, data):
-        if not self.skip:
-            self.parts.append(escape(data))
-
-    def handle_starttag(self, tag, attrs):
-        if tag in ("script", "style", "iframe"):
-            self.skip += 1
-        if self.skip:
-            return
+    def _start(self, tag, attrs):
         if tag in self.tags:
             self.parts.append(f"<{tag}>")
         elif tag == "a":
@@ -141,68 +201,52 @@ class _Article(HTMLParser):
             self.anchor = href if href.startswith(("https://", "#")) else ""
             if self.anchor:
                 self.parts.append(f'<a href="{escape(href)}">')
-        elif tag == "img":
-            attrs = dict(attrs)
-            src = attrs.get("src") or ""
-            if api.project_image_url(src):
-                self.parts.append(self.images.add(src, attrs))
-            elif src.startswith("https://"):
-                target = C.QUrl(self.anchor).host() or self.anchor
-                label = escape(attrs.get("alt") or attrs.get("title") or target or tr("查看外部图片 ↗"))
-                self.parts.append(label if self.anchor else f'<a href="{escape(src)}">{label}</a>')
 
-    def handle_endtag(self, tag):
-        if tag in ("script", "style", "iframe"):
-            self.skip = max(0, self.skip - 1)
-        elif not self.skip and tag == "a" and self.anchor:
+    def _end(self, tag):
+        if tag == "a" and self.anchor:
             self.parts.append("</a>")
             self.anchor = ""
-        elif not self.skip and tag in self.tags and tag not in ("br", "hr"):
+        elif tag in self.tags and tag not in ("br", "hr"):
             self.parts.append(f"</{tag}>")
 
     def render(self, text):
         # 部分项目用标题标签包裹横幅，图片占位链接不应继承标题字号。
         text = re.sub(r"<(h[1-6])\b[^>]*>\s*(<img\b[^>]*>)\s*</\1>", r"<p>\2</p>", text, flags=re.I)
+        self.frame_ends = text.lower().count("</iframe>")
         self.feed(text)
         self.close()
         return re.sub(r"<(p|h[1-6])>\s*</\1>", "", "".join(self.parts))
 
 
-class _MarkdownTags(HTMLParser):
+class _MarkdownTags(_ProjectTags):
     """转换项目说明里常见的排版标签，不交给浏览器执行。"""
 
     def __init__(self, images):
-        super().__init__(convert_charrefs=False)
-        self.images = images
-        self.parts = []
+        super().__init__(images, markdown=True)
         self.links = []
 
-    def handle_data(self, data):
-        self.parts.append(self.images.markdown(data))
-
-    def handle_starttag(self, tag, attrs):
-        if tag == "img":
-            attrs = dict(attrs)
-            src = attrs.get("src")
-            if api.project_image_url(src) and not any(c in src for c in "<>\n"):
-                self.parts.append(self.images.add(src, attrs))
-        elif tag == "a":
+    def _start(self, tag, attrs):
+        if tag == "a":
             href = dict(attrs).get("href") or ""
             if href.startswith(("https://", "#")) and not any(c in href for c in "<>\r\n"):
                 self.parts.append("[")
                 self.links.append(f"](<{href}>)")
             else:
                 self.links.append("")
-        elif tag in ("br", "p", "summary"):
+        elif tag in ("br", "p", "summary", "ul", "ol"):
             self.parts.append("\n\n")
+        elif tag == "li":
+            self.parts.append("\n- ")
+        elif tag == "hr":
+            self.parts.append("\n\n---\n\n")
         elif tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
             self.parts.append("\n\n" + "#" * int(tag[1]) + " ")
         elif tag in ("b", "strong", "i", "em", "code", "del", "s"):
-            self.handle_endtag(tag)
+            self._end(tag)
         elif tag not in ("center", "sup", "sub", "details", "div", "span"):
             self.parts.append(self.get_starttag_text())
 
-    def handle_endtag(self, tag):
+    def _end(self, tag):
         if tag == "a" and self.links:
             self.parts.append(self.links.pop())
         elif tag in ("b", "strong", "i", "em", "code", "del", "s"):
@@ -211,26 +255,30 @@ class _MarkdownTags(HTMLParser):
             self.parts.append("\n\n")
 
     def handle_entityref(self, name):
-        self.parts.append("&" + name + ";")
+        self.handle_data("&" + name + ";")
 
     def handle_charref(self, name):
-        self.parts.append("&#" + name + ";")
+        self.handle_data("&#" + name + ";")
 
 
 def _markdown(text, images):
-    # 代码示例中的 HTML 与图片语法都是原文，不能转换成排版标记。
-    chunks = re.split(r"(?ms)(^ {0,3}~~~[^\n]*\n.*?^ {0,3}~~~+[ \t]*$|```.*?```|`[^`\n]+`)", text)
-    return "".join(chunk if i % 2 else _markdown_prose(chunk, images)
-                   for i, chunk in enumerate(chunks))
-
-
-def _markdown_prose(text, images):
-    # Qt 的 Markdown 导入器会直接略过 alt 为空的图片。
-    text = text.replace("![](", "![ ](")
-    if not re.search(r"<(?:a|img|details|center|h[1-6]|summary|br|b|strong|i|em|del|s|p)\b", text, re.I):
-        return images.markdown(text)
+    # 代码示例保留原文。整段共用解析器，以免遇到反引号就漏出嵌入内容。
+    chunks = re.split(r"(?ms)(^ {0,3}~~~[^\n]*\n.*?^ {0,3}~~~+[ \t]*$|```.*?```|`[^`\n]+`|"
+                      r"(?:\A|(?<=\n\n))(?: {4}|\t)[^\n]*(?:\n(?: {4}|\t)[^\n]*)*)", text)
     parser = _MarkdownTags(images)
-    parser.feed(text)
+    parser.frame_ends = sum(chunk.lower().count("</iframe>") for chunk in chunks[::2])
+    for i, chunk in enumerate(chunks):
+        if i % 2:
+            if not parser.skip:
+                parser.parts.append(chunk)
+        else:
+            # Qt 的 Markdown 导入器会直接略过 alt 为空的图片。
+            chunk = chunk.replace("![](", "![ ](")
+            if parser.skip or re.search(r"<(?:iframe|script|style|a|img|details|center|h[1-6]|summary|br|"
+                                        r"b|strong|i|em|del|s|p|div|span|sup|sub|ul|ol|li|hr)\b", chunk, re.I):
+                parser.feed(chunk)
+            else:
+                parser.handle_data(chunk)
     parser.close()
     return "".join(parser.parts)
 

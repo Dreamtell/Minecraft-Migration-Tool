@@ -142,9 +142,10 @@ def attach(view, pitch, *, surface_type=None):
             def __init__(self):
                 super().__init__(QtQuick.QQuickImageProvider.Pixmap)
                 self.tiles = {}
+                self.wallpaper = QtGui.QPixmap()
 
             def requestPixmap(self, key, size, requested):
-                pixmap = self.tiles.get(key, QtGui.QPixmap())
+                pixmap = self.wallpaper if key.startswith("wall/") else self.tiles.get(key, QtGui.QPixmap())
                 size.setWidth(pixmap.width())
                 size.setHeight(pixmap.height())
                 return pixmap
@@ -190,6 +191,7 @@ class Surface(QtCore.QObject):
         self.pointer = None
         self.suspended = False
         self._wallpaper_fallback = False
+        self._wallpaper_key = None
         self._first = -1
         self.root.setProperty("pitch", pitch)
         self.root.pulse.connect(view.tick_scroll)
@@ -206,18 +208,45 @@ class Surface(QtCore.QObject):
         return QtGui.QColor(self.view.itemDelegate().theme["bg"])
 
     def wallpaper_changed(self):
-        """D3D11 的透明子窗可以直接叠在整窗背景上，其他后端由原视口绘制。"""
+        """D3D11 继续使用合成层，其他后端有壁纸时由原视口绘制。"""
         from PySide6 import QtQuick
+        # setColor 会改变 alphaBufferSize。必须先设颜色再检查，否则从纯色切回壁纸会误降级。
+        self.scene.setColor(self._background())
         self._wallpaper_fallback = self.view.wallpaper and not (
             self.scene.rendererInterface().graphicsApi() == QtQuick.QSGRendererInterface.Direct3D11
             and self.scene.format().alphaBufferSize() >= 8)
         self.keys.clear()
         self._first = -1
-        self.scene.setColor(self._background())
+        if not self.view.wallpaper:
+            self._clear_wallpaper()
         if self._wallpaper_fallback:
             self.widget.hide()
         elif not self.suspended:
             self.resume()
+
+    def _clear_wallpaper(self):
+        if self._wallpaper_key is not None:
+            self.root.setProperty("wallpaper", "")
+            self.images.wallpaper = QtGui.QPixmap()
+            self._wallpaper_key = None
+
+    def _sync_wallpaper(self, vp, dpr):
+        # Windows 缩放或调整子窗尺寸后，D3D11 的透明间隙可能被桌面合成为黑色。
+        # 裁一张与视口严格对齐的底图交给 Quick，滚动只移动前景行。
+        window = vp.window()
+        bg = getattr(window, "_popup_bg", None)
+        pm = bg.render() if bg is not None else None
+        if pm is None:
+            self._clear_wallpaper()
+            return
+        origin = vp.mapTo(window, QtCore.QPoint()) * dpr
+        rect = QtCore.QRect(origin, vp.size() * dpr)
+        key = pm.cacheKey(), rect
+        if key == self._wallpaper_key:
+            return
+        self._wallpaper_key = key
+        self.images.wallpaper = pm.copy(rect)
+        self.root.setProperty("wallpaper", f"image://rows/wall/{self.images.wallpaper.cacheKey()}")
 
     def failed(self, *_):
         if isValid(self.widget) and self.view.surface is self:
@@ -313,6 +342,8 @@ class Surface(QtCore.QObject):
         delegate = view.itemDelegate()
         offset = view.verticalScrollBar().value()
         dpr = vp.devicePixelRatioF()
+        if getattr(view, "wallpaper", False) and not self._wallpaper_fallback:
+            self._sync_wallpaper(vp, dpr)
         count = vp.height() // self.pitch + 2
         first = offset // self.pitch
         self._first = first
