@@ -20,6 +20,8 @@ os.environ["MCTOOL_CONFIG"] = str(CFG)
 os.environ["MCTOOL_SECRET_FILE"] = str(SECRET)
 os.environ["MCTOOL_LANG"] = "zh"
 os.environ.pop("MCTOOL_CURSEFORGE_KEY", None)          # 开发机上可能设了,会盖住"未设置"的断言
+os.environ.pop("MCTOOL_CF_PROXY_URL", None)
+os.environ.pop("MCTOOL_CF_PROXY_TOKEN", None)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
 
 from _testcfg import use_config as _use_config   # noqa: E402
@@ -435,6 +437,57 @@ class ApplySettingsTests(unittest.TestCase):
 
 
 class CurseForgeKeyTests(_Base):
+    def test_custom_proxy_editor_stores_one_pair_and_keeps_personal_key(self):
+        self.addCleanup(secrets.clear_proxy)
+        self.assertTrue(secrets.set_key(FAKE_KEY))
+        token = os.urandom(18).hex()
+        d = self.dialog()
+        self.assertTrue(d.cf_proxy_token.parentWidget().isHidden())
+        d.cf_proxy_toggle.click()
+        self.assertFalse(d.cf_proxy_token.parentWidget().isHidden())
+        self.assertEqual(d.cf_proxy_token.echoMode(), QtWidgets.QLineEdit.Password)
+        d.cf_proxy_url.setText("https://proxy.example.test/")
+        d._edit_cf_proxy()
+        self.assertEqual(self.host.toasts[-1][0], "warn")
+        self.assertFalse(secrets.has_proxy())
+        d.cf_proxy_token.setText(token)
+        with mock.patch("core.mod_search.test_curseforge_key") as net:
+            d._test_cf_key()
+            net.assert_not_called()
+        self.assertNotIn(token, repr(d.values()) + repr(d._sections))
+        buttons = d.cf_proxy_token.parentWidget().findChildren(QtWidgets.QPushButton)
+        next(b for b in buttons if b.text() == "保存中转").click()
+        self.assertEqual(secrets.get_proxy_config(), ("https://proxy.example.test", token))
+        self.assertEqual(d.cf_proxy_url.text() + d.cf_proxy_token.text(), "")
+        self.assertIn("用户设置", d.cf_status_label.text())
+        self._run_test(d, (True, "中转可用")).assert_called_once_with(None)
+        self.assertNotIn(token, repr(self.host.logs) + repr(self.host.toasts) + d.cf_status_label.text())
+        next(b for b in buttons if b.text() == "清除中转").click()
+        self.assertFalse(secrets.has_proxy())
+        self.assertEqual(secrets.get_key(), FAKE_KEY)
+        self.assertIn(FAKE_KEY[-4:], d.cf_status_label.text())
+
+    def test_proxy_only_runs_test_and_reports_proxy(self):
+        token = os.urandom(16).hex()
+        with mock.patch.dict(os.environ, MCTOOL_CF_PROXY_URL="https://example.test", MCTOOL_CF_PROXY_TOKEN=token):
+            d = self.dialog()
+            self.assertIn("环境变量", d.cf_status_label.text())
+            net = self._run_test(d, (True, "中转可用"))
+            net.assert_called_once_with(None)
+            self.assertTrue(d.cf_test_btn.isEnabled())
+            self.assertIn("中转可用", self.host.toasts[-1][1])
+            self.assertNotIn(token, repr(self.host.logs) + repr(self.host.toasts) + d.cf_status_label.text())
+            d.cf_key_edit.setText(FAKE_KEY)
+            self._run_test(d, (True, "ok")).assert_called_once_with(FAKE_KEY)
+            self.assertEqual(self.host.toasts[-1], ("ok", "✅ CurseForge Key 可用"))
+
+    def test_unreadable_file_does_not_report_clear_success(self):
+        d = self.dialog()
+        with mock.patch.object(secrets, "clear_key", return_value=False):
+            d._clear_cf_key()
+        self.assertEqual(self.host.toasts[-1][0], "warn")
+        self.assertIn("原文件已保留", self.host.toasts[-1][1])
+
     def test_status_line_when_unset(self):
         d = self.dialog()
         self.assertIn("未设置", d.cf_status_label.text())

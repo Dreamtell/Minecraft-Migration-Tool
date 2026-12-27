@@ -3320,7 +3320,7 @@ class _SearchSignals(QtCore.QObject):
     results = QtCore.Signal(object, str, str, object)  # 结果列表、本地 ID、名称、部分来源的错误
     error = QtCore.Signal(str)
     progress = QtCore.Signal(str)
-    version = QtCore.Signal(int, int, str, str, str)  # 批次, 行号, 最新版本, 下载链接, 状态
+    version = QtCore.Signal(int, int, str, str, str, str)  # 批次, 行号, 最新版本, 下载链接, 状态, 失败原因
 
 
 class _SearchTask(QtCore.QRunnable):
@@ -3368,7 +3368,7 @@ class _VersionTask(QtCore.QRunnable):
         try:
             self.signals.version.emit(self.generation, self.row, d.get("latest_version", ""),
                                       d.get("download_url", ""),
-                                      d.get("status", "ok"))
+                                      d.get("status", "ok"), d.get("error", ""))
         except RuntimeError:
             pass
 
@@ -3395,12 +3395,13 @@ class SearchModel(QtCore.QAbstractTableModel):
                      mod_identify.rank_results(results, modid, name, limit=None))
         self.endResetModel()
 
-    def apply_version(self, row: int, vnum: str, url: str, status: str = "ok"):
+    def apply_version(self, row: int, vnum: str, url: str, status: str = "ok", error: str = ""):
         if not (0 <= row < len(self.rows)):
             return
         r = self.rows[row]
         r["latest_version"], r["download_url"] = vnum, url
         r["ver_status"] = status
+        r["ver_error"] = error if status == "error" else ""
         r["updatable"] = status == "ok" and mod_identify.has_update(r, vnum, self.local_version)
         idx = self.index(row, 0)
         self.dataChanged.emit(idx, self.index(row, self.columnCount() - 1))
@@ -3457,7 +3458,7 @@ class SearchModel(QtCore.QAbstractTableModel):
                 行.append(tr("这个项目没有「%s」的构建") % 过滤 if 过滤
                           else tr("这个项目没有可用的版本文件"))
             elif st == "error":
-                行.append(tr("版本信息没取到（网络或接口失败），可在外面手动打开项目页看"))
+                行.append(r.get("ver_error") or tr("版本信息没取到（网络或接口失败），可在外面手动打开项目页看"))
             行.append(r.get("project_url", ""))
             return "\n".join(x for x in 行 if x)
         if role == QtCore.Qt.BackgroundRole:
@@ -3645,7 +3646,6 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         # env = {"mc": "1.20.1", "loader": "fabric", "src": "…"}，来自实例环境探测；
         # 没有就不过滤（认不出来宁可不猜，猜错会把本该搜到的模组挡掉）
         self.env = dict(env or {})
-        self._widen_note = ""       # "自动放宽过滤"的说明，下一次结果里带出来
         if host is not None:
             # 先确定嵌入方式，避免建好全部控件后再改窗口属性和重排样式。
             self.setWindowFlags(QtCore.Qt.Widget)
@@ -4127,7 +4127,6 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         if self._filter_pending:
             self._filter_pending = False
             if self.entry.text().strip():
-                self._widen_note = ""
                 self.search()
                 return True
         return False
@@ -4140,19 +4139,6 @@ class OnlineSearchDialog(QtWidgets.QDialog):
             self.entrance.finish()
         self._settle_selection()
         mc, loader = self.model.filters
-        # 带着**版本**过滤一条都没搜到：先自动放宽版本再搜一次。
-        # 探测出来的版本偶尔会错（整合包自己的版本号就可能长得像 MC 版本），
-        # 与其让人对着空列表发愣，不如自己退一步并说明原因。
-        # 加载器不认识就放宽的收益不大（那层是读 jar 元数据认的，比较准），所以只放宽版本。
-        if not results and mc:
-            self._widen_note = tr("按 %s 没搜到东西 —— 可能是版本认错了，已自动放宽版本再搜一次。") % mc
-            with QtCore.QSignalBlocker(self.cb_mc):
-                self.cb_mc.setCurrentIndex(0)
-                self.cb_mc.setEditText(self.cb_mc.itemText(0))
-            self.search()
-            return
-        备注 = self._widen_note
-        self._widen_note = ""
         self._search_gen += 1  # 图标、版本和下载链接都只更新同批结果
         self._result_filters = (mc, loader)
         self.model.set_results(results, modid, name)
@@ -4169,7 +4155,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         n = len(self.model.rows)
         if not n:
             过滤 = self.model.filter_text()
-            self.status.setText(备注 + self._source_warning)
+            self.status.setText(self._source_warning)
             self.placeholder.message.setText(
                 tr("没有找到相关模组%s，换个关键词试试。")
                 % (tr("（当前只看 %s）") % 过滤 if 过滤 else ""))
@@ -4181,8 +4167,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         extra = self._match_summary()
         过滤 = self.model.filter_text()
         前缀 = tr("（已按 %s 过滤）") % 过滤 if 过滤 else ""
-        self.status.setText(("%s " % 备注 if 备注 else "")
-                            + tr("找到 %d 个结果。%s%s 版本/下载链接加载中…") % (n, extra, 前缀))
+        self.status.setText(tr("找到 %d 个结果。%s%s 版本/下载链接加载中…") % (n, extra, 前缀))
         pool = QtCore.QThreadPool.globalInstance()
         for i, r in enumerate(self.model.rows):
             if r.get("project_id"):
@@ -4222,7 +4207,6 @@ class OnlineSearchDialog(QtWidgets.QDialog):
             return
         if self.isVisible() and self._project is None:
             self.entrance.finish()
-        self._widen_note = ""
         if self.model.rows:
             self.model.filters = self._result_filters
             self.stack.setCurrentWidget(self.cards)
@@ -4239,10 +4223,12 @@ class OnlineSearchDialog(QtWidgets.QDialog):
             summary += tr("包内版本声明不同，悬停查看。")
         return summary + self._source_warning
 
-    def _on_version(self, generation, row, vnum, url, status="ok"):
+    def _on_version(self, generation, row, vnum, url, status="ok", error=""):
         if generation != self._search_gen:
             return
-        self.model.apply_version(row, vnum, url, status)
+        self.model.apply_version(row, vnum, url, status, error)
+        if error and error not in self._source_warning:
+            self._source_warning += "  ⚠ " + error
         self.card_store.touch(row)         # 卡片上的版本/标签跟着刷新
         self._versions_done += 1
         total = sum(1 for r in self.model.rows if r.get("project_id"))

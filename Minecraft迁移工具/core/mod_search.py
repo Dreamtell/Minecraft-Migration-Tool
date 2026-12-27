@@ -4,10 +4,10 @@
 两个来源：
 
   · **Modrinth**（默认）：公开 API，免费、无需密钥，一直在用；
-  · **CurseForge**（可选）：需要用户自己申请并填入 API Key，见文件末尾那段。
-    key 的存放与脱敏全部交给 utils/secrets.py —— 程序不携带 key，也不让它进
-    日志 / 报错 / 子进程参数 / 仓库。
+  · **CurseForge**（可选）：个人 API Key 直连，或通过配置好的中转查询。
+    凭据的存放、路由选择与脱敏由 utils/secrets.py 负责。
 """
+from datetime import datetime, timezone
 import http.client
 import json
 import os
@@ -69,6 +69,8 @@ def _带重试(动作, 说明="请求"):
         try:
             return 动作()
         except Exception as e:
+            if isinstance(e, urllib.error.HTTPError):
+                raise  # 首次超时后仍保留第二次返回的具体 HTTP 状态。
             if not _像是网络抖动(e) or 次 + 1 >= _最大尝试:
                 if 用过重试:
                     # 别把 URLError 的包装再套一层（"<urlopen error <urlopen
@@ -158,6 +160,8 @@ def _fetch_latest_version(project_id, timeout=12, mc_version="", loader=""):
     v0 = versions[0]
     files = v0.get("files") or []
     url = files[0].get("url", "") if files else ""
+    if not isinstance(url, str) or not url.startswith("https://cdn.modrinth.com/data/"):
+        url = ""
     # **源头就归一化**：界面上直接显示这个值，给原始长串（"mc1.20.1-0.5.13-fabric"）
     # 既难看也没法比。归一化是幂等的，下面 _is_updatable 再归一次也没事。
     return (normalize_online_version(v0.get("version_number", "")), url, "ok")
@@ -186,6 +190,7 @@ def modrinth_hit(hit):
     pid = hit.get("project_id") or hit.get("id")
     slug = hit.get("slug") or pid
     kind = hit.get("project_type") or "mod"
+    safe_path = re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_-]+", f"{kind}/{slug}")
     return {
         "title": hit.get("title", ""),
         "project_type": kind,
@@ -195,7 +200,7 @@ def modrinth_hit(hit):
         "author": hit.get("author", ""),
         "description": (hit.get("description") or "")[:120],
         "downloads": hit.get("downloads", 0),
-        "project_url": "https://modrinth.com/%s/%s" % (kind, slug),
+        "project_url": "https://modrinth.com/%s/%s" % (kind, slug) if safe_path else "",
         # 卡片视图要拿它做标签 chip（列表视图不用，但顺手带上不额外花请求）
         "categories": list(hit.get("categories") or []),
         "latest_version": "",
@@ -521,14 +526,12 @@ def tag_cache_size():
 # ------------------------------------------------------------------ CurseForge
 # 需要 API Key（申请见 https://support.curseforge.com/en/support/solutions/
 # articles/9000208346-about-the-curseforge-api-and-how-to-apply-for-a-key ）。
-# key 由**用户自己填**，存在用户主目录的独立文件里（见 utils/secrets.py）：
-# 程序不携带、仓库里没有、日志里不出现。
+# 直连可用个人 Key。使用中转时上游 Key 留在服务端，客户端只发送中转令牌。
 #
 # 三条刻意的设计，正好对着 Overwolf 审核关心的三件事（作者收入 / 服务器压力 / 作者同意）：
 #   1. key 只走 `x-api-key` 请求头，**不进 URL**（URL 会进代理日志、浏览器历史、异常信息）；
 #   2. **本工具不下载任何模组文件**，只给官网页面链接，下载由用户在自己的启动器里完成。
-#      这里拿 `downloadUrl` 只是为了**显示版本号**，并不用它去取文件 —— 程序里没有任何
-#      下载路径（迁移的对象是用户本机已有的 jar）。
+#      版本号从发布名称、文件名和适用游戏版本推断，不使用返回的下载直链。
 #      · 补充（2026-07 起的新政策，别被老资料带偏）：CurseForge 现在的做法是"从 CDN 下载要带
 #        API key 做**作者归因**"（见官方博客 blog.curseforge.com 那篇 API key authentication），
 #        也就是说带 key 走 CDN 不再是"绕开作者分成"，反而是被鼓励的。我们不做下载，所以不受影响。
@@ -546,11 +549,15 @@ CURSEFORGE_GAME_ID = 432          # 432 = Minecraft
 CURSEFORGE_MOD_CLASS = 6          # classId 6 = Mods
 _CURSEFORGE_SITE = "https://www.curseforge.com/minecraft/mc-mods/%s"
 _CF_LOADER_ID = {"forge": 1, "fabric": 4, "quilt": 5, "neoforge": 6}
-_CF_SORT_DOWNLOADS = 2            # sortField 2 = 总下载量
+_CF_SORT_DOWNLOADS = 6            # ModsSearchSortField.TotalDownloads
 
 
 class CurseForgeNoKey(RuntimeError):
     """没配 key —— 调用方应当安静地退回 Modrinth，而不是弹红框。"""
+
+
+class CurseForgeAccessError(RuntimeError):
+    """凭据或额度问题，继续尝试其他查询也无效。"""
 
 
 def curseforge_available():
@@ -562,7 +569,7 @@ def curseforge_available():
 def curseforge_uses_proxy():
     """用户配置的中转优先于本地 Key，内置中转让位给用户 Key。"""
     from utils import secrets
-    return secrets.has_proxy() and (secrets.proxy_source() != "内置" or not secrets.has_user_key())
+    return bool(secrets.active_proxy()[2])
 
 
 def _cf_exchange(url, 凭据头, 凭据值, timeout, body=None, *, bounded=False):
@@ -584,14 +591,24 @@ def _cf_exchange(url, 凭据头, 凭据值, timeout, body=None, *, bounded=False
     def 发():
         netmeter.add_sent(上行)
         with opener.open(req, timeout=timeout) as resp:
-            内容 = resp.read(1024 * 1024 + 1) if bounded else resp.read()
+            headers = getattr(resp, "headers", {})
+            mime = headers.get("Content-Type", "").partition(";")[0].strip().lower()
+            if mime != "application/json" and not (mime.startswith("application/") and mime.endswith("+json")):
+                raise ValueError(trp("CurseForge 响应格式不正确。"))
+            limit = (1 if bounded else 8) * 1024 * 1024
+            if int(headers.get("Content-Length", 0)) > limit:
+                raise ValueError(trp("CurseForge 响应过大。"))
+            内容 = resp.read(limit + 1)
         netmeter.add_recv(len(内容))
         netmeter.add_event(上行, len(内容))
-        if bounded and len(内容) > 1024 * 1024:
-            raise ValueError("Oversized fingerprint response")
+        if len(内容) > limit:
+            raise ValueError(trp("CurseForge 响应过大。"))
         return 内容
 
-    return json.loads(_带重试(发, "CurseForge 请求").decode("utf-8", errors="replace"))
+    result = json.loads(_带重试(发, "CurseForge 请求").decode("utf-8-sig"))
+    if not isinstance(result, dict) or "data" not in result:
+        raise ValueError(trp("CurseForge 响应格式不正确。"))
+    return result
 
 
 def _cf_get(路径, 参数=None, timeout=15, key=None, *, payload=None):
@@ -607,22 +624,17 @@ def _cf_get(路径, 参数=None, timeout=15, key=None, *, payload=None):
     else:
         body = None
     显式 = secrets.clean(key) if key is not None else ""
-    走代理 = False
-    if 显式:
-        # 设置页测还没保存的 Key 时直连官方。
-        凭据头, 凭据值, 基址 = "x-api-key", 显式, CURSEFORGE_API
-    elif curseforge_uses_proxy():
-        代理地址, 代理令牌 = secrets.get_proxy_config()
-        if not 代理地址 or not 代理令牌:
-            raise ValueError("Incomplete CurseForge proxy configuration")
-        if not 代理地址.startswith("https://"):
-            raise RuntimeError(trp(
-                "中转地址必须以 https:// 开头（当前：{0}），请检查 MCTOOL_CF_PROXY_URL",
-                secrets.redact(代理地址, 代理令牌)))
-        走代理 = True
-        凭据头, 凭据值, 基址 = "X-MCT-App-Token", 代理令牌, 代理地址
+    代理地址, 代理令牌, 来源 = ("", "", "") if 显式 else secrets.active_proxy()
+    走代理 = bool(来源)
+    if 走代理:
+        error = secrets.proxy_error(代理地址, 代理令牌)
+        if error:
+            if not 代理地址 or not 代理令牌:
+                raise ValueError(error)
+            raise RuntimeError(error)
+        凭据头, 凭据值, 基址 = "X-MCT-App-Token", 代理令牌, urllib.parse.urlsplit(代理地址).geturl()
     else:
-        凭据值 = secrets.get_key()
+        凭据值 = 显式 or secrets.get_key()
         if not 凭据值:
             raise CurseForgeNoKey(trp("未设置 CurseForge API Key"))
         凭据头, 基址 = "x-api-key", CURSEFORGE_API
@@ -638,102 +650,106 @@ def _cf_get(路径, 参数=None, timeout=15, key=None, *, payload=None):
                 return {"data": {"exactMatches": []}}
         return _cf_exchange(url, 凭据头, 凭据值, timeout, body, bounded=body is not None)
     except urllib.error.HTTPError as e:
-        if e.code in (401, 403) and 走代理:
-            raise RuntimeError(trp(
-                "中转拒绝了 APP_TOKEN（HTTP {0}）：请检查 MCTOOL_CF_PROXY_TOKEN "
-                "是否与 Cloudflare 上配置的一致", e.code))
-        if e.code in (401, 403):
-            raise RuntimeError(trp("CurseForge 拒绝了这个 API Key（HTTP {0}）", e.code))
-        if e.code == 404:
-            raise RuntimeError(trp("CurseForge 上没有这个项目（HTTP 404）"))
-        # 429 单列一条：刚拿到 Key 的人最容易撞的就是限流，看到"请求失败（HTTP 429）"
-        # 会以为 Key 有问题。这里直接说清楚是"请求太频繁/额度用完了"。
-        if e.code == 429:
-            raise RuntimeError(trp(
-                "CurseForge 限流了（HTTP 429）：请求太频繁或今日额度用完了，过一会儿再试；批量搜索时把间隔拉长一点"))
-        if 500 <= e.code < 600:
-            raise RuntimeError(trp("CurseForge 服务端出错（HTTP {0}），稍后重试", e.code))
-        raise RuntimeError(trp("CurseForge 请求失败（HTTP {0}）", e.code))
+        # 错误体只识别中转约定的错误码，绝不展示其中的文字或 URL。
+        code = e.code
+        reason = ""
+        try:
+            if 走代理 and code in (429, 502):
+                reason = json.loads(e.read(1024)).get("error")
+        except (ValueError, OSError, AttributeError, RecursionError, http.client.HTTPException):
+            pass
+        finally:
+            e.close()
+        if code == 502 and reason == "upstream_auth":
+            raise CurseForgeAccessError(trp("中转连接 CurseForge 时鉴权失败，请由中转维护者检查 API Key。")) from None
+        if code == 429 and reason == "rate_limited":
+            raise CurseForgeAccessError(trp("中转请求过于频繁（HTTP 429），请稍后再试。")) from None
+        if code in (401, 403) and 走代理:
+            raise CurseForgeAccessError(trp(
+                "中转拒绝了 APP_TOKEN（HTTP {0}），请核对当前中转的地址和令牌。", code)) from None
+        if code in (401, 403):
+            raise CurseForgeAccessError(trp("CurseForge 拒绝了这个 API Key（HTTP {0}）", code)) from None
+        if code == 404:
+            raise RuntimeError(trp("CurseForge 上没有这个项目（HTTP 404）")) from None
+        if code == 429:
+            raise CurseForgeAccessError(trp(
+                "CurseForge 限流了（HTTP 429）：请求太频繁或今日额度用完了，过一会儿再试；批量搜索时把间隔拉长一点")) from None
+        if 500 <= code < 600:
+            raise RuntimeError(trp("CurseForge 服务端出错（HTTP {0}），稍后重试", code)) from None
+        raise RuntimeError(trp("CurseForge 请求失败（HTTP {0}）", code)) from None
     except RuntimeError as e:
         # 重试失败时也要覆盖显式 Key、文件或内置中转令牌。
         raise RuntimeError(secrets.redact(str(e), 凭据值)) from None
     except Exception as e:
-        raise RuntimeError(secrets.redact_exc(e, 凭据值))
+        raise RuntimeError(secrets.redact_exc(e, 凭据值)) from None
 
 
 def test_curseforge_key(key=None, timeout=12):
-    """试一下这个 key（或中转）能不能用（设置页的「测试」按钮）。返回 (ok, 说明文字)。
-
-    只发一次最小请求（搜索 limit=1），**不写入磁盘**；说明里也不含凭据本身。
-    传了 key 就测传进来的那一份（测"还没保存"的输入框内容，直连官方、不经中转）；
-    不传就测当前生效的：配了中转先走中转可用性，没配才测本地 Key。
-    """
+    """用一个最小的搜索请求测试当前路由。有未保存的 Key 时只测试这个 Key。"""
     from utils import secrets
-    显式 = secrets.clean(key) if key is not None else ""
-    if 显式:
-        try:
-            _cf_get("/mods/search",
-                    {"gameId": CURSEFORGE_GAME_ID, "classId": CURSEFORGE_MOD_CLASS,
-                     "searchFilter": "jei", "pageSize": 1},
-                    timeout=timeout, key=显式)
-        except CurseForgeNoKey:
-            return False, "还没填 Key"
-        except Exception as e:
-            return False, secrets.redact_exc(e, 显式)
-        return True, trp("Key 可用（指纹 {0}）", secrets.fingerprint(显式))
-    if secrets.has_proxy() and (secrets.proxy_source() != "内置" or not secrets.has_user_key()):
-        try:
-            _cf_get("/mods/search",
-                    {"gameId": CURSEFORGE_GAME_ID, "classId": CURSEFORGE_MOD_CLASS,
-                     "searchFilter": "jei", "pageSize": 1},
-                    timeout=timeout)
-        except CurseForgeNoKey:
-            return False, "还没填 Key，也没配中转"
-        except Exception as e:
-            return False, secrets.redact_exc(e, secrets.get_proxy_token())
-        return True, trp("中转可用（指纹 {0}）", secrets.fingerprint(secrets.get_proxy_token()))
-    k = secrets.get_key()
-    if not k:
-        return False, "还没填 Key，也没配中转"
+    显式 = secrets.clean(key)
+    _, token, source = ("", "", "") if 显式 else secrets.active_proxy()
+    credential = token if source else (显式 or secrets.get_key())
+    if not credential:
+        return False, trp("还没填 Key，也没配中转")
     try:
-        _cf_get("/mods/search",
-                {"gameId": CURSEFORGE_GAME_ID, "classId": CURSEFORGE_MOD_CLASS,
-                 "searchFilter": "jei", "pageSize": 1},
-                timeout=timeout, key=k)
-    except CurseForgeNoKey:
-        return False, "还没填 Key，也没配中转"
+        response = _cf_get("/mods/search",
+                           {"gameId": CURSEFORGE_GAME_ID, "classId": CURSEFORGE_MOD_CLASS,
+                            "searchFilter": "jei", "pageSize": 1}, timeout=timeout, key=显式 or None)
+        if not isinstance(response.get("data"), list):
+            return False, trp("CurseForge 响应格式不正确。")
     except Exception as e:
-        return False, secrets.redact_exc(e, k)
-    return True, trp("Key 可用（指纹 {0}）", secrets.fingerprint(k))
+        return False, secrets.redact_exc(e, credential)
+    fp = secrets.fingerprint(credential)
+    return True, (trp("中转可用（指纹 {0}）", fp) if source else trp("Key 可用（指纹 {0}）", fp))
+
+
+def _cf_site(website, slug):
+    """只给界面提供 HTTPS 的 Minecraft 模组页，其他链接退回可验证的 slug。"""
+    if isinstance(website, str) and re.fullmatch(
+            r"https://(?:www\.)?curseforge\.com/minecraft/mc-mods/[A-Za-z0-9_-]+/?", website, re.I | re.ASCII):
+        return website.rstrip("/")
+    if isinstance(slug, str) and re.fullmatch(r"[A-Za-z0-9_-]+", slug) and not slug.isdecimal():
+        return _CURSEFORGE_SITE % slug
+    return ""
+
+
+def _icon_endpoint(url):
+    return isinstance(url, str) and bool(re.fullmatch(
+        r"https://(?:cdn\.modrinth\.com|[a-z0-9-]+\.forgecdn\.net)/[^\s\\]+", url, re.I | re.ASCII))
 
 
 def curseforge_hit(m, *, include_files=False):
     # slug 是接口返回的**顶层字段**；links 里那个只有少数项目才带。以前只看
     # links，结果几乎全是空、退化成一串数字 id —— 界面上文件名那列显示
     # "248787" 这种号码，拼出来的项目页 .../mc-mods/248787 还会 404。
-    slug = str(m.get("slug")
-               or (m.get("links") or {}).get("slug") or "").strip()
-    作者 = (m.get("authors") or [{}])[0].get("name", "")
+    links = m.get("links") if isinstance(m.get("links"), dict) else {}
+    slug = str(m.get("slug") or links.get("slug") or "").strip()
+    authors = m.get("authors")
+    first = authors[0] if isinstance(authors, list) and authors else None
+    作者 = first.get("name") if isinstance(first, dict) else None
+    categories = m.get("categories")
+    logo = m.get("logo") if isinstance(m.get("logo"), dict) else {}
+    icon = logo.get("thumbnailUrl") or logo.get("url") or ""
     result = {
-        "title": m.get("name", ""),
+        "title": m["name"] if isinstance(m.get("name"), str) else "",
         "slug": slug or str(m.get("id", "")),
         "project_id": m.get("id"),
-        "author": 作者,
-        "description": (m.get("summary") or "")[:120],
-        "downloads": m.get("downloadCount", 0),
+        "author": 作者 if isinstance(作者, str) else "",
+        "description": m["summary"][:120] if isinstance(m.get("summary"), str) else "",
+        "downloads": m["downloadCount"] if type(m.get("downloadCount")) is int else 0,
         # 只用官网提供的地址或 slug，数字 ID 不能拼成项目页面。
-        "project_url": ((m.get("links") or {}).get("websiteUrl")
-                        or (_CURSEFORGE_SITE % slug if slug else "")),
-        "categories": [c.get("name", "") for c in (m.get("categories") or [])],
+        "project_url": _cf_site(links.get("websiteUrl"), slug),
+        "categories": [c["name"] for c in categories if isinstance(c, dict) and isinstance(c.get("name"), str)]
+                      if isinstance(categories, list) else [],
         "latest_version": "",
         "download_url": "",
         "source": "curseforge",
         # logo.thumbnailUrl 是 64px 小图，够卡片用；取不到再试 logo.url
-        "icon_url": ((m.get("logo") or {}).get("thumbnailUrl")
-                     or (m.get("logo") or {}).get("url") or ""),
+        "icon_url": icon if _icon_endpoint(icon) else "",
     }
     if include_files:
-        result["_files"] = m.get("latestFiles") or []
+        result["_files"] = m["latestFiles"] if isinstance(m.get("latestFiles"), list) else []
     return result
 
 
@@ -754,27 +770,31 @@ def search_curseforge(query, limit=8, mc_version="", loader="", timeout=15, *, i
         参数["gameVersion"] = str(mc_version)
     lid = _CF_LOADER_ID.get(str(loader or "").lower())
     if lid:
-        参数["modLoaderType"] = lid
+        # 搜索接口规定单值 modLoaderType 需配合 gameVersion。仅限定加载器时用数组。
+        if mc_version:
+            参数["modLoaderType"] = lid
+        else:
+            参数["modLoaderTypes"] = json.dumps([lid])
 
-    def _解析(data):
-        return [curseforge_hit(m, include_files=include_files) for m in data.get("data") or []
-                if m.get("gameId", CURSEFORGE_GAME_ID) == CURSEFORGE_GAME_ID
-                and m.get("classId", CURSEFORGE_MOD_CLASS) == CURSEFORGE_MOD_CLASS]
-
-    data = _cf_get("/mods/search", 参数, timeout=timeout)
-    结果 = _解析(data)
-    # 带着版本/加载器过滤一条都没出：CurseForge 那边这两个字段的写法未必和我们传的
-    # 完全一致（"1.20.1" / 加载器 id），宁可去掉过滤再搜一次，也别给用户"0 条"。
-    # 多出来的候选由界面上的"只看"再筛，不损失什么。
-    if not 结果 and ("gameVersion" in 参数 or "modLoaderType" in 参数):
-        参数.pop("gameVersion", None)
-        参数.pop("modLoaderType", None)
-        try:
-            data = _cf_get("/mods/search", 参数, timeout=timeout)
-            结果 = _解析(data)
-        except Exception:
-            pass
-    return 结果
+    # 用户选择的筛选条件始终生效。查不到时不再丢掉条件重搜。
+    rows = _cf_get("/mods/search", 参数, timeout=timeout).get("data")
+    if not isinstance(rows, list):
+        raise ValueError(trp("CurseForge 响应格式不正确。"))
+    results = []
+    for m in rows:
+        if (not isinstance(m, dict) or type(m.get("id")) is not int or m["id"] <= 0
+                or m.get("gameId") != CURSEFORGE_GAME_ID or m.get("classId") != CURSEFORGE_MOD_CLASS):
+            continue
+        # 老中转会忽略数组参数，有明确的加载器列表时再核对一次。
+        if lid and not mc_version and isinstance(m.get("latestFilesIndexes"), list):
+            loaders = {f["modLoader"] for f in m["latestFilesIndexes"]
+                       if isinstance(f, dict) and type(f.get("modLoader")) is int and f["modLoader"] > 0}
+            if loaders and lid not in loaders:
+                continue
+        results.append(curseforge_hit(m, include_files=include_files))
+        if len(results) >= 参数["pageSize"]:
+            break
+    return results
 
 
 _ICON_DIR = None
@@ -814,13 +834,15 @@ def fetch_icon(url, timeout=8):
     目标 = Path(icon_cache_dir()) / 名
     if 目标.is_file() and 目标.stat().st_size > 0:
         return str(目标)
+    if not _icon_endpoint(u):
+        return ""
     临时 = 目标.with_suffix(".part")
     try:
         请求 = urllib.request.Request(u, headers={
             "User-Agent": "Mozilla/5.0 (Minecraft-Modpack-Migration-Tool)",
             "Accept": "image/*,*/*;q=0.8",
         })
-        with urllib.request.urlopen(请求, timeout=timeout) as 响应:
+        with urllib.request.build_opener(_NoRedirect()).open(请求, timeout=timeout) as 响应:
             数据 = 响应.read(3 * 1024 * 1024 + 1)      # 3MB 上限：图标不可能这么大
         if not 数据 or len(数据) > 3 * 1024 * 1024:
             return ""
@@ -836,6 +858,39 @@ def fetch_icon(url, timeout=8):
         return ""
 
 
+def curseforge_file_version(file):
+    """排除发布记录明确列出的游戏版本，避免把 Fabric 26.4 当成 Sodium 的版本。"""
+    versions = file.get("gameVersions")
+    games = {v for v in versions if isinstance(v, str) and _VER_TOKEN_RE.fullmatch(v)} if isinstance(versions, list) else set()
+    for field in ("displayName", "fileName"):
+        text = file.get(field)
+        if not isinstance(text, str):
+            continue
+        if games:
+            text = _VER_TOKEN_RE.sub(lambda m: " " if m[0] in games else m[0], text)
+        version = normalize_online_version(text)
+        if version and version not in games:
+            return version
+        # 部分模组本身的版本号也像 MC 版本，已知游戏版本时可保留剩下的唯一版本。
+        if games:
+            candidates = _VER_TOKEN_RE.findall(text)
+            if len(candidates) == 1:
+                return candidates[0]
+    return ""
+
+
+def _cf_file_compatible(file, mc_version, loader_id):
+    """兼容未返回标签的旧接口，仅在文件明确标为其他版本或加载器时排除。"""
+    tags = file.get("gameVersions")
+    if not isinstance(tags, list):
+        return True
+    tags = {tag.lower() for tag in tags if isinstance(tag, str)}
+    if mc_version and str(mc_version).lower() not in tags and any(_VER_TOKEN_RE.fullmatch(v) for v in tags):
+        return False
+    loaders = {_CF_LOADER_ID[tag] for tag in tags if tag in _CF_LOADER_ID}
+    return not loader_id or not loaders or loader_id in loaders
+
+
 def fetch_project_latest_curseforge(project_id, timeout=12, mc_version="", loader="",
                                     slug="", website=""):
     """取 CurseForge 项目的最新文件，返回和 fetch_project_latest 同一个形状
@@ -845,8 +900,9 @@ def fetch_project_latest_curseforge(project_id, timeout=12, mc_version="", loade
     `download_url` **刻意指向官网文件页**（不是 API 给的 CDN 直链）：直链绕开作者的
     下载页和广告分成，而那正是 CurseForge 审核最关心的一条。
     """
-    if not project_id:
-        return {"latest_version": "", "download_url": "", "status": "error"}
+    empty = {"latest_version": "", "download_url": ""}
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", str(project_id)):
+        return {**empty, "status": "error", "error": trp("CurseForge 项目编号无效。")}
     参数 = {"pageSize": 50}
     if mc_version:
         参数["gameVersion"] = str(mc_version)
@@ -855,19 +911,29 @@ def fetch_project_latest_curseforge(project_id, timeout=12, mc_version="", loade
         参数["modLoaderType"] = lid
     try:
         data = _cf_get("/mods/%s/files" % project_id, 参数, timeout=timeout)
-    except Exception:
-        return {"latest_version": "", "download_url": "", "status": "error"}
-    files = data.get("data") or []
-    if not files:
-        return {"latest_version": "", "download_url": "", "status": "no_match"}
-    f0 = files[0]
-    地址 = ""
-    # 项目页地址优先用 API 的 websiteUrl；有项目页才能拼 "<项目页>/files/<文件id>"
-    项目页 = (website or (("%s" % (_CURSEFORGE_SITE % slug)) if slug else ""))
-    if 项目页:
-        地址 = "%s/files/%s" % (项目页.rstrip("/"), f0.get("id"))
-    # 同上：displayName / fileName 是长串（"advancementframes-1.20-2.2.8.jar"），
-    # 界面要显示的是干净版本号（"2.2.8"）；原始长串只用来兜底。
-    原始 = f0.get("displayName") or f0.get("fileName") or ""
-    return {"latest_version": normalize_online_version(原始),
-            "download_url": 地址, "status": "ok"}
+        files = data.get("data")
+        if not isinstance(files, list):
+            raise ValueError(trp("CurseForge 响应格式不正确。"))
+    except Exception as error:
+        from utils import secrets
+        return {**empty, "status": "error", "error": secrets.redact(str(error))[:220]}
+
+    def release_date(file):
+        try:
+            date = datetime.fromisoformat(file.get("fileDate") or "")
+            return (date if date.tzinfo else date.replace(tzinfo=timezone.utc)).timestamp()
+        except (OSError, TypeError, ValueError, OverflowError):
+            return float("-inf")
+
+    # 只在服务器返回的这一页中选择最新可用构建，不由数组顺序或文件名猜测。
+    valid = (f for f in files if isinstance(f, dict) and type(f.get("id")) is int and f["id"] > 0
+             and f.get("modId") == int(project_id) and f.get("gameId", CURSEFORGE_GAME_ID) == CURSEFORGE_GAME_ID
+             and f.get("isAvailable", True) and not f.get("isServerPack") and not f.get("exposeAsAlternative")
+             and _cf_file_compatible(f, mc_version, lid))
+    newest = max(valid, key=lambda f: (release_date(f), f["id"]), default=None)
+    if newest is None:
+        return {**empty, "status": "no_match"}
+    site = _cf_site(website, slug)
+    version = curseforge_file_version(newest)
+    return {"latest_version": version, "status": "ok",
+            "download_url": "%s/files/%s" % (site, newest["id"]) if site else ""}

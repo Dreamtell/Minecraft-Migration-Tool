@@ -1286,7 +1286,7 @@ class NetChartDialog(QtWidgets.QDialog):
         self.chart = _Chart(theme, parent=self)
         layout.addWidget(self.chart, 1)
         footer = QtWidgets.QHBoxLayout()
-        self.note = QtWidgets.QLabel(tr("仅测 TCP 443 连接耗时，不调用 API，不消耗配额"))
+        self.note = QtWidgets.QLabel(tr("按当前线路测连接耗时，不调用 API，不消耗配额"))
         footer.addWidget(self.note)
         self.scene = Scenery("lighthouse", theme, height=38)
         footer.addWidget(self.scene, 1)

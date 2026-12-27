@@ -1,17 +1,21 @@
 # ui/mw_net.py
 """主界面右下角的网络状态灯。
 
-只做**TCP 连通性探测**（连 443 端口），不调任何 API —— 不消耗 CurseForge / Modrinth
-的请求配额，也不需要 Key 就能判断"网络通不通"。
+按当前线路测连接耗时。直连测试 TCP，使用系统 HTTP 代理时建立隧道并验证目标 TLS。
+不向目标发送 API 请求、Key 或中转令牌。
 
 检测在**子线程**里跑（DNS + 连接可能要几秒），结果回到主线程只改一行字 —— 绝不阻塞界面。
 """
 
 import collections
+from functools import lru_cache
+import http.client
 import queue
 import socket
+import ssl
 import threading
 import time
+import urllib.request
 
 # 两个数据源的主机名
 _HOSTS = (("Modrinth", "api.modrinth.com"),
@@ -20,7 +24,7 @@ _HOSTS = (("Modrinth", "api.modrinth.com"),
 _TIMEOUT = 3.0
 # 检测间隔：别太勤（用户可能挂着窗口不动），也别太懒（断网了要能看出来）
 # 5 秒一次：左下角那个迷你折线图要实时，30 秒一个点根本看不出在动。
-# 代价只是每 5 秒两次 TCP 连接（不发请求、不消耗 API 配额），可以接受。
+# 每轮最多两个连接，不消耗 API 配额。
 INTERVAL_MS = 5000
 
 
@@ -73,17 +77,55 @@ def rtt_series():
     return 出
 
 
+@lru_cache(maxsize=1)
+def _tls_context():
+    return ssl.create_default_context()
+
+
+def _connect(host, port, timeout, proxy):
+    if proxy:
+        # 让 urllib 按搜索时的同一规则判断系统代理和 NO_PROXY。
+        authority = f"[{host}]" if ":" in host else host
+        if port != 443:
+            authority += f":{port}"
+        req = urllib.request.Request(f"https://{authority}/")
+        urllib.request.ProxyHandler({}).proxy_open(req, proxy, "https")
+        if req.host != authority:
+            # 本机代理可在上游连通前就返回 200，完成 TLS 握手才算到达目标。
+            conn = http.client.HTTPSConnection(req.host, timeout=timeout, context=_tls_context())
+            auth = req.get_header("Proxy-authorization")
+            try:
+                conn.set_tunnel(host, port, headers={"Proxy-Authorization": auth} if auth else {})
+                conn.connect()
+            finally:
+                conn.close()
+            return
+    with socket.create_connection((host, port), timeout=timeout):
+        pass
+
+
 def probe(timeout=_TIMEOUT):
-    """返回 {主机名: 连接耗时ms 或 None}。纯 TCP 连接测试，不发送任何请求。
+    """返回 {平台名: 连接耗时ms 或 None}。不调用目标 API。
 
     **每个平台单独计时**（以前记的是两次连接的合计），这样两条线才有意义。
     """
     结果 = {}
+    proxy = urllib.request.getproxies().get("https")
     for 名, 主机 in _HOSTS:
-        t0 = time.perf_counter()
         try:
-            with socket.create_connection((主机, 443), timeout=timeout):
-                结果[名] = max(1, int((time.perf_counter() - t0) * 1000))
+            端口 = 443
+            if 名 == "CurseForge":
+                from utils import secrets
+                地址, _, 来源 = secrets.active_proxy()
+                if 来源:
+                    parts = secrets.proxy_url_parts(地址)
+                    if not parts:
+                        结果[名] = None
+                        continue
+                    主机, 端口 = parts.hostname, parts.port or 443
+            t0 = time.perf_counter()
+            _connect(主机, 端口, timeout, proxy)
+            结果[名] = max(1, int((time.perf_counter() - t0) * 1000))
         except Exception:
             结果[名] = None
     return 结果

@@ -36,15 +36,11 @@ _EXPLICIT_KEY = "explicit-key-abcdefghij"
 _ENV名单 = ("MCTOOL_CURSEFORGE_KEY", "MCTOOL_CF_PROXY_URL", "MCTOOL_CF_PROXY_TOKEN")
 
 
-class _假响应:
-    def read(self, size=-1):
-        return b'{"data": []}'
+class _假响应(io.BytesIO):
+    headers = {"Content-Type": "application/json; charset=utf-8"}
 
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return False
+    def __init__(self, data=b'{"data": []}'):
+        super().__init__(data)
 
 
 class CurseforgeProxyTests(unittest.TestCase):
@@ -135,7 +131,7 @@ class CurseforgeProxyTests(unittest.TestCase):
         def send(req, timeout):
             sent.append(req)
             self._设中转(url="https://changed.example.test", token="other")
-            return io.BytesIO(b'{"data":{"singleFingerprint":true}}' if req.data is None
+            return _假响应(b'{"data":{"singleFingerprint":true}}' if req.data is None
                               else b'{"data":{"exactMatches":[]}}')
 
         with mock.patch.object(urllib.request.OpenerDirector, "open", side_effect=send):
@@ -154,7 +150,7 @@ class CurseforgeProxyTests(unittest.TestCase):
         self._设中转()
         for data in [None, [], {}, {"singleFingerprint": "yes"}, {"singleFingerprint": 1}]:
             with mock.patch.object(urllib.request.OpenerDirector, "open",
-                                   return_value=io.BytesIO(json.dumps({"data": data}).encode())) as send:
+                                   return_value=_假响应(json.dumps({"data": data}).encode())) as send:
                 mod_search._cf_get("/fingerprints/432", payload={"fingerprints": [0]})
                 self.assertEqual(send.call_count, 1)
                 self.assertIsNone(send.call_args.args[0].data)
@@ -183,7 +179,7 @@ class CurseforgeProxyTests(unittest.TestCase):
     def test_oversized_discovery_response_and_redirects_never_forward_token(self):
         self._设中转()
         with mock.patch.object(urllib.request.OpenerDirector, "open",
-                               return_value=io.BytesIO(b" " * (1024 * 1024) + b"{}")) as send:
+                               return_value=_假响应(b" " * (1024 * 1024) + b"{}")) as send:
             with self.assertRaises(RuntimeError):
                 mod_search._cf_get("/fingerprints/432", payload={"fingerprints": [1]})
             self.assertEqual(send.call_count, 1)
@@ -422,10 +418,42 @@ class BuildSeedInjectionTests(unittest.TestCase):
         self.assertEqual(secrets._解(ns["PROXY_URL_BLOB"]), _PROXY_URL)
         self.assertEqual(secrets._解(ns["PROXY_TOKEN_BLOB"]), _PROXY_TOKEN)
 
-    def test_main_partial_proxy_injects_nothing(self):
-        os.environ["MCTOOL_CF_PROXY_URL"] = _PROXY_URL
+    def test_partial_proxy_or_invalid_inputs_stop_the_build(self):
+        for fields in ({"MCTOOL_CF_PROXY_URL": _PROXY_URL},
+                       {"MCTOOL_CF_PROXY_TOKEN": _PROXY_TOKEN},
+                       {"MCTOOL_CF_PROXY_URL": "http://example.test", "MCTOOL_CF_PROXY_TOKEN": _PROXY_TOKEN},
+                       {"MCTOOL_CF_KEY": "invalid\nheader"}):
+            with mock.patch.dict(os.environ, fields):
+                self.种子.write_text("stale")
+                self.assertNotEqual(self.gen.main(), 0)
+                self.assertFalse(self.种子.exists())
+
+    def test_failure_and_cleanup_remove_only_build_seed_and_its_bytecode(self):
+        cache = self.种子.parent / "__pycache__"
+        cache.mkdir()
+        keep = cache / "_build_seed_extra.cpython-312.pyc"
+        keep.write_bytes(b"keep")
+        stale = [self.种子, self.种子.with_suffix(".pyc"), cache / "_build_seed.cpython-312.opt-1.pyc"]
+        os.environ.update(MCTOOL_CF_PROXY_URL=_PROXY_URL, MCTOOL_CF_PROXY_TOKEN=_PROXY_TOKEN)
+        for target in ("组装种子", "_写种子"):
+            for path in stale:
+                path.write_bytes(b"old")
+            with mock.patch.object(self.gen, target, side_effect=OSError(_PROXY_TOKEN)), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                self.assertNotEqual(self.gen.main(), 0)
+                self.assertNotIn(_PROXY_TOKEN, output.getvalue())
+            self.assertFalse(any(path.exists() for path in stale))
         self.assertEqual(self.gen.main(), 0)
+        self.assertTrue(self.种子.is_file())
+        self.assertEqual(self.gen.main(cleanup=True), 0)
         self.assertFalse(self.种子.exists())
+        self.assertEqual(keep.read_bytes(), b"keep")
+
+    def test_failed_replace_leaves_no_temporary_seed(self):
+        os.environ["MCTOOL_CF_KEY"] = _LOCAL_KEY
+        with mock.patch("os.replace", side_effect=OSError("unavailable")):
+            self.assertNotEqual(self.gen.main(), 0)
+        self.assertEqual(list(self.种子.parent.iterdir()), [])
 
     def test_main_clears_stale_seed_when_nothing_set(self):
         self.种子.write_text('BLOB = "stale"\n', encoding="utf-8")

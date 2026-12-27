@@ -6,10 +6,48 @@ import tkinter as tk
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
 from _testcfg import use_temp_config
+
+
+class TkProxySettingsTests(unittest.TestCase):
+    def test_custom_proxy_editor_sets_and_clears_only_the_pair(self):
+        config = use_temp_config("mctool-tk-proxy-")
+        os.environ.update(MCTOOL_MAIN="tk", MCTOOL_LANG="zh")
+        from ui import mw_settings
+        from utils import secrets
+        from utils.theme import LIGHT_THEME
+        self.enterContext(patch.multiple(
+            secrets, SECRET_FILE=config.with_name("credentials.json"), BUILTIN_KEY="",
+            BUILTIN_PROXY_URL="", BUILTIN_PROXY_TOKEN="", _缓存={"值": None, "来源": ""}))
+        self.enterContext(patch.dict(os.environ, {secrets.ENV_KEY: "", secrets.ENV_PROXY_URL: "",
+                                                 secrets.ENV_PROXY_TOKEN: ""}))
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(str(exc))
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        host = mw_settings.SettingsMixin()
+        host.theme = LIGHT_THEME
+        host.toast = Mock()
+        host._update_cf_key_label = Mock()
+        host._add_cf_proxy_editor(root)
+        self.assertTrue(secrets.set_key("personal"))
+        token = os.urandom(18).hex()
+        host.settings_cf_url.set("https://proxy.example.test/")
+        host._edit_cf_proxy()
+        self.assertFalse(secrets.has_proxy())
+        host.settings_cf_token.set(token)
+        host._edit_cf_proxy()
+        self.assertEqual(secrets.get_proxy_config(), ("https://proxy.example.test", token))
+        self.assertEqual(host.settings_cf_token.get(), "")
+        host._edit_cf_proxy(clear=True)
+        self.assertFalse(secrets.has_proxy())
+        self.assertEqual(secrets.get_key(), "personal")
+        self.assertNotIn(token, repr(host.toast.call_args_list))
 
 
 class TkSearchTests(unittest.TestCase):
@@ -88,14 +126,14 @@ class TkSearchTests(unittest.TestCase):
         self.win.destroy()
         self.assertNotIn(active[0], timers())
 
-    def test_edited_query_never_reads_jar_and_no_hits_widens_only_once(self):
+    def test_edited_query_never_reads_jar_or_drops_filters(self):
         self.query.delete(0, "end")
         self.query.insert(0, "Manual")
         with patch.object(self.dialogs.mod_identify, "search_projects", return_value=([], [])) as find:
             self.search()
             self.pump_until(lambda: "没有找到" in self.win._search_status.cget("text"))
         self.assertEqual([(c.args[0], c.kwargs["jar_path"], c.kwargs["mc_version"])
-                          for c in find.call_args_list], [("Manual", "", "1.20.1"), ("Manual", "", "")])
+                          for c in find.call_args_list], [("Manual", "", "1.20.1")])
 
 
 if __name__ == "__main__":

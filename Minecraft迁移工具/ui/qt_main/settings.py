@@ -1327,8 +1327,8 @@ class SettingsDialog(QtWidgets.QDialog):
         self._cf_test_done.connect(self._on_cf_test_done)
         self._update_cf_status()
         tags.add(MutedLabel(trp(
-            "填写个人 Key 可使用自己的配额。Key 单独保存在 {0}，不会写入主配置或日志。"
-            "状态栏仅显示末 4 位和指纹。", secrets.where_text()), self._theme), spacing=4)
+            "个人 Key 优先于内置中转。自定义中转优先于个人 Key。密钥和中转配置单独保存在 {0}。", secrets.where_text()), self._theme), spacing=4)
+        self._add_cf_proxy_editor(tags)
 
         # ---- 默认携带的目录 ----
         extra = self._add_section(lay, "extra", "📦", tr("默认携带的目录"))
@@ -1339,6 +1339,52 @@ class SettingsDialog(QtWidgets.QDialog):
         self.extra_status_label = MutedLabel(self._extra_status_from_parent(), self._theme)
         extra.add(self.extra_status_label)
         self._tabs.addTab(page, tr("🚚 迁移与分类"))
+
+    def _add_cf_proxy_editor(self, tags):
+        toggle = QtWidgets.QPushButton(tr("自定义中转"))
+        toggle.setAutoDefault(False)
+        toggle.setCheckable(True)
+        set_button_kind(toggle, "neutral")
+        head = QtWidgets.QHBoxLayout()
+        head.addWidget(toggle)
+        head.addStretch()
+        tags.add_layout(head, spacing=4)
+        self.cf_proxy_toggle = toggle
+        panel = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(MutedLabel(tr(
+            "仅使用可信中转。中转可看到搜索词、项目编号和单个文件指纹。保存后留空个人 Key 输入框，点上方「测试」验证当前连接。"),
+            self._theme))
+        self.cf_proxy_url = QtWidgets.QLineEdit()
+        self.cf_proxy_url.setPlaceholderText(tr("中转地址（HTTPS）"))
+        self.cf_proxy_token = QtWidgets.QLineEdit()
+        self.cf_proxy_token.setEchoMode(QtWidgets.QLineEdit.Password)
+        self.cf_proxy_token.setPlaceholderText(tr("中转令牌（APP_TOKEN）"))
+        for edit in (self.cf_proxy_url, self.cf_proxy_token):
+            edit.setAccessibleName(edit.placeholderText())
+            layout.addWidget(edit)
+        buttons = QtWidgets.QHBoxLayout()
+        for clear, label in ((False, tr("保存中转")), (True, tr("清除中转"))):
+            button = QtWidgets.QPushButton(label)
+            button.setAutoDefault(False)
+            set_button_kind(button, "danger" if clear else "add")
+            button.clicked.connect(lambda checked=False, remove=clear: self._edit_cf_proxy(remove))
+            buttons.addWidget(button)
+        buttons.addStretch()
+        layout.addLayout(buttons)
+        tags.add(panel)
+        panel.hide()
+        toggle.toggled.connect(panel.setVisible)
+
+    def _edit_cf_proxy(self, clear=False):
+        ok, msg = secrets.update_proxy_settings(
+            self.cf_proxy_url.text(), self.cf_proxy_token.text(), clear=clear)
+        if ok:
+            self.cf_proxy_url.clear()
+            self.cf_proxy_token.clear()
+        self._cf_toast(msg, "ok" if ok else "warn")
+        self._update_cf_status()
 
     def _scroll_speed_value(self):
         try:
@@ -1765,7 +1811,7 @@ class SettingsDialog(QtWidgets.QDialog):
         try:
             text = secrets.status_text()
         except Exception as error:
-            text = str(error)
+            text = secrets.redact_exc(error)
         self.cf_status_label.setText(text)
 
     def _cf_toast(self, text, level="info"):
@@ -1793,15 +1839,17 @@ class SettingsDialog(QtWidgets.QDialog):
         else:
             self._cf_log(trp("❌ CurseForge API Key 保存失败：写不了 {0}",
                              secrets.where_text()), "ERROR")
-            self._cf_toast(tr("❌ CurseForge API Key 保存失败，详见日志"), "warn")
+            self._cf_toast(tr("无法修改密钥文件。请检查 JSON 格式和写入权限，原文件已保留。"), "warn")
         self._update_cf_status()
 
     def _clear_cf_key(self):
         self.cf_key_edit.clear()
         if secrets.clear_key():
-            msg = tr("🗑 已删除本机保存的 CurseForge API Key（联网搜索仍走 Modrinth）。")
+            msg = tr("🗑 已清除本机保存的 CurseForge API Key。")
             self._cf_log(msg, "INFO")
             self._cf_toast(msg, "ok")
+        else:
+            self._cf_toast(tr("无法修改密钥文件。请检查 JSON 格式和写入权限，原文件已保留。"), "warn")
         self._update_cf_status()
 
     def _test_cf_key(self):
@@ -1809,10 +1857,15 @@ class SettingsDialog(QtWidgets.QDialog):
         if self._cf_testing:
             return
         pending = secrets.clean(self.cf_key_edit.text())
-        if not pending and not secrets.has_key():
+        if not pending and (self.cf_proxy_url.text().strip() or self.cf_proxy_token.text().strip()):
+            self._cf_toast(tr("请先保存中转设置，再测试当前连接。"), "warn")
+            return
+        self._cf_testing_proxy = not pending and bool(secrets.active_proxy()[2])
+        if not pending and not self._cf_testing_proxy and not secrets.has_key():
             self._cf_toast(tr("ℹ️ 先在输入框里粘一个 Key，或者先「保存」一个再测。"), "warn")
             return
-        self._cf_toast(tr("🌐 正在测试 CurseForge API Key…（首次联网可能要几秒）"), "info")
+        self._cf_toast(tr("🌐 正在测试 CurseForge 中转…") if self._cf_testing_proxy else
+                       tr("🌐 正在测试 CurseForge API Key…（首次联网可能要几秒）"), "info")
         self._cf_testing = True
         self.cf_test_btn.setEnabled(False)
         self.cf_status_label.setText(tr("正在测试…"))
@@ -1822,7 +1875,7 @@ class SettingsDialog(QtWidgets.QDialog):
                 from core.mod_search import test_curseforge_key
                 ok, note = test_curseforge_key(pending or None)
             except Exception as error:
-                ok, note = False, secrets.redact_exc(error)
+                ok, note = False, secrets.redact_exc(error, pending)
             try:
                 self._cf_test_done.emit(bool(ok), str(note))
             except RuntimeError:              # 设置窗已经关了
@@ -1834,12 +1887,17 @@ class SettingsDialog(QtWidgets.QDialog):
     def _on_cf_test_done(self, ok, note):
         self._cf_testing = False
         self.cf_test_btn.setEnabled(True)
-        self._cf_log(trp("✅ CurseForge Key 可用：{0}", note) if ok
-                     else trp("❌ CurseForge Key 不可用：{0}", note),
-                     "INFO" if ok else "ERROR")
-        self._cf_toast(tr("✅ CurseForge Key 可用") if ok
-                       else tr("❌ CurseForge Key 不可用，详见日志"),
-                       "ok" if ok else "warn")
+        if self._cf_testing_proxy:
+            self._cf_log(note, "INFO" if ok else "ERROR")
+            self._cf_toast(tr("✅ CurseForge 中转可用") if ok else tr("❌ CurseForge 中转不可用，详见日志"),
+                           "ok" if ok else "warn")
+        else:
+            self._cf_log(trp("✅ CurseForge Key 可用：{0}", note) if ok
+                         else trp("❌ CurseForge Key 不可用：{0}", note),
+                         "INFO" if ok else "ERROR")
+            self._cf_toast(tr("✅ CurseForge Key 可用") if ok
+                           else tr("❌ CurseForge Key 不可用，详见日志"),
+                           "ok" if ok else "warn")
         self._update_cf_status()
 
     def _test_sfx(self):

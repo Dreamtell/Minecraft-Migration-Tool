@@ -866,7 +866,7 @@ class ModStyleTests(unittest.TestCase):
         p._on_error("offline")
         self.assertIn("offline", p.placeholder.message.text())
 
-    def test_no_matches_from_worker_widens_once_and_shows_empty_state(self):
+    def test_no_matches_from_worker_preserves_version_and_shows_empty_state(self):
         p = self.panel
         p.entry.setText("missing")
         p.cb_mc.setEditText("1.20.4")
@@ -878,14 +878,27 @@ class ModStyleTests(unittest.TestCase):
             first = start.call_args.args[0]
             self.assertEqual(first.mc_version, "1.20.4")
             first.run()
-            retry = start.call_args.args[0]
-            self.assertEqual(retry.mc_version, "")
-            retry.run()
-            self.assertEqual(start.call_count, 2)
+            self.assertEqual(start.call_count, 1)
+            self.assertEqual(p.cb_mc.currentText(), "1.20.4")
+            self.assertIn("1.20.4", p.placeholder.message.text())
         self.assertIs(p.stack.currentWidget(), p.placeholder)
         self.assertIn("没有找到", p.placeholder.message.text())
         self.assertTrue(p.btn.isEnabled())
         self.assertFalse(p.search_bar.shown())
+
+    def test_version_error_is_explained_only_for_current_search(self):
+        p = self.panel
+        with patch.object(view.QtCore.QThreadPool, "globalInstance") as pool:
+            p._on_results([dict(title="Alpha", project_id=3, source="curseforge")], "", "Alpha")
+            task = pool.return_value.start.call_args.args[0]
+            with patch.object(view, "fetch_project_latest_curseforge",
+                              return_value=dict(status="error", error="HTTP 429")):
+                task.run()
+        self.assertIn("HTTP 429", p.status.text())
+        self.assertIn("HTTP 429", p.model.data(p.model.index(0, 0), view.QtCore.Qt.ToolTipRole))
+        p._on_results([], "", "Beta")
+        p._on_version(p._search_gen - 1, 0, "", "", "error", "HTTP 429")
+        self.assertNotIn("HTTP 429", p.status.text())
 
     def test_version_updates_only_own_results(self):
         p = self.panel

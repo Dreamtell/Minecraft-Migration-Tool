@@ -968,7 +968,6 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
     # ---- 状态与线程安全更新（队列 + 轮询） ----
     msg_queue = queue.Queue()
     search_state = {"running": False, "generation": 0, "pending": False}
-    widen_state = {"tried": False, "note": ""}   # 自动放宽过滤：一次搜索只放宽一次
     result_items = {}
     base_tag = {}  # iid -> 基础标签（match/update/odd/''），供取消选中时恢复
 
@@ -1063,23 +1062,10 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
         if search_state["pending"]:
             do_search()
             return
-        mc_now, _loader_now = _filters()
-        # 带着版本过滤一条都没搜到：自动放宽版本再搜一次（和 Qt 版同一套行为）。
-        # 探测出来的版本偶尔会错 —— 整合包自己的版本号就可能长得像 MC 版本。
-        if not results and mc_now and not widen_state["tried"]:
-            widen_state["tried"] = True
-            widen_state["note"] = trp("按 {0} 没搜到东西 —— 可能是版本认错了，"
-                                      "已自动放宽版本再搜一次。", mc_now)
-            mc_var.set("")
-            do_search(widened=True)
-            return
-        备注 = widen_state["note"]
-        widen_state["note"] = ""
         clear_results()
         warning = ("  ⚠ " + "；".join(errors)) if errors else ""
         if not results:
-            set_status(("%s " % 备注 if 备注 else "")
-                       + trp("没有找到相关模组，换个关键词试试。") + warning, fail)
+            set_status(trp("没有找到相关模组，换个关键词试试。") + warning, fail)
             return
         for pos, r in enumerate(results):
             iid = str(pos)
@@ -1107,9 +1093,7 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
                 _计数[_k] += 1
         _分源 = trp("🟧 CurseForge {0} 条 · 🟩 Modrinth {1} 条 ｜ ",
                     _计数["curseforge"], _计数["modrinth"])
-        set_status(("%s " % 备注 if 备注 else "")
-                   + _分源
-                   + extra + warning, ok)
+        set_status(_分源 + extra + warning, ok)
         # 按排序后的同一行号各请求一次。旧搜索的版本信息不能覆盖下一次结果。
         filters = _filters()
         for i, r in enumerate(results):
@@ -1132,7 +1116,7 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
         except Exception:
             d = {"latest_version": "", "download_url": "", "status": "error"}
         msg_queue.put(("version", (generation, i, d["latest_version"], d["download_url"],
-                                   d.get("status", "ok"))))
+                                   d.get("status", "ok"), d.get("error", ""))))
 
     def _apply_version(i, vnum, url, status="ok"):
         iid = str(i)
@@ -1189,16 +1173,18 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
                 elif kind == "error":
                     show_error(payload)
                 elif kind == "version":
-                    generation, i, vnum, url, status = payload
+                    generation, i, vnum, url, status, error = payload
                     if generation == search_state["generation"]:
                         _apply_version(i, vnum, url, status)
+                        if error:
+                            set_status(error, fail)
         except queue.Empty:
             pass
         except Exception:
             pass
         poll_id = win.after(120, poll_queue)
 
-    def do_search(widened=False):
+    def do_search():
         q = search_var.get().strip()
         if not q:
             set_status("请输入搜索词。", fail)
@@ -1208,9 +1194,6 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
         search_state["running"] = True
         search_state["pending"] = False
         search_state["generation"] += 1
-        widen_state["tried"] = widened
-        if not widened:
-            widen_state["note"] = ""
         _set_search_btn(True)
         path = jar_path if q == initial_query else ""
         if path:
@@ -1269,10 +1252,12 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
 
     def copy_project():
         r = selected()
-        if r:
+        if r and r.get("project_url"):
             win.clipboard_clear()
             win.clipboard_append(r["project_url"])
             set_status(trp("已复制项目链接到剪贴板。"), ok)
+        elif r:
+            set_status(trp("没有可用的项目链接。"), fail)
         else:
             set_status(trp("请先选中一条结果。"), fail)
 

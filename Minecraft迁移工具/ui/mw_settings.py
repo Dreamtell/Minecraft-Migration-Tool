@@ -490,7 +490,7 @@ class SettingsMixin:
         self.settings_tag_cache_lbl.pack(anchor="w", pady=(2, 0))
         self._update_tag_cache_label()
 
-        # ---------- CurseForge API Key（可选；key 由用户自己填，程序不携带）----------
+        # ---------- CurseForge 个人 Key 和自定义中转 ----------
         # 说明写这么多是有意的：用户得知道 ① 不填也能用 ② key 存在哪儿
         # ③ 程序不会把它写进日志 / 报错 / 配置文件 —— 这三点决定了他敢不敢填。
         tk.Label(box_t, text="CurseForge API Key（可选）",
@@ -517,15 +517,11 @@ class SettingsMixin:
                                         font=("微软雅黑", 8))
         self.settings_cf_lbl.pack(anchor="w", pady=(4, 0))
         tk.Label(box_t,
-                 text=i18n.trf(
-                     "不填也能用：程序内置了一把共享 Key 时直接用它；填了就用你自己的配额"
-                     "（更稳，共享那把被限流时你还能用）。\n"
-                     "你填的 Key 只存在这里：{path}，和主配置分开。\n"
-                     "它不会进日志、报错或临时文件；输入框粘过就清空，保存后只显示末 4 位。",
-                     path=secrets.where_text()),
+                 text=trp("个人 Key 优先于内置中转。自定义中转优先于个人 Key。密钥和中转配置单独保存在 {0}。", secrets.where_text()),
                  bg=self.theme["bg"], fg=self.theme.get("muted_fg", self.theme["fg"]),
                  font=("微软雅黑", 8), justify="left", wraplength=580).pack(anchor="w",
                                                                           pady=(2, 0))
+        self._add_cf_proxy_editor(box_t)
         self._update_cf_key_label()
 
         # ---------- 携带什么，全在「其它文件」清单里说了算 ----------
@@ -1374,13 +1370,57 @@ class SettingsMixin:
             return
         try:
             文本 = secrets.status_text()
-            色 = "ok_fg" if secrets.has_key() else "muted_fg"
+            色 = "ok_fg" if secrets.has_key() or secrets.has_proxy() else "muted_fg"
         except Exception:
             文本, 色 = trp("读取失败"), "fail_fg"
         try:
             lbl.set_all([(trp("CurseForge："), "muted_fg"), (文本, 色)])
         except Exception:
             pass
+
+    def _add_cf_proxy_editor(self, parent):
+        bg = self.theme["bg"]
+        fg = self.theme.get("muted_fg", self.theme["fg"])
+        panel = tk.Frame(parent, bg=bg)
+
+        def toggle():
+            if panel.winfo_manager():
+                panel.pack_forget()
+            else:
+                panel.pack(fill="x", pady=(4, 0))
+
+        create_gradient_button(parent, trp("自定义中转"), toggle, width=130, height=28,
+                               colors=("#2979cc", "#428fe0"), font=("微软雅黑", 9, "bold")).pack(
+                                   anchor="w", pady=(5, 0))
+        tk.Label(panel, text=trp(
+            "仅使用可信中转。中转可看到搜索词、项目编号和单个文件指纹。保存后留空个人 Key 输入框，点上方「测试」验证当前连接。"),
+            wraplength=580, bg=bg, fg=fg, font=("微软雅黑", 8), justify="left").pack(anchor="w")
+        self.settings_cf_url = tk.StringVar(panel)
+        self.settings_cf_token = tk.StringVar(panel)
+        for label, value, mask in ((trp("中转地址（HTTPS）"), self.settings_cf_url, ""),
+                                   (trp("中转令牌（APP_TOKEN）"), self.settings_cf_token, "•")):
+            row = tk.Frame(panel, bg=bg)
+            row.pack(fill="x", pady=(4, 0))
+            tk.Label(row, text=label, bg=bg, fg=fg, anchor="w",
+                     font=("微软雅黑", 9)).pack(side="left")
+            RoundedEntry(row, self.theme, chars=32, height=30, textvariable=value, show=mask).pack(
+                side="right", fill="x", expand=True, padx=(8, 0))
+        buttons = tk.Frame(panel, bg=bg)
+        buttons.pack(anchor="w", pady=(5, 0))
+        for clear, label, colors in ((False, trp("保存中转"), ("#00897b", "#26a69a")),
+                                     (True, trp("清除中转"), ("#e53935", "#c62828"))):
+            create_gradient_button(buttons, label, lambda remove=clear: self._edit_cf_proxy(remove),
+                                   colors=colors, width=120, height=28, font=("微软雅黑", 9, "bold")).pack(
+                                       side="left", padx=(0, 6))
+
+    def _edit_cf_proxy(self, clear=False):
+        ok, msg = secrets.update_proxy_settings(
+            self.settings_cf_url.get(), self.settings_cf_token.get(), clear=clear)
+        if ok:
+            self.settings_cf_url.set("")
+            self.settings_cf_token.set("")
+        self.toast(msg, level="ok" if ok else "warn")
+        self._update_cf_key_label()
 
     def _save_cf_key(self):
         """把输入框里的 key 存进密钥文件（不进主配置、不进日志、不进仓库）。"""
@@ -1400,7 +1440,7 @@ class SettingsMixin:
         else:
             self.log(trp("❌ CurseForge API Key 保存失败：写不了 {0}",
                          secrets.where_text()), level="ERROR")
-            self.toast(trp("❌ CurseForge API Key 保存失败，详见日志"), level="warn")
+            self.toast(trp("无法修改密钥文件。请检查 JSON 格式和写入权限，原文件已保留。"), level="warn")
 
     def _clear_cf_key(self):
         """删掉本机保存的 key。"""
@@ -1408,37 +1448,48 @@ class SettingsMixin:
         if 框 is not None:
             框.set("")
         if secrets.clear_key():
-            self.log("🗑 已删除本机保存的 CurseForge API Key（联网搜索仍走 Modrinth）。",
-                     level="INFO")
-            self.toast("🗑 已删除本机保存的 CurseForge API Key（联网搜索仍走 Modrinth）。", level="ok")
+            msg = trp("🗑 已清除本机保存的 CurseForge API Key。")
+            self.log(msg, level="INFO")
+            self.toast(msg, level="ok")
+        else:
+            self.toast(trp("无法修改密钥文件。请检查 JSON 格式和写入权限，原文件已保留。"), level="warn")
         self._update_cf_key_label()
 
     def _test_cf_key(self):
         """测一下 Key 能不能用：后台线程发一次最小请求，别卡住设置窗口。"""
         框 = getattr(self, "settings_cf_key_var", None)
         待测 = secrets.clean(框.get()) if 框 is not None else ""
+        if not 待测 and (self.settings_cf_url.get().strip() or self.settings_cf_token.get().strip()):
+            self.toast(trp("请先保存中转设置，再测试当前连接。"), level="warn")
+            return
         if not 待测 and not secrets.has_key() and not secrets.has_proxy():
             self.toast("ℹ️ 先在输入框里粘一个 Key，或者先「保存」一个再测。",
                        level="warn")
             return
-        self.toast("🌐 正在测试 CurseForge API Key…（首次联网可能要几秒）",
-                   level="info")
+        测中转 = not 待测 and bool(secrets.active_proxy()[2])
+        self.toast(trp("🌐 正在测试 CurseForge 中转…") if 测中转 else
+                   trp("🌐 正在测试 CurseForge API Key…（首次联网可能要几秒）"), level="info")
 
         def 跑():
             try:
                 from core.mod_search import test_curseforge_key
                 ok, 说明 = test_curseforge_key(待测 or None)
             except Exception as e:
-                ok, 说明 = False, secrets.redact_exc(e)
+                ok, 说明 = False, secrets.redact_exc(e, 待测)
 
             def 收尾():
-                self.log(trp("✅ CurseForge Key 可用：{0}", 说明) if ok
-                         else trp("❌ CurseForge Key 不可用：{0}", 说明),
-                         level="INFO" if ok else "ERROR")
-                # 点了「测试」之后只弹过「正在测试…」，结果只写日志的话用户永远等不到回音
-                self.toast(trp("✅ CurseForge Key 可用") if ok
-                           else trp("❌ CurseForge Key 不可用，详见日志"),
-                           level="ok" if ok else "warn")
+                if 测中转:
+                    self.log(说明, level="INFO" if ok else "ERROR")
+                    self.toast(trp("✅ CurseForge 中转可用") if ok else trp("❌ CurseForge 中转不可用，详见日志"),
+                               level="ok" if ok else "warn")
+                else:
+                    self.log(trp("✅ CurseForge Key 可用：{0}", 说明) if ok
+                             else trp("❌ CurseForge Key 不可用：{0}", 说明),
+                             level="INFO" if ok else "ERROR")
+                    # 点了「测试」之后只弹过「正在测试…」，结果只写日志的话用户永远等不到回音
+                    self.toast(trp("✅ CurseForge Key 可用") if ok
+                               else trp("❌ CurseForge Key 不可用，详见日志"),
+                               level="ok" if ok else "warn")
                 self._update_cf_key_label()
 
             try:

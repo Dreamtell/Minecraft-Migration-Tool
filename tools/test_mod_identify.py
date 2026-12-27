@@ -21,8 +21,7 @@ from core import mod_identify as ident, mod_search as api, scanner
 
 class FingerprintRequestTests(unittest.TestCase):
     def test_incomplete_proxy_before_send_cannot_forward_fingerprint(self):
-        with patch("utils.secrets.get_proxy_config", return_value=("", "")), \
-                patch.object(api, "curseforge_uses_proxy", return_value=True), \
+        with patch("utils.secrets.active_proxy", return_value=("https://example.test", "", "内置")), \
                 patch("urllib.request.OpenerDirector.open") as send:
             with self.assertRaises(ValueError):
                 api._cf_get("/fingerprints/432", payload={"fingerprints": [123]})
@@ -30,8 +29,9 @@ class FingerprintRequestTests(unittest.TestCase):
 
     def test_request_contains_only_fingerprint_and_reports_redacted_errors(self):
         key = os.urandom(20).hex()
-        with patch("utils.secrets.get_proxy_config", return_value=("", "")), \
-                patch("urllib.request.OpenerDirector.open", return_value=io.BytesIO(b'{"data":{}}')) as send, \
+        response = io.BytesIO(b'{"data":{}}')
+        response.headers = {"Content-Type": "application/json"}
+        with patch("urllib.request.OpenerDirector.open", return_value=response) as send, \
                 patch("utils.netmeter.add_event") as meter:
             api._cf_get("/fingerprints/432", payload={"fingerprints": [123]}, key=key)
             req = send.call_args.args[0]
@@ -215,6 +215,14 @@ class JarTests(unittest.TestCase):
             rows, errors = self.search()
             self.assertFalse(errors)
             self.assertEqual(rows[0]["match_kind"], "metadata")
+
+    def test_access_failure_does_not_retry_with_name(self):
+        self.cf.side_effect = api.CurseForgeAccessError("HTTP 429")
+        self.mr.return_value = {"hits": []}
+        rows, errors = self.search()
+        self.assertEqual(rows, [])
+        self.assertIn("429", errors[0])
+        self.assertEqual(self.cf.call_count, 1)
 
     def test_missing_hash_falls_back_to_id_then_ranks_and_deduplicates(self):
         name = dict(project_id="near", title="Example Name Extra", slug="extra")

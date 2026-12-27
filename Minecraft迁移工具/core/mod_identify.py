@@ -161,8 +161,7 @@ def _matches_cf(jar, file, pid):
 
 
 def _cf_matched(hit, file):
-    version = (api.normalize_online_version(file.get("displayName"))
-               or api.normalize_online_version(file.get("fileName")))
+    version = api.curseforge_file_version(file)
     hit.update(matched_file_id=file["id"], matched_filename=file.get("fileName", ""),
                matched_version=version, matched_games=file.get("gameVersions") or [])
     return hit
@@ -206,8 +205,10 @@ def _source_results(source, jar, query, limit, mc_version, loader):
             hit = _modrinth_file(jar) if source == "modrinth" else _curseforge_file(jar)
             if hit:
                 return [hit]
+        except api.CurseForgeAccessError:
+            raise
         except Exception:
-            # 404、受限接口或临时故障都不能阻断这个平台原有的文字搜索。
+            # 旧中转不支持、指纹未收录或临时故障时，保留文字搜索。
             pass
 
     options = dict(limit=limit, mc_version=mc_version, loader=loader)

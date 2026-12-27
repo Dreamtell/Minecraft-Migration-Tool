@@ -21,12 +21,13 @@
                           内置 Cloudflare 中转默认值 —— 可以随发布版分发：
                           真实 Key 只存在 Worker 的 Secret 里，这里只是 Worker 地址
                           和 APP_TOKEN（程序开源，它本来就能被反编译出来，只挡顺手滥用）。
-两个中转变量要一起设；只设一个视为没配，不注入。
+两个中转变量要一起设。缺一项会停止构建，避免默认中转悄悄缺失。
 
 都没设时会把旧文件删掉，也就是构建出一个"既没有内置 key 也没有内置中转"的包。
 """
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 根 = Path(__file__).resolve().parent
@@ -53,6 +54,12 @@ def 组装种子(key="", proxy_url="", proxy_token=""):
     key = secrets.clean(key)
     proxy_url = secrets.clean(proxy_url).rstrip("/")
     proxy_token = secrets.clean(proxy_token)
+    if key and (not key.isascii() or not key.isprintable()):
+        raise ValueError("无效的 CurseForge Key")
+    if bool(proxy_url) != bool(proxy_token):
+        raise ValueError("中转地址和令牌必须一起设置")
+    if proxy_url and secrets.proxy_error(proxy_url, proxy_token):
+        raise ValueError("无效的中转地址或令牌")
     行 = []
     摘要 = []
     if key:
@@ -76,30 +83,63 @@ def 组装种子(key="", proxy_url="", proxy_token=""):
     return 头部 + "\n".join(行) + "\n", "，".join(摘要)
 
 
-def main():
-    from utils import secrets
-    key = os.environ.get("MCTOOL_CF_KEY") or ""
-    url = secrets.clean(os.environ.get("MCTOOL_CF_PROXY_URL") or "").rstrip("/")
-    tok = secrets.clean(os.environ.get("MCTOOL_CF_PROXY_TOKEN") or "")
-    if bool(url) != bool(tok):
-        print("[proxy] MCTOOL_CF_PROXY_URL 和 MCTOOL_CF_PROXY_TOKEN 必须一起设 —— 这次不注入中转默认值")
-        url = tok = ""
+def 清理种子():
+    """只清理由构建器生成的模块及其字节码，不接触其他缓存。"""
+    cache = 种子文件.parent / "__pycache__"
+    if cache.is_symlink() or cache.is_junction():
+        raise OSError("Unexpected cache directory")
+    种子文件.unlink(missing_ok=True)
+    种子文件.with_suffix(".pyc").unlink(missing_ok=True)
+    if cache.exists():
+        for item in cache.iterdir():
+            if item.name.startswith(种子文件.stem + ".") and item.suffix == ".pyc":
+                item.unlink()
+
+
+def _写种子(文本):
+    fd, name = tempfile.mkstemp(dir=种子文件.parent, prefix=".build-seed-", suffix=".tmp")
+    temp = Path(name)
     try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(文本)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, 种子文件)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def main(*, cleanup=False):
+    try:
+        # 先删再导入 utils.secrets，避免读入上次构建的旧模块。
+        清理种子()
+        if cleanup:
+            return 0
+        from utils import secrets
+        key = secrets.clean(os.environ.get("MCTOOL_CF_KEY"))
+        url = secrets.clean(os.environ.get("MCTOOL_CF_PROXY_URL")).rstrip("/")
+        tok = secrets.clean(os.environ.get("MCTOOL_CF_PROXY_TOKEN"))
+        if bool(url) != bool(tok):
+            print("[proxy] MCTOOL_CF_PROXY_URL 和 MCTOOL_CF_PROXY_TOKEN 必须一起设，已停止打包。")
+            return 1
         文本, 摘要 = 组装种子(key, url, tok)
-    except Exception as e:
-        print("[key] 编码失败：%s" % (e,))
-        return 1
-    if not 文本:
-        if 种子文件.exists():
-            种子文件.unlink()
-            print("[key] MCTOOL_CF_KEY 与中转变量都没设 —— 已删掉旧的 _build_seed.py")
+        if 文本:
+            _写种子(文本)
+            print("[key] 已写入 utils/%s（%s）" % (种子文件.name, 摘要))
         else:
-            print("[key] MCTOOL_CF_KEY 与中转变量都没设 —— 这次构建不含内置 key/中转")
+            print("[key] 本次构建不含内置 Key 或中转。")
         return 0
-    种子文件.write_text(文本, encoding="utf-8")
-    print("[key] 已写入 utils/%s（%s，明文搜不到）" % (种子文件.name, 摘要))
-    return 0
+    except Exception as error:
+        print("[key] 构建配置处理失败（%s），已停止打包。" % type(error).__name__)
+        try:
+            清理种子()
+        except OSError:
+            print("[key] 清理失败，请检查 utils 目录的写权限和占用情况。")
+        return 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--clean", action="store_true", help="只清理生成的模块和缓存")
+    sys.exit(main(cleanup=parser.parse_args().clean))
