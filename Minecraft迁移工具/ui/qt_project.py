@@ -1,4 +1,5 @@
 """Modrinth 项目详情。只在用户打开项目后加载，网络任务不持有窗口。"""
+from collections import OrderedDict
 from functools import partial
 from html import escape, unescape
 from html.parser import HTMLParser
@@ -46,6 +47,59 @@ class _Request(C.QRunnable):
             # 退出程序时 Qt 可能先销毁信号源，再等网络任务结束。
             if isValid(self.reply):
                 raise
+
+
+class CardProjectCache(C.QObject):
+    """单个卡片窗口内复用已访问的 Modrinth 项目。文件核验仍由右键入口完成。"""
+
+    MAX_PROJECTS = 16
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.projects = OrderedDict()
+        self.images = ImageCache()
+        self._pending = {}
+
+    def get(self, pid):
+        if pid in self.projects:
+            self.projects.move_to_end(pid)
+            return self.projects[pid]
+
+    def request(self, key, fetch, receiver):
+        # 网络任务只回到窗口缓存。刚返回又打开时，新页订阅同一请求，
+        # 已销毁页面的槽由 Qt 自动断开。
+        reply = self._pending.get(key)
+        if reply is not None:
+            reply.ready.connect(receiver)
+            return
+        reply = self._pending[key] = _Reply(self)
+        reply.ready.connect(receiver)
+        C.QThreadPool.globalInstance().start(_Request(key, fetch, self._received))
+
+    @C.Slot(object, object)
+    def _received(self, key, data):
+        reply = self._pending.pop(key, None)
+        if reply is None:
+            return
+        kind, ident = key
+        if kind == "project":
+            key = "project"
+            if isinstance(data, dict) and data.get("id") == ident:
+                self.projects[ident] = data
+                if len(self.projects) > self.MAX_PROJECTS:
+                    self.projects.popitem(last=False)
+            else:
+                data = None
+        elif data is not None:
+            self.images.store(ident, data, ident)
+        reply.ready.emit(key, data)
+        reply.deleteLater()
+
+    def clear(self):
+        self.projects.clear()
+        self.images.clear()
+        self._pending.clear()
+        self.deleteLater()
 
 
 def _image(url):
@@ -857,7 +911,7 @@ class ProjectPage(W.QWidget):
     back = C.Signal()
     descriptionReady = C.Signal()
 
-    def __init__(self, hit, filters, icon_path, theme, parent):
+    def __init__(self, hit, filters, icon_path, theme, parent, *, card_cache=None):
         super().__init__(parent)
         self.setObjectName("projectPage")
         self.setAttribute(Qt.WA_StyledBackground)
@@ -873,7 +927,9 @@ class ProjectPage(W.QWidget):
         self.version_row = 0
         self.pending = set()
         self.project = None
-        self.inline_cache = ImageCache()
+        self._card_cache = card_cache
+        self._parked = False
+        self.inline_cache = card_cache.images if card_cache is not None else ImageCache()
         self.pages = {}
         self._page_positions = {}
         self._page_direction = 0
@@ -988,6 +1044,8 @@ class ProjectPage(W.QWidget):
         self.set_theme(theme)
         # 按文件命中时已取到项目资料。留到切页后排版，避免重复请求和阻塞点击。
         data = hit.get("project_data")
+        if self.source == "modrinth" and card_cache is not None and not data:
+            data = card_cache.get(self.pid)
         if self.source == "curseforge":
             # 文件核对已带回平台的项目摘要。只展示已取得的字段，不向 Modrinth
             # 发送 CurseForge ID，也不为显示详情额外要求中转权限。
@@ -997,6 +1055,10 @@ class ProjectPage(W.QWidget):
             self.tabs.tabBar().hide()
             self.body.setHtml(self._file_summary())
         elif data and data.get("id") == self.pid:
+            if card_cache is not None:
+                # 右键返回已读项目时，侧滑的第一张快照就应含有正文。
+                self._received("project", data)
+                return
             self.pending.add("project")
             C.QTimer.singleShot(0, self, lambda: self._received("project", data))
         else:
@@ -1123,9 +1185,21 @@ class ProjectPage(W.QWidget):
     def _request(self, key, fetch):
         if key not in self.pending and not self.closed:
             self.pending.add(key)
-            C.QThreadPool.globalInstance().start(_Request(key, fetch, self._received))
+            if self._card_cache is not None and (key == "project" or key[0] == "body"):
+                shared = ("project", self.pid) if key == "project" else key
+                self._card_cache.request(shared, fetch, self._received)
+            else:
+                C.QThreadPool.globalInstance().start(_Request(key, fetch, self._received))
+
+    def set_parked(self, parked):
+        # 返回列表后允许在途响应落地，等到再次进入才继续取图。
+        self._parked = parked
+        if not parked:
+            self._load_inline()
 
     def _load_inline(self):
+        if self._parked:
+            return
         # 描述和所选版本共用缓存，同一 URL 同时只发一次请求。
         active = sum(key[0] == "body" for key in self.pending)
         for browser in ((self.log, self.body) if self.tabs.currentIndex() == 2 else (self.body,)):
@@ -1172,7 +1246,7 @@ class ProjectPage(W.QWidget):
                 self.gallery = [x for x in data.get("gallery") or [] if api.project_image_url(x.get("url"))]
         elif key[0] == "body":
             url = key[1]
-            if data is not None:
+            if data is not None and self._card_cache is None:
                 self.inline_cache.store(url, data, url)
             # 快速换版本后，旧请求只暖缓存，不能把旧图插进新的日志。
             for browser in (self.body, self.log):
@@ -1441,7 +1515,8 @@ class ProjectPage(W.QWidget):
             self.closed = True
             self.body.stop_movies()
             self.log.stop_movies()
-            self.inline_cache.clear()
+            if self._card_cache is None:
+                self.inline_cache.clear()
             self.photo.display(None)
             self.photos.clear()
             self.back.emit()

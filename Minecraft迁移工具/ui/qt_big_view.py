@@ -1706,10 +1706,8 @@ class SmoothCards(_SolidListView, QtWidgets.QListView):
         self.surface.set_offset(self.verticalScrollBar().value())
 
     def paintEvent(self, event):
-        if self.surface is not None and not self.surface.widget.isHidden():
-            self.surface.sync()
-            return
-        super().paintEvent(event)
+        if self.surface is None or not self.surface.paint_viewport():
+            super().paintEvent(event)
 
     def hideEvent(self, event):
         delegate = self.itemDelegate()
@@ -2817,6 +2815,8 @@ class DetailStack(QtWidgets.QStackedWidget):
         self.host = host
         self.addWidget(frame)
         self.detail = None
+        self._last_detail = None
+        self._project_cache = None
         self._entering_cards = None
         self.reveal = None
         self.back_key = QtGui.QShortcut(QtGui.QKeySequence("Esc"), self)
@@ -2881,6 +2881,38 @@ class DetailStack(QtWidgets.QStackedWidget):
             return True
         return super().eventFilter(obj, ev)
 
+    def _drop_last_detail(self):
+        if self._last_detail is not None:
+            self._last_detail.deleteLater()
+            self._last_detail = None
+
+    def _detail_page(self, item, display, on_reveal, project, online):
+        host = self.host
+        # 扫描、改名和差异行都可能改变详情内容。只复用同一条目、同一核验结果
+        # 和相同的可见字段，不能用可能随排序而变的行号作为缓存键。
+        key = (item, display.entry, display.path, display.name, display.title, display.icon_path,
+               display.type, display.modid, display.version, display.size, display.status,
+               display.desc, tuple(display.tags or ()), display.scanned, dict(host.env or {}),
+               dict(project) if project else None)
+        page = self._last_detail
+        if not online and page is not None and page.cache_key == key:
+            matched = page.matched_page
+            if matched is None or (not matched.closed and
+                                   (matched.project is not None or "project" in matched.pending)):
+                self._last_detail = None
+                if matched is not None:
+                    matched.set_parked(False)
+                return page
+        self._drop_last_detail()
+        if project and self._project_cache is None:
+            from ui.qt_project import CardProjectCache
+            self._project_cache = CardProjectCache(self)
+        page = DetailDialog(display, host.theme, on_reveal, self, env=host.env, back=self.back,
+                            mods_dir=getattr(host.store, "mods_dir", None), project=project,
+                            card_cache=self._project_cache)
+        page.cache_key = key
+        return page
+
     def open_item(self, row, on_reveal, *, display_item=None, online=False, project=None):
         host = self.host
         if not host._alive or not 0 <= row < len(host.store.order):
@@ -2895,9 +2927,7 @@ class DetailStack(QtWidgets.QStackedWidget):
         if cards._sw_busy():
             cards._sw_cancel()
         item = host.store.at(row)
-        page = DetailDialog(display_item or item, host.theme, on_reveal, self,
-                            env=host.env, back=self.back, mods_dir=getattr(host.store, "mods_dir", None),
-                            project=project)
+        page = self._detail_page(item, display_item or item, on_reveal, project, online)
         if online:
             # 直达搜索时先构造目标页，避免内层页签动画和整页侧滑叠加。
             page.tabs.setCurrentIndex(1)
@@ -2908,20 +2938,19 @@ class DetailStack(QtWidgets.QStackedWidget):
         self.back_key.setEnabled(True)
         layer = self.reveal
         animate = self.isVisible() and fx.anim_scale() > 0
+        page.banner.defer_rise(animate)
         if animate:
             host.card_delegate._finish_intro()
-            page.banner.defer_rise(True)
-            if cards.surface is not None:
-                cards.surface.suspend()
+        if cards.surface is not None:
+            cards.surface.suspend()
+        if animate:
             layer.cards = layer.snapshot(self.widget(0))
             # 原生 Quick 子窗不在 QWidget 快照中，也不能盖到过渡层之上。
-            # 搜索结果可能提前到达，交接完成前由原委托绘制。
+            # 搜索结果可能提前到达，交接完成前由视口直接绘制行图。
             panel = getattr(page, "_search_panel", None)
             if panel is not None and panel.cards.surface is not None:
                 self._entering_cards = panel.cards
                 panel.cards.surface.suspend()
-            if page.matched_page is not None:
-                page.matched_page.descriptionReady.connect(layer.refresh_detail)
         self.setCurrentWidget(page)
         page.close_btn.setFocus()
         if animate:
@@ -2968,12 +2997,28 @@ class DetailStack(QtWidgets.QStackedWidget):
             if surface is not None and surface.widget.isHidden():
                 surface.resume()
             self.back_key.setEnabled(False)
-            self.removeWidget(self.detail)
-            self.detail.deleteLater()
+            page = self.detail
+            self.removeWidget(page)
             self.detail = self.item = None
+            # 只保留最近一页。搜索页有独立的导航和原生子窗，退出即释放。
+            if self.host._alive and not hasattr(page, "_search_panel"):
+                self._last_detail = page
+                matched = page.matched_page
+                if matched is not None:
+                    matched.set_parked(True)
+                    matched.tabs.setCurrentIndex(0)
+                    page.tabs.setCurrentWidget(matched)
+            else:
+                page.deleteLater()
+        if not self.host._alive:
+            self._drop_last_detail()
+            if self._project_cache is not None:
+                self._project_cache.clear()
+                self._project_cache = None
 
     def set_theme(self, theme):
         self.finish()
+        self._drop_last_detail()
         if self.detail is not None:
             self.detail.set_theme(theme)
 
@@ -2991,7 +3036,7 @@ class DetailDialog(QtWidgets.QDialog):
     """本地信息、独立的联网搜索和右键直达的已核验项目共用一个详情页。"""
 
     def __init__(self, it: Entry, theme: dict, on_reveal, parent=None, env=None, back=None,
-                 *, mods_dir=None, project=None):
+                 *, mods_dir=None, project=None, card_cache=None):
         super().__init__(parent)
         self._mods_dir = mods_dir
         self.theme = theme
@@ -3099,16 +3144,25 @@ class DetailDialog(QtWidgets.QDialog):
             from ui.qt_project import ProjectPage
             hit = dict(project, title=project.get("title") or it.title)
             filters = (self.env.get("mc") or "", self.env.get("loader") or "")
-            matched = self.matched_page = ProjectPage(hit, filters, it.icon_path, theme, self.tabs)
+            matched = self.matched_page = ProjectPage(hit, filters, it.icon_path, theme, self.tabs,
+                                                      card_cache=card_cache)
             matched.back_button.hide()  # 外侧常驻「返回列表」
             matched.back.connect(back or self.accept)
-            matched.descriptionReady.connect(self.entrance.refresh)
+            matched.descriptionReady.connect(self._description_ready)
             matched.tabs.currentChanged.connect(self.entrance.finish)
             platform = "CurseForge" if matched.source == "curseforge" else "Modrinth"
             self.tabs.addTab(matched, trp("{0} 详情", platform))
             self.tabs.setCurrentWidget(matched)
         # 先构造懒加载的联网页，再截取可见内容，避免首帧是一块空白。
         self.tabs.currentChanged.connect(self._tab_changed)
+
+    def _description_ready(self):
+        if not self.matched_page.isVisible():
+            return
+        self.entrance.refresh()
+        stack = self.parentWidget()
+        if isinstance(stack, DetailStack) and stack.detail is self:
+            stack.reveal.refresh_detail()
 
     def _tab_changed(self, index):
         self.entrance.finish()

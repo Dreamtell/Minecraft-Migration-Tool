@@ -305,6 +305,190 @@ class SearchIntegrationTests(unittest.TestCase):
         app.processEvents()
         return win.pages.detail
 
+    def _matched_cards(self):
+        win = view.QtBigView([self.path, "other.jar"], True, "", "mods", LIGHT_THEME,
+                             online_tags=False)
+        self.addCleanup(win.close)
+        win.show()
+        app.processEvents()
+        for i in range(2):
+            win.store.at(i).status = "✅ 存在"
+        hit = self.hit | {"match_kind": "exact", "project_data": None}
+        lookup = self.enterContext(patch.object(win._matches, "lookup", return_value=hit))
+        self.start.reset_mock()
+        return win, lookup
+
+    def _complete_request(self, task, data):
+        task.fetch = lambda: data
+        task.run()
+        app.processEvents()
+
+    def test_repeat_right_click_preserves_description_and_rechecks_jar(self):
+        win, lookup = self._matched_cards()
+        fx.set_level("standard")
+        first = self._right_click(win)
+        win.pages.finish()
+        project = first.matched_page
+        url = "https://cdn.modrinth.com/data/demo/cover.png"
+        body = f"# Already loaded\n\n![cover]({url})\n\n" + "text\n\n" * 60
+        self._complete_request(self.start.call_args.args[0], dict(id="pid", body=body))
+        image = view.QtGui.QImage(80, 40, view.QtGui.QImage.Format_ARGB32)
+        image.fill(view.QtGui.QColor("red"))
+        self._complete_request(self.start.call_args.args[0], image)
+        self.assertIn(url, project.body.images)
+        bar = project.body.verticalScrollBar()
+        bar.setValue(80)
+        self.assertEqual(bar.value(), 80)
+        win.pages.back()
+        win.pages.finish()
+        self.assertEqual(win.pages.count(), 1)
+        self.assertIsNone(win.pages.detail)
+        seen = []
+        snapshot = win.pages.reveal.snapshot
+
+        def capture(page):
+            if isinstance(page, view.DetailDialog):
+                seen.append(page.matched_page.body.toPlainText())
+            return snapshot(page)
+
+        with patch.object(win.pages.reveal, "snapshot", side_effect=capture):
+            again = self._right_click(win)
+        self.assertIs(again, first)
+        self.assertEqual(bar.value(), 80)
+        self.assertIn("Already loaded", seen[0])
+        self.assertEqual(self.start.call_count, 2)
+        win.pages.finish()
+        win.pages.back()
+        win.pages.finish()
+        lookup.return_value = None
+        local = self._right_click(win)
+        self.assertIsNone(local.matched_page)
+        self.assertEqual(lookup.call_count, 3)
+        self.assertEqual(self.start.call_count, 2)
+        win.pages.finish()
+        win.pages.back()
+        win.pages.finish()
+        win.store.at(0).desc = "new local metadata"
+        refreshed = self._right_click(win)
+        self.assertIsNot(refreshed, local)
+        self.assertEqual(refreshed._desc.toPlainText(), "new local metadata")
+
+    def test_local_detail_reopened_without_effects_after_interrupted_slide(self):
+        win, lookup = self._matched_cards()
+        lookup.return_value = None
+        fx.set_level("standard")
+        first = self._right_click(win)
+        win.pages.reveal.anim.setCurrentTime(70)
+        win.pages.back()
+        win.pages.finish()
+        fx.set_level("off")
+        again = self._right_click(win)
+        self.assertIs(again, first)
+        self.assertEqual(again.banner._rise, 1.)
+        self.assertFalse(again.banner._deferred)
+        self.assertIsNone(win.pages.reveal.detail)
+
+    def test_window_keeps_only_recent_projects_and_releases_them_on_close(self):
+        from ui.qt_project import CardProjectCache
+        win, lookup = self._matched_cards()
+        hit = lookup.return_value
+        with patch.object(CardProjectCache, "MAX_PROJECTS", 2):
+            for pid in ("first", "second", "first", "third"):
+                lookup.return_value = hit | {"project_id": pid}
+                page = self._right_click(win).matched_page
+                if page.project is None:
+                    self._complete_request(self.start.call_args.args[0], dict(id=pid, body=pid))
+                self.assertEqual(page.body.toPlainText(), pid)
+                win.pages.back()
+        cache = win.pages._project_cache
+        self.assertEqual(self.start.call_count, 3)
+        self.assertEqual(list(cache.projects), ["first", "third"])
+        win.close()
+        self.assertFalse(cache.projects)
+        self.assertFalse(cache._pending)
+
+    def test_project_and_inline_image_survive_other_cards_and_theme_change(self):
+        win, lookup = self._matched_cards()
+        hit = lookup.return_value
+        first = self._right_click(win)
+        url = "https://cdn.modrinth.com/data/demo/logo.png"
+        self._complete_request(self.start.call_args.args[0],
+                               dict(id="pid", body=f"First project\n\n![logo]({url})"))
+        image = view.QtGui.QImage(60, 30, view.QtGui.QImage.Format_ARGB32)
+        image.fill(view.QtGui.QColor("blue"))
+        self._complete_request(self.start.call_args.args[0], image)
+        self.assertEqual(self.start.call_count, 2)
+        win.pages.back()
+        lookup.return_value = hit | {"project_id": "other"}
+        second = self._right_click(win, 1)
+        self.assertEqual(second.matched_page.pid, "other")
+        self._complete_request(self.start.call_args.args[0], dict(id="other", body="Second project"))
+        win.pages.back()
+        win.set_theme(DARK_THEME)
+        lookup.return_value = hit | {"matched_version": "7.0"}
+        last = self._right_click(win)
+        self.assertIsNot(first, last)
+        self.assertEqual(last.theme, DARK_THEME)
+        self.assertIn("First project", last.matched_page.body.toPlainText())
+        self.assertIn("7.0", last.matched_page.note.text())
+        self.assertIn(url, last.matched_page.body.images)
+        self.assertEqual(self.start.call_count, 3)
+        win.pages.back()
+        win.close()
+        self.assertIsNone(win.pages._last_detail)
+        self.assertIsNone(win.pages._project_cache)
+
+    def test_fast_back_and_reopen_joins_pending_request_without_stealing_focus(self):
+        win, lookup = self._matched_cards()
+        hit = lookup.return_value
+        first = self._right_click(win)
+        pending = self.start.call_args.args[0]
+        win.pages.back()
+        self.assertIs(first, self._right_click(win))
+        self.assertEqual(self.start.call_count, 1)
+        win.pages.back()
+        lookup.return_value = hit | {"project_id": "other"}
+        self._right_click(win, 1)
+        other = self.start.call_args.args[0]
+        win.pages.back()
+        lookup.return_value = hit
+        fx.set_level("standard")
+        last = self._right_click(win)
+        self.assertIsNot(first, last)
+        self.assertEqual(self.start.call_count, 2)
+        win.pages.reveal.anim.setCurrentTime(70)
+        old = win.pages.reveal.detail
+        self._complete_request(other, dict(id="other", body="Stale reply"))
+        self.assertIs(win.pages.detail, last)
+        self.assertIs(win.pages.reveal.detail, old)
+        self._complete_request(pending, dict(id="pid", body="Current project"))
+        self.assertIsNot(win.pages.reveal.detail, old)
+        self.assertIn("Current project", last.matched_page.body.toPlainText())
+        self.assertFalse(last.matched_page.pending)
+        self.assertEqual(self.start.call_count, 2)
+
+    def test_invalid_or_failed_response_is_retried_and_hidden_page_does_not_prefetch(self):
+        win, _ = self._matched_cards()
+        for i, response in enumerate((None, dict(id="other", body="Wrong project")), 1):
+            page = self._right_click(win).matched_page
+            self.assertEqual(self.start.call_count, i)
+            self._complete_request(self.start.call_args.args[0], response)
+            self.assertIsNone(page.project)
+            self.assertNotIn("Wrong project", page.body.toPlainText())
+            win.pages.back()
+        page = self._right_click(win).matched_page
+        self.assertEqual(self.start.call_count, 3)
+        win.pages.back()
+        url = "https://cdn.modrinth.com/data/demo/logo.png"
+        self._complete_request(self.start.call_args.args[0], dict(id="pid", body=f"![logo]({url})"))
+        self.assertEqual(self.start.call_count, 3)
+        self.assertIs(page, self._right_click(win).matched_page)
+        self.assertEqual(self.start.call_count, 4)
+        self.assertIn(("body", url), page.pending)
+        win.close()
+        self._complete_request(self.start.call_args.args[0], None)
+        self.assertEqual(self.start.call_count, 4)
+
     def test_right_click_match_is_a_separate_tab_and_search_can_choose_curseforge(self):
         win = view.QtBigView([self.path], True, "", "mods", LIGHT_THEME, online_tags=False)
         self.addCleanup(win.close)

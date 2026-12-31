@@ -654,6 +654,68 @@ class ProductionCards(unittest.TestCase):
             self.assertFalse(v.surface.suspended)
 
     @unittest.skipUnless(GPU, "需要桌面渲染")
+    def test_card_frame_is_painted_before_quick_hides_and_matches_the_slide(self):
+        from utils import fx
+        self.addCleanup(fx.set_level, fx.current())
+        win, v = self.win, self.view
+        win.set_card_background("")
+        s = v.surface
+        pos = C.QPoint(90, 40)
+        dpr = v.devicePixelRatioF()
+        hit = dict(source="modrinth", match_kind="exact", project_id="pid", matched_file_id="v1",
+                   project_data=dict(id="pid", body="Already loaded"))
+        events = []
+
+        class Watch(C.QObject):
+            def eventFilter(self, obj, event):
+                if obj is v.viewport() and event.type() == C.QEvent.Paint and s.suspended:
+                    events.append("paint")
+                if obj is s.widget and event.type() == C.QEvent.Hide:
+                    events.append("hide")
+                return False
+
+        watch = Watch()
+        v.viewport().installEventFilter(watch)
+        s.widget.installEventFilter(watch)
+        for level, scroll in (("standard", 0), ("standard", 53), ("off", 530)):
+            with self.subTest(level=level, scroll=scroll), patch.object(win, "_matched_project",
+                                                                       return_value=hit):
+                fx.set_level(level)
+                self.bar.setValue(scroll)
+                QTest.mouseMove(s.scene, pos)
+                # 只比较交接本身，不能把仍在回弹的悬停图标当作错位。
+                hover = win.card_delegate._hover_anim
+                if hover.state() == C.QAbstractAnimation.Running:
+                    hover.setCurrentTime(hover.duration())
+                wait(90)
+                before = s.scene.grabWindow()
+                self.assertFalse(before.isNull())
+                origin = v.viewport().mapTo(win.pages, C.QPoint()) * dpr
+                events.clear()
+                QTest.mouseClick(s.scene, C.Qt.RightButton, pos=pos)
+                first_frame = win.pages.reveal.cards
+                description = win.pages.detail.matched_page.body.toPlainText()
+                opening = events.copy()
+                win.pages.finish()
+                win.pages.back()
+                win.pages.finish()
+                wait(80)
+                self.assertIn("hide", opening)
+                self.assertIn("paint", opening[:opening.index("hide")])
+                self.assertEqual(description, "Already loaded")
+                if level == "off":
+                    self.assertIsNone(first_frame)
+                else:
+                    # 对照两行的图标和文字，覆盖分数缩放下偶数行、奇数行分别取整。
+                    area = C.QRect(C.QPoint(16, 9) * dpr, C.QSize(300, 2 * CARD_H - 16) * dpr)
+                    first = first_frame.toImage().copy(area.translated(origin))
+                    self.assertEqual(before.copy(area).convertToFormat(G.QImage.Format_RGB32),
+                                     first.convertToFormat(G.QImage.Format_RGB32))
+                self.assertTrue(s.scene.isExposed())
+                self.assertFalse(s.suspended)
+                self.assertEqual(self.bar.value(), scroll)
+
+    @unittest.skipUnless(GPU, "需要桌面渲染")
     def test_native_detail_and_fallback(self):
         v = self.view
         surface = v.surface

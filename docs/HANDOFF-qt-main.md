@@ -710,6 +710,8 @@ Qt 主界面可能沿用系统双击间隔（本机 500 ms）。`qt_big_view._Ca
 - `card_matching` 默认开启，与 `online_tags` 无关。模组放大和差异窗口显示后才启动 `core.card_match.CardMatches`；清单新条目由 `Store.jars_ready` 追加，配置清单不参与。后台工作线程不持有窗口、不按行号映射，关闭或停用会清空队列并忽略迟到响应。
 - 每个窗口内，两个平台的队列各自串行、彼此可并行。Modrinth 每批最多核对 32 份文件的 SHA-512、长度、项目与发布 ID，打开详情时才取项目正文。只对未命中项尝试已配置的 CurseForge，逐个核对指纹、长度、SHA-1 和项目摘要。后台不发关键词、不取图库或版本列表。仅在进程内缓存成功结果，点击时复核文件身份。
 - 右键命中打开 `DetailDialog.matched_page`，本地详情和联网搜索仍是可点击的独立页签。双击、信息图标、未完成或未命中仍进本地详情。晚到的匹配不改变当前页面。联网搜索首次显示才发起核对，所有候选由用户手动选择。回归：`test_card_match`、`test_qt_big_view_scan`、`test_qt_mod_identify`。
+- 每次右键仍由 `CardMatches.lookup` 复核 JAR。`DetailStack` 仅保留最近一页，条目对象、可见字段、实例环境和核验结果都相同才复用，保留正文滚动位置。重开时回到描述页。换主题或打开其他详情时释放旧页面。已打开手动搜索的页面退出即释放。
+- 右键直达的 Modrinth 详情共用本窗口的 `qt_project.CardProjectCache`。按项目 ID 保留最近 16 份成功响应，正文配图按 URL 复用。同一项目或同一配图正在请求时，新页面等候原请求。隐藏页可接收结果，暂停追加取图。命中缓存时在侧滑首帧前排好正文，失败或 ID 不符时下次重试。关窗清空缓存。独立搜索和 CurseForge 的请求流程保持原样。回归见 `tools/test_qt_mod_identify.py`。
 - 头部显示包内版本，卡片的发布版本来自已核对的文件，最新版本按加载器和游戏版本筛选。包内声明冲突、平台发布文件名和 ID 可在卡片悬停提示中查看。Modrinth 项目资料仅在 ID 一致时复用。相关测试见 `tools/test_qt_mod_identify.py`、`tools/test_qt_mod_style.py`。
 - 放大查看工具栏的「联网搜索」与右键详情共用 DetailStack。双击 Modrinth 卡片或点击「项目详情」在搜索面板内切换到 `ui/qt_project.py` 的 ProjectPage，临时收起宿主导航。Esc 先返回搜索并保留筛选、选中和滚动位置，再返回列表。CurseForge 精确命中使用已返回的项目摘要与匹配文件信息，普通候选双击打开主页。
 - 从工具栏直达「联网搜索」时，`qt_big_view.DetailStack.open_item(online=True)` 在显示前选好目标页，避免详情侧滑和页签淡入同时绘制。返回搜索时，`OnlineSearchDialog.projectChanged` 先让宿主恢复页签和返回按钮的布局，再显示原生结果列表。
@@ -726,12 +728,13 @@ Qt 主界面可能沿用系统双击间隔（本机 500 ms）。`qt_big_view._Ca
 - 项目页使用 `qt_project_art.py` 的日夜像素山谷和 `PageEntrance`。标准档往前 160 ms，返回 135 ms，日志换版本 125 ms。描述就绪后通过 `descriptionReady` 更新尚在播放的外层快照。目标完成布局后在主题底色上渲染一次，快速切换、输入、换主题、缩放和隐藏会释放快照。内嵌返回搜索时，等宿主页签和返回列表按钮恢复布局后一起过渡，滚动条按先前位置恢复。独立搜索窗口只覆盖内容页。特效关闭时直接切换。
 - 版本与日志翻页在当前请求完成后再播放过渡。切走、修改条件或迟到的旧响应不再触发动画。日志时间线只缓存当前页各行的当前状态，换数据或主题时清理。版本与加载器下拉列表按像素滚动，收起时滚轮经过不改变筛选。
 - `qt_frame_anim.draw_slide` 仍支持原来的纵向数值偏移，横向传 QPointF。切页和翻图共用 `translate_slide`，位移保留到物理像素内的小数。切页中滚动会立即收掉快照。图库用预乘透明层按比例混合两张图，连续折返从最后画出的帧接续，结束或隐藏后释放。回归见 `tools/test_qt_project.py`、`tools/test_qt_frames_and_scroll.py` 和 `tools/test_qt_mod_style.py`。
-- `qt_project_media.py` 在工作线程读首帧，GIF 和动态 WebP 将压缩数据交给界面线程的 QMovie。图文区只播放可见的动图。图库首次进入时加载当前和相邻图片，离开后停止预取。正文和日志共用一组缓存，图库独立，分别限制 12 项、64 MiB，随项目关闭释放。测试见 `tools/test_qt_project.py`。
+- `qt_project_media.py` 在工作线程读首帧，GIF 和动态 WebP 将压缩数据交给界面线程的 QMovie。图文区只播放可见的动图。图库首次进入时加载当前和相邻图片，离开后停止预取。正文和日志共用一组图片缓存，图库独立，每组限制 12 项、64 MiB。右键直达的正文和日志图片随卡片窗口缓存，其余图片缓存随项目页释放。测试见 `tools/test_qt_project.py`。
 
 - 放大查看和差异扫描共用 `qt_big_view.DetailStack`。右键、双击和信息图标在原窗进入详情，返回按钮或 Esc 回到原列表，保留筛选、勾选和滚动位置。差异行的 `path` 是备注，详情定位要用 `jar_of`。
 - `_CardReveal` 跟随 `tools/QuickCards.qml` 的节奏。标准档进入和返回各 210 ms，使用 `InOutCubic`。详情透明度为 `t` 时，详情向右偏移 `40 × (1 - t)` 个逻辑像素，列表原地显示，透明度为 `1 - t`。进入中途返回时沿用当前进度和两张前景快照，按剩余距离缩短时长。动画结束、换主题、调整大小或隐藏时释放快照。关闭特效时直接切页。
 - `DetailStack.bind_cards()` 在顶层窗口首次显示前创建过渡画布。详情首屏的 `ModBanner` 等侧滑完成后再播放日月升起动画。联网结果或项目描述提前就绪时，只更新详情快照，保持外层进度，避免截到透明的首帧。回归见 `tools/test_qt_big_view_clicks.py` 和 `tools/test_qt_popup_backdrop.py`。
-- `SmoothCards.enable_card_surface()` 在 `stack.addWidget(cards)` 之后调用。Qt Quick 子窗和列表共用父控件，按 viewport 的位置和大小对齐，避免把滚动区的祖先和其他控件升级为原生窗口。列表处理命中、滚动条和模型。原生子窗转发鼠标和滚轮，快照期间由原委托绘制，结束时只恢复目标页的子窗。直达搜索时，结果列表的原生子窗也要等侧滑结束后再显示。
+- `SmoothCards.enable_card_surface()` 在 `stack.addWidget(cards)` 之后调用。Qt Quick 子窗和列表共用父控件，按 viewport 的位置和大小对齐，避免把滚动区的祖先和其他控件升级为原生窗口。列表处理命中、滚动条和模型。原生子窗转发鼠标和滚轮，切页结束时只恢复目标页的子窗。直达搜索时，结果列表的原生子窗也要等侧滑结束后再显示。
+- Windows 会立即撤走隐藏的原生子窗。`Surface.suspend()` 先让卡片视口补画，再隐藏子窗，关特效时也执行。补画和侧滑快照通过 `paint_viewport()` 复用 Quick 行图，视口原点和行顶分别对齐物理像素，避免分数缩放下文字跳动。实机回归见 `tools/test_qt_card_surface.py`。
 - `ui/qt_card_surface.py` 的 `CardMotion` 每格 78 逻辑像素，默认曲线 130 ms，连续输入叠加，反向立即清除余速。跨行时才补充新纹理。`ui/CardSurface.qml` 按纹理实际像素尺寸显示，运动时保留小数偏移，停稳后将行顶对齐设备像素并关闭平滑采样。卡片常态和悬停描边 1 物理像素，选中 2 物理像素。
 - 放大查看和差异窗口共用 `CardWindow`。壁纸与 `main_bg_offset` 来自 §17.12 的静帧。详情、联网搜索和迁移档案沿用该来源。内嵌详情、搜索和项目页面透出外层底图。详情侧滑、返回与页签切换用 `popup_backdrop.page_snapshot()` 只移动前景，避免重复裁剪壁纸和短暂的矩形纯色底。
 - Windows 的 Direct3D 11 原生子窗调整尺寸后，Quick 抓图仍透明，桌面却可能把卡片间隙合成为黑色。启用壁纸且子窗支持 8 位 alpha 时，`Surface._sync_wallpaper` 从 `PopupBackdrop.render()` 按视口物理坐标裁出固定底图。仅底图或取景矩形变化时更新，滚动只移动卡片行。其他后端启用壁纸时由原视口绘制。实机验收需在项目页调整窗口大小后返回搜索，检查卡片间隙和列表底部。

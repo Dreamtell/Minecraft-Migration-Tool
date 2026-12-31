@@ -295,10 +295,37 @@ class Surface(QtCore.QObject):
         origin = vp.mapTo(self.widget.parentWidget(), QtCore.QPoint())
         self.widget.setGeometry(QtCore.QRect(origin, vp.size()))
 
+    def paint_viewport(self):
+        """由 SmoothCards 在绘制视口时调用。交接帧和整页快照都沿用 Quick 的行图。"""
+        if self._wallpaper_fallback:
+            return False
+        if not self.suspended:
+            if self.widget.isHidden():
+                return False
+            self.sync()
+            return True
+        vp = self.view.viewport()
+        dpr = vp.devicePixelRatioF()
+        offset = self.view.verticalScrollBar().value()
+        _, _, rows = self._visible_rows(vp, offset, dpr)
+        with QtGui.QPainter(vp) as painter:
+            # 原生子窗的原点和行顶是分别对齐物理像素的。整页 render 时若先相加
+            # 再取整，125% 下每隔一行文字就会在第一帧跳动一个像素。
+            origin = painter.deviceTransform().dy()
+            adjust = math.floor(origin + .5) - origin
+            for row, (_, _, tile) in rows.items():
+                top = math.floor((row * self.pitch - offset) * dpr + .5)
+                painter.drawPixmap(QtCore.QPointF(0, (top + adjust) / dpr), tile)
+        return True
+
     def suspend(self):
-        # QWidget.grab 不含原生子窗口；快照和收回动画期间改由原委托绘制。
         self.view._sw_cancel()
         self.suspended = True
+        if self.widget.isVisible() and getattr(self.view, "CARD_SCROLL", False):
+            # Windows 会立刻撤走原生子窗。先把它下面的 QWidget 补齐，
+            # 只交付本窗的绘制请求，不在右键回调里重入输入和定时器。
+            self.view.viewport().repaint()
+            QtCore.QCoreApplication.sendPostedEvents(self.view.window(), QtCore.QEvent.UpdateRequest)
         self.widget.hide()
 
     def resume(self):
@@ -344,20 +371,22 @@ class Surface(QtCore.QObject):
         dpr = vp.devicePixelRatioF()
         if getattr(view, "wallpaper", False) and not self._wallpaper_fallback:
             self._sync_wallpaper(vp, dpr)
-        count = vp.height() // self.pitch + 2
-        first = offset // self.pitch
-        self._first = first
+        self._first, count, alive = self._visible_rows(vp, offset, dpr)
         self.root.setProperty("background", self._background())
         self.root.setProperty("slotsCount", count)
         self.root.setProperty("offset", self._display_offset(offset))
         self.root.setProperty("intro", getattr(delegate, "_intro_t", 1.0))
-        rows = range(first, min(first + count, model.rowCount()))
-        alive = self._rows(rows, delegate, vp.width(), offset, dpr)
         self.images.tiles = {serial: tile for _, serial, tile in alive.values()}
         if alive != self.keys or self.root.property("rowsCount") != model.rowCount():
             self.root.setProperty("rowsCount", model.rowCount())
             self.root.setProperty("sources", {str(i): data[1] for i, data in alive.items()})
         self.keys = alive
+
+    def _visible_rows(self, vp, offset, dpr):
+        first = offset // self.pitch
+        count = vp.height() // self.pitch + 2
+        rows = range(first, min(first + count, self.view.model().rowCount()))
+        return first, count, self._rows(rows, self.view.itemDelegate(), vp.width(), offset, dpr)
 
     def _rows(self, rows, delegate, width, offset, dpr):
         alive = {}
