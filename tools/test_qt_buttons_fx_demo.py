@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 """工具栏按钮实验台，离屏验证联动、共享时钟和实际绘制。"""
+import contextlib
+import io
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -54,27 +57,226 @@ class FxDemoTests(unittest.TestCase):
         for _ in range(round(seconds * 64)):
             self.w._advance(1 / 64)
 
-    def test_eight_variants_and_two_views(self):
+    def test_thirty_two_variants_across_four_zones(self):
         w = self.w
         keys = [key for key, title, desc in demo.VARIANTS]
         self.assertEqual(keys[:4], ["scanner", "prism", "aurora", "holo"])
-        self.assertEqual(len(keys), 8)
-        self.assertEqual(len(set(keys)), 8)
-        self.assertEqual(len(w._cards), 8)
+        self.assertEqual(len(demo.GPT_VARIANTS), 8)
+        self.assertEqual(len(demo.GEMINI_VARIANTS), 8)
+        self.assertEqual(len(demo.DEEPSEEK_VARIANTS), 8)
+        self.assertEqual(len(demo.CLAUDE_VARIANTS), 8)
+        self.assertEqual(len(keys), 32)
+        self.assertEqual(len(set(keys)), 32)
+        self.assertEqual([z.key for z in demo.ZONES], ["gpt", "gemini", "deepseek", "claude"])
+        self.assertEqual([z.title for z in demo.ZONES], ["GPT 区", "Gemini 区", "DeepSeek 区", "Claude 区"])
+        self.assertEqual(len(w._cards), 32)
+        self.assertEqual(len(w._phases), 32)
         self.assertEqual([b._variant for b in w._previews], keys)
         self.assertEqual([b._variant for b in w._rows], keys)
         self.assertEqual(w._pages.count(), 2)
         self.assertEqual(w._pages.currentIndex(), 0)
-        w.select_variant(6)
-        self.assertEqual(w._current._variant, keys[6])
+        self.assertEqual(len(w._gallery_zone_headers), 4)
+        self.assertEqual(len(w._compare_zone_headers), 4)
+        self.assertEqual(len(w._zone_banners), 8)
+        for headers in (w._gallery_zone_headers, w._compare_zone_headers):
+            for key in ("gpt", "gemini", "deepseek", "claude"):
+                self.assertIn(key, headers)
+                self.assertIsInstance(headers[key], demo._ZoneBanner)
+        w.focus_zone("gemini")
+        APP.processEvents()
+        self.assertEqual(w._selected, 8)
+        self.assertIn("Gemini 区", w._selection.text())
+        w.focus_zone("deepseek")
+        APP.processEvents()
+        self.assertTrue(16 <= w._selected < 24)
+        self.assertIn("DeepSeek 区", w._selection.text())
+        w.focus_zone("claude")
+        APP.processEvents()
+        self.assertEqual(w._selected, 24)
+        self.assertIn("[Claude 区] Y ", w._selection.text())
+        self.assertAlmostEqual(w._previews[w._selected]._phase, w._phases[w._selected])
+        self.assertAlmostEqual(w._rows[w._selected]._phase, w._phases[w._selected])
+        w.select_variant(20)
+        self.assertEqual(w._current._variant, keys[20])
+        self.assertAlmostEqual(w._current._phase, w._phases[20])
         for index in (1, 0):
             w.set_view(index)
             APP.processEvents()
             self.assertEqual(w._pages.currentIndex(), index)
-            self.assertEqual(w._selected, 6)
-            self.assertEqual(w._rows[6].isVisible(), index == 1)
-            self.assertEqual(w._previews[6].isVisible(), index == 0)
-        self.assertGreater(w._previews[6].height(), w._rows[6].height())
+            self.assertEqual(w._selected, 20)
+            self.assertEqual(w._rows[20].isVisible(), index == 1)
+            self.assertEqual(w._previews[20].isVisible(), index == 0)
+        self.assertGreater(w._previews[20].height(), w._rows[20].height())
+
+    def test_deepseek_zone_banner_jump_and_selection_badge(self):
+        w = self.w
+        zone = next(z for z in demo.ZONES if z.key == "deepseek")
+        self.assertEqual((zone.start, zone.end), (16, 24))
+        self.assertNotEqual(zone.accent_dark, demo.ZONES[1].accent_dark)
+        self.assertNotEqual(zone.accent_light, demo.ZONES[1].accent_light)
+        for headers in (w._gallery_zone_headers, w._compare_zone_headers):
+            banner = headers["deepseek"]
+            self.assertEqual(banner.zone, zone)
+            self.assertIn(zone.accent_dark, banner._pill.styleSheet())
+        self.assertEqual(len(w._zone_jumps), 4)
+        self.assertIn("DeepSeek 区", w._zone_jumps["deepseek"].text())
+        w._zone_jumps["deepseek"].click()
+        APP.processEvents()
+        self.assertEqual(w._selected, zone.start)
+        self.assertIn("[DeepSeek 区]", w._selection.text())
+        self.assertIn("Q", w._selection.text())
+        self.assertIn(zone.accent_dark, w._zone_jumps["deepseek"].styleSheet())
+        w.select_variant(zone.end - 1)
+        self.assertIn("[DeepSeek 区] X ", w._selection.text())
+        w._toggle_theme()
+        APP.processEvents()
+        self.assertIn(zone.accent_light, w._gallery_zone_headers["deepseek"]._pill.styleSheet())
+        self.assertIn(zone.accent_light, w._zone_jumps["deepseek"].styleSheet())
+        self.assertTrue(zone.start <= w._selected < zone.end)
+
+    def test_claude_zone_banner_jump_and_selection_badge(self):
+        w = self.w
+        zone = next(z for z in demo.ZONES if z.key == "claude")
+        self.assertEqual((zone.start, zone.end), (24, 32))
+        for other in demo.ZONES[:3]:
+            self.assertNotEqual(zone.accent_dark, other.accent_dark)
+            self.assertNotEqual(zone.accent_light, other.accent_light)
+        for headers in (w._gallery_zone_headers, w._compare_zone_headers):
+            banner = headers["claude"]
+            self.assertEqual(banner.zone, zone)
+            self.assertIn(zone.accent_dark, banner._pill.styleSheet())
+            self.assertIn(zone.subtitle, banner._sub.text())
+        self.assertEqual(len(w._zone_jumps), 4)
+        self.assertIn("Claude 区", w._zone_jumps["claude"].text())
+        w._zone_jumps["claude"].click()
+        APP.processEvents()
+        self.assertEqual(w._selected, 24)
+        self.assertIn("[Claude 区] Y 暖阳星芒", w._selection.text())
+        self.assertIn(zone.accent_dark, w._zone_jumps["claude"].styleSheet())
+        self.assertEqual([demo._variant_code(i) for i in range(24, 32)],
+                         ["Y", "Z", "AA", "AB", "AC", "AD", "AE", "AF"])
+        w.select_variant(31)
+        self.assertIn("[Claude 区] AF 晨曦云海", w._selection.text())
+        w.select_variant(25)
+        self.assertIn("[Claude 区] Z 陶土等高线", w._selection.text())
+        w._toggle_theme()
+        APP.processEvents()
+        self.assertIn(zone.accent_light, w._gallery_zone_headers["claude"]._pill.styleSheet())
+        self.assertIn(zone.accent_light, w._zone_jumps["claude"].styleSheet())
+        self.assertTrue(zone.start <= w._selected < zone.end)
+
+    def test_claude_sundial_tracks_mouse_u(self):
+        w = self.w
+        index = next(i for i, (key, _, _) in enumerate(demo.VARIANTS) if key == "sundial")
+        self.assertTrue(24 <= index < 32)
+        w.select_variant(index)
+        button = w._previews[index]
+        self.assertEqual(w._current._variant, "sundial")
+        self.assertIn("sundial", demo._MOUSE_INTERACTIVE)
+        for fraction in (0.15, 0.85):
+            x = fraction * button.width()
+            event = QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                QtCore.QPointF(x, button.height() / 2),
+                QtCore.QPointF(button.mapToGlobal(QtCore.QPoint(x, int(button.height() // 2)))),
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+            QtWidgets.QApplication.sendEvent(button, event)
+            self.assertAlmostEqual(button._mouse_u, fraction, delta=0.03)
+        button._t = 1.0
+        button._mouse_u = 0.15
+        button.update()
+        APP.processEvents()
+        left = face(button)
+        button._mouse_u = 0.85
+        button.update()
+        APP.processEvents()
+        right = face(button)
+        self.assertNotEqual(left, right)
+
+    def test_deepseek_compass_tracks_mouse_u(self):
+        w = self.w
+        index = next(i for i, (key, _, _) in enumerate(demo.VARIANTS) if key == "compass")
+        self.assertGreaterEqual(index, 16)
+        w.select_variant(index)
+        button = w._previews[index]
+        self.assertEqual(w._current._variant, "compass")
+        self.assertIn("compass", demo._MOUSE_INTERACTIVE)
+        for fraction in (0.15, 0.85):
+            x = fraction * button.width()
+            event = QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseMove,
+                QtCore.QPointF(x, button.height() / 2),
+                QtCore.QPointF(button.mapToGlobal(QtCore.QPoint(x, int(button.height() // 2)))),
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+            QtWidgets.QApplication.sendEvent(button, event)
+            self.assertAlmostEqual(button._mouse_u, fraction, delta=0.03)
+        button._t = 1.0
+        button._mouse_u = 0.15
+        button.update()
+        APP.processEvents()
+        left = face(button)
+        button._mouse_u = 0.85
+        button.update()
+        APP.processEvents()
+        right = face(button)
+        self.assertNotEqual(left, right)
+
+    def test_variant_codes_extend_beyond_z_and_cli_parses_deepseek(self):
+        codes = [demo._variant_code(i) for i in range(60)]
+        self.assertTrue(all(code.isalpha() and code.isupper() for code in codes))
+        self.assertEqual(codes[:3], ["A", "B", "C"])
+        self.assertEqual((codes[25], codes[26], codes[27], codes[51], codes[52]),
+                         ("Z", "AA", "AB", "AZ", "BA"))
+        for index, code in enumerate(codes):
+            self.assertEqual(demo._variant_index(code), index)
+        current = [demo._variant_code(i) for i in range(len(demo.VARIANTS))]
+        self.assertEqual(current[:26], [chr(65 + i) for i in range(26)])
+        self.assertEqual(current[26:], ["AA", "AB", "AC", "AD", "AE", "AF"])
+        self.assertTrue(all(code.isalpha() and code.isupper() for code in current))
+        parser = demo._build_parser()
+        options = parser.parse_args(["--zone", "claude", "--variant", "af", "--target", "add"])
+        self.assertEqual(options.zone, "claude")
+        self.assertEqual(options.variant, "AF")
+        self.assertEqual(options.target, "add")
+        self.assertEqual(demo._variant_index(options.variant), len(demo.VARIANTS) - 1)
+        self.assertEqual(demo._variant_index("x"), 23)
+        deepseek = parser.parse_args(["--zone", "deepseek", "--variant", "x"])
+        self.assertEqual(deepseek.zone, "deepseek")
+        self.assertEqual(demo._variant_index(deepseek.variant), 23)
+        self.assertEqual(demo._zone_of(24).key, "claude")
+        with self.assertRaises(ValueError):
+            demo._variant_index("A1")
+        with self.assertRaises(ValueError):
+            demo._variant_code(-1)
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                parser.parse_args(["--zone", "unknown"])
+
+    def test_cli_claude_zone_renders_shot(self):
+        with tempfile.TemporaryDirectory(prefix="mctool-fx-shot-") as tmp:
+            target = Path(tmp) / "claude_fx.png"
+            rc = demo.main(["buttons_fx_demo.py", "--zone", "claude", "--variant", "AA",
+                            "--target", "scan", "--shot", str(target)])
+            self.assertEqual(rc, 0)
+            self.assertTrue(target.is_file())
+            self.assertGreater(target.stat().st_size, 1000)
+        flush_deferred_deletes()
+
+    def test_cli_deepseek_zone_renders_shot(self):
+        with tempfile.TemporaryDirectory(prefix="mctool-fx-shot-") as tmp:
+            target = Path(tmp) / "deepseek_fx.png"
+            rc = demo.main(["buttons_fx_demo.py", "--zone", "deepseek", "--variant", "X",
+                            "--light", "--target", "add", "--shot", str(target)])
+            self.assertEqual(rc, 0)
+            self.assertTrue(target.is_file())
+            self.assertGreater(target.stat().st_size, 1000)
+        flush_deferred_deletes()
 
     def test_target_picker_moves_all_eight_effects_and_restores_other_buttons(self):
         w = self.w
@@ -174,7 +376,7 @@ class FxDemoTests(unittest.TestCase):
         for card, button in zip(w._cards, w._previews):
             self.assertLessEqual(abs(card.rect().center().x() - button.geometry().center().x()), 1)
         for page, button in ((0, w._previews[-1]), (1, w._rows[-1])):
-            w.select_variant(7)
+            w.select_variant(len(demo.VARIANTS) - 1)
             w.set_view(page)
             APP.processEvents()
             area = w._pages.currentWidget()
@@ -186,6 +388,61 @@ class FxDemoTests(unittest.TestCase):
         w.resize(1176, 710)
         APP.processEvents()
         self.assertEqual(w._columns, 4)
+
+    def test_pages_glide_smoothly_and_programmatic_jumps_cancel_glide(self):
+        from ui.qt_main.smooth import SmoothScrollArea
+        w = self.w
+        w.resize(700, 560)
+        APP.processEvents()
+        for index in (0, 1):
+            with self.subTest(view=index):
+                page = w._pages.widget(index)
+                self.assertIsInstance(page, SmoothScrollArea)
+                w.set_view(index)
+                w.select_variant(0)
+                APP.processEvents()
+                self.assertIs(w._pages.currentWidget(), page)
+                bar = page.verticalScrollBar()
+                self.assertGreater(bar.maximum(), 0)
+                bar.setValue(0)
+
+                def wheel():
+                    event = QtGui.QWheelEvent(
+                        QtCore.QPointF(20, 20), QtCore.QPointF(20, 20),
+                        QtCore.QPoint(), QtCore.QPoint(0, -120),
+                        QtCore.Qt.MouseButton.NoButton,
+                        QtCore.Qt.KeyboardModifier.NoModifier,
+                        QtCore.Qt.ScrollPhase.NoScrollPhase, False,
+                    )
+                    page.wheelEvent(event)
+
+                wheel()
+                self.assertTrue(page._sw_active)
+                self.assertAlmostEqual(page._sw_target, page.wheel_px())
+                # 缓动过程是逐帧逼近，不是一次跳到目标。
+                page.tick_scroll(page._sw_last + .016)
+                self.assertTrue(0 < bar.value() < round(page.wheel_px()))
+                for _ in range(40):
+                    if not page.tick_scroll(page._sw_last + .016):
+                        break
+                self.assertFalse(page._sw_busy())
+                self.assertEqual(bar.value(), round(page.wheel_px()))
+
+                # 滚动中定位分区：旧的滚轮惯性立即取消，不会把视图拖回去。
+                bar.setValue(0)
+                wheel()
+                self.assertTrue(page._sw_active)
+                w.focus_zone("claude")
+                APP.processEvents()
+                self.assertFalse(page._sw_busy())
+                self.assertGreaterEqual(bar.value(), 0)
+                # 滚动中切换方案同样取消惯性。
+                bar.setValue(0)
+                wheel()
+                self.assertTrue(page._sw_active)
+                w.select_variant(24)
+                APP.processEvents()
+                self.assertFalse(page._sw_busy())
 
     def test_clock_stops_on_pause_hide_and_close(self):
         w = self.w
