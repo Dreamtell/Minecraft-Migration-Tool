@@ -518,8 +518,15 @@ class ProductionCards(unittest.TestCase):
                 patch.object(C.QThreadPool, "globalInstance"):
             win.btn_online.click()
             p = win.pages.detail._search_panel
-            self.assertFalse(win.pages.detail.mask().isEmpty())
+            self.assertTrue(win.pages.detail.mask().isEmpty())
+            layer = win.pages.reveal
+            layer.anim.setCurrentTime(layer.anim.duration() // 2)
+            before = layer.detail
             p._on_results([dict(title=str(i), project_id=str(i)) for i in range(40)], "", "")
+            self.assertIsNotNone(layer.cards)
+            self.assertIsNot(layer.detail, before)
+            self.assertAlmostEqual(layer.progress, .5)
+            self.assertTrue(win.cards.surface.suspended)
             self.assertTrue(win.pages.reveal.isVisible())
             self.assertTrue(p.cards.surface.suspended)
             self.assertFalse(p.cards.surface.widget.isVisible())

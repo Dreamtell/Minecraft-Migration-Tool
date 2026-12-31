@@ -42,7 +42,8 @@ from utils.helpers import (get_icon_path, style_window_hwnd, text_delta,  # noqa
                            trace_exc, trace_line)
 from utils.i18n import tr, trf, trp                                 # noqa: E402
 from ui.qt_win import fit_window, timer_hooks                          # noqa: E402
-from ui.qt_frame_anim import FrameAnim, TransitionInput, translate_slide  # noqa: E402
+from ui.qt_frame_anim import FrameAnim, TransitionInput, draw_slide, translate_slide  # noqa: E402
+from ui.qt_gpu import PaintWidget                                      # noqa: E402
 from ui.qt_project_art import PageEntrance                 # noqa: E402
 from ui import qt_button_icons                             # noqa: E402
 from ui import qt_mod_style as mod_style                   # noqa: E402
@@ -2692,118 +2693,118 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
 # --------------------------------------------------------------------------- #
 # 详情窗口（Qt 版）
 # --------------------------------------------------------------------------- #
-class _CardReveal(QtWidgets.QWidget):
-    """从选中的卡片向两端揭开固定的目标页。只保留离开页面的前景快照。"""
+class _CardInput(TransitionInput):
+    """返回命令直接交给详情页，避免通用输入处理先把侧滑跳到终点。"""
+
+    def eventFilter(self, obj, event):
+        kind = event.type()
+        if isinstance(obj, DetailDialog):
+            # 在移动的按钮边缘按下时，Qt 会把松手事件发给下面的详情页。
+            # 即使松手前动画已结束，仍按按下时的可见范围判断能否返回。
+            if kind == QtCore.QEvent.Hide:
+                obj.removeEventFilter(self)
+            elif kind == QtCore.QEvent.MouseButtonRelease and event.button() == QtCore.Qt.LeftButton:
+                obj.removeEventFilter(self)
+                if self._back_rect.contains(event.position().toPoint()) and obj.close_btn.isVisible():
+                    obj.close_btn.click()
+                return True
+            return False
+        if obj is self._handle and kind in (QtCore.QEvent.KeyPress, QtCore.QEvent.MouseButtonPress):
+            layer = self.parent()
+            stack = layer.parentWidget()
+            if stack.currentIndex() == 1 and self._return_input(stack.detail, layer.offset(), event):
+                return False
+        return super().eventFilter(obj, event)
+
+    def _return_input(self, detail, offset, event):
+        button = detail.close_btn
+        if event.type() == QtCore.QEvent.KeyPress:
+            return event.key() == QtCore.Qt.Key_Escape or (button.hasFocus() and event.key() in (
+                QtCore.Qt.Key_Space, QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter))
+        if not button.isVisible() or event.button() != QtCore.Qt.LeftButton:
+            return False
+        pos = button.mapFromGlobal(event.globalPosition().toPoint())
+        if button.rect().contains(pos):
+            return True
+        moved = button.rect().translated(round(offset), 0)
+        if not moved.contains(pos):
+            return False
+        self._back_rect = moved.translated(button.mapTo(detail, QtCore.QPoint()))
+        detail.installEventFilter(self)
+        return True
+
+
+class _CardReveal(PaintWidget):
+    """与 QuickCards.qml 共用一条运动规律。列表原地淡出，详情从右侧滑入。"""
 
     def __init__(self, stack):
         super().__init__(stack)
+        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+        self.setAttribute(QtCore.Qt.WA_OpaquePaintEvent)
         self.hide()
         self.cards = self.detail = None
         self.progress = 0.
-        self._input = TransitionInput(self, stack.finish)
+        self._input = _CardInput(self, stack.finish)
         self.anim = FrameAnim(self, smooth_long_frames=True)
+        self.anim.setEasingCurve(QtCore.QEasingCurve.InOutCubic)
         self.anim.valueChanged.connect(self._step)
         self.anim.finished.connect(stack.finish)
 
-    def play(self, opening):
-        start = self.progress
-        self.anim.stop()
+    @staticmethod
+    def snapshot(page):
+        # 无壁纸时也保留透明边距，避免滑动的纯色底再次遮暗列表。
+        from ui.qt_main.popup_backdrop import page_snapshot
+        return page_snapshot(page, QtCore.Qt.transparent)
+
+    def refresh_detail(self):
         stack = self.parentWidget()
-        self.setGeometry(stack.rect())
-        self.show()
-        self.raise_()
-        # 中途返回时沿原轨迹收回，切换端点时不能发出旧时间线上的插值。
+        if self.isVisible() and stack.currentIndex() == 1:
+            # 缓存命中时只替换内容，继续原来的时间线。
+            self.detail = self.snapshot(stack.detail)
+            self.update()
+
+    def play(self, opening):
+        self.anim.stop()
+        start, end = (0., 1.) if opening else (1., 0.)
+        if not self.isHidden():
+            start = self.progress
+        duration = round(fx.ms(210, floor=0) * abs(end - start))
+        if not duration:
+            self.parentWidget().finish()
+            return
+        # 折返时保留两张前景和当前进度，不让旧时间线发出端点帧。
         with QtCore.QSignalBlocker(self.anim):
             self.anim.setCurrentTime(0)
-            self.anim.setDuration(max(1, round(fx.ms(190 if opening else 145)
-                                               * (1 - start if opening else start))))
+            self.anim.setDuration(duration)
             self.anim.setStartValue(start)
-            self.anim.setEndValue(1. if opening else 0.)
-        self._step(start)
+            self.anim.setEndValue(end)
+        self.progress = start
+        self.setGeometry(self.parentWidget().rect())
+        self.raise_()
+        self.show()
+        self.update()
         self.anim.start()
 
     def _step(self, progress):
-        stack = self.parentWidget()
         if not fx.anim_scale():
-            stack.finish()
+            self.parentWidget().finish()
             return
-        old = self._bounds(self.progress)
         self.progress = progress
-        new = self._bounds(progress)
-        if self.cards is not None and stack.detail is not None:
-            # 详情不移动、不缩放。不触发整页的布局和移位重绘。
-            visible = new.toAlignedRect().adjusted(-2, -2, 2, 2)
-            stack.detail.setMask(QtGui.QRegion(visible))
-        # 中间已经露出的文字不再变化，脏区只覆盖两侧推进的边沿和阴影。
-        dirty = QtGui.QRegion(old.united(new).toAlignedRect().adjusted(-10, -10, 10, 10))
-        stable = old.intersected(new).toAlignedRect().adjusted(18, 18, -18, -18)
-        if not stable.isEmpty():
-            dirty = dirty.subtracted(QtGui.QRegion(stable))
-        self.update(dirty)
+        self.update()
 
-    def _bounds(self, t):
-        # 从当前点击行的可见部分揭开：先拓宽到卡片边缘，再向上下展开。
-        # 两条边独立前进，靠近窗口边缘时也不会越界或回弹。
-        h, w = self.height(), self.width()
-        y = max(0., min(h, self.origin.center().y()))
-        half = .5 * CARD_H * (1 - (1 - t) ** 9)
-        # 先露出页首的名称和图标，正文随后向下展开，返回时反向收回。
-        top = max(0., y - half) * (1 - t) ** 6
-        bottom = h - max(0., h - y - half) * (1 - t) ** 3 * (1 + 3 * t)
-        inset = min(56, w * .08)
-        left = (max(0, self.origin.left()) + inset) * (1 - t) ** 4
-        right = (max(0, w - self.origin.right() - 1) + inset) * (1 - t) ** 4
-        return QtCore.QRectF(left, top, max(0., w - left - right), bottom - top)
+    def offset(self):
+        return 40. * (1. - self.progress)
 
-    def paintEvent(self, event):
+    def draw_content(self, p):
         from ui.qt_main.popup_backdrop import paint_under
+        paint_under(self, p, self.parentWidget().host.theme["bg"])
         t = self.progress
-        rect = self._bounds(t)
-        path = QtGui.QPainterPath()
-        radius = min(rect.height() / 2, 14 * (1 - t * t))
-        path.addRoundedRect(rect, radius, radius)
-        with QtGui.QPainter(self) as p:
-            p.setRenderHint(QtGui.QPainter.Antialiasing)
-            outside = QtGui.QPainterPath(path)
-            outside.addRect(QtCore.QRectF(self.rect()))
-            p.setClipPath(outside)
-            if self.cards is not None:
-                if self.cards.hasAlphaChannel():
-                    paint_under(self, p, self.parentWidget().host.theme["bg"])
-                p.drawPixmap(0, 0, self.cards)
-            strength = min(1., t * 6, (1 - t) * 6)
-            if strength > 0:
-                self._shadow(p, rect, radius, strength)
-            if self.detail is not None:
-                p.setClipPath(path)
-                if self.detail.hasAlphaChannel():
-                    paint_under(self, p, self.parentWidget().host.theme["bg"])
-                p.drawPixmap(0, 0, self.detail)
-
-    @staticmethod
-    def _shadow(p, rect, radius, strength):
-        # 只画边缘的 9px 渐变和四角。分数缩放时三次描整条路径占用约 1.3ms/帧。
-        p.save()
-        p.setOpacity(strength)
-        radius = min(radius, rect.height() / 2)
-        side = QtGui.QLinearGradient(0, 0, 9, 0)
-        corner = QtGui.QRadialGradient(0, 0, radius + 9)
-        for dx, alpha in ((0., 56), (2., 28), (5., 13), (9., 0)):
-            color = QtGui.QColor(7, 17, 36, alpha)
-            side.setColorAt(dx / 9, color)
-            corner.setColorAt((radius + dx) / (radius + 9), color)
-        p.translate(rect.center())
-        w, h = rect.width() / 2, rect.height() / 2
-        for _ in range(4):
-            p.save()
-            p.translate(w, 0.)
-            p.fillRect(QtCore.QRectF(0, radius - h, 9, 2 * (h - radius)), side)
-            p.translate(-radius, h - radius)
-            p.fillRect(QtCore.QRectF(0, 0, radius + 9, radius + 9), corner)
-            p.restore()
-            p.rotate(90)
-            w, h = h, w
-        p.restore()
+        if self.cards is not None and t < 1:
+            p.setOpacity(1. - t)
+            p.drawPixmap(0, 0, self.cards)
+        if self.detail is not None and t > 0:
+            p.setOpacity(t)
+            draw_slide(p, self.detail, QtCore.QPointF(self.offset(), 0))
 
 
 class DetailStack(QtWidgets.QStackedWidget):
@@ -2817,7 +2818,7 @@ class DetailStack(QtWidgets.QStackedWidget):
         self.addWidget(frame)
         self.detail = None
         self._entering_cards = None
-        self.reveal = _CardReveal(self)
+        self.reveal = None
         self.back_key = QtGui.QShortcut(QtGui.QKeySequence("Esc"), self)
         self.back_key.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
         self.back_key.setEnabled(False)
@@ -2833,6 +2834,7 @@ class DetailStack(QtWidgets.QStackedWidget):
     def bind_cards(self, cards, callback):
         # 显示后才添加第一个 QOpenGLWidget 会让 Qt 隐藏并重建顶层窗口。
         # 仅在有详情入口的窗口提前创建，离屏预热和每次打开详情都复用它。
+        self.reveal = _CardReveal(self)
         self.entrance = PageEntrance(self)
         self.currentChanged.connect(self.entrance.finish)
         self.open_row = callback
@@ -2897,74 +2899,68 @@ class DetailStack(QtWidgets.QStackedWidget):
                             env=host.env, back=self.back, mods_dir=getattr(host.store, "mods_dir", None),
                             project=project)
         if online:
-            # 工具栏直达搜索时先在隐藏状态构造目标页。展开后再切页会占用前几帧，
-            # 还会在整页移动的同时额外合成一层透明度动画。
+            # 直达搜索时先构造目标页，避免内层页签动画和整页侧滑叠加。
             page.tabs.setCurrentIndex(1)
         DetailStack._detail_warmed = True
         self.detail = page
         self.item = item
         self.addWidget(page)
         self.back_key.setEnabled(True)
-        if fx.anim_scale() > 0 and self.isVisible():
+        layer = self.reveal
+        animate = self.isVisible() and fx.anim_scale() > 0
+        if animate:
             host.card_delegate._finish_intro()
-            self._prepare_cards(cards)
-            from ui.qt_main.popup_backdrop import page_snapshot
-            self.reveal.cards = page_snapshot(self.widget(0))
-            # 直达搜索时若缓存结果先于展开结束到达，原生子窗会穿透圆角遮罩。
-            # 让活动页先用同一套行图绘制，展开结束后再交给 Qt Quick。
+            page.banner.defer_rise(True)
+            if cards.surface is not None:
+                cards.surface.suspend()
+            layer.cards = layer.snapshot(self.widget(0))
+            # 原生 Quick 子窗不在 QWidget 快照中，也不能盖到过渡层之上。
+            # 搜索结果可能提前到达，交接完成前由原委托绘制。
             panel = getattr(page, "_search_panel", None)
             if panel is not None and panel.cards.surface is not None:
                 self._entering_cards = panel.cards
                 panel.cards.surface.suspend()
-            self.setCurrentWidget(page)
-            self.reveal.progress = 0.
-            self.reveal.play(True)
-        else:
-            self.setCurrentWidget(page)
+            if page.matched_page is not None:
+                page.matched_page.descriptionReady.connect(layer.refresh_detail)
+        self.setCurrentWidget(page)
         page.close_btn.setFocus()
+        if animate:
+            layer.detail = layer.snapshot(page)
+            layer.play(True)
         return page
-
-    def _prepare_cards(self, cards):
-        row = self.host.store.row_of(self.item)
-        rect = cards.visualRect(cards.model().index(row, 0)).intersected(cards.viewport().rect())
-        if rect.isEmpty():
-            rect = QtCore.QRect(0, cards.viewport().height() // 2, cards.width(), 1)
-        rect.moveTopLeft(cards.viewport().mapTo(self, rect.topLeft()))
-        self.reveal.origin = rect
-        if cards.surface is not None:
-            cards.surface.suspend()
 
     def back(self):
         if self.detail is None or self.currentIndex() == 0:
             return
         self.detail.entrance.finish()
-        self.detail.clearMask()
         animate = self.isVisible() and fx.anim_scale() > 0
         layer = self.reveal
-        if animate:
+        if animate and layer.isHidden():
             search = getattr(self.detail, "_search_panel", None)
             if search is not None and search.cards.isVisible() and search.cards.surface is not None:
                 search.cards.surface.suspend()
-            from ui.qt_main.popup_backdrop import page_snapshot
-            layer.detail = page_snapshot(self.detail)
-            layer.cards = None
-            if layer.isHidden():
-                layer.progress = 1.
+            layer.detail = layer.snapshot(self.detail)
+            # 切回列表之前暂停，避免第一帧原生子窗先于淡入出现。
+            if self.host.cards.surface is not None:
+                self.host.cards.surface.suspend()
         self.setCurrentIndex(0)
         self.host.cards.setFocus(QtCore.Qt.OtherFocusReason)
         if animate:
-            self._prepare_cards(self.host.cards)
+            if layer.cards is None:
+                layer.cards = layer.snapshot(self.widget(0))
             layer.play(False)
         else:
             self.finish()
 
     def finish(self):
+        if self.reveal is None:
+            return
         self.reveal.anim.stop()
         self.reveal.hide()
         self.reveal.cards = self.reveal.detail = None
         entering, self._entering_cards = self._entering_cards, None
         if self.currentIndex() == 1 and self.detail is not None:
-            self.detail.clearMask()
+            self.detail.banner.defer_rise(False)
             if entering is not None and entering.surface is not None:
                 entering.surface.resume()
         if self.currentIndex() == 0 and self.detail is not None:
@@ -2983,7 +2979,7 @@ class DetailStack(QtWidgets.QStackedWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if hasattr(self, "reveal") and not self.reveal.isHidden():
+        if self.reveal is not None and not self.reveal.isHidden():
             self.finish()
 
     def hideEvent(self, event):
@@ -3091,7 +3087,7 @@ class DetailDialog(QtWidgets.QDialog):
         attach(self, manual=back is not None)
         self._item = it
         if back:
-            # 初次展开只构造可见内容。联网控件等用户切到第二页时再初始化。
+            # 初次进入只构造可见内容。联网控件等用户切到第二页时再初始化。
             self._search_tab = QtWidgets.QWidget()
             self.tabs.addTab(self._search_tab, tr("🌐 联网搜索"))
             self.tabs.currentChanged.connect(self._load_search)
@@ -4058,7 +4054,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         if fx.anim_scale():
             self.search_bar.show()
             self.search_bar.start()
-        if initial:
+        if initial and not self._refresh_card_slide():
             self.entrance.refresh()
 
     def _停止搜索动画(self):
@@ -4150,14 +4146,17 @@ class OnlineSearchDialog(QtWidgets.QDialog):
                 tr("没有找到相关模组%s，换个关键词试试。")
                 % (tr("（当前只看 %s）") % 过滤 if 过滤 else ""))
             self.stack.setCurrentWidget(self.placeholder)
+            self._refresh_card_slide()
             return
         self.stack.setCurrentWidget(self.cards)
         self.cards.scrollToTop()
-        self.card_delegate.reveal()
         extra = self._match_summary()
         过滤 = self.model.filter_text()
         前缀 = tr("（已按 %s 过滤）") % 过滤 if 过滤 else ""
         self.status.setText(tr("找到 %d 个结果。%s%s 版本/下载链接加载中…") % (n, extra, 前缀))
+        # 外层正在淡入时直接截取完整结果，避免截到首屏行入场的透明起点。
+        if not self._refresh_card_slide():
+            self.card_delegate.reveal()
         pool = QtCore.QThreadPool.globalInstance()
         for i, r in enumerate(self.model.rows):
             if r.get("project_id"):
@@ -4206,6 +4205,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
             self.status.clear()
             self.placeholder.message.setText("❌ %s" % msg)
             self.stack.setCurrentWidget(self.placeholder)
+        self._refresh_card_slide()
 
     def _match_summary(self):
         summary = mod_identify.match_summary(self.model.rows)
@@ -4287,6 +4287,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         self._project = ProjectPage(hit, self._result_filters, item.icon_path, self.theme, self)
         self._project.back.connect(self._project_closed)
         self._project.descriptionReady.connect(self.entrance.refresh)
+        self._project.descriptionReady.connect(self._refresh_card_slide)
         self._project.tabs.currentChanged.connect(self.entrance.finish)
         self._project.body.verticalScrollBar().valueChanged.connect(self._scroll_started)
         self.pages.addWidget(self._project)
@@ -4299,11 +4300,16 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         if self.entrance.isVisible() and self.sender().isVisible():
             self.entrance.finish()
 
-    def _navigate(self, direction):
-        # 内嵌时一并切换外层标签和返回列表按钮。独立窗口只覆盖当前页面。
+    def _refresh_card_slide(self):
         outer = self.entrance.parentWidget()
-        if isinstance(outer, DetailStack) and outer.reveal.isVisible():
-            # 缓存命中可能早于卡片展开完成；保留外层过渡，不再叠一层快照。
+        if isinstance(outer, DetailStack) and outer.reveal.isVisible() and self.isVisible():
+            outer.reveal.refresh_detail()
+            return True
+        return False
+
+    def _navigate(self, direction):
+        # 缓存命中可能早于外层侧滑完成，此时只替换前景，不叠加内层动画。
+        if self._refresh_card_slide():
             return
         target = self._navigation or self.pages.currentWidget()
         self.entrance.play(target, direction, self.theme["bg"], surface=self.cards.surface)

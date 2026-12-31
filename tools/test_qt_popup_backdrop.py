@@ -317,7 +317,15 @@ class PopupTests(unittest.TestCase):
         pages = big.pages
         with patch.object(OnlineSearchDialog, "search"), patch("utils.fx.anim_scale", return_value=1):
             detail = pages.open_item(0, None)
-            self.assertEqual(corners(pages.reveal.cards.toImage()), [0] * 4)
+            layer = pages.reveal
+            self.assertEqual(corners(layer.cards.toImage()), [0] * 4)
+            self.assertEqual(corners(layer.detail.toImage()), [0] * 4)
+            layer.anim.setCurrentTime(105)
+            self.assert_corner_matches(big, layer)
+            # 红蓝分界处的顶边是透明的。检查这里能发现整张壁纸跟随详情侧滑。
+            bg = big._popup_bg.pixmap.toImage()
+            point = C.QPoint(bg.width() // 2, 1)
+            self.assertEqual(big.grab().toImage().pixelColor(point), bg.pixelColor(point))
             pages.finish()
             detail.tabs.setCurrentIndex(1)
             search = detail._search_panel
@@ -336,7 +344,10 @@ class PopupTests(unittest.TestCase):
             self.assertIsNone(search._popup_bg.pixmap)
             self.assertIsNone(detail._popup_bg.pixmap)
             pages.back()
-            self.assertEqual(corners(pages.reveal.detail.toImage()), [0] * 4)
+            self.assertEqual(corners(layer.detail.toImage()), [0] * 4)
+            layer.anim.setCurrentTime(105)
+            self.assert_corner_matches(big, layer)
+            self.assertEqual(big.grab().toImage().pixelColor(point), bg.pixelColor(point))
             pages.finish()
             self.bd.set_path("")
             self.assertTrue(pages.autoFillBackground())

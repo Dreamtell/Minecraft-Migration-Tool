@@ -205,13 +205,27 @@ class ModBanner(QtWidgets.QWidget):
         self.setFixedHeight(110)
         self._landscape = None
         self._rise = 1.0
+        self._deferred = False
         self._anim = FrameAnim(self)
         self._anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
         self._anim.valueChanged.connect(self._step)
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._start_rise()
+
+    def defer_rise(self, deferred):
+        """详情侧滑期间展示日月的起点，交还实时页面时再起播。"""
+        if self._deferred != deferred:
+            self._deferred = deferred
+            if self.isVisible():
+                self._start_rise()
+
+    def _start_rise(self):
         self._anim.stop()
+        if self._deferred:
+            self._step(0.)
+            return
         duration = min(280, fx.ms(260, floor=0))
         if duration:
             self._anim.setDuration(duration)
