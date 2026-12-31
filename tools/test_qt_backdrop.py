@@ -203,12 +203,19 @@ class BackdropTest(unittest.TestCase):
             self.assertEqual(ed.styleSheet(), "", name)
 
     def _prepare_log_viewport(self):
-        # 高缩放下离屏虚拟屏幕可能只剩 400×400，零高度视口会采到面板之外。
+        # 高缩放下主窗口可纵向滚动，取色前把日志面板完整移入截图范围。
         w = self.win
         self.addCleanup(w.resize, w.size())
         w.resize(w.size().expandedTo(QtCore.QSize(1024, 820)))
         pump(60)
-        self.assertGreater(w.log_text.viewport().height(), 20)
+        bar = w._main_scroll.verticalScrollBar()
+        self.addCleanup(bar.setValue, bar.value())
+        # ensureWidgetVisible 对文本框只保证光标可见，采样需要完整的日志区域。
+        bar.setValue(bar.maximum())
+        pump(40)
+        vp = w.log_text.viewport()
+        self.assertGreater(vp.height(), 20)
+        self.assertTrue(w.rect().contains(QtCore.QRect(vp.mapTo(w, QtCore.QPoint()), vp.size())))
 
     def test_log_contrast_survives_switching_over_bright_and_dark_images(self):
         from ui.qt_main.accent import _contrast

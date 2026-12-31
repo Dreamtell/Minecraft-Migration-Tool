@@ -1087,6 +1087,36 @@ class PageHintTests(_WinBase):
         self.assertEqual(len(warns), 1)
         self.assertIn("覆盖目标 config 中的同名文件", warns[0])
 
+    def test_config_empty_hint_shows_a_relative_path(self):
+        hint = next(h for h in self.w._empty_hints if h.editor is self.w.config_text)
+        self.assertIn("jei/jei.toml", hint.text())
+        self.assertNotIn("config/", hint.text())
+
+    def test_all_empty_hints_fit_after_shrinking_and_restoring_the_window(self):
+        w = self.w
+        for width, height in ((1000, 1002), (720, 720), (1000, 1080)):
+            w.resize(width, height)
+            pump(30)
+            for i, editor in enumerate((w.mod_text, w.config_text, w.extra_text)):
+                with self.subTest(size=w.size(), page=i):
+                    w.tabs.setCurrentIndex(i, animate=False)
+                    editor.clear()
+                    pump(15)
+                    hint = next(h for h in w._empty_hints if h.editor is editor)
+                    self.assertTrue(hint.isVisible())
+                    self.assertGreater(hint.width(), 0)
+                    needed = hint.heightForWidth(hint.width())
+                    self.assertGreater(needed, 0)
+                    self.assertGreaterEqual(hint.height(), needed)
+                    self.assertTrue(editor.viewport().rect().contains(hint.geometry()))
+                    text_rect = QtCore.QRect(hint.mapTo(w, QtCore.QPoint()),
+                                             QtCore.QSize(hint.width(), needed))
+                    self.assertTrue(w.rect().contains(text_rect))
+                    editor.setPlainText("example")
+                    self.assertTrue(hint.isHidden())
+                    editor.clear()
+                    self.assertTrue(hint.isVisible())
+
     def test_labels_are_recolored_when_the_theme_switches(self):
         warn = self.labels("list_warning")[0]
         hint = self.labels("list_hint")[0]
@@ -1101,6 +1131,25 @@ class PageHintTests(_WinBase):
         self.assertTrue(extra_page.isAncestorOf(self.w._conflict_seg))
         mod_page = self.w.tabs.widget(self.w._mod_tab_index)
         self.assertFalse(mod_page.isAncestorOf(self.w._conflict_seg))
+
+
+class EnglishListTests(_WinBase):
+    def setUp(self):
+        from utils import i18n
+
+        self.addCleanup(i18n.set_language_qt, i18n.language())
+        self.addCleanup(i18n.uninstall)
+        cfg = {"language": "en", "theme": "dark", "net_float_on": False}
+        with mock.patch("ui.qt_main.window.load_raw_config", return_value=cfg):
+            super().setUp()
+
+    def test_config_hint_and_both_instance_diagnostic_links(self):
+        hint = next(h for h in self.w._empty_hints if h.editor is self.w.config_text)
+        self.assertIn("One relative path per line", hint.text())
+        self.assertIn("jei/jei.toml", hint.text())
+        self.assertNotIn("config/", hint.text())
+        for link in (self.w.crash_link, self.w.target_crash_link):
+            self.assertEqual(link.text(), "Diagnose crashes for this instance ›")
 
 
 class TrayNoticeTests(_WinBase):

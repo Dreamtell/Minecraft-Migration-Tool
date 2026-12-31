@@ -184,8 +184,8 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "从变更日志导入（含 Updated）": "Import from changelog (Updated)",
     "每行一个 .jar 文件名（可从更新日志导入，点「添加模组」，或直接拖进来）":
         "One .jar per line (import from a changelog, pick with 'Add mods', or drag jars / a whole mods folder in)",
-    "每行一个相对路径，格式: config/<路径>（可从整合包复制，或点「添加配置」）":
-        "One relative path per line (config/<path>): copy from a pack, or pick with 'Add configs'",
+    "每行一个相对路径，例如 jei/jei.toml。省略最外层的 config 目录。":
+        "One relative path per line, e.g. jei/jei.toml. Leave out the top-level config folder.",
     "每行一个相对路径，如 options.txt（可从整合包复制，或点「添加文件」）":
         "One relative path per line, e.g. options.txt (copy from a pack, or pick with 'Add files')",
     "放大查看": "Big view",
@@ -2495,6 +2495,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "No log folder yet — opened the instance folder instead: {0}",
     "⚠ 目录不存在：{0}":
         "⚠ Folder not found: {0}",
+    "诊断这个实例的崩溃 ›": "Diagnose crashes for this instance ›",
     "先选择旧版整合包路径":
         "Choose the old modpack path first",
     "先选择新版整合包路径":

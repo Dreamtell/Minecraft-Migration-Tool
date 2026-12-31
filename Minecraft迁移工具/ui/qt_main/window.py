@@ -37,11 +37,12 @@ from ui.qt_main.settings_widgets import SegmentedControl, _c, _mix, _fg_on
 from ui.qt_main.main_tabs import MainTabs, _Bar as _TabBarTypes
 from ui.qt_main.bottom_bar import BottomBar, platform_status
 from ui.qt_main.list_progress import ListProgress
+from ui.qt_main.smooth import SmoothScrollArea
 from ui.qt_main.log_motion import LogMotion
 from ui.qt_big_view import _SmoothWheel
 from utils import i18n
 from utils import fx
-from ui.qt_win import fit_window
+from ui.qt_win import SCREEN_MARGIN, fit_window
 from utils.i18n import tr, trp
 
 # 迁移前自检弹窗换成自绘卡片(ui/qt_main/precheck.py)。migration.py 不归本文件改，
@@ -61,6 +62,74 @@ def _btn_row_gap():
     也是 int(round(...)) 落地的）。
     """
     return int(round(tk(10)))
+
+
+class _MainContent(QtWidgets.QWidget):
+    """整页可滚动时，按折行后的最小高度分配空间，日志仍可收缩。"""
+
+    def heightForWidth(self, width):
+        return max(self.minimumSizeHint().height(), self.layout().minimumHeightForWidth(width))
+
+
+class _ListButtonStrip(QtWidgets.QScrollArea):
+    """按钮按原尺寸排成一行，只有实际宽度不够时才为横向滚动条留位置。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.setFocusPolicy(QtCore.Qt.NoFocus)
+        self.setWidgetResizable(True)
+        self.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        host = QtWidgets.QWidget()
+        self.row = QtWidgets.QHBoxLayout(host)
+        self.row.setContentsMargins(0, 0, 0, 0)
+        self.row.setSpacing(_btn_row_gap())
+        self.setWidget(host)
+        host.setAutoFillBackground(False)
+        self.viewport().setAutoFillBackground(False)
+        self.horizontalScrollBar().setSingleStep(24)
+        self.horizontalScrollBar().setStyleSheet("""
+            QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px 0; }
+            QScrollBar::handle:horizontal { background: rgba(112, 137, 164, 150); min-width: 32px;
+                                           border-radius: 3px; }
+            QScrollBar::handle:horizontal:hover { background: palette(highlight); }
+            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
+            QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: transparent; }
+        """)
+
+    def page_width(self):
+        margins = self.parentWidget().layout().contentsMargins()
+        return self.row.minimumSize().width() + margins.left() + margins.right()
+
+    def minimumSizeHint(self):
+        return QtCore.QSize(0, max(self.row.minimumSize().height(), int(round(tk(30)))))
+
+    def sizeHint(self):
+        return self.minimumSizeHint()
+
+    def heightForWidth(self, width):
+        """横条单独占一行，不能挤掉按钮。"""
+        height = self.minimumSizeHint().height()
+        if width < self.row.minimumSize().width():
+            height += self.horizontalScrollBar().sizeHint().height()
+        return height
+
+    def hasHeightForWidth(self):
+        return True
+
+    def wheelEvent(self, event):
+        bar = self.horizontalScrollBar()
+        if not bar.maximum():
+            event.ignore()
+            return
+        pixels = event.pixelDelta()
+        if pixels.isNull():
+            # 交给 Qt 处理滚轮步长、高分辨率角度累积和滚动边界。
+            bar.event(event)
+            return
+        before = bar.value()
+        bar.setValue(before - (pixels.x() or pixels.y()))
+        event.setAccepted(bar.value() != before)
 
 
 class ListEdit(_SmoothWheel, QtWidgets.QTextEdit):
@@ -236,9 +305,9 @@ class LogEdit(_SmoothWheel, QtWidgets.QTextEdit):
             self.resize(self.width(), height)
             self.updateGeometry()
 
-    def minimumSizeHint(self):
-        # 让布局预留目标高度。小屏幕实在放不下时，编辑器仍能和总览条一起缩小。
-        size = super().minimumSizeHint()
+    def sizeHint(self):
+        # 目标高度是首选值。空间紧张时允许日志和总览一起缩到编辑器的自然下限。
+        size = super().sizeHint()
         if self._target_height is not None:
             size.setHeight(self._target_height)
         return size
@@ -631,11 +700,6 @@ class QtMainWindow(QtWidgets.QMainWindow):
         # 信号的接收者是 self(主线程的 QObject),所以默认 AutoConnection 会排队到主线程
         self._scan_done.connect(self._show_diff_result)
         self._scan_failed.connect(self._on_scan_failed)
-        # 与 Tk 版同一个设计稿尺寸（ui/main_window.py 用 window_geometry(root, 1000, 1080)）。
-        # 原来这里写的是 1000x760，比 Tk 矮 320px；高度不够时清单区被压、日志只剩一点。
-        fit_window(self, 720, 700, 1000, 1080)
-        self._base_minimum_width = self.minimumWidth()
-        self._base_minimum_height = self.minimumHeight()
 
         # 加载配置
         # 老配置没有 fx_level，from_config() 原样返回；有的话按档位派生三个旧键
@@ -702,6 +766,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
 
         # UI构建
         self._build_ui()
+        # 首次居中时就计入按钮和文字的实际尺寸，之后调整窗口不重新定位。
+        fit_window(self, self.minimumWidth(), self.minimumHeight(), 1000, 1080, self.screen())
         self._theme_surface = theme_transition._RevealSurface(self)
 
         # 从配置载入清单
@@ -779,6 +845,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
         if not getattr(self, "_titlebar_done", False):
             self._titlebar_done = True          # 第一次显示时 HWND 才稳定;之后切主题再刷
             self._style_titlebar()
+            if self.windowHandle() is not None:
+                self.windowHandle().screenChanged.connect(self._schedule_constraints_recalc)
         self._schedule_constraints_recalc()
 
     def _theme_btn_label(self):
@@ -1144,11 +1212,30 @@ class QtMainWindow(QtWidgets.QMainWindow):
             self.toast(tr("⚙️ 设置已保存"), "ok", key="settings")
 
     def _build_ui(self):
-        """构建整体布局(第一阶段简化版:路径+单个清单+底栏)。"""
+        """构建主窗口，保留独立的背景层，内容在小屏幕上可纵向滚动。"""
         self._empty_hints = []
+        self._list_strips = []
         central = QtWidgets.QWidget()
         self.setCentralWidget(central)
-        layout = QtWidgets.QVBoxLayout(central)
+        outer = QtWidgets.QVBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self._main_scroll = SmoothScrollArea()
+        self._main_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self._main_scroll.setFocusPolicy(QtCore.Qt.NoFocus)
+        self._main_scroll.setWidgetResizable(True)
+        self._main_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        outer.addWidget(self._main_scroll)
+
+        content = self._main_content = _MainContent()
+        # 路径框由 _sync_path_widths 定宽。收窄时先跟随视口，避免旧宽度撑住整页。
+        content.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        layout = QtWidgets.QVBoxLayout(content)
+        self._main_scroll.setWidget(content)
+        content.setAutoFillBackground(False)
+        self._main_scroll.viewport().setAutoFillBackground(False)
+        scroll_bar = self._main_scroll.verticalScrollBar()
+        scroll_bar.setStyleSheet("QScrollBar:vertical { margin: 8px 2px; }")
+        scroll_bar.rangeChanged.connect(self._schedule_constraints_recalc)
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(8)
 
@@ -1350,7 +1437,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self.config_text = ListEdit(on_files=lambda ps: self._add_paths_to("config", ps))
         self.config_text.setObjectName("configListEdit")
         self.config_text.setPlaceholderText(
-            tr("每行一个相对路径，格式: config/<路径>（可从整合包复制，或点「添加配置」）"))
+            tr("每行一个相对路径，例如 jei/jei.toml。省略最外层的 config 目录。"))
         self.config_text.textChanged.connect(self._refresh_badges)
         config_page = self._make_list_page(
             self.config_text,
@@ -1659,25 +1746,16 @@ class QtMainWindow(QtWidgets.QMainWindow):
             self._empty_hints.append(EmptyHint(text_edit, empty_text, self.theme))
         if top_widget is not None:
             v.addWidget(top_widget)
-        v.addWidget(text_edit)
+        v.addWidget(text_edit, 1)
         # 文本框下面一条液态滚动进度条（同 Tk mw_pages:fill="x", padx=5, pady=(0,4)）。
         # 绑的是文本框自己的纵向滚动条；不足一屏时照 Tk 整条填满、不流动。
         prog = ListProgress(self.theme, page)
         prog.bind(text_edit.verticalScrollBar(), text_edit)
         v.addWidget(prog)
-        row = QtWidgets.QHBoxLayout()
-        row.setSpacing(_btn_row_gap())   # 同 Tk WrapRow:按钮之间 2×5 物理像素
-        # 按钮行单独包一层并锁住最小高度：渐变按钮的 QSS 规则把 min-height 让成 0，
-        # 主窗口高度紧张时布局会把它压到十几像素（125% 缩放下尤其明显）。
-        # Tk 的按钮高度是固定的，这里也不许挤。
-        row_host = QtWidgets.QWidget(page)
-        row_host.setMinimumHeight(int(round(tk(30))))
-        host_lay = QtWidgets.QVBoxLayout(row_host)
-        host_lay.setContentsMargins(0, 0, 0, 0)
-        host_lay.setSpacing(0)
-        host_lay.addLayout(row)
-        v.addWidget(row_host)
-        self._register_button_row(group, row, buttons, stretch_end=True)
+        strip = _ListButtonStrip(page)
+        v.addWidget(strip)
+        self._register_button_row(group, strip.row, buttons, stretch_end=True)
+        self._list_strips.append(strip)
         if legend:
             # 独立一行,不和按钮混排(「界面按钮」重排只动按钮那一排)
             leg = QtWidgets.QHBoxLayout()
@@ -1852,61 +1930,60 @@ class QtMainWindow(QtWidgets.QMainWindow):
             if edit.minimumWidth() != width:
                 edit.setFixedWidth(width)
 
-    def _update_window_constraints(self):
-        """Keep the log controls and path rows from collapsing at narrow widths.
+    def _list_page_height(self, width):
+        """MainTabs 手动摆放页面，外层布局看不到各页的最低高度。"""
+        height = 0
+        for strip in self._list_strips:
+            layout = strip.parentWidget().layout()
+            height = max(height, layout.minimumSize().height(), layout.minimumHeightForWidth(width))
+        return height
 
-        同时把**最小高度**抬到内容真正需要的高度：原来写死 680，而实测内容要 741，
-        往下拖窗口时清单区被压掉 61px（日志有固定下限，只能压清单）。屏幕放不下时
-        按可用区域的 90% 夹住，不许因为下限把窗口顶出屏幕。
-        """
+    def _update_window_constraints(self):
+        """按三页的内容设置窗口下限，小屏幕上最多占可用区域的 90%。"""
         if not hasattr(self, "_btn_rows") or "log" not in self._btn_rows:
             return
-        try:
-            # 路径行只算**固定部分**：那两个输入框由 _sync_path_widths 按当行宽度
-            # setFixedWidth，行的 minimumSize 于是跟着窗口走。直接拿它当「内容需要的
-            # 最小宽度」就是正反馈：最大化（行宽 2048）→ minW 被顶到 1400 → 还原时
-            # Qt 严格遵守 minW，只能停在 1400×1080；1400 宽下行最小宽又算成 1418，
-            # 卡死降不回去。所以先扣掉输入框当前宽度，只留这一行除输入框以外的
-            # 固定控件 + 输入框下限 160（见 _sync_path_widths 的 max(160, ...)）。
-            widths = [self._btn_rows["log"]["layout"].minimumSize().width() + 90]
-            for row, edit in ((self._source_row_layout, self.source_edit),
-                              (self._target_row_layout, self.target_edit)):
-                fixed = row.minimumSize().width() - edit.minimumWidth()
-                widths.append(max(0, fixed) + 160 + 60)
-            required = max(getattr(self, "_base_minimum_width", 720),
-                           720, min(1400, max(widths)))
-            screen = self.screen() or QtWidgets.QApplication.primaryScreen()
-            if screen is not None:
-                available_width = screen.availableGeometry().width()
-                if available_width > 0:
-                    required = min(required, max(240, round(available_width * 0.9)))
-            self.setMinimumWidth(required)
+        screen = self.screen() or QtWidgets.QApplication.primaryScreen()
+        available = screen.availableGeometry() if screen else QtCore.QRect()
+        cap_w = cap_h = float("inf")
+        if available.isValid():
+            cap_w = max(240, int(available.width() * SCREEN_MARGIN))
+            cap_h = max(160, int(available.height() * SCREEN_MARGIN))
 
-            # 最小高度 = 内容需要的高度（布局自己算出来的），并且不小于设计下限
-            need_h = 0
-            central = self.centralWidget()
-            if central is not None:
-                need_h = int(central.minimumSizeHint().height())   # QLayout 没有这个方法
-                if central.layout() is not None:
-                    need_h = max(need_h, int(central.layout().minimumSize().height()))
-            need_h = max(int(getattr(self, "_base_minimum_height", 700)), int(need_h))
-            if screen is not None:
-                available_height = screen.availableGeometry().height()
-                if available_height > 0:
-                    need_h = min(need_h, max(360, round(available_height * 0.9)))
-            if need_h > 0:
-                self.setMinimumHeight(need_h)
-        except Exception:
-            pass
+        content = self._main_content
+        margins = content.layout().contentsMargins() + self.list_area.contentsMargins()
+        padding = margins.left() + margins.right()
+        list_width = max(strip.page_width() for strip in self._list_strips) + padding
+        # 路径框由 _sync_path_widths 按窗口定宽。扣除现宽，避免最大化后无法还原。
+        widths = [720, self._log_buttons_width() + 90, list_width]
+        for row, edit in ((self._source_row_layout, self.source_edit),
+                          (self._target_row_layout, self.target_edit)):
+            fixed = row.minimumSize().width() - edit.minimumWidth()
+            widths.append(max(0, fixed) + 160 + 60)
+
+        # 先假设页面能完整显示。展开提醒时短暂出现的竖条不能反过来触发横条。
+        need_w = min(cap_w, max(widths))
+        width = max(need_w, self.width())
+        pages = self.tabs.pages
+        page_h = self._list_page_height(width - padding)
+        # 外层布局已经计入旧页高，换成刚量出的三页最大值。
+        other_h = content.heightForWidth(width) - pages.minimumHeight()
+        need_h = max(700, other_h + page_h)
+        if need_h > cap_h:
+            scrollbar = self._main_scroll.verticalScrollBar().sizeHint().width()
+            need_w = min(cap_w, max(widths) + scrollbar)
+            if max(self.height(), cap_h) < need_h:
+                page_h = self._list_page_height(max(need_w, self.width()) - padding - scrollbar)
+            need_h = cap_h
+        if pages.minimumHeight() != page_h:
+            pages.setMinimumHeight(page_h)
+            # 立即传播给外层，下轮测量时不能再算到旧页高。
+            self.tabs.layout().activate()
+            self.list_area.layout().activate()
+        self.setMinimumSize(need_w, need_h)
         self._sync_path_widths()
 
     def _schedule_constraints_recalc(self):
-        """窗口尺寸变了就重算一次最小高度。
-
-        内容需要的高度**随宽度变化**（窄窗时页签/底栏会换行、说明文字折行），构建期
-        算一次是不够的：实测同一份界面 1000 宽时需要 661，720 宽时需要 741。用 0ms
-        单次定时器合并连续的 resize，够快又不会在 resizeEvent 里改尺寸（那样会抖）。
-        """
+        """合并连续缩放与滚动条显隐引起的宽度变化，避免在 resizeEvent 里直接改尺寸。"""
         if getattr(self, "_constraints_timer", None) is None:
             t = QtCore.QTimer(self)
             t.setSingleShot(True)
@@ -1915,18 +1992,21 @@ class QtMainWindow(QtWidgets.QMainWindow):
             self._constraints_timer = t
         self._constraints_timer.start()
 
+    def _log_buttons_width(self):
+        # 日志提示会随可用宽度缩短或隐藏，不参与最小宽度计算。
+        info = self._btn_rows["log"]
+        buttons = [self._btn_widgets[key] for key in info["keys"]
+                   if not self._btn_widgets[key].isHidden()]
+        gaps = max(0, len(buttons) - 1) * info["layout"].spacing()
+        return sum(button.sizeHint().width() for button in buttons) + gaps
+
     def _update_log_hint(self):
         hint = getattr(self, "log_hint_label", None)
         row = self._btn_rows.get("log", {}).get("layout") if hasattr(self, "_btn_rows") else None
         if hint is None or row is None:
             return
         try:
-            buttons = self._btn_rows["log"]["keys"]
-            shown = [self._btn_widgets[key] for key in buttons
-                     if not self._btn_widgets[key].isHidden()]
-            widths = sum(button.sizeHint().width() for button in shown)
-            visible = len(shown)
-            available = self.width() - widths - max(0, visible - 1) * 8 - 150
+            available = self.width() - self._log_buttons_width() - 150
             long_w = hint.fontMetrics().horizontalAdvance(self._log_hint_long)
             short_w = hint.fontMetrics().horizontalAdvance(self._log_hint_short)
             if available >= long_w:
@@ -1941,7 +2021,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
             pass
 
     def _resize_log_area(self):
-        """常规窗口预留 160px，更高时分给日志 45% 的增量。"""
+        """日志首选 160px，高窗再分得 45% 的增量，矮窗可让出空间给清单。"""
         log = getattr(self, "log_text", None)
         if log is None:
             return
@@ -2372,6 +2452,9 @@ class QtMainWindow(QtWidgets.QMainWindow):
             self._press_origin = obj
             QtCore.QTimer.singleShot(0, self._clear_press_origin)
             self._on_real_press(obj)
+        elif kind == QtCore.QEvent.LayoutRequest and obj is self._main_content:
+            # 页高、提醒条等的变化要等布局更新后才反映在内容的最小高度里。
+            self._schedule_constraints_recalc()
         elif kind == QtCore.QEvent.Polish and isinstance(obj, QtWidgets.QMenu):
             from ui.qt_main.popup_backdrop import prepare_menu
             prepare_menu(obj)

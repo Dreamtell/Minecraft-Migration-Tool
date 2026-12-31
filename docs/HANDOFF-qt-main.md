@@ -193,12 +193,15 @@ Qt 不可用时显示原生提示并退出，外层 finally 释放锁。重启�
 从 `QtMainWindow._build_ui()` 看控件实际加入布局的顺序。日志组先创建，稍后才加入布局。
 
 1. **顶栏和声明**　崩溃诊断 `RadarGradientButton`、区块管理、设置、深浅主题切换。下方是 `look.WarningBanner`。
-2. **实例和存档**　源目录、目标目录、存档名使用 `RoundedLineEdit`。源路径卡还可通过 `make_crash_link()` 诊断当前实例。`_update_world_status()` 检查源实例的 `saves/`。
+2. **实例和存档**　源目录、目标目录、存档名使用 `RoundedLineEdit`。源、目标路径卡都通过 `make_crash_link()` 诊断对应实例，英文文案见 `utils/i18n.py`。`_update_world_status()` 检查源实例的 `saves/`。
 3. **清单**　`edit_switch`、`PackWarningBar`、`MainTabs` 和三页文本框。页签右侧的更新提醒、还原清单和应用记录见第 16 节。
 4. **操作行**　左侧为模拟运行与覆盖选项，右侧为查看历史和 `FlipButton` 开始迁移按钮。`_register_button_row()` 登记能在设置中显隐和排序的按钮。
 5. **执行日志**　工具栏、`LogEdit`、`LogOverview` 及打开完整日志的入口，见第 5 节。
 6. **底栏**　`BottomBar` 提供网络状态、曲线、置顶和消息中心。单击平台状态或双击小曲线打开延迟窗口，铃铛或 `Ctrl+M` 打开消息中心。
 
+- `_update_window_constraints()` 按三页中最宽的按钮行、路径行和日志工具栏计算最小宽度，按折行后的内容计算最小高度。路径框只计入下限，避免最大化后无法还原。
+  初始尺寸和最小尺寸沿用 `ui/qt_win.py` 的屏幕可用区域 90% 上限。高度仍不足时，`_main_scroll` 允许纵向滚动 `_MainContent`，背景留在原位。
+  回归见 `tools/test_qt_update_fixes.py` 的 `WindowSizingTests`。
 - `BottomBar` 高 30。左侧是 `net_badge` 状态胶囊、`SparkLine` 延迟曲线和置顶按钮，右侧是消息铃铛。
   声明 `decl` 优先居中，空间不足时在两侧控件之间换行。状态、未读数或窗口宽度变化都会触发重新定位。
   `set_network_status()` 展示 Modrinth、CurseForge 的连接探测结果。配置中转时探测对应中转主机。
@@ -232,8 +235,9 @@ Qt 不可用时显示原生提示并退出，外层 finally 释放锁。重启�
 
 - `main_tabs.py` 的 `MainTabs` 管理三个页面。按 `window.py` 的 `_list_pages()` 顺序，模组、配置、其它文件的索引为 0、1、2。`_on_tab_changed()` 更新 `self.config["list_tab"]`。
 - `_make_list_page()` 组装单页。`EmptyHint` 接管占位提示，`ListProgress.bind()` 绑定文本框和纵向滚动条，不足一屏时填满整条。详见 `tools/test_qt_list_progress.py`。
-- **配置路径已知问题。** v6 的清单空白提示写着 `config/<路径>`，与页面说明和执行逻辑不一致。`window.py` 的 `_migration_lists()` 传递相对路径，`core/list_check.py` 和 `core/migration_plan.py` 都以源 `config/` 为基准。例见[清单填写](../README.zh-CN.md#基本流程)。修正提示时同步检查 `utils/i18n.py`、空清单显示、检查存在和模拟运行。
+- **配置清单使用相对路径。** `window.py` 的 `_migration_lists()` 按行传递路径，`core/list_check.py` 和 `core/migration_plan.py` 都以源实例的 `config/` 为基准。中英文空清单提示和[清单填写](../README.zh-CN.md#基本流程)都用 `jei/jei.toml` 作示例。修改提示时同步更新 `utils/i18n.py`，用 `tools/test_qt_main_input_parity.py` 的 `PageHintTests` 验证三页提示，`EnglishListTests` 检查英文示例和两处诊断入口。
 - 配置页显示图例。其它文件页的 `_make_conflict_row()` 选择同名文件覆盖或跳过。每页按钮由 `_register_button_row()` 登记到「设置 → 按钮布局」。
+- `_ListButtonStrip` 保持单排。屏幕容不下全部按钮时，可在按钮上滚动滚轮、使用触控板或拖动横条，编辑区保持原位。`_list_page_height()` 统一取三页所需高度的最大值，给说明、操作按钮和空白提示留出空间。
 - `_Bar` 绘制页签并处理右侧入口的单击或长按。`setCurrentIndex()` 通过 `_Pages.show_page()` 切页，`_SnapSlide` 负责快照过渡。时长由 `SLIDE_MS` 和 `PAGE_MS` 控制，悬停反馈另按特效档位处理。
 - 修改切页逻辑时，一起验证首次显示、快速连续切换、带视频背景时的透明边缘和动画期间第一格滚轮。输入交接见第 10 节。
 
@@ -246,8 +250,7 @@ Qt 不可用时显示原生提示并退出，外层 finally 释放锁。重启�
   `set_theme()` 在换肤截图前立即重画轨道。宽窄模式、视口尺寸或文档修订号变化时先补排版，
   避免快速翻到等长的另一页时沿用上页的错误标记。
   视口框优先取显式 `accent`，通常使用随主题调整的 `card_sel_bar`。
-- 主日志通过 `LogEdit.set_target_height()` 和 `minimumSizeHint()` 预留空间。小屏幕上布局可以压缩编辑器，
-  保持与总览条等高。固定编辑器高度会让末行落到父容器的裁剪区外。空间不足时，展开日志优先保留翻页按钮。
+- 主日志通过 `LogEdit.set_target_height()` 和 `sizeHint()` 提供首选高度。小屏幕上日志和总览条一起缩短，给清单留出空间。固定编辑器高度会让末行落到父容器的裁剪区外。空间不足时，展开日志优先保留翻页按钮。
 - `window.py` 的 `log()` 先用 `secrets.redact()` 脱敏，再将内容传给会话日志和 `SmartLog`。检查缺行时先区分磁盘记录、分组折叠和文本框裁剪。
 - `SmartLog` 将连续的模拟复制和覆盖合并为一组，满三条折叠，摘要分别计数。
   其他操作、警告和错误会断开分组。展开、放大窗和会话日志保留原始顺序及每条操作。
