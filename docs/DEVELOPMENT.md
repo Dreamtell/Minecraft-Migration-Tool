@@ -17,11 +17,11 @@ Minecraft Migration Tool 是一个 Windows 桌面应用。它把模组、配置�
 - Windows 10 或 Windows 11
 - Python 3.12
 - Git
-- Qt 功能需要 PySide6。仓库根目录的 `_qt/` 可以作为便携安装目录，但它不进 Git。
+- 需要完整 PySide6。依赖以 [requirements.txt](../requirements.txt) 为准。`ui/qt_main/__init__.py` 也会查找产品目录和仓库根的 `_qt/` 便携安装，便携目录不进 Git。
 
 ### 安装依赖
 
-在仓库根目录执行
+以下命令从仓库根执行。先用 `python -V` 确认是 Python 3.12。
 
 ```powershell
 python -m venv .venv
@@ -34,22 +34,16 @@ python -m pip install -r requirements.txt
 `Pillow` 用于图像处理，`numpy`、`nbtlib`、`lz4` 和 `xxhash` 用于区块功能。
 `winotify` 用于 Windows 通知；没有 `murmurhash2` 时，CurseForge 指纹改由 Python 分块计算。
 
-直接运行源码前先切换到产品目录
-
-```powershell
-Set-Location .\Minecraft迁移工具
-python app.py
-```
-
-Qt 无法加载时会显示原生错误提示并退出。检查当前 Python 是否能导入完整组件：
+除启动分流与实验台一节外，下列命令都从**仓库根**执行。先检查实际加载的 Qt 组件，再启动主程序。Qt 初始化失败时排查依赖和系统错误提示。
 
 ```powershell
 python -c "import PySide6; from PySide6 import QtMultimedia, QtQml, QtQuick; print(PySide6.__file__)"
+python .\Minecraft迁移工具\app.py
 ```
 
 ## 启动分流
 
-`Minecraft迁移工具/app.py` 在导入大部分项目模块之前处理内部参数。常见入口如下
+本节从产品目录运行。先在仓库根执行 `Push-Location .\Minecraft迁移工具`，结束后用 `Pop-Location` 返回。带 `--` 的条目是程序内部调用，排查普通启动请使用第一行。
 
 | 入口 | 用途 | 注意事项 |
 | --- | --- | --- |
@@ -57,9 +51,20 @@ python -c "import PySide6; from PySide6 import QtMultimedia, QtQml, QtQuick; pri
 | `python app.py --wait-for-instance` | 等待旧实例退出 | 重启时内部使用 |
 | `python app.py --splash-child` | 独立 Qt 闪屏进程 | 只负责闪屏，不创建主窗口 |
 | `python app.py --crash-analyse` | 崩溃分析子进程 | 由诊断窗口调用，避免分析任务阻塞界面 |
-| `python -m ui.qt_main` | Qt 主界面的模块入口 | 适合单独做 Qt 启动排查 |
+| `python -m ui.qt_main` | 单独预览主窗口 | 复用字体、闪屏和背景。跳过正式入口的单实例、托盘、语言初始化和重启接线 |
 
-修改 `app.py` 的导入顺序时要特别谨慎。高 DPI 初始化、诊断分流、闪屏分流、单实例锁和 Qt 导入之间存在顺序约束。打包后的 multiprocessing 子进程还会重放入口，因此 `freeze_support()` 和参数分流不能随意后移。
+`freeze_support()` 先接管打包后的多进程子进程。诊断分流在 DPI 初始化之前，闪屏分流在其后。正常路径才获取单实例锁并调用 `ui.qt_main.app_qt.run()`。源代码和发行版共用当前 Windows 账户的锁，即使指定了不同配置，第二次启动也可能唤回原窗口。验证启动或重启前请先从托盘退出已有实例。
+
+### 独立动效实验台
+
+在产品目录按需运行其中一条，关闭演示窗口后再运行另一条。
+
+```powershell
+python -m ui.qt_main.background_fx_demo
+python -m ui.qt_main.buttons_fx_demo
+```
+
+两者分别演示交互背景和按钮反馈。用 `--help` 查看场景、变体和截图选项。实验台中的效果不代表正式设置已提供相应选项。对应的离屏测试见下文[按范围运行](#按范围运行)。
 
 ## 目录职责
 
@@ -88,15 +93,15 @@ tools/
 
 | 变量 | 作用 |
 | --- | --- |
-| `MCTOOL_CONFIG` | 指定配置文件路径 |
+| `MCTOOL_CONFIG` | 配置 JSON 文件的完整路径。迁移日志、档案、消息、图标和诊断快照跟随其父目录 |
 | `MCTOOL_LANG` | 临时覆盖语言，可设为 `zh` 或 `en` |
-| `MCTOOL_UI_SCALE` | 固定界面缩放，适合测试布局 |
+| `MCTOOL_UI_SCALE` | 覆盖设计稿尺寸换算，实际屏幕缩放和设备像素比仍由系统与 Qt 决定 |
 | `MCTOOL_SECRET_FILE` | 指定 CurseForge 密钥文件 |
 | `MCTOOL_CURSEFORGE_KEY` | 运行时提供 CurseForge 密钥 |
 | `MCTOOL_CF_KEY` | 打包脚本使用的开发者密钥注入变量，仅在明确设置时生效 |
 | `MCTOOL_CF_PROXY_URL` | Cloudflare 中转地址（Worker 网址，如 `https://xxx.workers.dev`），与 `MCTOOL_CF_PROXY_TOKEN` 配对使用；运行时或打包注入时生效 |
 | `MCTOOL_CF_PROXY_TOKEN` | 中转 APP_TOKEN，须与 Worker 上配置的 `APP_TOKEN` 一致；也可写进密钥文件的 `curseforge_proxy_url` / `curseforge_proxy_token` 字段 |
-| `DSH_NO_QT_SPLASH=1` | 禁用独立 Qt 闪屏，改用进程内闪屏 |
+| `MCTOOL_UI_GPU` | 启动前设 `0` 关闭或 `1` 优先使用 GPU，未设置则读取 `ui_gpu`。硬件不可用时允许回退 |
 
 ### CurseForge 连接和构建
 
@@ -117,6 +122,8 @@ tools/
 4. 默认防护在每个 Worker 实例内按来源 IP 和自然分钟计数，每分钟允许 240 次通过鉴权的请求，最多保留 2048 个地址。实例重建、分流或记录淘汰都会影响计数。生产环境可配置名为 `RATE_LIMITER` 的 Cloudflare 限流绑定，启用后采用绑定的策略。轮换 APP_TOKEN 时须同步客户端和含内置中转的构建。
 5. 离线验证使用 `node --test tools/curseforge_proxy/worker.test.mjs` 和 `python tools/run_all.py curseforge identify settings_parity qt_mod_style search_icons`。搜索按 [官方枚举](https://docs.curseforge.com/rest-api/) 的 `TotalDownloads=6` 降序请求。仅筛选加载器时用 `modLoaderTypes`，同时指定游戏版本时用 `modLoaderType`。
 
+### 本地文件与配置写入
+
 以下文件属于本机数据，不应提交到仓库
 
 - `~/.minecraft_migrate_config.json`
@@ -126,19 +133,28 @@ tools/
 
 图像和视频生成配置必须在运行时从用户主目录或环境变量读取。仓库内的源码、测试、文档和提交记录都不能包含 API Key 或接口域名。处理配置问题时也不要把完整密钥复制到日志或截图中。
 
-配置键按 `core/config_schema.py` 的所有权划分。主窗口只合并 `QT_RENDERED_KEYS` 和 `QT_MEMORY_KEYS`，不写独立保存的背景、浮标坐标或历史开关。新键请同步检查设置页、主窗应用和 `tools/test_config_schema.py`。
+新增设置时，先在 [config_schema.py](../Minecraft迁移工具/core/config_schema.py) 确定谁负责写入，再检查读取默认值、设置页应用和持久化。
+
+| 写入来源 | 键组 | 例子与检查点 |
+| --- | --- | --- |
+| 主窗口保存时从控件取值 | `QT_RENDERED_KEYS` | `world`、`mod_list`、`dry_run`。同步更新 `window.py` 的 `save_config()` |
+| 运行中更新的内存配置 | `QT_MEMORY_KEYS` | `theme`、`ui_gpu`、`card_matching`。检查设置应用时是否更新 `self.config` |
+| 控件自行写盘 | `DIRECT_WRITE_KEYS` | 浮标坐标、背景路径与偏移。主窗口保存时须保留磁盘上的新值 |
+| 兼容旧配置 | `LEGACY_KEYS`、`DROPPABLE` | 退役的界面选择键保留原值。`extra_defaults` 属于一次性迁移字段 |
+
+主窗口通过 `qt_write_plan(snapshot, rendered)` 生成允许写回的字段，再用 `save_raw_config()` 合并磁盘内容。避免整份覆盖配置。运行 `python tools/run_all.py test_config_schema.py` 核对键组、写入范围和兼容性。
 
 ### 卡片后台匹配
 
-- `card_matching` 默认开启，可在「设置 → 模组平台 → 模组卡片」关闭。它和分类开关 `online_tags` 互不影响。
-- 显示模组卡片后，`core/card_match.py` 按批次向 Modrinth 查询文件摘要；未匹配项才在已配置时尝试单个 CurseForge 指纹。后台不发关键词、文件名、路径或文件内容，不请求图库、下载或版本列表。
+- `card_matching` 默认开启，可在「设置 → 模组平台 → 模组卡片」关闭。分类开关 `online_tags` 默认关闭，独立控制放大查看中的分类查询。开启后，`core/mod_search.py` 的 `fetch_categories_cached()` 优先读取缓存，需要查询时向 Modrinth 提交模组 ID 或名称。
+- 显示模组卡片后，`core/card_match.py` 按批次向 Modrinth 查询文件摘要。未匹配项才在已配置时尝试单个 CurseForge 指纹。这条匹配流程不发关键词、文件名、路径或文件内容，也不请求图库、下载或版本列表。
 - 文件签名改变、匹配不明确、未联网或关闭窗口时不跳转。手动联网搜索始终显示候选。验证：`python tools/run_all.py card_match mod_identify qt_big_view qt_card_surface`。
 
 ## 测试
 
 ### 快速检查
 
-文档或低风险 Python 改动可以先执行
+纯文档改动检查差异、相对链接和命令即可。Python 改动可先检查语法并列出测试范围。
 
 ```powershell
 python -m compileall -q .\Minecraft迁移工具
@@ -165,10 +181,18 @@ python tools/run_all.py qt -j 1
 python tools/run_all.py qt -v
 ```
 
-- 关键词会按文件名匹配，多个关键词取并集。
-- `-j 1` 适合复现动画和定时器相关问题。
-- `-v` 输出每个测试文件的结果和耗时。
-- 不指定关键词会运行仓库中的全部 `test_*.py` 文件。只有用户明确要求全仓验证或改动涉及共享层、配置兼容、迁移读写时才优先跑这一组。
+`run_all.py` 只枚举 `tools/` 下直接匹配 `test_*.py` 的文件。完整的 `test_*.py` 文件名精确匹配，其它关键词按文件名子串匹配。多个条件取并集并去重，任一条件没有命中都会报错。追加 `--list` 只列文件，`-v` 显示结果与耗时，`-j 1` 串行排障。无筛选参数时运行全仓测试。
+
+**`qt` 按文件名筛选。** 共享逻辑的测试常常不含 `qt`。按改动从下表选取补测命令，先用 `--list` 检查范围。
+
+| 改动 | 仓库根命令 |
+| --- | --- |
+| 配置兼容与设置页 | `python tools/run_all.py test_config_schema.py qt_main_settings_parity` |
+| 迁移、备份、回滚和历史 | `python tools/run_all.py test_migration_regressions.py test_history_integrity.py qt_main_history_parity` |
+| 模组匹配、图标与卡片 | `python tools/run_all.py card_match mod_identify search_icons qt_big_view qt_card_surface` |
+| 崩溃日志选择 | `python tools/run_all.py test_crash_selection.py` |
+| 存档区块读写与窗口 | `python tools/run_all.py mca qt_chunk` |
+| 交互背景和按钮实验台 | `python tools/run_all.py qt_background_fx_demo qt_buttons_fx_demo` |
 
 ### 测试环境建议
 
@@ -185,12 +209,31 @@ python tools/run_all.py qt
 
 ### 启动时弹语言选择或读取了错误配置
 
-检查 `MCTOOL_CONFIG` 是否指向一个已存在且包含至少 `language` 的 JSON 文件。测试时可使用
+正式入口检查配置中是否已有 `language`。单独设置 `MCTOOL_LANG` 可能仍会出现首次选择框。以下 PowerShell 示例在仓库根通过临时目录验证路径与语言，退出后自动清理，环境变量只在 Python 子进程内生效。
 
 ```powershell
-$env:MCTOOL_CONFIG = "$pwd\\_dctest\\config.json"
-$env:MCTOOL_LANG = "zh"
+Push-Location .\Minecraft迁移工具
+@'
+import json, os, subprocess, sys, tempfile
+from pathlib import Path
+
+with tempfile.TemporaryDirectory(prefix="mct-probe-") as tmp:
+    cfg = Path(tmp) / "config.json"
+    cfg.write_text(json.dumps({"language": "zh", "splash": False}), encoding="utf-8")
+    env = dict(os.environ, MCTOOL_CONFIG=str(cfg), MCTOOL_LANG="zh",
+               MCTOOL_SECRET_FILE=str(cfg.with_name("secret.json")))
+    for name in ("MCTOOL_CURSEFORGE_KEY", "MCTOOL_CF_KEY",
+                 "MCTOOL_CF_PROXY_URL", "MCTOOL_CF_PROXY_TOKEN"):
+        env.pop(name, None)
+    check = ("import os; from utils.config import CONFIG_FILE, load_raw_config; "
+             "assert str(CONFIG_FILE) == os.environ['MCTOOL_CONFIG']; "
+             "assert load_raw_config()['language'] == 'zh'; print('OK')")
+    subprocess.run([sys.executable, "-B", "-c", check], env=env, check=True)
+'@ | python -
+Pop-Location
 ```
+
+预期输出 `OK`。要用相同环境手动看主窗口，可将子进程参数改为 `[sys.executable, "-B", "app.py"]`，保留 `env` 和 `check=True`。退出时从托盘结束该实例。临时配置不改变单实例锁、用户主目录下的分类缓存或致命错误日志，详见[本地数据与日志](../README.zh-CN.md#本地数据与日志)。
 
 ### Qt 窗口无法打开
 
@@ -202,14 +245,19 @@ $env:MCTOOL_LANG = "zh"
 
 ### Windows 缩放后布局异常
 
-先用固定缩放复现
+先固定设计稿换算，复现后清理本次设置或恢复旧值。
 
 ```powershell
-$env:MCTOOL_UI_SCALE = "1.25"
-python tools/run_all.py qt_main
+$previousScale = $env:MCTOOL_UI_SCALE
+try {
+    $env:MCTOOL_UI_SCALE = "1.25"
+    python tools/run_all.py qt_main
+} finally {
+    $env:MCTOOL_UI_SCALE = $previousScale
+}
 ```
 
-涉及物理像素输入框、圆角绘制、背景图或窗口几何时，同时检查主窗口和对应子窗。高 DPI 初始化必须发生在创建任何窗口之前。
+检查分数缩放的描边和圆角时，还要在目标显示器上核对实际设备像素比，保留未缩放的原始截图，同时检查主窗口和对应子窗。高 DPI 初始化必须发生在创建任何窗口之前。
 
 ### 迁移任务或扫描任务卡住
 
@@ -217,10 +265,17 @@ python tools/run_all.py qt_main
 
 ## 打包
 
-打包入口是仓库根目录的 `打包_命令行.bat`。修改打包相关内容前先关闭正在运行的 `app.exe`，再清理旧的 `dist/app`。Qt 打包需要可用的 PySide6 和多媒体插件。
+仓库根的 `打包_命令行.bat` 使用 `py -3.12`，可能和激活的虚拟环境不同。先比较两条命令输出的解释器路径。若依赖缺失，用 `py -3.12 -m pip install -r requirements.txt` 安装到打包解释器。
 
 ```powershell
-cmd /c .\\打包_命令行.bat nopause
+python -c "import sys; print(sys.executable)"
+py -3.12 -c "import sys; print(sys.executable); import PyInstaller, PySide6; from PySide6 import QtMultimedia, QtQml, QtQuick; print(PySide6.__file__)"
+```
+
+关闭运行中的发行版，确认旧的 `dist/app` 已解除占用后再清理并构建。命令行脚本使用 `--onedir`，发布时保留整个 `dist/app/`。凭据来源与构建限制见 [CurseForge 连接和构建](#curseforge-连接和构建)。
+
+```powershell
+cmd /c .\打包_命令行.bat nopause
 ```
 
 打包后至少检查以下内容
@@ -229,24 +284,29 @@ cmd /c .\\打包_命令行.bat nopause
 - 旧版配置仍进入 Qt；没有打入旧界面和 Tcl/Tk 运行库。
 - 拖放、系统托盘和 Windows 通知按依赖情况正常工作。
 - Qt 多媒体插件能加载，视频背景失败时能回退到静态背景。
-- 用户配置、密钥和日志仍然位于用户目录，而不是程序目录。
+- Qt Quick 卡片、视频背景、区块预览和本地诊断规则可用。配置、密钥和日志使用预期的用户数据路径。
 
 ## 修改和交接流程
 
-仓库启用了工作声明板。每次修改文件前执行以下检查
+每次修改前先检查工作声明板和文件内容。以下 PowerShell 示例从仓库根运行，先换成自己的唯一 ID 和实际路径。
 
 ```powershell
+$agentId = 'agy-docs'
+$targets = @('docs/README.md')
 python tools/agent_board.py status
-python tools/agent_board.py check --as <你的id> <目标路径...>
+python tools/agent_board.py check --as $agentId @targets
 git status --short
-python tools/agent_board.py claim <你的id> -t "任务说明" -f <目标路径...>
+git diff -- @targets
+git diff --cached -- @targets
 ```
 
-收工时逐文件核对 `git diff`、`git diff --cached` 和 `git status`。已提交的文件用 `agent_board.py done` 留下路径、原因、提交号和验证结果。仍未提交的文件保留认领并标记为 paused，不要用 `git checkout -- .`、`git reset --hard`、`git stash` 或 `git clean -fd` 清理工作区，因为这些命令可能删除其它人的未提交内容。更完整的协作规则见 [AGENT_COLLAB.md](AGENT_COLLAB.md)。
+逐一对照文件内容和改动归属。确认无冲突后，首次认领用 `python tools/agent_board.py claim $agentId -t "更新导航" -f @targets`。 已认领的文件每次写入前也要重复检查。重命名时包含新旧路径。扩大范围用 `add-files`。遇到他人认领、改动或归属不明时先停手协调。
+
+收工时按 [AGENTS.md](../AGENTS.md#收工核对与交接) 核对看板、工作区、暂存区和本次提交。每个改动的已跟踪文件都要认领，留言列全路径、原因、提交状态和验证结果。自己的改动全部提交后才用 `done --note`。仍有未提交改动时保留对应认领，用 `ping -s paused --note` 记录下一步。详见[协作指南](AGENT_COLLAB.md)。
 
 ## 文档维护清单
 
-- 用户可见行为变化时同步 `README.md` 和 `README.zh-CN.md`。
+- 用户可见行为变化时同步 `README.md`、`README.zh-CN.md` 和 `Minecraft迁移工具/README.md`。
 - 新增命令、环境变量或测试入口时同步本文件。
 - 新增 Qt 线程、进程或窗口约束时同步 `HANDOFF.md` 或 `HANDOFF-qt-main.md`。
 - 方案文档中的设想落地后，更新方案状态，避免把历史计划误读为现状。

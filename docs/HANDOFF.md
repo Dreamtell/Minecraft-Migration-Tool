@@ -1,10 +1,8 @@
 # 会话交接（Hand-off）
 
-> 基线提交：**不写死**——分支和提交号常变，一律以 `git branch --show-current` 与 `git log -1` 为准
-> 当前源码版本为 v6.0.0。Qt 主界面的开发说明见下方「先读这里」与 `docs/HANDOFF-qt-main.md`。
-> 换机器上手看仓库根 `AGENTS.md`。
-> 这份文件是跨会话的记忆。新会话开工前先读它，能省掉一轮"你重新熟悉环境"。
-> 文中的路径与提交号都经过实测核对；与旧版记录冲突时**以本文为准**。
+> 本文记录 v6.0.0 的维护入口，也保留早期实现的排障记录。接手前用 `git branch --show-current`、`git log -1` 和 `git status --short` 确认实际版本与工作区。
+> 首次搭环境看[开发者指南](DEVELOPMENT.md)，改文件前按[仓库规范](../AGENTS.md)和[协作流程](AGENT_COLLAB.md)核对归属。
+> 追踪迁移与回滚可从[执行路径](#迁移差异与回滚的执行路径)开始，窗口和线程问题查 [Qt 分册](HANDOFF-qt-main.md)。带有旧版标记的段落只保留当时的实现背景。
 
 ---
 
@@ -13,23 +11,40 @@
 ### v6 当前入口与兼容范围
 
 - 正式产品仅保留 Qt。旧的 `main_window_backend`、`qt_enabled` 和 `MCTOOL_MAIN` 不再选择界面。Tk 源码、测试和拆分前的混合文件见 [纪念存档](../archive/tk/README.md)。后文涉及旧界面、事件泵、桥接或全量重建配置的段落为历史记录。
-- 卡片视图开启时预匹配文件，右键进入已核验的平台详情，双击走本地详情。联网搜索一律保留候选；`card_matching` 在「设置 → 模组平台 → 模组卡片」中即时开关。细节见 [Qt 分册 §19](HANDOFF-qt-main.md)。
+- 卡片视图开启时预匹配文件，右键进入已核验的平台详情，双击走本地详情。联网搜索一律保留候选；`card_matching` 在「设置 → 模组平台 → 模组卡片」中即时开关。细节见 [Qt 分册 §19](HANDOFF-qt-main.md#19-qt-卡片模组详情和联网搜索2026-12-16)。
 - 崩溃分析的「一键复制」与 `Ctrl+Shift+C` 复制完整报告，各卡片可独立复制。区块预览空状态不再叠加底部风景图。
 - 验证拆分时请用 `python tools/run_all.py`，常规 Qt 测试仍用 `python tools/run_all.py qt`。打包须保留 Qt Quick、多媒体和区块资源，排除旧 GUI 运行库。
 
 ### v6.0.0 设置与清单入口
 
 - 设置按用途分为七类。宽窗使用侧栏，窄窗或低矮窗口改用顶部标签。按 `Ctrl+F` 筛选设置和按钮名，按 `Esc` 恢复搜索前的位置。分区画面在空闲时分批准备，滚动时复用。
-  新增控件要保留真实输入响应，验证触控板、滚轮和拖条三种操作。详见 [Qt 分册](HANDOFF-qt-main.md)。
+  新增控件要保留真实输入响应，验证触控板、滚轮和拖条三种操作。详见 [Qt 分册的设置页说明](HANDOFF-qt-main.md#v6-设置页显示与输入)。
 - 清单页的更新提醒单击查看。应用上次记录先预览，确认后回填，可以撤销。确认不会启动迁移。
   只有独立的「还原清单」仍要按住一秒，它只覆盖三份清单。
 - Qt 窗口标题及启动文案使用 v6。打包资源 `Minecraft迁移工具/version_info.txt` 的文件和产品版本均为 6.0.0.0。
+
+### 迁移、差异与回滚的执行路径
+
+下表中的 `window.py`、`migration.py` 和 `history.py` 都在 `Minecraft迁移工具/ui/qt_main/`。用户操作见[基本流程](../README.zh-CN.md#基本流程)和[还原清单与回滚文件](../README.zh-CN.md#还原清单与回滚文件)。
+
+| 要查的问题 | 代码入口 | 核对要点 |
+| --- | --- | --- |
+| 应用差异后清单改变 | `ui/qt_diff_view.py` 的 `DiffStore.checked_data()`、`QtDiffView._apply()` → `window.py` 的 `_apply_diff_selection()` | 排除「目标独有」。有可迁移项时替换模组清单，空结果保留原清单。 |
+| 无法开始或弹出自检 | `window.py` 的 `_start_migration()` → `core/precheck.py` 的 `run_precheck()` | 错误项拦截，警告项由用户选择。自检自身抛异常时会记录警告并继续准备，文件操作还需单独校验。 |
+| 计划大小、空间或确认 | 倒计时结束 → `migration.py` 的 `PrepareWorker` → `core/migration_plan.py` 的 `build_migration_plan()` → `window.py` 的 `_on_prepared()` | 正式迁移预计需要（计划大小 + 备份估算）× 1.2 + 100 MiB，空间不足时停止。查询空间失败时标记为未知。`confirm_migrate` 控制最后一次确认。 |
+| 备份、复制、取消 | `migration.py` 的 `MigrationWorker` → `core/migrator.py` | 正式迁移依次执行 `do_backup()`、清理旧格式备份的 `prune_legacy_backup()` 和 `run_migration()`。模拟运行跳过备份和实际复制，仍可产生日志和档案。 |
+| 复用档案 | 「应用上次记录」通过 `history.py` 的 `ApplyPreviewDialog` 预览。「查看历史」中的 `_apply_current()` 直接应用选中的档案。两者都调用 `window.py` 的 `_apply_record()` | 回填路径、存档名与清单。验证时区分撤销整次回填和单独恢复三份清单。 |
+| 恢复磁盘文件 | `history.py` 的 `_preview_rollback()` → `core/restore_plan.py` 的 `build_restore_plan()` → `RollbackWorker` → `core/migrator.py` 的 `do_restore()` | 使用档案中的目标目录和对应备份，按选择范围预览。确认后重新核对计划，避免按过时的预览覆盖文件。 |
+
+排查「有历史却无法回滚」时，先核对档案 ID、原目标路径和 `.migrate_backup/rec_<档案ID>/`。
+`utils/history_store.py` 的 `prune()` 管理档案 JSON 条数。它无法保证同样数量的备份可用。
+区块编辑另有备份流程，见 [MCA 备份与手动恢复](MCA_MODULE.md#7-备份与手动恢复)。
 
 ### 2026-12-20 Qt 界面的 GPU 加速
 
 - Qt「设置 → 外观与显示 → GPU 加速」可选自动、优先 GPU、关闭，重启生效。默认自动。
   `ui/qt_gpu.py` 在每个 Qt 进程单独选取绘制方式。
-- 范围、驱动回退、排查开关和桌面验收见 [Qt 分册](HANDOFF-qt-main.md) 开头。文件迁移、校验、
+- 范围、驱动回退、排查开关和桌面验收见 [Qt 分册的 GPU 加速记录](HANDOFF-qt-main.md#2026-12-20-qt-界面的-gpu-加速)。文件迁移、校验、
   地图数据读取等工作仍走原业务代码。
 
 ### Qt 窗口插画
@@ -42,7 +57,7 @@
 
 ### 2026-12-20 主程序单实例
 
-Windows 账户 SID 决定主窗口的单实例范围。源码版与打包版 使用同一个互斥量和唤起事件。
+Windows 账户 SID 决定主窗口的单实例范围。源码版与打包版使用同一个互斥量和唤起事件。
 入口在 `app.py`，实现见 `utils/single_instance.py`。二次启动在加载主窗口之前通知原窗口。
 切换语言、管理员重启时由新进程等待旧进程退出。无需在临时目录查找或删除锁文件。
 升级后先退出使用旧文件锁的程序，并用更新后的代码重新打包。详见 Qt 分册 §1.4 和 §1.5。
@@ -75,35 +90,30 @@ Windows 账户 SID 决定主窗口的单实例范围。源码版与打包版 使
 
 | 项 | 值 |
 |---|---|
-| 仓库 | 放在哪个目录都行，产品在子目录 `Minecraft迁移工具\`（作者机器上是 `%USERPROFILE%\PycharmProjects\Minecraft-Migration-Tool`，2026-11-14 从 `Downloads\output` 搬来，**路径仅作示例**）；工作分支见 `git branch --show-current` |
-| 源码根 | `Minecraft迁移工具\`（两套主界面共用 `core/` / `utils/`，进程模型见下方「架构」） |
-| Python | 3.12（`python -V` 自行确认；作者机器 3.12.4） |
-| 远端 | `https://github.com/Dreamtell/Minecraft-Migration-Tool.git` |
-| 依赖 | `python -m pip install -r requirements.txt`；PySide6 是必需项，也支持完整的便携 `_qt/`。详见 [开发者指南](DEVELOPMENT.md)。 |
-| 配置 | `~/.minecraft_migrate_config.json`；测试可用环境变量 `MCTOOL_CONFIG` 指向临时文件 |
-| 密钥 | `~/.minecraft_migrate_secret.json`（个人 CurseForge Key 和自定义中转地址、令牌，**永不提交**） |
-| 档案目录 | **`~/migration_history`**（= `Path(CONFIG_FILE).parent / "migration_history"`，见 `utils/history_store.py:_root()`） |
-| 打包 | `cmd //c 打包_命令行.bat nopause` → `dist/app`；**先 `taskkill /F /IM app.exe` 再删 `dist/app`**（否则 WinError 32） |
+| 工作目录 | 下面的 PowerShell 命令从仓库根执行。产品代码位于 `Minecraft迁移工具/`，测试和打包工具位于仓库根及 `tools/`。 |
+| 环境 | Python 3.12、PySide6。安装依赖和便携版说明见[环境准备](DEVELOPMENT.md#环境准备)。 |
+| 配置 | 默认 `%USERPROFILE%\.minecraft_migrate_config.json`。`MCTOOL_CONFIG` 指向一个 JSON 文件，测试前先写入语言等初始值。 |
+| 本地记录 | `migration_history/`、会话日志、消息记录、崩溃分析快照随配置文件所在目录变化。详见[本地文件与配置写入](DEVELOPMENT.md#本地文件与配置写入)。 |
+| 密钥 | 个人密钥与中转令牌单独存放。遵守[仓库保密要求](../AGENTS.md)，勿随配置、日志或测试样本分享。 |
+| 打包 | [打包前检查与产物](DEVELOPMENT.md#打包)涵盖解释器、Qt 插件、区块资源和 `dist/app/`。 |
 
-> ⚠ 旧版交接把档案目录写成 `~/.minecraft_migration_history/`，**是错的**。实测是
-> `%USERPROFILE%\migration_history`（当前有 6 份档案）—— 它跟着配置文件所在目录走，
-> 所以 `MCTOOL_CONFIG` 指向临时文件时档案也跟着搬走。
+```powershell
+$env:PYTHONIOENCODING = 'utf-8'
+python -V
+python tools/agent_board.py status
+git status --short
+git log --oneline -5
+python tools/run_all.py qt --list
+```
 
-**约定**：
-
-- 源码 CRLF；
-- 控制台 GBK —— 跑脚本前 `export PYTHONIOENCODING=utf-8`；
-- 打印别用 ✓ 之类符号（会 `UnicodeEncodeError`）；
-- 中文是安装态零成本路径：中文下翻译层根本不装；新增文案只改 `utils/i18n.py`，
-  拼接串走 `trf` / `trp` 模板；
-- 新环境与依赖见 [开发者指南](DEVELOPMENT.md)；协作要求见根目录 `AGENTS.md`。
-- **新增设置要登记写入范围**。`ui/qt_main/window.py` 的 `save_config()` 使用
-  `core/config_schema.py` 的 `qt_write_plan()` 筛选控件值和内存值。
-  `utils/config.py` 的 `save_raw_config()` 会保留写入范围以外的磁盘键。
+- 行尾交给根目录 `.gitattributes`，文本在 Git 中以 LF 保存，Windows 工作区检出为 CRLF。打包批处理使用 UTF-8 无 BOM。
+- 文案按现有中文原文与 `utils/i18n.py` 维护，带参数的翻译使用 `trf` 或 `trp`。配置写入见[第三节](#三新增配置键)。
 
 ---
 
 ## 二、已完成的工作（按主题）
+
+> **旧版记录**　从下方「浮标」到「其它」保留 Tk 时期的实现、路径和测试数据。定位 v6 代码请用 [Qt 模块地图](HANDOFF-qt-main.md#2-模块地图)，旧文件见 [Tk 存档](../archive/tk/README.md)。
 
 ### 浮标 `ui/net_float.py`（2292 行，改动最多）
 
@@ -134,8 +144,7 @@ Windows 账户 SID 决定主窗口的单实例范围。源码版与打包版 使
 1. **分组键要和条目逐字一致**。文件夹条目带末尾 `/`（`shaderpacks/`），分组表里写成
    `"shaderpacks"` 就永远匹配不上，大半条目会全掉进「未分组」（截图一眼就能看出来）。
 2. **`Text.get("1.0", END)` 永远以换行结尾**（最后那个是控件自带的不可见换行）。
-   `_add_paths_to` 用 `cur.endswith("
-")` 判"要不要补分隔换行"恒为真，于是从配置读进来
+   `_add_paths_to` 用 `cur.endswith("\n")` 判断是否以换行结尾时，结果恒为真。于是从配置读进来
    （已被 strip）的清单在快捷添加时会粘成一行：`shaderpacks/schematics/`。必须用
    `get("1.0", "end-1c")`。
 3. **列宽要固定**：名称列按最长条目量、徽章列固定宽，否则加完一项出现 ✓ 时说明文字
@@ -385,7 +394,7 @@ Qt 和 Tk 共用 `ui/migration_notice.py`。任务启动时记录模拟运行和
     `probe_minimap_act.py`（5000 行满额日志上的点击/拖动/滚轮/追加）。`ImageGrab` 抓的是
     屏幕像素，探针里要先把窗口 `-topmost` 再等一会儿，否则抓到别的窗口的内容
 
-### 崩溃诊断（Qt 独有，2026-11 接进界面）
+### 崩溃诊断（v6）
 
 内核在 `core/crash_analyser/`。`runner.run_analysis_payload()` 通过 `selection.select_logs()` 先按运行筛选，再推断环境、扫模组和执行规则。手选文件与目录覆盖预填路径。能确定所属实例时，`snapshots.py` 往 `Path(CONFIG_FILE).parent / "crash_snapshots"` 写 mod 快照，第一次差分为空。
 
@@ -393,7 +402,6 @@ Qt 和 Tk 共用 `ui/migration_notice.py`。任务启动时记录模拟运行和
 
 - `selection` 提供筛选说明。总览、具体原因、补充线索与静态检查按证据分组，支持复制报告。
 - `ACTION_HANDLERS` 为空时不显示动作按钮。
-- Tk 版**没有**这个入口。
 - 细节见 `docs/CRASH_ANALYSER_INTEGRATION.md`；回归 `tools/test_crash_*.py` 与
   `tools/test_qt_crash_page.py`。
 
@@ -410,49 +418,37 @@ Qt 和 Tk 共用 `ui/migration_notice.py`。任务启动时记录模拟运行和
 - 回归运行 `python tools/run_all.py mca` 与 `python tools/run_all.py qt_chunk_page`。
   下一步在离线世界副本检查跨维度高度、重复实体标识和恢复后的游戏载入。
 
-### Qt 主界面 2026-11~12 新增的模块
+### Qt 主界面维护入口
 
-| 模块 | 行数 | 做什么 |
-|---|---|---|
-| `backdrop.py` | 587 | 主窗口背景图：cover 铺满 + 暗纱 + 取景偏移（`main_bg_image` / `main_bg_offset`）+ `_GlassLayer` 圆角半透明底，详见 `HANDOFF-qt-main.md` §17 |
-| `boot_splash.py` | 58 | 启动闪屏时序 `start` / `finish`；正式入口 `app_qt.run` 与预览入口 `python -m ui.qt_main` 共用，真正的闪屏进程是 `ui/splash_qt.py` |
-| `list_progress.py` | 401 | 清单文本框下面的液态滚动进度条（Tk `LiquidProgress` 的 Qt 版） |
-| `preset_menu.py` | 779 | Qt 版「＋ 常用目录 ▾」分组卡片弹窗，对齐 `ui/preset_menu.py` |
-| `rounded_edit.py` | 140 | 按物理像素自绘的圆角单行输入框 `RoundedLineEdit`（见文末 2026-12-05 交接） |
-| `settings_bg.py` | 265 | 设置窗静态玻璃极光背景（缓存渐变、细网格与固定装饰线） |
+界面分工查 [Qt 模块地图](HANDOFF-qt-main.md#2-模块地图)，窗口背景查分册第 17 节，卡片、项目详情和搜索查第 19 节。背景与按钮动效实验台通过[独立命令](DEVELOPMENT.md#独立动效实验台)启动。
 
 ---
 
 ## 三、新增配置键
 
-`history_limit` · `pack_warning_collapsed` · `float_edge_fx` · `start_btn_feel` ·
-`scroll_speed` · `start_countdown` · `list_tab` · `toast_on` ·
-`net_float_on` / `_x` / `_y` / `_size` / `_shadow` / `_dock` · `fx_level` · `ui_gpu` · `main_bg_image` · `main_bg_offset`
+先看 `core/config_schema.py`。每个键只登记一种写入方式，再把读取、设置变更、保存和重启验证补齐。
 
-`ui_gpu` 可取 `auto`、`on`、`off`，缺失或无效时按 `auto` 处理。它同时属于
-`TK_SAVE_KEYS` 和 `QT_MEMORY_KEYS`，不影响 `fx_level` 或主界面后端选择。
+| 数据来源 | 登记位置 | 例子 |
+| --- | --- | --- |
+| 主窗口保存时读取的控件值 | `QT_RENDERED_KEYS` | 路径、三份清单、`dry_run`、`list_tab` |
+| 应用设置或操作后更新的 `self.config` | `QT_MEMORY_KEYS` | `card_matching`、`ui_gpu`、`scroll_speed`、`history_limit` |
+| 由各模块独立落盘 | `DIRECT_WRITE_KEYS` | `main_bg_image`、`main_bg_offset`、`net_float_x`、`net_float_y` |
+| 只兼容旧配置 | `LEGACY_KEYS`、`DROPPABLE` | 旧界面开关已停用。`extra_defaults` 合并进「其它文件」后单独清空。 |
 
-其中四个是 2026-11 之后加的：`scroll_speed` 是滚轮五档（1~5，默认 3 = 原速）、
-`start_countdown` 是开始前倒计时秒数（1~10）、`list_tab` 是上次停在三份清单的哪一页
-（0/1/2）、`toast_on` 是右下角吐司总开关（缺省开）。
+`window.py` 的 `save_config()` 用 `qt_write_plan()` 筛选前两组，控件现值优先。`utils/config.py` 的 `save_raw_config()` 合并磁盘数据并原子写入。独立保存的字段和未知字段由磁盘保留，避免启动快照覆盖新值。
 
-`fx_level`（off / light / standard / full）是历史特效偏好。2026-12-16 已从 Tk 和 Qt 设置页移除「特效强度」控件。
-启动动画、浮标贴边粒子、消息卡片（吐司）动画继续读取原偏好。派生值仍然写回
-`splash` / `float_edge_fx` 两个老键，所以**老配置不动、老代码不用改**；
-**按钮翻面手感不在其中**（94d865a 起独立成 `start_btn_feel`，见第二节）。
-`utils/fx.py` 是唯一真理表（`PRESETS`），Qt 与 Tk 共用。注意读配置要走
-`fx.from_config(cfg)`（没有 `fx_level` 时原样返回），否则手改过的档位不会生效
+- 滚轮速度 `scroll_speed` 为 1～5 档，默认 3。设置页的 `start_countdown` 为 1～10 秒，默认 5 秒。
+- `ui_gpu` 支持 `auto`、`on`、`off`，无效值按 `auto` 处理。重启后生效。
+- `utils/fx.py` 的 `from_config()` 在已有 `fx_level` 时派生 `splash` 与 `float_edge_fx`，缺少时保留原选项。按钮翻转手感单独使用 `start_btn_feel`。
+- `main_bg_image` 为空时使用主题底色与内置风景。`main_bg_offset` 用两个百分比表示水平和垂直取景，范围为 −100～100，0 表示居中。
 
-`main_bg_image` 是 Qt 主窗口的图片、动图或视频路径。留空时使用主题底色和顶栏风景。
-**Tk 侧只画内置风景**，在 `ui/main_window.py` 的 `save_config()` 里原样带走这个路径。它若不在那份全量列表里，
-用户下一次在 Tk 界面改任何设置都会把这个键抹掉。Qt 侧写它时要同时改 `win.config` 快照（合并保存，见
-`docs/HANDOFF-qt-main.md` §11.1 / §17）。
-`main_bg_offset` 是背景图的取景位置 `[水平, 垂直]`，各 -100~100 的百分比，0 = 居中；
-同样由 Tk 侧原样带走，Qt 侧同样要同步 `win.config`。
+回归可运行 `python tools/run_all.py test_config_schema.py qt_main_settings_parity`。更多细节见 [Qt 配置键与写入职责](HANDOFF-qt-main.md#11-配置键与写入职责)。
 
 ---
 
 ## 四、踩坑记录（务必保留）
+
+> **旧版记录**　本节记录早期 Tk 浮标、锁屏与流动边框，供查历史问题用。当前浮标和曲线在 `ui/qt_main/net_float.py`。
 
 ### 浮标的八条命
 
@@ -570,7 +566,9 @@ Qt 和 Tk 共用 `ui/migration_notice.py`。任务启动时记录模拟运行和
 
 ---
 
-## 五、动画帧节奏（2026-10 重做，务必先读）
+## 五、动画帧节奏（2026-10 旧版记录）
+
+> v6 的动画入口是 `ui/qt_frame_anim.py`，显示节奏见 `ui/qt_scroll_clock.py`。先读 [Qt 动画与帧](HANDOFF-qt-main.md#10-动画与帧)。以下约定对应当时的 Tk 事件循环。
 
 ### 契约：`utils/anim.py` 是唯一入口
 
@@ -684,6 +682,8 @@ CoarseTimer 与 PreciseTimer 都能排到 4ms（p50 4.00 / 4.01）。选 Precise
 
 ## 六、待办
 
+> **历史快照**　下表保留当时的状态与决定。部分事项已经完成或随旧界面归档。接手任务时以当前需求、代码和协作看板为准。
+
 | 优先级 | 事项 |
 |---|---|
 | 已完成 | ~~全量测试是红的~~（2026-12-07 修复）：`82629eb` 之后 `test_mca_filters` 的 4 个 error 是**测试自身写错**，`core/mca` 产品代码没问题 —— 3 处 `modern_chunk().root` / `flattened_chunk().root` / `legacy_chunk().root` 去取 `.root`（nbtlib 2.0.4 的 `File` 直接继承 `Compound`，本身就是 dict，没有这个属性），1 处非法值用例期望 `FilterError`，而 `parse()` 按本文件既有约定把字段错误包成 `ParseError`（带字段名与位置）。已改测试，54/54 通过。**`_parse_filter` 的值校验不要动** |
@@ -698,9 +698,14 @@ CoarseTimer 与 PreciseTimer 都能排到 4ms（p50 4.00 / 4.01）。选 Precise
 
 ---
 
-## 七、测试套路（可直接复用）
+## 七、测试与探针
 
-启动 app 并接管 mainloop：
+v6 的探针使用[临时配置示例](DEVELOPMENT.md#启动时弹语言选择或读取了错误配置)。正式入口受同一 Windows 账户的单实例锁限制，预览入口适合验证布局。涉及文件写入时使用隔离的实例副本，并核对操作前后的目标文件与备份。
+
+<details>
+<summary>旧版 Tk 探针与性能记录（仅供历史排障）</summary>
+
+以下片段依赖当时的脚本环境和 Tk 主窗口。
 
 ```python
 import ui.main_window as MW
@@ -727,6 +732,8 @@ app.main()
   测出来的「每帧 1ms、很顺」是假象；真实长文案是 4 倍像素量，9.6ms/帧的合成开销就是这样
   漏掉的。压测至少用满宽度 + 栈满 4 条。
 
+</details>
+
 日常小改按影响范围挑测试。例如联网搜索可用 `python tools/run_all.py qt_mod_style search_icons`，
 多个文件名关键词取并集并去重。加 `--list` 只预览，任一关键词未命中都报错。要精准重跑某个文件，
 传完整文件名（如 `test_qt_main_widgets.py`）。默认只报进度、汇总和失败详情，失败时附单独重跑命令，
@@ -736,6 +743,8 @@ Qt 全量用 `python tools/run_all.py qt`，全仓用 `python tools/run_all.py`�
 同一版本已有足够验证时可复用，串行 `-j 1` 留给排障。Qt 分进程和配置隔离见 `docs/HANDOFF-qt-main.md` §12。
 
 ## 八、浮层与真透明（吐司踩过的四个坑）
+
+> **旧版记录**　以下浮层实现使用 Tk。当前消息中心与通知分别见 `ui/qt_main/messages.py`、`ui/qt_main/toast.py`。
 
 Tk 控件**没有真透明**：圆角只能靠"四角填父容器底色"假装。这套做法对坐在固定底色上的
 控件够用，但**浮层**（吐司、浮标这类）会盖在任意内容上，四角必然露出底色方块。
@@ -781,6 +790,8 @@ Tk 控件**没有真透明**：圆角只能靠"四角填父容器底色"假装�
 
 
 ## 2026-12-05 交接：输入框描边 / 主题揭示 / 防连点
+
+> 以下为当时的 Qt 调试记录，行号和测量值仅供复现时参考。当前入口与回归方法见 [Qt 分册](HANDOFF-qt-main.md)。
 
 ### 圆角输入框改为按物理像素自绘
 - 新增 `ui/qt_main/rounded_edit.py` 的 `RoundedLineEdit`：背景、圆角、内边距、描边都在

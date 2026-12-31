@@ -1,10 +1,10 @@
-<img src="Minecraft迁移工具/cube_icon_256.png" width="88" align="right" alt="Minecraft Modpack Migration Tool">
+<img src="Minecraft迁移工具/cube_icon_256.png" width="88" align="right" alt="Minecraft Modpack Migration Tool" />
 
 # Minecraft Modpack Migration Tool
 
-**English** · [简体中文](README.zh-CN.md)
+**English** · [简体中文](README.zh-CN.md) · [Quick start](#first-migration) · [Rollback](#restoring-lists-and-files) · [v6.0.0 release notes](Minecraft迁移工具/RELEASE_NOTES.md)
 
-A free, open-source Windows desktop tool that moves **mods, configs, saves and other files** from
+A free, open-source Windows desktop tool that copies **mods, configs, saves and other files** from
 one Minecraft instance to another — so updating a modpack no longer means losing the setup you
 have tuned for months.
 
@@ -18,61 +18,41 @@ have tuned for months.
 ## ✨ What it does
 
 ### 🚚 Migration
-- Copies **mods → saves → config** from a source instance to a target instance.
-- **Nothing else is touched unless you ask for it.** The **"Other files" list is the single source
-  of truth**: an empty list means "don't move anything else". `options.txt` is *not* copied
-  automatically any more — add it to that list if you want it (there is a one-click
-  `＋ options.txt` button).
-- **Dry run** — previews every action without modifying a single file (recommended the first time).
-- **Disk space check** before starting: the tool refuses to run when the target disk cannot hold
-  the incoming data *plus* the backup it is about to make.
-- **Backup & rollback** — everything this migration will touch is backed up first: `mods/`,
-  `config/`, `saves/` **plus every entry of your "Other files" list**. Entries that did not exist
-  before are recorded in the manifest, so a rollback can delete what the migration created.
-  Backups made by older versions (no extras section) still roll back.
-- **Migration history** as one archive per migration under `~/migration_history/` (each entry
-  records source, target and rollback markers).
+- Copy a world and the files you choose in **Mods**, **Config** and **Other files**. Add `options.txt` to **Other files** if you want to bring your game settings across.
+- **Dry run** uses the same planning rules as a real migration. It can save local logs and history without copying game files or creating a target backup.
+- Before a real migration, the app estimates the space needed for planned copies and backups, adds a margin and stops if it detects insufficient free space.
+- Open **History** to search the records, inspect errors, reuse your lists or [restore files](#restoring-lists-and-files).
 
 ### 🧩 Mod diff scanning
-- Compares the source and target `mods` folders and classifies every jar:
-  **new / updated / downgrade / target-only**.
-- Versions are compared as versions (not as strings), so "the target is newer" is reported as a
-  **downgrade** and left unchecked by default — copying it over would silently downgrade the pack.
-- Reads metadata straight out of the jars: name, mod id, version, loader, MC version, description,
-  icon; category tags are guessed from keywords (clearly marked as *guessed*) or fetched online.
+
+- **Scan diff** compares mod IDs, versions and loader information from the two `mods/` folders. The direction is always source to target. If the target has a newer version, copying the source would be a **Downgrade**.
+- **New** items start selected. Check **Updated** and **Downgrade** entries before applying. You can select **Target-only** items for review, but they have no source file to copy.
+- **Apply selected** replaces the current Mods list. Save a copy first if you need it. Target-only entries are excluded. If no eligible entries remain, the current list stays intact. Applying a selection leaves game files untouched.
 
 ### 📁 List management & big view
-- The three lists (mods / config / other files) share one tabbed area with live item counts.
-- Existence checks against the source directory, per-line colour feedback, duplicate detection.
-- A **big view** window (card layout) for searching, sorting, selecting and editing —
-  it follows changes made in the main window in real time.
-- Drag & drop files and folders into the lists; paste paths in the Qt big view.
+- Each of the three tabs shows a live item count. Use **Check existence** on any tab to highlight missing or duplicate entries in the source list.
+- Drag files or folders onto a list, or paste files into **Big view** with `Ctrl+V`.
+- In **Big view** or **Scan diff**, double-click a mod to see its local metadata. Right-click to see the matched project when available, or the local details otherwise.
 
 ### 🌐 Language
-- Ships in Chinese and English. Switch it in **Settings → Appearance → Language**;
-  the change applies the next time you start the app (the interface is built once at startup).
-- Translations cover the main window, settings, card views, dialogs and execution log.
-- The dictionary (`utils/i18n.py`, ~1,700 entries) is the only thing you touch to add a string, and
-  values assembled from several pieces use `trf`/`trp` templates so they can be translated too.
-- Under the hood: in Chinese (the default) the translation layer is **not installed at all**, so
-  the behaviour is byte-for-byte what it was before.
+Choose Chinese or English in **Settings → Appearance → Language**. Restart the app for the change to take full effect.
 
 ### 🎨 UI
 - Settings are grouped by task. Use the sidebar or, in smaller windows, the tabs at the top.
   Press `Ctrl+F` to find a setting or a toolbar button by name. Press `Esc` to clear the search
-  and return to your original position. Preferences save automatically; connection credentials
+  and return to your original position. Most settings save automatically. Connection credentials
   have their own Save buttons.
-- Dark / light themes, applied consistently — including the Qt windows (see *Architecture*
-  below for how they are hosted).
+- Choose a light or dark theme and frame a custom image or video background. Supported dialogs use a blurred still frame.
 - Customisable toolbar: hide the buttons you never use and reorder the rest.
 - Closing the window can keep a running task in the system tray.
 - Each Windows account can run one main window. Starting another copy from source or from the
   packaged app restores that window, even when it is minimized or in the tray.
-- Animated splash screen that stays smooth (60 fps) while the main window is being built.
-- **Qt desktop interface** with custom image or video backgrounds, framing controls,
-  a cached settings backdrop and crisp rounded inputs. No backend selection is needed.
+- An optional splash screen runs in a separate process while the main window starts.
 
----
+### Chunk manager
+
+Open **Chunk manager** from the main window to load a world, choose a dimension and inspect terrain.
+Close the game or server and keep a full copy of the world outside the save folder. Before importing or deleting chunks, check the selection, enable backups and note the destination and dimension in the log. Chunk edits have a separate [manual restore procedure](docs/MCA_MODULE.md#7-备份与手动恢复) (in Chinese). The rollback button in **History** applies to migrations.
 
 ### Crash diagnostics in Qt
 
@@ -85,20 +65,19 @@ copy the overview or one finding instead of sharing the entire report.
 
 ## 🔍 Online mod search (optional)
 
-Opening mod cards in **Big view** or **Mod diff** starts a background file check.
+Opening mod cards in **Big view** or the diff window starts an online file check by default.
 Right-click a verified match to read its Modrinth project or CurseForge file summary.
 Until there is a match, right-click shows local information. Double-click always shows local details.
 
-**Online search** stays on the results list, even for exact matches. Pick the platform
-you want, then double-click a result or use its project link. To disable automatic
-matching, open **Settings → Mod platforms → Mod cards**. This does not disable manual search.
+**Online search** keeps you on the results list. An exact match identifies a particular release of your local JAR. It can still appear when no newer release matches your game version and loader. A name or metadata match is only a candidate.
 
-Two sources, both **read-only**:
+Under **Settings → Mod platforms → Mod cards**, the first two features below have separate switches. You can still search manually with both switched off.
 
-| Source | API key | Used for |
-|---|---|---|
-| [Modrinth](https://modrinth.com) public API | not needed | match a local jar to a project, show the latest version and a download link |
-| [CurseForge](https://www.curseforge.com) Core API | personal key or proxy | identify the same JAR independently and look up compatible releases |
+| Feature | When it runs | Information sent |
+| --- | --- | --- |
+| Match mod files online in the background | On by default when viewing mod cards | SHA-512 digests in batches to [Modrinth](https://modrinth.com). For unmatched files, one fingerprint at a time to [CurseForge](https://www.curseforge.com) if configured |
+| Get mod categories online | Off by default. Reopen **Big view** after changing it | On a cache miss, a mod ID or name goes to Modrinth. If no exact slug or title matches, local tags remain |
+| Online search | When you open the search panel or submit a query | Checks the local JAR with each configured service, then may search by name, mod ID or keywords. Changing the original query switches to text search |
 
 ### How the CurseForge API is used — metadata only
 
@@ -108,20 +87,11 @@ Two sources, both **read-only**:
   the **official CurseForge project / file page**, and the download happens there — on CurseForge,
   on the author's own page, with their monetisation untouched. The tool deliberately does **not**
   use the CDN `downloadUrl` returned by the API, because that would bypass the author's page.
-- Background matching checks Modrinth in batches, then tries configured CurseForge for misses.
-  Keyword searches only run in Online search. The network indicator
-  separately checks connectivity without calling the API or spending quota.
+- The network indicator checks connectivity separately without calling the CurseForge API.
 - The desktop client identifies itself with a project contact URL. The Worker uses its own
   User-Agent for requests to CurseForge.
-- Project **metadata** is **not cached on disk** — the 3rd-party API terms forbid saving or
-  caching it. Project **icon images** are the exception: each one is downloaded once and cached
-  under `~/.minecraft_migrate_icons/`.
-  (Modrinth's public API is used the same way; its local cache only stores category *names*.)
-- Online lookup is optional and isolated: if it fails, or there is no network, the migration
-  itself is unaffected.
-- **This tool never downloads mods.** It only *moves files you already have* from one instance
-  to another. Missing mods are for you to install with your launcher (PCL, the CurseForge App,
-  Prism, ...) - the tool just tells you which ones are missing and links to their pages.
+- The client caches project icons locally. The optional Modrinth category lookup has a separate cache and setting.
+- Migration works offline. Use your launcher to install missing mods.
 
 ### API key handling
 
@@ -139,7 +109,7 @@ Release builds may include a default proxy. Only the Worker needs the upstream k
 - A proxy operator can see your IP address, User-Agent, search terms, filters and project IDs.
   For a local JAR the app sends Modrinth a SHA-512 digest. A compatible CurseForge proxy
   receives one 32-bit fingerprint. The client checks the file size and SHA-1 locally.
-  The app uploads neither the JAR nor its path. Editing the search text switches to a keyword search.
+  The app does not upload the JAR or its local path.
 - Empty results keep your selected game version and loader. File identity and the latest compatible
   version are separate. A verified local release stays identifiable even if no update matches.
 - Never distribute a build containing `MCTOOL_CF_KEY`. Bundled values can be recovered.
@@ -150,7 +120,7 @@ Release builds may include a default proxy. Only the Worker needs the upstream k
 ## 📦 Download & install
 
 ### Option 1 — prebuilt executable (recommended)
-Extract the entire release folder, then run `app.exe`. No Python installation required.
+Choose a Windows package from [Releases](https://github.com/Dreamtell/Minecraft-Migration-Tool/releases). Extract the entire folder, then run `app.exe`. Keep its companion files together. No Python installation is required.
 
 ### Option 2 — run from source
 
@@ -167,40 +137,61 @@ The Qt interface handles file drops, the system tray and the platform latency ch
 
 ## 🎮 Quick start
 
-1. **Source instance** (📤 old) — e.g. `D:\.minecraft\versions\1.20.1-old`
-   (the folder that directly contains `mods`, `saves`, `config`, …)
-2. **Target instance** (📥 new) — e.g. `D:\.minecraft\versions\1.21-new`
-3. **Save name** — the folder inside `saves/`; its existence in the source is checked as you type.
-4. **Mod list** — one `.jar` per line. Fill it from a changelog (`Added`/`Updated` entries), from a
-   diff scan of the two instances, by dragging jars in, or through the big view.
-5. **Config list** — one relative path per line, relative to the source `config/` folder.
-6. **Options** — *Dry run* (strongly recommended the first time) and *overwrite existing mods*.
-7. **Start migration** — disk space is checked and the target is backed up before anything is
-   written.
+### First migration
 
-Closing the window while a task is running asks whether to keep it running in the tray; it will
-not let you kill a migration by accident.
+Close the game or server using either instance. Keep a separate copy of important worlds outside both instance folders.
+
+1. **Choose the source and target.** Use the instance roots, the folders directly containing `mods/`, `config/` and `saves/`. Both must exist. They cannot be the same folder or be nested inside each other.
+2. **Enter the save name.** For `saves/My World/`, type `My World`. The main window requires a name. If the source world is missing, continuing past the warning skips that world.
+3. **Add at least one entry across the three lists.** Use one entry per line. Drag in files, import a mod changelog or enable **Edit lists** to type directly. Opening a list in **Big view** or opening the diff window makes the main lists read-only. Closing all of those windows restores your previous edit setting.
+
+   | List | Example entry | Relative to |
+   | --- | --- | --- |
+   | Mods | `example-1.0.jar` | Source `mods/` folder |
+   | Config | `jei/jei.toml` | Source `config/` folder. For `config/jei/jei.toml`, omit the `config/` prefix to avoid searching an extra level. Matching files will be overwritten |
+   | Other files | `options.txt` or `resourcepacks/` | Source instance root |
+
+4. **Preview first.** Enable **Dry run (preview only)** and click **Dry run**. Review missing items, skipped files, conflicts, overwrites and any older mods to be moved aside.
+5. **Run the migration.** Check the overwrite options, disable Dry run and click **Start migration**. Review the result and any failures before launching the target instance.
+
+> **Check the world name before you start.** If a world with that name already exists in the target, incoming files overwrite files at the same paths inside it. Turning off mod overwrites still allows matching world and config files to be overwritten.
+
+During a migration or scan, closing the main window offers to keep the task running in the tray when available. Click the tray icon or start the app again to restore the window.
+
+### Restoring lists and files
+
+| Goal | Action | Effect |
+| --- | --- | --- |
+| Reuse a record | Preview and confirm **Apply last record**, or choose **History → Apply to main window** | Fills in the paths, save name and three lists. Start migration separately |
+| Undo that change | **Undo apply** | Restores the previous form values |
+| Reset only the lists | Hold **Restore lists** for about one second after applying a record | Restores the three lists from that record, keeping the current paths and save name |
+| Restore files on disk | **History → Roll back to before migration** → choose categories → **Rollback preview** | Confirmation changes the **original target recorded in History**, even if the main window now points elsewhere |
+
+A real migration backs up the target's `mods/`, `config/`, `saves/`, root `options.txt` and items in **Other files**. The backup also records which items were absent. Copying the source `options.txt` still requires adding it to **Other files**.
+
+**Is the rollback button disabled?** Dry runs have no backup. For a real migration, make sure the original target is still at the recorded path and its `.migrate_backup/rec_<record ID>/` folder exists and matches the selected record.
+
+Close the game or server using the target world before rolling back. Restoring an entire mods or config directory can remove files added later. Review the preview carefully. Worlds are compared individually. Other newly created worlds stay in place. A current world that needs to be replaced or removed is first saved in a `.migrate_backup_recovery-*` folder under the target.
 
 ---
 
 ## 🖥️ Screenshots
 
-**Main window** — source/target instances, save name with a live existence check, the three lists,
-the options row and the live log:
+These screenshots illustrate the main areas. Layouts vary with the version, window size and toolbar preferences.
+
+**Main window**
 
 ![Main window](docs/main-window.png)
 
-**Main window in English** — the same window with the language set to English:
+**Main window in English**
 
 ![Main window, English](docs/main-window-en.png)
 
-**Mod diff scan** — every jar classified as *new / updated / downgrade / target-only*, with
-per-row selection, notes, and the distribution bar on the right:
+**Mod diff scan** shows differences and their distribution. Target-only rows are for review.
 
 ![Mod diff scan](docs/mod-diff.png)
 
-**Card view** — the big view and diff windows use the card layout; both share
-selection and search controls:
+**Card view** shows mod icons, versions, loaders and descriptions.
 
 ![Card view](docs/card-view.png)
 
@@ -208,7 +199,7 @@ selection and search controls:
 
 ## 🛠️ Build from source
 
-Run `打包_命令行.bat` in the repository root for a release build.
+The release script uses `py -3.12`. Install the dependencies for that interpreter, then choose a command in Command Prompt at the repository root.
 
 ```bat
 打包_命令行.bat
@@ -233,19 +224,16 @@ only prepares the local build module.
 
 ```
 Minecraft迁移工具/
-├── app.py                 # entry point: single instance, splash, tray, close policy
-├── core/                  # migrator (backup/rollback/history), scanner, Modrinth+CurseForge client
+├── app.py                 # process dispatch and single-instance startup
+├── core/                  # migration plans, backups, rollback, mod lookup, crash analysis and chunk I/O
 ├── ui/                    # card views, mod details, dialogs, Qt rendering
-│   └── qt_main/           # Qt main window (the v6 mainline; runs in-process)
-└── utils/                 # self-drawn widgets, theme, config, secrets (API key handling)
+│   └── qt_main/           # main window, settings, tray, history, diagnostics and chunk manager
+└── utils/                 # language, config, logs, history and credentials
 ```
 
 ### Architecture note
 
-The main window, card views and mod details share one Qt event loop. The splash and
-crash analysis use separate processes. Legacy interface preferences are ignored.
-The [classic Tk sources](archive/tk/README.md) are preserved for reference only;
-they are not imported, tested or packaged with the current app.
+The main window, card views and mod details share one Qt event loop. The splash runs separately, and crash analysis normally uses a worker process. Legacy backend preferences are ignored. The [classic Tk sources](archive/tk/README.md) are archived separately from the current app and its tests.
 
 ---
 
@@ -260,19 +248,22 @@ they are not imported, tested or packaged with the current app.
 
 ## 🔐 Privacy & data
 
-Everything the tool writes stays on your machine:
+These are the default locations. `~` is your home folder. Set `MCTOOL_CONFIG` to a JSON **file** to relocate the configuration, logs, records, messages, click trace, project icons and crash snapshots together. Category data and the fatal error log stay in your home folder. Set `MCTOOL_SECRET_FILE` separately to relocate credentials.
 
 | File | Contents |
 |---|---|
 | `~/.minecraft_migrate_config.json` | paths, lists, preferences (review before sharing) |
 | `~/.minecraft_migrate_secret.json` | personal CurseForge API key and optional custom proxy URL and token |
 | `~/migration_logs/` | one log file per run (the newest 30 are kept) |
+| `~/.minecraft_migrate_messages.json` | message history |
 | `~/.minecraft_migrate_clicks.log` | UI click trace, used to diagnose crashes |
+| `~/.minecraft_migrate_fatal.log` | fatal process errors |
 | `~/.minecraft_migrate_tags.json` | cached Modrinth category names |
 | `~/.minecraft_migrate_icons/` | project icons downloaded by the online search |
 | `~/migration_history/` | one JSON archive per migration (includes the execution log, capped at 200k characters) |
 | `~/crash_snapshots/` | mod-list snapshots taken by the crash analyser |
-| `<target>/.migrate_backup/` | the backup taken before a migration |
+| `<target>/.migrate_backup/rec_<record-id>/` | backup for one migration record |
+| `<target>/.migrate_backup_recovery-*/` | worlds saved separately during rollback |
 | `<target>/.migration_history.json` | legacy per-instance history file (still written for older installs) |
 
 The app has no telemetry or analytics. Network features include connectivity checks, background file matching (on by default),

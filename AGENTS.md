@@ -18,74 +18,46 @@
 > 2. **视频生成**：凭据与端点在仓库外 `%USERPROFILE%\.minecraft_migrate_video_secret.json`（`GET <base_url>/models` 查模型、`POST <base_url>/videos/generations` 生成视频，`Authorization: Bearer <api_key>`，JSON 请求体需含 `prompt` 及 `model` 等字段；可用模型见配置文件内 `models` 字段，若遇 `upstream_error` 的 `503`/`401` 属上游渠道故障，直接回报用户即可，勿死循环重试）；
 > 3. **绝对禁止泄露**：所有调用脚本只能在运行时从上述仓库外本机文件（或环境变量）读取配置，**千万不要把任何 API Key 和生图/视频网站/接口域名（URL）写入仓库内任何文件、代码、注释、文档、测试、示例配置、临时脚本或 commit 记录中**；提交前务必用 `git diff` 复核，确保零泄露。
 
-产品本体在 `Minecraft迁移工具/`。两套主界面共用 `core/`、`utils/` 和同一份配置：
+## v6 运行入口与目录速查
 
-- **Tk 后端**（配置缺省 `tk`）：主进程是 Tk；放大查看 / 差异扫描的 Qt 窗口走
-  `python app.py --qt-host <request.json>` 子进程。
-- **Qt 后端**（`main_window_backend="qt"`，`MCTOOL_MAIN=qt|tk` 可临时覆盖）：主进程本身就是
-  Qt 应用（`ui/qt_main/app_qt.run()`），不加载 Tk。
+产品本体在 `Minecraft迁移工具/`。**正式界面统一使用 PySide6 / Qt**。`app.py` 在导入期分流
+`--crash-analyse` 和 `--splash-child`，正常启动经单实例检查进入 `ui/qt_main/app_qt.py` 的 `run()`。
+放大查看和差异扫描都在主进程内打开。旧配置 `main_window_backend`、环境变量 `MCTOOL_MAIN` 和
+`--qt-host` 已退出启动流程。Qt 启动失败时检查依赖和日志，没有 Tk 回退。
 
-一个进程里绝不同时建 Tk 与 Qt 窗口——共享主线程会触发 GIL 致命崩溃。根目录的 `特效2.py`、
-`特效测试.py`、`特效2*.py` 是原型脚本，不是产品代码。
+| 要找的功能 | 从这里开始 |
+| --- | --- |
+| 主窗口、设置、迁移记录、崩溃诊断、区块管理 | `ui/qt_main/` 下的 `window.py`、`settings.py`、`history.py`、`crash_page.py`、`chunk_page.py` |
+| 清单、卡片、差异与平台详情 | `ui/qt_big_view.py`、`ui/qt_card_surface.py`、`ui/CardSurface.qml`、`ui/qt_diff_view.py`、`ui/qt_project.py` |
+| 窗口背景与动效 | `ui/qt_main/backdrop.py`、`popup_backdrop.py`、`video_gl.py`，以及 `ui/qt_gpu.py`、`ui/qt_scroll_clock.py`、`ui/qt_frame_anim.py` |
+| 迁移、自检、比对、联网搜索、存档与崩溃分析 | `core/`，含 `core/mca/` 与 `core/crash_analyser/`。保持和界面分离 |
+| 配置、语言、DPI 与音效 | `core/config_schema.py`、`utils/config.py` 与 `utils/` |
+| 测试、协作和打包 | 仓库根 `tools/run_all.py`、`tools/test_*.py`、`tools/_testcfg.py`、`tools/agent_board.py` 和 `打包_命令行.bat` |
 
-## 目录速查
+接手先读[总交接](docs/HANDOFF.md)、[协作指南](docs/AGENT_COLLAB.md)和[开发者指南](docs/DEVELOPMENT.md)。
+界面细节见 [Qt 分册](docs/HANDOFF-qt-main.md)，专项文档、方案与历史记录见[文档导航](docs/README.md)。
 
-- `Minecraft迁移工具/app.py` —— 入口，`python app.py` 起主界面；`--qt-host` / `--splash-child`
-  是内部子进程入口，在模块导入期就分流
-- `Minecraft迁移工具/core/` —— 迁移、自检、联网搜索、存档区块读写（`core/mca/`）、
-  崩溃分析（`core/crash_analyser/`）；不碰 UI
-- `Minecraft迁移工具/ui/` —— Tk 界面（`mw_*.py` 按功能分模块）；`ui/qt_main/` 是 Qt 主界面
-  （入口 `app_qt.py`；含设置、托盘、浮标、历史、翻转按钮、主窗口背景图 `backdrop.py`、物理像素输入框
-  `rounded_edit.py`、崩溃诊断窗 `crash_page.py`、闪屏 `boot_splash.py`；`star_slider.py` 是未接线的孤儿控件），
-  `ui/qt_host.py` 是 Tk 主进程叫起 Qt 窗口的子进程宿主
-- `Minecraft迁移工具/utils/` —— i18n、动画、DPI、音效、国旗等基础设施
-- `tools/` —— 测试与工具：`run_all.py`（每个测试文件独立进程）、`agent_board.py`（本地多 agent 工作声明板）、`test_*.py`、`_testcfg.py`
-- `docs/HANDOFF.md` —— 架构、约定、踩坑（最权威，先看它）
-- `docs/AGENT_COLLAB.md` —— **多个 agent 协作与接手**：分支归属、交接动作、危险命令、
-  故障速查、检查表（换机器 / 多人并行的纪律，出事前先读它）
-- `docs/HANDOFF-qt-main.md` —— **Qt 主界面分册**：模块地图、线程契约、14 条坑、主窗口背景图（§17）
-- `docs/HANDOFF-flip-button.md` —— 「开始迁移」3D 翻转按钮的交接
-- `docs/HANDOFF-settings-bg.md` —— 设置窗动态背景（设计记录 + 现状）
-- `docs/CRASH_ANALYSER_INTEGRATION.md` —— 崩溃分析接入
-- `docs/MCA_MODULE.md` —— `core/mca` 存档区块库（无界面入口）
-- `docs/PLAN-qt-smart-log.md` / `docs/PLAN-qt-visual-polish.md` —— 未实施的设计方案（**勿当成已实现**）
-- `docs/perf-notes.md` / `docs/tk-perf-notes.md` —— 性能参考与 Tk 主进程实测调优笔记
-- `docs/QT_MAIN_STATUS.md` —— 第一阶段开发日志，**只作历史存档**
-- `docs/RELEASE_v5.0.0_body.md` —— 发布正文模板
-- `打包_命令行.bat` —— 打包入口（在仓库根，不在产品目录）
-- `legacy/` —— v4 之前的**单文件版本**（`Minecraft存档迁移工具.py`，2941 行），只存档、不参与
-  构建和测试，**不要改它**；看当时的写法或对外解释历史时可以读（说明见 `legacy/README.md`）
+- [Tk 存档](archive/tk/README.md)保留旧界面、桥接代码与相关测试。不要让正式运行、测试或构建依赖存档，也不要在同一进程混用 Tk 与 Qt。
+- [legacy](legacy/README.md) 保存 v4 之前的单文件版本，仅供查阅，**不要改它**。
+- 根目录 `特效*.py` 是原型。`ui/qt_main/background_fx_demo.py` 和 `buttons_fx_demo.py` 是可独立预览的实验台，和正式设置分开。
 
 ## 换一台电脑要准备什么
 
-1. **克隆仓库**（默认分支 `main` 已含全部代码与测试）：
+1. **克隆并核对目标分支**。接手已有任务时按交接提交确认版本，尤其要分清本地分支和远端跟踪分支。
 
-   ```bash
+   ```powershell
    git clone https://github.com/Dreamtell/Minecraft-Migration-Tool.git
+   Set-Location Minecraft-Migration-Tool
+   git status -sb
+   git log --oneline -5
    ```
 
-2. **Python 3.12**（`python -V` 确认；打包产物也是 3.12 的）。
-3. **装依赖**：`pip install -r requirements.txt`（必需 Pillow / tendo / winotify / comtypes；
-   可选 tkinterdnd2 / matplotlib / numpy / pywin32 / pywinstyles；`core/mca` 用 nbtlib / lz4 /
-   xxhash；打包用 PyInstaller）。
-4. **PySide6**（只在用 Qt 大视图、Qt 主界面时需要）—— 两种放法都支持：
-
-   - **推荐：装进 site-packages**
-
-     ```bash
-     pip install "PySide6==6.11.2"      # 本机实测 6.12.0 也能用
-     ```
-
-   - **可选：仓库根放一份便携版 `_qt/`**（约 211 MB，**不进 git**）
-
-     ```bash
-     pip install "PySide6==6.11.2" --target _qt
-     ```
-
-   Qt 主界面默认使用当前 Python 环境中的 PySide6，支持 `Minecraft迁移工具/_qt`
-   和仓库根 `_qt/` 作为便携目录。动态视频背景需要完整的 QtMultimedia 和媒体插件。
-   若提示缺少组件，先核对运行时的 `PySide6.__file__` 和 `from PySide6 import QtMultimedia`。
-   `打包_命令行.bat` 先检查多媒体模块，必要时从便携目录加载，构建后检查 Qt 和 FFmpeg 依赖。
+2. **Python 3.12**。运行 `python -V` 核对开发解释器。打包脚本使用 `py -3.12`。
+3. **安装依赖**。在仓库根运行 `python -m pip install -r requirements.txt`。版本与可选加速依赖见 [requirements.txt](requirements.txt)。
+4. **使用完整 PySide6**。当前依赖固定为 `PySide6==6.11.2`，包含 QtMultimedia、QtQuick 和 QtQml。
+   默认使用当前 Python 环境，另支持产品目录与仓库根的 `_qt/` 便携目录。需要便携安装时可在仓库根运行
+   `python -m pip install "PySide6==6.11.2" --target _qt`。动态背景还需要媒体插件。
+   缺组件时核对实际加载的 `PySide6.__file__` 和打包解释器，见[开发者指南](docs/DEVELOPMENT.md)。
 
 5. **配置和密钥不随仓库走**，在新机器上要么手动拷、要么重新设置：
 
@@ -106,12 +78,8 @@
    | `dist/`、`build/`、`*.spec` | 打包产物 |
    | `.idea/`、`__pycache__/` | IDE 与解释器缓存 |
 
-7. **验证环境**（两条都过就说明这台机器能干活了）：
-
-   ```bash
-   cd Minecraft迁移工具 && python app.py      # 窗口能起来
-   cd .. && python tools/run_all.py qt        # Qt 版全量测试（清单由脚本现收集，别写死数字）
-   ```
+7. **验证环境**。从仓库根运行 `python Minecraft迁移工具/app.py`，验证启动后从托盘退出。
+   用 `python tools/run_all.py qt --list` 确认 Qt 测试范围。需要验证整套 Qt 环境时去掉 `--list`。
 
 ## 测试范围
 
@@ -121,35 +89,33 @@
 
 - 纯文档、注释等改动，复核差异和相关引用即可。调整窗口尺寸、间距、颜色等局部 UI 时，优先查看实际效果，检查受影响的布局和交互。
 - 局部逻辑修复，优先运行相关测试文件或用例，可用 `python tools/run_all.py <文件名关键词>` 筛选。缺少对应测试时，直接验证修改涉及的场景。
-- 按改动补测 Qt 文件名筛选范围之外的相关用例。例如差异扫描见 `test_migration_regressions.py`，搜索图标见 `test_search_icons.py`，特效见 `test_fx_level.py`。涉及共享层或 Tk 时也按影响范围补测。
+- 按改动补测 Qt 文件名筛选范围之外的相关用例。例如差异扫描见 `test_migration_regressions.py`，搜索图标见 `test_search_icons.py`，特效见 `test_fx_level.py`。配置、卡片匹配和崩溃日志选择还应分别检查 `test_config_schema.py`、`test_card_match.py`、`test_crash_selection.py`。
 - 涉及共享逻辑、迁移读写、配置兼容、跨模块联动，或影响范围难以界定时，优先考虑全量测试。即使只改一行，也要评估实际风险。用户明确要求全量时按要求执行。
 
 提交、交接、合并时沿用上述判断。同一版本已有足够验证时可复用结果。收工时简述实际验证范围和结果。
 
 ## 常用命令
 
-```bash
-cd Minecraft迁移工具
-python app.py                        # 跑源码
-python -m compileall -q .            # 语法自检
+在仓库根用 PowerShell 按需选择命令。
 
-cd ..                                # 测试与打包
-python tools/run_all.py qt           # 默认全量测试（Qt 版）
-python tools/run_all.py              # 全仓测试（CI）：每个测试文件独立进程跑，默认 4 路并发
-python tools/run_all.py qt_main      # 只跑文件名带 qt_main 的
-python tools/run_all.py qt -j 1      # Qt 版串行排障
-
-cmd //c 打包_命令行.bat nopause       # 打包（产物在 dist/app）
+```powershell
+python Minecraft迁移工具/app.py       # 正式入口
+python -m compileall -q Minecraft迁移工具
+python tools/run_all.py qt            # 默认全量测试（Qt 版）
+python tools/run_all.py               # 全仓测试，每个测试文件独立进程
+python tools/run_all.py qt_main       # 文件名带 qt_main 的子集
+python tools/run_all.py qt -j 1        # Qt 版串行排障
+cmd /c .\打包_命令行.bat nopause       # 产物在 dist/app
 ```
 
 常用环境变量（排查、探针都要用）：
 
 | 变量 | 作用 |
 |---|---|
-| `MCTOOL_CONFIG` | 配置根目录；迁移档案、会话日志、消息存档一并跟到它旁边 |
-| `MCTOOL_MAIN` | `tk` / `qt`，临时覆盖配置里的 `main_window_backend` |
+| `MCTOOL_CONFIG` | 配置 JSON **文件路径**，迁移档案、会话日志和消息存档跟随其父目录。密钥另设 |
+| `MCTOOL_UI_GPU` | `0` 关闭或 `1` 优先使用 GPU，启动前设置。不可用时允许软件回退 |
 | `MCTOOL_LANG` | `zh` / `en`，优先于配置里的语言 |
-| `MCTOOL_UI_SCALE` | 强制界面缩放（测试按固定缩放断言时用） |
+| `MCTOOL_UI_SCALE` | 覆盖设计稿尺寸换算，屏幕的实际设备像素比仍由 Qt 和系统决定 |
 | `MCTOOL_SECRET_FILE` / `MCTOOL_CURSEFORGE_KEY` | 密钥文件路径 / 运行时直连 Key |
 | `MCTOOL_CF_PROXY_URL` / `MCTOOL_CF_PROXY_TOKEN` | 同一来源的 HTTPS 中转地址与令牌。运行时半对跳过，打包时半对报错退出。中转部署及隐私见 [开发说明](docs/DEVELOPMENT.md#curseforge-连接和构建) |
 | `MCTOOL_CF_KEY` | 仅限维护者的私有构建，带直连 Key 的包禁止分发 |
@@ -166,13 +132,11 @@ cmd //c 打包_命令行.bat nopause       # 打包（产物在 dist/app）
   而且换台机器可能给出完全不同的结论（实测一台报 17 个文件、另一台报 143 个）
 - `打包_命令行.bat` 必须 UTF-8 无 BOM，否则 cmd 会把中文目录名弄坏
 - 控制台是 GBK：跑脚本前设 `PYTHONIOENCODING=utf-8`，别打印 ✓ 之类符号
-- 配置键的**权威列表**是 `ui/main_window.py` 的 `save_config()`（全量重建全部键）。
-  新增键必须写在这里，否则用户下次改任何设置都会把它抹掉；且要在 `load_config()`
-  之后**立刻**读，晚读会被别处的 `save_config()` 用默认值写回
-- **别以为两边 save_config 对称**：Qt 侧 `ui/qt_main/window.py` 的 `save_config()`
-  走 `dict(self.config)` 合并，只更新它自己编辑的那十几项，**不负责清理键**；
-  而 `self.config` 是启动时的快照，所以外部手删的键会被它下一次保存复活。
-  `utils/config.py` 的 `save_raw_config()` 是读-改-写（保留式）。
+- 配置键的**权威列表**在 `core/config_schema.py`。新增键先确定写入者，控件值归 `QT_RENDERED_KEYS`，
+  由内存配置保存的值归 `QT_MEMORY_KEYS`。加载后及时初始化，避免首次保存覆盖用户值。
+- `ui/qt_main/window.py` 的 `save_config()` 通过 `qt_write_plan()` 筛选主窗口负责的键，
+  再由 `utils/config.py` 的 `save_raw_config()` 合并当前磁盘内容。浮标位置、主背景等 `DIRECT_WRITE_KEYS`
+  由各自的写入者更新，禁止用启动快照整体覆盖。保留 `LEGACY_KEYS` 兼容旧配置。改动时核对 `tools/test_config_schema.py`。
 - 中文是安装态零成本路径：新增文案只改 `utils/i18n.py`，拼接串走 `trf`/`trp`
 - 探针必须先预置配置（`MCTOOL_CONFIG` 指向写好的临时配置），
   否则会弹语言选择框等人工点击而挂到超时
@@ -187,7 +151,7 @@ cmd //c 打包_命令行.bat nopause       # 打包（产物在 dist/app）
 
 ## 多个 agent 协作改代码（分工 + 接力）
 
-这个项目的常态是**几个 agent 各管一块**（一位管 Qt、一位管 Tk），按目录分工、前后接力；
+这个项目的常态是**几个 agent 各管一块**（例如分别维护界面和迁移逻辑），按目录分工、前后接力；
 真正"两个人同时改同一份文件"是例外。但只要改动有重叠，**文件系统没有锁**：`write` 是
 整文件覆盖，`edit` 是按原文替换，谁后写谁生效，没有任何冲突检测。所以下面的规矩是纪律，
 不是建议。
@@ -199,14 +163,9 @@ cmd //c 打包_命令行.bat nopause       # 打包（产物在 dist/app）
   "做到哪、下一步、已知坑"；`docs/QT_MAIN_STATUS.md` 只是历史存档，不要再往里写现状。
 - **接手时（下一棒）**：`git status --short` 应当是**干净**的；`git log --oneline -5` 看
   上一棒改了什么；先读交接文档再动手。看到 `M` 文件但没人说在改 → **先问**，别猜着改。
-- **写作用域按目录分**：
-  - Qt 侧：`ui/qt_main/`、`ui/qt_big_view.py`、`ui/qt_diff_view.py`、`ui/qt_frame_anim.py`、
-    `ui/qt_win.py`、`ui/qt_host.py`、`ui/splash_qt.py`
-  - Tk 侧：`ui/mw_*.py`、`ui/main_window.py`、`ui/dialogs.py`，以及 `ui/net_float.py`、
-    `ui/preset_menu.py`、`ui/message_center.py`、`ui/toast.py` 等 Tk 专属控件
-  - 公共层：`core/`、`utils/`、`tools/`、`docs/` —— 两边都要碰，改之前先打招呼
-- **跨界改动**（例如 Qt 侧要读 Tk 侧新增的配置键）：只加不删，改完在 HANDOFF 记一句，
-  让下一个人知道这个键两边都在用。
+- **写作用域按目录和功能分**。主窗口及各功能页在 `ui/qt_main/`，大视图、差异、详情与共用渲染在 `ui/`。
+  公共层 `core/`、`utils/`、`tools/`、`docs/` 和跨模块入口改之前先打招呼，逐一检查目标路径。
+- **跨界改动**（如界面读取核心层新增的配置键）只加不删，改完在 HANDOFF 记下使用者、兼容方式与验证范围。
 
 ### 三种结局
 
