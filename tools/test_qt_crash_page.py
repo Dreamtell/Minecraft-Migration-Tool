@@ -286,6 +286,30 @@ class CrashWindowTests(unittest.TestCase):
         cursor.movePosition(QtGui.QTextCursor.EndOfBlock, QtGui.QTextCursor.KeepAnchor)
         self.assertTrue(cursor.selectedText().startswith("Caused by:"))
 
+    def test_详情用Markdown展示总览和当前结论(self):
+        from ui.qt_main.crash_detail import _rich_html_to_markdown
+        converted = _rich_html_to_markdown(
+            "<p><strong>原因：</strong> 缺少前置<br>先检查依赖。</p>"
+            "<ul><li><code>mods</code></li><li>配置文件</li></ul>")
+        self.assertEqual(converted, "**原因：** 缺少前置\n先检查依赖。\n\n- `mods`\n- 配置文件")
+
+        d = self._show_detail(OOM_TEXT, 760, 600)
+        payload = self.win._last_payload
+        payload["overview_plain"] = {"title": "💡 30 秒总览", "message":
+                                     "<strong>最可能原因：</strong> 模组缺少前置。"
+                                     "<strong>优先检查：</strong> <span style='color: red;'>example.jar</span>"}
+        d.display(payload, 0)
+        self.assertTrue(d._analysis_markdown.startswith("## 总览"))
+        self.assertIn("## 当前结论", d._analysis_markdown)
+        self.assertIn("**example.jar**", d._analysis_markdown)
+        rendered = d.analysis.toPlainText()
+        self.assertIn("30 秒总览", rendered)
+        self.assertIn("模组缺少前置", rendered)
+        self.assertIn("example.jar", rendered)
+        self.assertIn("当前结论", rendered)
+        self.assertIn("OutOfMemoryError", rendered)
+        self.assertEqual(d.analysis.document().firstBlock().blockFormat().headingLevel(), 2)
+
     def test_详情正则分色保留可复制的原式(self):
         from PySide6 import QtGui
         d = self._show_detail(OOM_TEXT)
@@ -375,7 +399,8 @@ class CrashWindowTests(unittest.TestCase):
             d.source.setCurrentIndex(index)
             self.assertEqual(d.code.target, line)
             self.assertIn(name, d.analysis.toPlainText())
-            self.assertNotIn(other, d.analysis.toPlainText())
+            current = d.analysis.toPlainText().split("当前结论", 1)[-1]
+            self.assertNotIn(other, current)
             self.assertIn(name.replace(".", "/"), d.code.toPlainText())
         self.assertIn("primary.api.Library", self.win._last_payload["findings"][0]["message"])
 

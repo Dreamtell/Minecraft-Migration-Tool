@@ -221,6 +221,35 @@ class _WinBase(unittest.TestCase):
 
 
 class HistoryDialogViewTests(_WinBase):
+    def test_apply_preview_highlights_changes_and_updates_each_list(self):
+        from ui.qt_main.history import ApplyPreviewDialog
+        record = rec(lists={
+            "mods": [f"mod-{i}.jar" for i in range(404)],
+            "configs": [f"config-{i}.toml" for i in range(15)],
+            "extras": [],
+            "failed": [],
+        })
+        dialog = ApplyPreviewDialog(self.w, record)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        pump(35)
+        self.assertEqual([dialog.tabs.tabText(i) for i in range(dialog.tabs.count())],
+                         ["模组", "配置", "其它文件"])
+        self.assertEqual(dialog.summary_values["mods"].text(), "404")
+        self.assertEqual(dialog.summary_values["configs"].text(), "15")
+        self.assertEqual(dialog.summary_values["extras"].text(), "将清空")
+        self.assertEqual(dialog.items.toPlainText().splitlines()[0], "mod-0.jar")
+        self.assertEqual(dialog.list_count.text(), "404 项")
+        dialog.tabs.setCurrentIndex(1)
+        self.assertEqual(dialog.items.toPlainText().splitlines()[0], "config-0.toml")
+        self.assertEqual(dialog.list_count.text(), "15 项")
+        dialog.tabs.setCurrentIndex(2)
+        self.assertEqual(dialog.items.toPlainText(), "")
+        self.assertEqual(dialog.items.placeholderText(), "将清空此清单")
+        self.assertEqual(dialog.list_count.text(), "将清空")
+        self.assertTrue(dialog.confirm.isEnabled())
+        self.assertIn("不会启动迁移", dialog.findChild(QtWidgets.QLabel, "previewNoticeText").text())
+
     def test_dialog_margin_click_preserves_main_list_focus_handler(self):
         from PySide6.QtTest import QTest
 

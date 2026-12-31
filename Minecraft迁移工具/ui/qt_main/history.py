@@ -22,7 +22,7 @@ from PySide6 import QtGui, QtWidgets, QtCore  # noqa: E402
 from ui.qt_win import fit_window
 from ui.qt_scenery import Scenery
 from ui import qt_card_surface, qt_gpu
-from utils.i18n import tr, trp  # noqa: E402
+from utils.i18n import tr, trp, trf  # noqa: E402
 from utils import fx, history_store  # noqa: E402
 from ui.qt_frame_anim import FrameAnim, TransitionInput, draw_slide  # noqa: E402
 from ui.qt_button_icons import IconButton, split as split_icon  # noqa: E402
@@ -232,7 +232,7 @@ class _HistoryIcon(QtWidgets.QWidget):
 
 
 class ApplyPreviewDialog(QtWidgets.QDialog):
-    """非阻塞的窗口模态预览。只读查看，确认后由主窗口回填。"""
+    """Read-only preview of a history record before it is applied to the main window."""
 
     _keys = ("mods", "configs", "extras")
 
@@ -240,75 +240,143 @@ class ApplyPreviewDialog(QtWidgets.QDialog):
         super().__init__(window)
         self.setAttribute(QtCore.Qt.WA_DeleteOnClose)
         self.setWindowTitle(tr("预览上次记录"))
-        fit_window(self, 500, 410, 650, 520, window.screen())
+        fit_window(self, 560, 475, 735, 600, window.screen())
         self.record = record
+        self._names = tuple(tr(name) for name in ("模组", "配置", "其它文件"))
         theme = theme_for(window)
         colors = _palette(theme)
+
         root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(22, 18, 22, 18)
-        root.setSpacing(12)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(10)
 
         head = QtWidgets.QHBoxLayout()
         head.setSpacing(12)
         head.addWidget(_HistoryIcon(colors))
         caption = QtWidgets.QVBoxLayout()
-        caption.setSpacing(2)
+        caption.setSpacing(3)
         title = QtWidgets.QLabel(self.windowTitle())
-        title.setStyleSheet("font-size: 19px; font-weight: bold;")
+        title.setObjectName("previewTitle")
+        title.setStyleSheet("font-size: 18px; font-weight: 700;")
         caption.addWidget(title)
         mode = {"dry": tr("模拟运行"), "real": tr("实际迁移")}.get(record.get("mode"))
-        details = QtWidgets.QLabel()
-        details.setTextFormat(QtCore.Qt.PlainText)
-        details.setText("   ·   ".join(filter(None, (record.get("time"), mode))))
-        details.setVisible(bool(details.text()))
-        details.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
-        details.setStyleSheet("color: %s;" % colors["soft"])
-        caption.addWidget(details)
+        self.mode_badge = QtWidgets.QLabel(mode or tr("历史记录"))
+        self.mode_badge.setObjectName("previewMode")
+        meta = QtWidgets.QHBoxLayout()
+        meta.setContentsMargins(0, 0, 0, 0)
+        meta.setSpacing(8)
+        details = QtWidgets.QLabel(record.get("time", ""))
+        details.setObjectName("previewMeta")
+        meta.addWidget(details)
+        meta.addWidget(self.mode_badge)
+        meta.addStretch(1)
+        caption.addLayout(meta)
         head.addLayout(caption, 1)
         root.addLayout(head)
+
+        summary = QtWidgets.QFrame()
+        summary.setObjectName("previewSummary")
+        summary_layout = QtWidgets.QHBoxLayout(summary)
+        summary_layout.setContentsMargins(0, 0, 0, 0)
+        summary_layout.setSpacing(8)
+        self.summary_values = {}
+        self.summary_cards = {}
+        for key, name in zip(self._keys, self._names):
+            entries = record.get("lists", {}).get(key, ())
+            count = len(entries) if isinstance(entries, (list, tuple)) else 0
+            card = QtWidgets.QFrame()
+            card.setObjectName("previewStatCard")
+            card.setProperty("empty", count == 0)
+            box = QtWidgets.QVBoxLayout(card)
+            box.setContentsMargins(12, 8, 12, 8)
+            box.setSpacing(2)
+            value = QtWidgets.QLabel(str(count) if count else tr("将清空"))
+            value.setObjectName("previewStatValue")
+            value.setProperty("empty", count == 0)
+            label = QtWidgets.QLabel(name)
+            label.setObjectName("previewStatLabel")
+            box.addWidget(value)
+            box.addWidget(label)
+            summary_layout.addWidget(card, 1)
+            self.summary_values[key] = value
+            self.summary_cards[key] = card
+        root.addWidget(summary)
 
         paths = QtWidgets.QFrame()
         paths.setObjectName("previewPaths")
         fields = QtWidgets.QGridLayout(paths)
-        fields.setContentsMargins(14, 10, 14, 10)
-        fields.setHorizontalSpacing(18)
-        fields.setVerticalSpacing(0)
+        fields.setContentsMargins(13, 8, 13, 8)
+        fields.setHorizontalSpacing(14)
+        fields.setVerticalSpacing(1)
         fields.setColumnStretch(1, 1)
+        self.path_values = {}
         for i, (key, name) in enumerate((("source", tr("来源")), ("target", tr("目标")),
                                          ("world", tr("存档")))):
             label = QtWidgets.QLabel(name)
-            label.setStyleSheet("color: %s;" % colors["soft"])
+            label.setObjectName("previewPathLabel")
             fields.addWidget(label, i, 0)
             value = QtWidgets.QLineEdit(record.get(key, ""))
+            value.setObjectName("previewPathValue")
             value.setAccessibleName(name)
             value.setReadOnly(True)
             value.setPlaceholderText(tr("保留当前值"))
-            value.setCursorPosition(len(value.text()))
+            value.setCursorPosition(0)
+            value.setToolTip(value.text() or tr("保留当前值"))
             fields.addWidget(value, i, 1)
+            self.path_values[key] = value
         root.addWidget(paths)
 
+        list_heading = QtWidgets.QHBoxLayout()
+        list_heading.setContentsMargins(1, 0, 1, 0)
+        self.list_title = QtWidgets.QLabel(tr("清单预览"))
+        self.list_title.setObjectName("previewSectionTitle")
+        list_heading.addWidget(self.list_title)
+        list_heading.addStretch(1)
+        self.list_count = QtWidgets.QLabel()
+        self.list_count.setObjectName("previewListCount")
+        list_heading.addWidget(self.list_count)
+        root.addLayout(list_heading)
+
+        tab_row = QtWidgets.QHBoxLayout()
+        tab_row.setContentsMargins(0, 0, 0, 0)
         self.tabs = QtWidgets.QTabBar()
         self.tabs.setDrawBase(False)
         self.tabs.setExpanding(True)
         self.tabs.setCursor(QtCore.Qt.PointingHandCursor)
-        for key, name in zip(self._keys, (tr("模组"), tr("配置"), tr("其它文件"))):
-            count = len(record["lists"][key])
-            self.tabs.addTab(trp("{0}   {1}", name, count or tr("将清空")))
-        root.addWidget(self.tabs)
+        self.tabs.setObjectName("previewTabs")
+        for name in self._names:
+            self.tabs.addTab(name)
+        tab_row.addWidget(self.tabs, 1)
+        root.addLayout(tab_row)
+
         self.items = SmoothTextEdit()
+        self.items.setObjectName("previewItems")
         self.items.setReadOnly(True)
         self.items.setUndoRedoEnabled(False)
+        self.items.setMinimumHeight(120)
         self.items.setPlaceholderText(tr("将清空此清单"))
         root.addWidget(self.items, 1)
-        self.tabs.setCurrentIndex(next(i for i, k in enumerate(self._keys) if record["lists"][k]))
+        self.tabs.setCurrentIndex(next(
+            (i for i, key in enumerate(self._keys) if record.get("lists", {}).get(key)), 0))
         self.tabs.currentChanged.connect(self._show_list)
         self._show_list(self.tabs.currentIndex())
 
+        notice = QtWidgets.QFrame()
+        notice.setObjectName("previewNotice")
+        notice_row = QtWidgets.QHBoxLayout(notice)
+        notice_row.setContentsMargins(10, 7, 12, 7)
+        notice_row.setSpacing(8)
+        notice_icon = QtWidgets.QLabel("ℹ")
+        notice_icon.setObjectName("previewNoticeIcon")
+        notice_row.addWidget(notice_icon, 0, QtCore.Qt.AlignTop)
         hint = QtWidgets.QLabel(tr("仅更新主界面，应用后可撤销。不会启动迁移。"))
+        hint.setObjectName("previewNoticeText")
         hint.setWordWrap(True)
-        hint.setStyleSheet("color: %s;" % colors["soft"])
-        root.addWidget(hint)
+        notice_row.addWidget(hint, 1)
+        root.addWidget(notice)
+
         actions = QtWidgets.QHBoxLayout()
+        actions.setContentsMargins(0, 2, 0, 0)
         actions.addStretch()
         self.cancel = QtWidgets.QPushButton(tr("取消"))
         self.cancel.clicked.connect(self.reject)
@@ -316,7 +384,8 @@ class ApplyPreviewDialog(QtWidgets.QDialog):
         self.confirm.clicked.connect(self.accept)
         for btn, kind in ((self.cancel, "tool"), (self.confirm, "neutral")):
             btn.setAutoDefault(False)
-            btn.setMinimumWidth(88)
+            btn.setMinimumWidth(100)
+            btn.setMinimumHeight(34)
             set_button_kind(btn, kind)
             actions.addWidget(btn)
         root.addLayout(actions)
@@ -325,28 +394,77 @@ class ApplyPreviewDialog(QtWidgets.QDialog):
         self.setStyleSheet(self.styleSheet() + """
             QDialog { background: %(bg)s; }
             QLabel { color: %(ink)s; background: transparent; }
-            QFrame#previewPaths, QTextEdit { background: %(panel)s; border: none; border-radius: 12px; }
-            QTextEdit { color: %(ink)s; padding: 8px 10px; }
-            QLineEdit { color: %(ink)s; background: transparent; padding: 0; min-height: 26px;
-                        border: none; }
+            QLabel#previewMeta { color: %(soft)s; font-size: 10px; }
+            QLabel#previewMode {
+                color: %(accent)s; background: %(tint)s; border: 1px solid %(edge)s;
+                border-radius: 8px; padding: 2px 8px; font-size: 10px; font-weight: 600;
+            }
+            QFrame#previewSummary { background: transparent; }
+            QFrame#previewStatCard {
+                background: %(panel)s; border: 1px solid %(edge)s; border-radius: 11px;
+            }
+            QFrame#previewStatCard[empty="true"] {
+                background: %(hover)s; border-color: %(accent)s;
+            }
+            QLabel#previewStatValue {
+                color: %(accent)s; font-size: 20px; font-weight: 700;
+            }
+            QLabel#previewStatValue[empty="true"] { color: %(soft)s; font-size: 11px; }
+            QLabel#previewStatLabel { color: %(soft)s; font-size: 10px; }
+            QFrame#previewPaths {
+                background: %(panel)s; border: 1px solid %(edge)s; border-radius: 11px;
+            }
+            QLabel#previewPathLabel { color: %(soft)s; font-size: 10px; }
+            QLineEdit#previewPathValue {
+                color: %(ink)s; background: transparent; padding: 2px 3px; min-height: 24px;
+                border: none; selection-background-color: %(accent)s; selection-color: white;
+            }
+            QLabel#previewSectionTitle { font-size: 12px; font-weight: 650; }
+            QLabel#previewListCount {
+                color: %(accent)s; background: %(tint)s; border-radius: 8px;
+                padding: 3px 9px; font-size: 10px; font-weight: 600;
+            }
+            QFrame#previewNotice {
+                background: %(tint)s; border: 1px solid %(edge)s;
+                border-left: 3px solid %(accent)s; border-radius: 8px;
+            }
+            QLabel#previewNoticeIcon { color: %(accent)s; font-size: 14px; font-weight: 700; }
+            QLabel#previewNoticeText { color: %(soft)s; font-size: 10px; }
+            QTextEdit#previewItems {
+                color: %(ink)s; background: %(panel)s; border: 1px solid %(edge)s;
+                border-radius: 11px; padding: 8px 10px;
+                selection-background-color: %(accent)s; selection-color: white;
+            }
             QTextEdit QScrollBar:vertical { background: transparent; border: none; width: 9px; }
-            QTextEdit QScrollBar::handle:vertical { background: %(rail)s; min-height: 24px;
-                                                  border-radius: 3px; margin: 0 1px; }
+            QTextEdit QScrollBar::handle:vertical {
+                background: %(rail)s; min-height: 24px; border-radius: 4px; margin: 1px;
+            }
             QTextEdit QScrollBar::handle:vertical:hover { background: %(accent)s; }
             QTextEdit QScrollBar::sub-line, QTextEdit QScrollBar::add-line { height: 0; }
             QTextEdit QScrollBar::add-page, QTextEdit QScrollBar::sub-page { background: transparent; }
-            QTabBar::tab { background: %(panel)s; color: %(soft)s; border-radius: 8px;
-                           font-weight: bold; padding: 7px 8px; margin: 0 2px; }
+            QTabBar::tab {
+                background: %(panel)s; color: %(soft)s; border: 1px solid %(edge)s;
+                border-radius: 8px; font-weight: 600; padding: 7px 9px; margin: 0 2px;
+            }
             QTabBar::tab:hover { background: %(hover)s; color: %(ink)s; }
-            QTabBar::tab:selected { background: %(tint)s; color: %(accent)s; }
+            QTabBar::tab:selected {
+                background: %(tint)s; color: %(accent)s; border-color: %(accent)s;
+            }
         """ % colors)
 
     def _show_list(self, index):
         self.items._sw_cancel()
-        self.items.setAccessibleName(self.tabs.tabText(index))
-        self.items.setPlainText("\n".join(self.record["lists"][self._keys[index]]))
-        self.items.verticalScrollBar().setValue(0)
-
+        if not 0 <= index < len(self._keys):
+            return
+        key = self._keys[index]
+        name = self._names[index]
+        entries = self.record.get("lists", {}).get(key, ())
+        entries = entries if isinstance(entries, (list, tuple)) else ()
+        count = len(entries)
+        self.items.setAccessibleName(name)
+        self.items.setPlaceholderText(tr("将清空此清单"))
+        self.items.setPlainText("\n".join(str(entry) for entry in entries if entry is not None))
+        self.list_count.setText(trf("{n} 项", n=count) if count else tr("将清空"))
 
 def _card_name(path):
     """源/目标的最后一段目录名(同 Tk `_名`:两种斜杠都认,空路径给 ?)。"""

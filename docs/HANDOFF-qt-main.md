@@ -321,6 +321,7 @@ Qt 不可用时显示原生提示并退出，外层 finally 释放锁。重启�
 - **崩溃诊断**用 `CrashWorker` 调度独立进程和进程内回退，均先筛选日志。无 parent 的 `QThread` 登记在模块级 `_LIVE_THREADS`，只回传纯数据。诊断窗关闭时继续收尾，线程结束后由 `_forget_thread` 移除。
 - `crash_page._ResultTransition` 只抓取诊断结果视口。首屏排好即按卡片依次入场（标准档 215 ms），切换阅读模式（155 ms）先交付卡片、内容区与视口的布局请求，防止滚动到底时错位。滚动、按键、换主题、隐藏均释放快照。回归见 `tools/test_qt_crash_page.py`。
 - `CrashWindow` 在结果入场结束且未滚动时预建空的 `crash_detail.CrashDetail` 控件。提前点击会直接创建，日志在进入详情时才排版。结果页和详情页共用窗口与背景，`DetailSlide` 使用 `FrameAnim` 在两张前景快照之间做 210 ms 侧滑淡入，支持中途返回。缩放、隐藏、换主题和交互时结束动画并释放快照。返回保留原滚动位置与按钮焦点。新一轮分析清空上一轮片段。排查定位问题时先核对 [来源序号和样本行号](CRASH_ANALYSER_INTEGRATION.md#从结论查看日志与匹配依据)，再看 `_LogView.numbers` 对逻辑行、折行和省略标记的处理。
+- `crash_detail.CrashDetail` 的右栏用 Markdown 分为整份分析总览和当前结论，排查建议、专业详情、规则信息与匹配表达式各自成节；匹配表达式仍保留语法着色。
 - 主窗口的 `log()` 标记为 `@QtCore.Slot(str, str)`，支持从后台通过 `QMetaObject.invokeMethod` 排队调用。差异扫描结果走 `_scan_done = Signal(object)` 回到 `_show_diff_result()`。直接使用 `Q_ARG(object, ...)` 曾在 PySide6 报元类型错误。
 
 ---
@@ -445,6 +446,8 @@ python tools/run_all.py qt_main
 - `window.py` 的 `_prepare_record` 复制预览用的路径、存档名、时间、模式和清单。
   取消、Esc、关闭均不写回。确认使用同一份数据，`_apply_record` 再次检查忙态。
   清单为空会清掉对应栏目，缺失路径和存档名保留原值，三份清单都为空时拒绝应用。
+- `ApplyPreviewDialog` 顶部展示记录时间和运行模式，并用三张计数卡概览模组、配置和其它文件。
+  路径只读，清单页签和内容区同步显示当前数量；空清单明确显示「将清空」。底部提示说明只更新主界面、可撤销且不会启动迁移。
 - 应用成功后，「还原到应用前」恢复 `_apply_undo` 的完整快照。独立的「还原清单」
   仍要按住一秒，只重铺 `_applied_lists` 的三份清单，保留当前路径和存档名。
 - 更新提醒和应用入口优先级均为 9，窄窗先隐藏优先级为 1 的「还原清单」。

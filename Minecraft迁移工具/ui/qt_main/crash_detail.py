@@ -1,6 +1,7 @@
 """崩溃诊断的同窗详情。只浏览本轮结果，切页和查找都不接触实例目录。"""
 
 from html import escape
+from html.parser import HTMLParser
 import re
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -26,6 +27,62 @@ _TOKENS = re.compile(
     r"|(?P<file>\b[\w$-]+\.(?:java|kt|scala|groovy|js|py):\d+|(?<![\w.-])[\w.-]+\.jar\b|\bINFO\b)"
     r"|(?P<accent>\bat (?=\S)|(?<=[.$])(?:[\w$]+|<\w+>)(?=\()|(?<![\w.])(?:[\w$]+\.)+[A-Z][\w$]*)"
 )
+
+class _RichMarkdown(HTMLParser):
+    """Convert safe analysis guidance from HTML tags into Markdown structure."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self._red = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag in ("p", "div"):
+            self.parts.append("\n\n")
+        elif tag == "br":
+            self.parts.append("\n")
+        elif tag in ("strong", "b"):
+            self.parts.append("**")
+        elif tag == "span":
+            red = "color: red" in (attrs.get("style") or "").lower()
+            self._red.append(red)
+            if red:
+                self.parts.append("**")
+        elif tag in ("ul", "ol"):
+            self.parts.append("\n")
+        elif tag == "li":
+            self.parts.append("- ")
+        elif tag == "code":
+            self.parts.append("`")
+
+    def handle_endtag(self, tag):
+        if tag in ("p", "div", "li"):
+            self.parts.append("\n")
+        elif tag in ("strong", "b"):
+            self.parts.append("**")
+        elif tag == "code":
+            self.parts.append("`")
+        elif tag == "span" and self._red:
+            if self._red.pop():
+                self.parts.append("**")
+        elif tag in ("ul", "ol"):
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+    def markdown(self, text):
+        self.feed(text or "")
+        self.close()
+        result = "".join(self.parts)
+        result = re.sub(r"[ \t]+\n", "\n", result)
+        return re.sub(r"\n{3,}", "\n\n", result).strip()
+
+
+def _rich_html_to_markdown(text):
+    return _RichMarkdown().markdown(text)
+
 
 _PATTERN_TOKENS = re.compile(
     r"(?P<file>\\.|\[(?:\\.|[^\]\\])*\])"
@@ -247,12 +304,13 @@ class CrashDetail(QtWidgets.QWidget):
         self.empty_conclusion = empty_conclusion
         self._file_status = ""
         self._sample_numbers = False
-        self._analysis_html = ""
         self.setObjectName("crashDetail")
         self.payload = {}
         self.index = None
         self.refs = []
         self.colors = {}
+        self._analysis_markdown = ""
+        self._pattern_style = None
         root = QtWidgets.QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 14)
         root.setSpacing(14)
@@ -355,7 +413,7 @@ class CrashDetail(QtWidgets.QWidget):
         self.analysis.setAcceptDrops(False)
         self.analysis.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.analysis.setWordWrapMode(QtGui.QTextOption.WrapAtWordBoundaryOrAnywhere)
-        self.analysis.document().setDocumentMargin(2)
+        self.analysis.document().setDocumentMargin(6)
         right.addWidget(self.analysis, 1)
         for key, fn in (("Ctrl+F", self._focus_search), ("F3", self._find),
                         ("Shift+F3", lambda: self._find(True)), ("Alt+Left", self.back_requested.emit)):
@@ -412,7 +470,8 @@ class CrashDetail(QtWidgets.QWidget):
         self.query.clear()
         self.code.display({}, None)
         self.analysis.clear()
-        self._analysis_html = ""
+        self._analysis_markdown = ""
+        self._pattern_style = None
 
     def display(self, payload, index):
         items = payload.get("findings") or ()
@@ -472,7 +531,6 @@ class CrashDetail(QtWidgets.QWidget):
 
     def _render_analysis(self, ref):
         item = self.payload["findings"][self.index] if self.index is not None else {}
-        c = self.colors
         kind = item.get("kind")
         self.badge.setText({
             "context": tr("补充线索"), "summary": tr("报告摘要"), "health": tr("实例检查"),
@@ -480,57 +538,85 @@ class CrashDetail(QtWidgets.QWidget):
         }.get(kind, tr("本次日志")))
         parts = []
 
-        def heading(label):
-            parts.append(f'<p style="color:{c["accent"]}"><b>{escape(label)}</b></p>')
-
-        def mono(text, *, pattern=False):
-            html = _pattern_html(text, c) if pattern else escape(text)
-            parts.append(f'<p style="font-family:Consolas;font-size:10pt;white-space:pre-wrap">{html}</p>')
-
-        def hint(text):
-            parts.append(f'<p style="color:{c["muted"]}">{escape(text)}</p>')
-
+        overview = self.payload.get("overview_plain")
+        if isinstance(overview, dict):
+            overview_title = overview.get("title")
+            overview_text = _rich_html_to_markdown(overview.get("message", ""))
+            parts.extend((f"## {tr('总览')}", ""))
+            if overview_title:
+                parts.extend((f"**{overview_title}**", ""))
+            if overview_text:
+                parts.extend((overview_text, ""))
+        parts.extend((f"## {tr('当前结论')}", ""))
         if not item:
             title, body = self.empty_conclusion(self.payload)
-            heading(title)
-            hint(body)
+            parts.extend((f"### {title}", "", body))
         elif kind == "summary":
-            hint(tr("已从异常链和报告结构中提取线索，这条摘要没有单独的规则。"))
+            parts.append(f"> {tr('已从异常链和报告结构中提取线索，这条摘要没有单独的规则。')}")
         else:
             rule_type = {
                 "regex": tr("正则规则"), "custom": tr("组合规则"), "extended": tr("扩展规则"),
             }.get(item.get("rule_type"), tr("实例检查") if kind == "health" else tr("日志规则"))
-            heading(tr("命中规则"))
-            mono(item.get("title", ""))
-            hint(rule_type + "  ·  " + trf("优先级 {n}", n=item.get("priority", 0)))
+            marker = chr(96)
+            rule_title = str(item.get("title", "")).replace(marker, chr(92) + marker)
+            parts.extend((
+                f"### {tr('命中规则')}",
+                marker + rule_title + marker,
+                "",
+                f"*{rule_type} · {trf('优先级 {n}', n=item.get('priority', 0))}*",
+                "",
+            ))
             if kind == "health":
-                hint(tr("依据来自实例检查，没有对应的日志行。"))
+                parts.append(f"> {tr('依据来自实例检查，没有对应的日志行。')}")
             elif ref.get("omitted"):
-                hint(tr("命中行超出了本次片段的容量。请单独选择这份文件再分析。"))
+                parts.append(f"> {tr('命中行超出了本次片段的容量。请单独选择这份文件再分析。')}")
             elif not ref.get("line"):
-                hint(tr("这条规则综合多项信息判断，未定位到单独的日志行。"))
+                parts.append(f"> {tr('这条规则综合多项信息判断，未定位到单独的日志行。')}")
             elif kind == "context":
-                hint(tr("补充线索，结合首条结论查看"))
+                parts.append(f"> {tr('补充线索，结合首条结论查看')}")
         for title, key in ((tr("排查建议"), "plain_message"), (tr("专业详情"), "message")):
             content = ref.get(key, item.get(key))
             if content:
-                heading(title)
-                # 只有引擎已转义的说明使用富文本，日志与表达式始终按字面值显示。
-                text = content.replace("style='color: red;'", "style='color: %s;'" % c["error"])
-                text = text.replace(":</strong><strong", ":</strong> <strong")
-                parts.append("<p>" + text.replace("\n", "<br>") + "</p>")
+                parts.extend((f"### {title}", "", _rich_html_to_markdown(content), ""))
         if ref.get("pattern"):
-            heading(tr("匹配表达式"))
-            mono(ref["pattern"], pattern=True)
+            marker = chr(96) * 3
+            pattern = str(ref["pattern"]).replace(marker, chr(96) + " " + chr(96) + " " + chr(96))
+            parts.extend((f"### {tr('匹配表达式')}", "", marker + "regex", pattern, marker))
         self.analysis._sw_cancel()
-        html = '<style>p {line-height:125%; margin:8px 0}</style>' + "".join(parts)
-        if self._analysis_html != html:
-            self._analysis_html = html
-            self.analysis.setHtml(html)
+        markdown = "\n".join(parts).strip()
+        if self._analysis_markdown != markdown:
+            self._analysis_markdown = markdown
+            self.analysis.document().setMarkdown(markdown, QtGui.QTextDocument.MarkdownDialectGitHub)
         else:
             self.analysis.setTextCursor(QtGui.QTextCursor(self.analysis.document()))
+        if ref.get("pattern"):
+            self._style_pattern(ref["pattern"])
         self.analysis.verticalScrollBar().setValue(0)
         self.analysis.horizontalScrollBar().setValue(0)
+
+    def _style_pattern(self, pattern):
+        c = self.colors
+        signature = (pattern, c.get("file"), c.get("accent"), c.get("warn"))
+        if self._pattern_style == signature:
+            return
+        doc = self.analysis.document()
+        cursor = doc.find(pattern, max(0, doc.characterCount() - len(pattern) - 4))
+        if cursor.isNull():
+            self._pattern_style = None
+            return
+        start = cursor.selectionStart()
+        for match in _PATTERN_TOKENS.finditer(pattern):
+            a, b = match.span()
+            first = start + len(pattern[:a].encode("utf-16-le")) // 2
+            last = start + len(pattern[:b].encode("utf-16-le")) // 2
+            selected = QtGui.QTextCursor(doc)
+            selected.setPosition(first)
+            selected.setPosition(last, QtGui.QTextCursor.KeepAnchor)
+            style = QtGui.QTextCharFormat()
+            style.setForeground(QtGui.QColor(c.get(match.lastgroup, c["muted"])))
+            style.setFontFamily("Consolas")
+            selected.mergeCharFormat(style)
+        self._pattern_style = signature
 
     def set_theme(self, theme, colors):
         dark = look.is_dark(theme)
@@ -581,6 +667,13 @@ class CrashDetail(QtWidgets.QWidget):
         for label in (self.filename, self.counter, self.status):
             label.setStyleSheet("color:%s; background:transparent" % c["muted"])
         self.code.set_colors(c)
+        self.analysis.document().setDefaultStyleSheet(f"""
+            body {{ color:{c['fg']}; }}
+            h2, h3 {{ color:{c['accent']}; margin-top:0.8em; margin-bottom:0.35em; }}
+            blockquote {{ color:{c['muted']}; background:{c['tint']}; margin:0.4em 0; padding:5px 10px; }}
+            code, pre {{ color:{c['file']}; font-family:Consolas; }}
+            a {{ color:{c['accent']}; }}
+        """)
         if self.payload:
             scroll = self.analysis.verticalScrollBar().value()
             self._render_analysis(self.refs[self.source.currentIndex()] if self.refs else {})
