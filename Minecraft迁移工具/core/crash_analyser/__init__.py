@@ -58,6 +58,7 @@ from .logs import (
     log_contains_one_of_patterns,
 )
 from .mods import load_mods
+from .selection import LogSelection, select_logs
 from .snapshots import ModDiff, diff_and_update, diff_mods, load_snapshot
 from .modlist import (
     Mod,
@@ -90,6 +91,7 @@ __all__ = [
     "Mod", "ModListTxtParseException", "ModPathError",
     "parse_modlist_file", "parse_modlist_text", "resolve_direct_mod_file", "write_modlist",
     "compile_java", "java_pattern_to_python", "JavaRegexUnsupportedError",
+    "LogSelection", "select_logs",
     "Log", "LogReader", "LogType", "collect_logs", "collect_custom_logs",
     "has_analyzable_logs", "infer_log_type", "log_contains_one_of_patterns",
     "RuntimeContext", "from_instance_dir", "from_logs", "infer_instance_dir",

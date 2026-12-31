@@ -35,7 +35,7 @@ from ui.qt_scenery import Scenery
 from ui.qt_main.switch_row import SwitchRow
 from ui.qt_main.settings_widgets import SegmentedControl, _c, _mix, _fg_on
 from ui.qt_main.main_tabs import MainTabs, _Bar as _TabBarTypes
-from ui.qt_main.bottom_bar import BottomBar
+from ui.qt_main.bottom_bar import BottomBar, platform_status
 from ui.qt_main.list_progress import ListProgress
 from ui.qt_main.log_motion import LogMotion
 from ui.qt_big_view import _SmoothWheel
@@ -619,7 +619,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle(tr("Minecraft 整合包迁移工具 - 增强版 v5"))
+        self.setWindowTitle(tr("Minecraft 整合包迁移工具 - 增强版 v6"))
         # 自己带图标(子窗口会继承):不再只依赖 app_qt 那一段设过没设过
         try:
             from ui.qt_main.winstyle import icon_path as _icon_path
@@ -867,7 +867,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         for view in list(getattr(self, "_big_views", {}).values()):
             self._sync_theme_target(view)
         for name in ("_diff_view", "_settings_dlg", "_crash_win", "_chunk_win",
-                     "_net_chart", "_msg_dock", "_toast_host"):
+                     "_net_float", "_net_chart", "_msg_dock", "_toast_host"):
             target = getattr(self, name, None)
             if target is not None:
                 if cover:
@@ -905,11 +905,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         # BottomBar 在 set_theme() 中按上次状态重建状态胶囊和对比度。
 
     def _open_settings(self):
-        """打开设置窗。设置窗是「改完即生效」（同 Tk），这里不再需要取返回值。
-
-        同 Tk 的 open_settings：单例、非模态——已经开着就提到前面，不重复开；
-        设置开着时主窗口照样能操作（Tk 那边是 Toplevel，不是模态对话框）。
-        """
+        """打开非模态设置窗。已打开时只激活现有窗口。"""
         dlg = getattr(self, "_settings_dlg", None)
         if dlg is not None:
             try:
@@ -928,7 +924,13 @@ class QtMainWindow(QtWidgets.QMainWindow):
         dlg = SettingsDialog(self, self.config)
         dlg.setModal(False)
         dlg.setAttribute(QtCore.Qt.WA_DeleteOnClose, True)
-        dlg.destroyed.connect(lambda *_: setattr(self, "_settings_dlg", None))
+
+        def forget_dialog(*_):
+            # DeleteOnClose 是异步的，旧窗销毁时用户可能已重新打开设置。
+            if self._settings_dlg is dlg:
+                self._settings_dlg = None
+
+        dlg.destroyed.connect(forget_dialog)
         self._settings_dlg = dlg
         dlg.show()
         dlg.raise_()
@@ -1076,7 +1078,15 @@ class QtMainWindow(QtWidgets.QMainWindow):
         if "blank_exit_edit" in vals:
             self.blank_exit_edit = bool(vals["blank_exit_edit"])
             self.config["blank_exit_edit"] = self.blank_exit_edit
-        if "online_tags" in vals:                  # 联网分类:下次打开放大查看时生效,与 Tk 版同键
+        if "card_matching" in vals:
+            enabled = bool(vals["card_matching"])
+            if enabled != self.config.get("card_matching", True):
+                views = [*getattr(self, "_big_views", {}).values(), getattr(self, "_diff_view", None)]
+                for view in views:
+                    if view is not None and getattr(view, "_alive", False):
+                        view.set_card_matching(enabled)
+            self.config["card_matching"] = enabled
+        if "online_tags" in vals:                  # 联网分类:下次打开放大查看时生效
             new_tags = bool(vals["online_tags"])
             if new_tags != bool(self.config.get("online_tags", False)):
                 self.toast(tr("🌐 联网分类已开启：重开一次“放大查看”就会在后台查询真实分类"
@@ -1099,13 +1109,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
         if not self.config["toast_on"] and getattr(self, "_toast_host", None):
             self._toast_host.clear()
 
-        # 3b) 关闭行为 + 主界面实现(后者重启生效)
+        # 3b) 关闭行为
         self.set_close_action(vals.get("close_action", "ask"), save=False)
-        backend = vals.get("main_window_backend", "qt")
-        if backend in ("qt", "tk"):
-            if backend != self.config.get("main_window_backend", "qt"):
-                self.log(tr("主界面实现已更改,重启后生效"), "INFO")
-            self.config["main_window_backend"] = backend
 
         # 4) 历史份数:走 history_store.set_limit(它自己写配置并夹紧范围)
         try:
@@ -1119,7 +1124,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         new_lang = vals.get("language", "zh")
         if new_lang != i18n.language():
             try:
-                i18n.set_language_qt(new_lang)   # 只改内存值,不装 Tk 钩子;重启生效
+                i18n.set_language_qt(new_lang)   # 重启生效
             except Exception:
                 pass
             self.log(tr("语言已更改,重启后完全生效"), "INFO")
@@ -1148,7 +1153,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         layout.setSpacing(8)
 
         # === 顶部工具条:设置⚙ + 主题☀/🌙(右对齐,同 Tk 顶栏) ===
-        # 「界面按钮」不再单独占一颗顶栏按钮：它已经是设置窗的第 4 页（同 Tk）
+        # 主窗口按钮的显隐和排序在「设置 → 按钮布局」统一管理。
         topbar = QtWidgets.QHBoxLayout()
         topbar.setContentsMargins(0, 0, 0, 0)
         topbar.setSpacing(6)
@@ -1395,22 +1400,17 @@ class QtMainWindow(QtWidgets.QMainWindow):
         layout = _page_layout
         layout.addWidget(self.list_area, stretch=3)
 
-        # 页签行右端的尾部药丸(同 Tk 版 _refresh_tail_buttons):⚠ 更新提醒 + 还原清单 + 应用上次记录 /
-        # 还原到应用前。和 Tk 一样画在页签条上、跟标签同款药丸,**按住 1 秒才触发**(防误点)。
+        # 两个常用入口同优先级，窄窗压缩文字也保留入口。直接覆盖清单仍需长按。
         self.pack_pill = self.tabs.add_tail("pack", "warn", tr("⚠ 更新提醒"),
                                             self.pack_warning_bar.open_dialog, visible=False,
-                                            priority=2)
-        # 应用过档案之后才露出来。应用之后清单又被用户改乱时,靠它把**档案里那份**
-        # 再铺回来;那颗「↩ 还原到应用前」退的是应用之前的界面快照(连路径一起退),不是这个。
-        # 平时藏着,应用过档案才露出来。priority=1:窗口窄到放不下三颗时它先被省掉,
-        # 而不是把最右边的「应用上次记录 / 还原到应用前」裁得只剩一半(那样连点都点不到)。
+                                            priority=9, hold=False, tip=tr("查看整合包更新提醒"))
+        self.pack_pill.compact = tr("提醒")
         self.restore_pill = self.tabs.add_tail("restore", "apply", tr("↩ 还原清单"),
-                                               self._restore_archive_lists,
-                                               visible=False, priority=1)
-        # priority=9:主入口,**永远是最后被省的那颗**——窄窗下宁可压窄它、省略文字,
-        # 也不能不画(否则整颗消失,功能就没入口了)。
+                                               self._restore_archive_lists, visible=False,
+                                               priority=1, tip=tr("按住 1 秒，按档案还原清单，保留当前路径"))
         self.apply_pill = self.tabs.add_tail("apply", "apply", tr("🔁 应用上次记录"),
-                                             self._on_apply_pill, priority=9)
+                                             self._on_apply_pill, priority=9, hold=False)
+        self._apply_preview = None
         self._apply_undo = None               # 「应用记录」前的界面快照;有值时药丸变成「还原到应用前」
         self._applied_lists = None            # 档案里的三份清单内容;和 _apply_undo 的界面快照不是一回事
         self._layout_pack_warning()
@@ -1558,8 +1558,9 @@ class QtMainWindow(QtWidgets.QMainWindow):
         # 网络连通性复用 ui/mw_net 的纯函数探测,不消耗 API 配额
         self.bottom_bar = BottomBar(self.theme, tr("本工具完全免费，仅供个人学习交流使用。严禁倒卖或用于商业目的。"))
         self.net_label = self.bottom_bar.net_label
-        self.bottom_bar.set_network_status(tr("正在检测网络…"), "muted_fg")
-        self.bottom_bar.spark.setToolTip(tr("最近几次探测的连接延迟（双击看完整折线图）"))
+        self.net_label.setToolTip(tr("点击查看模组平台连接延迟"))
+        self.bottom_bar.set_network_status(tr("正在检测模组平台…"), "muted_fg")
+        self.bottom_bar.spark.setToolTip(tr("模组平台连接延迟（双击查看曲线）"))
         self.bottom_bar.spark.doubleClicked.connect(self._open_net_chart)
         # 📌:Tk 也是渐变按钮(create_gradient_button,灰蓝 #90a4ae→#607d8b、8 号字),
         # bottom_bar 里建的是普通 QPushButton;这里原位换成自绘控件,手感才和别的按钮一致。
@@ -1574,7 +1575,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
             "QPushButton{background:transparent;border:none;padding:0;"
             "min-height:%dpx;max-height:%dpx;min-width:%dpx;max-width:%dpx;}"
             % (pin.height(), pin.height(), pin.width(), pin.width()))
-        pin.setToolTip(tr("在主窗口内显示延迟浮标（点浮标打开曲线图，可拖动）"))
+        pin.setToolTip(tr("显示或隐藏模组平台延迟浮标"))
         pin.clicked.connect(self._toggle_net_float)
         # 底栏底色是 bottom_bg(浅色 #ffffff),和主题 bg 不同 —— 圆角外要铺它(同 Tk 的 set_corner_bg)
         pin.set_corner_bg(self.theme.get("bottom_bg", self.theme.get("bg")))
@@ -1605,7 +1606,6 @@ class QtMainWindow(QtWidgets.QMainWindow):
         # 状态栏的网络灯可点:打开延迟曲线(浮标关着的时候也能看)
         self.net_label.setCursor(QtCore.Qt.PointingHandCursor)
         self.bottom_bar.net_badge.setCursor(QtCore.Qt.PointingHandCursor)
-        self.bottom_bar.net_badge.setToolTip(tr("点击查看连接延迟曲线"))
 
         def open_network_chart(event):
             if event.button() == QtCore.Qt.LeftButton:
@@ -2161,7 +2161,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
     # ---------------- 整合包更新提醒 ----------------
     def _layout_pack_warning(self):
         """展开 = 红条显示、药丸隐藏;收起 = 红条隐藏、药丸显示(同 Tk 版 _pack_warning_layout)。
-        药丸的配色在 main_tabs.py 里(取自 Tk RoundedTabs._tail_color),这里只管显隐。"""
+        收起时的提醒入口由 main_tabs.py 自绘，这里只管显隐。"""
         collapsed = self.pack_warning_bar.is_collapsed()
         self.pack_warning_bar.setVisible(not collapsed)
         self.pack_pill.setVisible(collapsed)
@@ -2581,14 +2581,14 @@ class QtMainWindow(QtWidgets.QMainWindow):
 
     # ---------------- 网络浮标 + 延迟曲线 ----------------
     def _sync_net_float(self):
-        """按配置开/关/调整浮标大小。幂等:开着就保持,大小变了就重建。"""
+        """按配置开关或原位调整浮标；换尺寸不重建从属窗口。"""
         want = bool(self.config.get("net_float_on", False))
         try:
             size = max(40, min(96, int(self.config.get("net_float_size", 56))))
         except Exception:
             size = 56
         cur = getattr(self, "_net_float", None)
-        if cur is not None and (not want or cur._d != size):
+        if cur is not None and not want:
             cur.close()
             cur.deleteLater()
             self._net_float = cur = None
@@ -2610,9 +2610,16 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 f.update_state(last)
             self._net_float = f
         elif cur is not None:
+            rel = cur.set_size(size)
+            if rel is not None:
+                self.config["net_float_x"], self.config["net_float_y"] = rel
             cur.set_dock_enabled(bool(self.config.get("net_float_dock", True)))
             cur.set_edge_fx(bool(self.config.get("float_edge_fx", True)))
             cur.set_shadow(bool(self.config.get("net_float_shadow", True)))
+        # 设置窗非模态，主窗口的浮标按钮也可以改这个值。同步不触发用户 toggle。
+        switch = getattr(getattr(self, "_settings_dlg", None), "float_switch", None)
+        if switch is not None and switch.isChecked() != want:
+            switch.setChecked(want)
 
     @QtCore.Slot(int, int)
     def _on_float_moved(self, dx, dy):
@@ -2638,7 +2645,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 save_raw_config({"net_float_on": want})
             except Exception:
                 pass
-            self.toast(tr("📌 桌面浮标已显示（可拖动，双击看曲线）") if want
+            self.toast(tr("📌 桌面浮标已显示（单击看曲线，按住拖动换位置）") if want
                        else tr("📌 桌面浮标已关闭"), "ok", key="net_float")
         except Exception as e:
             self.log(trp("❌ 切换浮标失败：{0}", e), "ERROR")
@@ -2671,17 +2678,12 @@ class QtMainWindow(QtWidgets.QMainWindow):
         f = getattr(self, "_net_float", None)
         if f is not None:
             f.update_state(res)
-        ok = [k for k, v in res.items() if v]
-        if res and len(ok) == len(res):
-            text, key = tr("● 网络已连接"), "ok_fg"
-        elif ok:
-            text, key = tr("● 网络部分不通"), "warn_fg"
-        else:
-            text, key = tr("● 网络未连接"), "fail_fg"
+        state, text = platform_status(res)
+        key = state + "_fg"
         self._net_color_key = key
         details = "\n".join(
-            "%s:%s" % (k, ("%d ms" % v) if v else tr("不通")) for k, v in res.items())
-        self.net_label.setToolTip(details)
+            "%s:%s" % (k, ("%d ms" % v) if v is not None else tr("不通")) for k, v in res.items())
+        self.net_label.setToolTip("\n".join((details or text, tr("点击查看模组平台连接延迟"))))
         self.bottom_bar.set_network_status(text, key)
 
     def _import_changelog(self):
@@ -3096,8 +3098,6 @@ class QtMainWindow(QtWidgets.QMainWindow):
         except Exception as e:
             # 同 Tk：自绘卡片建不起来（缺图标库、字体异常…）不能让按钮点了没反应，
             # 记一笔再退回系统菜单，功能不至于丢。
-            # ⚠ 不能用 utils.helpers.trace_exc：那个模块顶层 import tkinter，
-            # Qt 主界面不能把它拉进来。
             try:
                 self.log(trp("⚠️ 常用目录卡片打不开({0})，已退回系统菜单", e), "WARNING")
             except Exception:
@@ -3147,6 +3147,26 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self._refresh_badges()
         return True
 
+    def _prepare_record(self, rec):
+        """预览和回填只使用同一份纯文本数据，和档案对象的可变列表分离。"""
+        if not isinstance(rec, dict) or not isinstance(rec.get("lists"), dict):
+            self.toast(tr("⚠ 这份档案读不出来"), "warn")
+            return None
+        record = {k: v for k in ("source", "target", "world", "time", "mode")
+                  if isinstance(v := rec.get(k), str) and v.strip()}
+        lists = {}
+        for key in ("mods", "configs", "extras"):
+            items = rec["lists"].get(key, [])
+            if not isinstance(items, list):
+                self.toast(tr("⚠ 这份档案读不出来"), "warn")
+                return None
+            lists[key] = [x for x in items if isinstance(x, str) and x.strip()]
+        if not any(lists.values()):
+            self.toast(tr("⚠ 这份记录里没有清单内容"), "warn")
+            return None
+        record["lists"] = lists
+        return record
+
     def _apply_record(self, rec, source=None):
         """把某份迁移档案的路径、存档名、三个清单**全部回填**到主界面。
 
@@ -3157,16 +3177,11 @@ class QtMainWindow(QtWidgets.QMainWindow):
         if self._is_busy():
             self.toast(tr("迁移进行中，暂不能应用记录"), "warn")
             return False
-        if not isinstance(rec, dict):
-            self.toast(tr("⚠ 这份档案读不出来"), "warn")
+        rec = self._prepare_record(rec)
+        if rec is None:
             return False
-        lists = rec.get("lists") or {}
-        mods = [str(x) for x in (lists.get("mods") or []) if str(x).strip()]
-        configs = [str(x) for x in (lists.get("configs") or []) if str(x).strip()]
-        extras = [str(x) for x in (lists.get("extras") or []) if str(x).strip()]
-        if not (mods or configs or extras):
-            self.toast(tr("⚠ 这份记录里没有清单内容"), "warn")
-            return False
+        lists = rec["lists"]
+        mods, configs, extras = lists["mods"], lists["configs"], lists["extras"]
         snap = self._snapshot_ui()                  # 反悔用:应用失败就不算数
         try:
             if rec.get("source"):
@@ -3193,7 +3208,14 @@ class QtMainWindow(QtWidgets.QMainWindow):
         return True
 
     def _apply_last_record(self):
-        """一键应用最近一次的迁移记录(历史窗口之外的入口)。"""
+        """预览最新记录。只有明确确认才回填，关闭或 Esc 不改变主界面。"""
+        if self._is_busy():
+            self.toast(tr("迁移进行中，暂不能应用记录"), "warn")
+            return False
+        if self._apply_preview is not None:
+            self._apply_preview.raise_()
+            self._apply_preview.activateWindow()
+            return True
         try:
             from utils import history_store
             records = history_store.list_records()
@@ -3203,7 +3225,23 @@ class QtMainWindow(QtWidgets.QMainWindow):
         if not records:
             self.toast(tr("🗂 还没有迁移记录，先跑一次迁移"), "warn")
             return False
-        return self._apply_record(records[0])
+        rec = self._prepare_record(records[0])
+        if rec is None:
+            return False
+        from ui.qt_main.history import ApplyPreviewDialog
+        self._apply_preview = ApplyPreviewDialog(self, rec)
+        self._apply_preview.finished.connect(self._finish_apply_preview)
+        self._apply_preview.open()
+        return True
+
+    def _finish_apply_preview(self, result):
+        dialog = self._apply_preview
+        if dialog is None or self.sender() is not dialog:
+            return
+        self._apply_preview = None
+        if result == QtWidgets.QDialog.Accepted:
+            # 确认时走和历史窗相同的忙态检查、回填、失败恢复、撤销快照。
+            self._apply_record(dialog.record)
 
     def _undo_apply_record(self):
         """撤销上一次「应用记录」:把界面还原成应用之前的样子。"""
@@ -3236,8 +3274,10 @@ class QtMainWindow(QtWidgets.QMainWindow):
         pill = getattr(self, "apply_pill", None)
         if pill is None:
             return
-        pill.setText(tr("↩ 还原到应用前") if getattr(self, "_apply_undo", None)
-                     else tr("🔁 应用上次记录"))
+        undo = bool(getattr(self, "_apply_undo", None))
+        pill.compact = tr("撤销") if undo else tr("预览")
+        pill.tip = tr("撤销应用，恢复之前的路径、存档名和清单") if undo else tr("预览上次记录，确认后回填")
+        pill.setText(tr("↩ 还原到应用前") if undo else tr("🔁 应用上次记录"))
 
     def _restore_archive_lists(self):
         """把「档案里那份」三清单重新铺回主界面,路径一个字都不动。
@@ -4339,25 +4379,20 @@ class QtMainWindow(QtWidgets.QMainWindow):
             return
         try:
             from ui.qt_big_view import QtBigView
-            from ui.qt_host import _make_hooks
         except Exception as e:
             QtWidgets.QMessageBox.critical(self, tr("错误"),
                                            trp("放大查看不可用: {0}", str(e)))
             return
 
-        hooks = _make_hooks(QtCore)       # 纯 Qt 进程:defer 直接执行即可
-
         def write_back(entries_now, added=None, removed=None):
             # 只应用增删到**当前**文本上(主界面同时可能被编辑过,整份覆盖会盖掉)
             self._apply_entries_delta(text_edit, list(added or []), list(removed or []))
 
-        hooks["write_back"] = write_back
-        hooks["failed"] = lambda: []
+        hooks = {"write_back": write_back, "failed": lambda: []}
         try:
             view = QtBigView(entries, which == "mod", self.source_path, title,
                              self.theme, online_tags=bool(self.config.get("online_tags", False)),
-                             hooks=hooks,
-                             cards=(self.config.get("big_view_view", "table") == "cards"))
+                             hooks=hooks, card_matching=bool(self.config.get("card_matching", True)))
         except Exception as e:
             self.log(trp("打开放大查看失败: {0}", str(e)), "ERROR")
             return
@@ -4622,13 +4657,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
             def apply_cb(selected):
                 self._apply_diff_selection(selected)
 
-            # 直接在进程内用 apply_callback(Qt主窗口不需要 hooks["defer"]):
-            # defer 是给"Qt跑在Tk进程里"用的,这里是纯Qt进程,回调直接在主线程执行即可
-            # ⚠ 不能传 parent=self:QtDiffView 是普通 QWidget(没设 Qt.Window),
-            #   带了 parent 就会被画进主窗口里而不是弹出来。原设计就是无 parent 的顶层窗口。
-            # ⚠ hooks 不能给 None:图标懒加载 / 动画都走 hooks["after"],给空就静默失效。
-            #   和放大查看一样用 qt_host._make_hooks(纯 Qt 进程里 defer 直接执行)。
-            from ui.qt_host import _make_hooks
+            # QtDiffView 是独立的顶层 QWidget，不作为主窗口子控件嵌入。
             old = getattr(self, "_diff_view", None)
             if old is not None:
                 try:
@@ -4636,8 +4665,8 @@ class QtMainWindow(QtWidgets.QMainWindow):
                 except Exception:
                     pass
             view = qt_diff_view.QtDiffView(
-                result, self.theme, hooks=_make_hooks(QtCore), apply_callback=apply_cb,
-                cards=(self.config.get("diff_view", "table") == "cards"),
+                result, self.theme, apply_callback=apply_cb,
+                card_matching=bool(self.config.get("card_matching", True)),
                 source_path=self.source_path)
             view.setAttribute(QtCore.Qt.WA_DeleteOnClose, True)
             token = object()
@@ -5323,8 +5352,7 @@ class QtMainWindow(QtWidgets.QMainWindow):
         self._flush_pending_diff()
 
     def _force_foreground(self):
-        """Win32 级置顶(同 utils.helpers.force_foreground,但那个模块顶层 import tkinter,
-        纯 Qt 进程里不能碰,所以在这里重写一份)。
+        """二次启动时唤起主窗口。
 
         Windows 的前台锁会让「不是前台进程」的 SetForegroundWindow 被忽略,
         Qt 的 raise_()+activateWindow() 在二次启动叫回主窗口时就是任务栏闪一下、窗口还压在后面。

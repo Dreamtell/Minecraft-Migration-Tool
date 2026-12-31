@@ -3,9 +3,8 @@
 
 结构与 Tk 的职责一致，Qt 侧按可读性重做。
   · 底色跟随主题。主窗口有图片/视频背景时保持透明
-  · 左侧是网络状态胶囊、主题色延迟折线（92×18）和 📌 按钮
-  · 中间是声明「本工具完全免费,仅供个人学习交流使用。严禁倒卖或用于商业目的。」8 号字，**整条居中**
-        (不是「剩余空间里居中」——左边有东西时那样会偏右)
+  · 左侧是模组平台连接状态胶囊、主题色延迟折线（92×18）和 📌 按钮
+  · 中间是声明「本工具完全免费,仅供个人学习交流使用。严禁倒卖或用于商业目的。」8 号字，优先整条居中，窄窗避开两侧按钮
   · 右侧是 🔔 消息中心入口，有未读时带条数
   · 整条高 30
 
@@ -18,12 +17,27 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from ui.qt_main import backdrop
 from ui.qt_button_icons import IconToolButton
+from utils.i18n import tr
 
 HEIGHT = 30
 SPARK_W, SPARK_H = 92, 18
 WINDOW_S = 120.0
 GREEN = QtGui.QColor(129, 199, 132)
 RED = QtGui.QColor(198, 40, 40)
+
+
+def platform_status(result):
+    """底栏和浮标用同一次探测判定状态。None 是尚未探测，空字典是探测出错。"""
+    if result is None:
+        return "unknown", tr("正在检测模组平台…")
+    if not result:
+        return "fail", tr("模组平台检测失败")
+    online = sum(v is not None for v in result.values())
+    if online == len(result):
+        return "ok", tr("模组平台已连通")
+    if online:
+        return "warn", tr("部分模组平台未连通")
+    return "fail", tr("模组平台未连通")
 
 
 class SparkLine(QtWidgets.QWidget):
@@ -141,7 +155,7 @@ class SparkLine(QtWidgets.QWidget):
 
 
 class BottomBar(QtWidgets.QFrame):
-    """底栏容器。声明文字用绝对居中(resizeEvent 里摆),不参与布局。"""
+    """底栏容器。声明文字不参与两端控件的布局。"""
 
     def __init__(self, theme, decl_text, parent=None):
         super().__init__(parent)
@@ -157,6 +171,7 @@ class BottomBar(QtWidgets.QFrame):
 
         self.net_badge = QtWidgets.QFrame(self)
         self.net_badge.setObjectName("networkStatusBadge")
+        self.net_badge._hover_accent = True
         badge_lay = QtWidgets.QHBoxLayout(self.net_badge)
         badge_lay.setContentsMargins(7, 1, 9, 1)
         badge_lay.setSpacing(5)
@@ -199,8 +214,9 @@ class BottomBar(QtWidgets.QFrame):
         df = self.decl.font()
         df.setPointSizeF(8.0)
         self.decl.setFont(df)
+        self.decl.setAlignment(QtCore.Qt.AlignCenter)
+        self.decl.setWordWrap(True)
         self.decl.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
-        self.decl.adjustSize()
         self.set_theme(theme)
 
         # 折线每 250ms 重画一次，网络请求和曲线采样都不在绘制事件里触发。
@@ -292,8 +308,21 @@ class BottomBar(QtWidgets.QFrame):
         # 底栏可能在构造后才挂进主窗口。等父窗确定后再选图片/视频背景配色。
         self._style_network_badge()
 
+    def _place_declaration(self):
+        # 连接状态、语言和未读数都会改变两侧占宽，不能只在窗口缩放时计算。
+        left = self.pin_btn.geometry().right() + 9
+        right = self.bell.x() - 8
+        natural = self.decl.fontMetrics().horizontalAdvance(self.decl.text()) + 2
+        width = min(natural, max(0, right - left))
+        x = max(left, min((self.width() - width) // 2, right - width))
+        self.decl.setGeometry(x, 0, width, self.height())
+
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        self.decl.adjustSize()
-        self.decl.move((self.width() - self.decl.width()) // 2,
-                       (self.height() - self.decl.height()) // 2)
+        self._place_declaration()
+
+    def event(self, e):
+        result = super().event(e)
+        if e.type() == QtCore.QEvent.LayoutRequest and hasattr(self, "decl"):
+            self._place_declaration()
+        return result

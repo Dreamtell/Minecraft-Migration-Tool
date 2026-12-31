@@ -215,6 +215,22 @@ class PlaneTests(unittest.TestCase):
             self.assertEqual(data.planes[-1][-1][-1], 170)
             self.assertEqual(data.toImage().size(), C.QSize(126, 64))
 
+    @unittest.skipUnless(mm, "需要 QtMultimedia")
+    def test_popup_preview_scales_planes_and_matches_shader_color_ranges(self):
+        for planar in (False, True):
+            for bt709, full, expected in (
+                    (False, False, (165, 79, 21)), (False, True, (159, 83, 33)),
+                    (True, False, (173, 84, 18)), (True, True, (166, 87, 29))):
+                with self.subTest(planar=planar, bt709=bt709, full=full):
+                    data = VideoPlanes.copy_from(_frame(100, 90, 170, planar, full), mm)
+                    data.bt709 = bt709
+                    image = data.preview_image(42)
+                    self.assertEqual(image.size(), C.QSize(42, 21))
+                    for x, y in ((0, 0), (41, 20)):
+                        got = image.pixelColor(x, y).getRgb()[:3]
+                        for actual, target in zip(got, expected):
+                            self.assertAlmostEqual(actual, target, delta=1)
+
     def test_unsupported_frame_uses_existing_converter(self):
         worker = backdrop._VideoWorker(mm)
         worker.plane_reader = VideoPlanes.copy_from

@@ -1,4 +1,4 @@
-"""Qt 设置窗补齐 Tk 设置窗的三块:联网分类、CurseForge Key、回滚默认还原范围。
+"""Qt 设置窗：分类导航、搜索、流畅滚动、即时应用和独立保存的连接凭据。
 
 密钥文件和主配置都指到临时目录,绝不碰用户真实的 ~/.minecraft_migrate_secret.json。
 """
@@ -66,6 +66,11 @@ class _Host(QtWidgets.QWidget):
         self.logs.append((level, text))
 
 
+def page(dialog, key):
+    tabs = dialog._tabs
+    return next(tabs.widget(i) for i in range(tabs.count()) if tabs.widget(i).objectName() == key)
+
+
 class _Base(unittest.TestCase):
     def setUp(self):
         secrets.clear_key()
@@ -108,6 +113,8 @@ class RollbackDefaultsTests(_Base):
     def test_garbage_config_falls_back_to_something_checked(self):
         d = self.dialog(rollback_parts=["nope", "也不是"])
         self.assertEqual(d.values()["rollback_parts"], ["mods"])
+        self.assertTrue(d._rollback_switches["mods"].isChecked())
+        self.assertIn("1 / 5", d.rollback_toggle.text())
         d2 = self.dialog(rollback_parts="mods")                       # 不是 list
         self.assertEqual(len(d2.values()["rollback_parts"]), 5)
 
@@ -118,7 +125,7 @@ class DialogThemeAndButtonsTests(_Base):
         def note_for(theme):
             d = self.dialog(theme=theme)
             note = next(label for label in d.findChildren(QtWidgets.QLabel)
-                        if label.text().startswith("※ 切换主界面实现在下次启动后生效"))
+                        if label.text().startswith("打开卡片视图时向 Modrinth"))
             d.deleteLater()
             return note
         self.assertIn("color: #aaaaaa", note_for("dark").styleSheet())
@@ -152,21 +159,177 @@ class DialogThemeAndButtonsTests(_Base):
         # 最后一颗药丸右侧的空白区：必须与对话框自己的窗口底色一致
         last = bar.tabRect(bar.count() - 1)
         empty_x = origin.x() + last.x() + last.width() + 10
-        empty = QtGui.QColor(img.pixel(empty_x, origin.y() + y))
-        dialog_bg = QtGui.QColor(img.pixel(10, d.height() - 80))
+
+        def pixel(x, y):
+            scale = img.devicePixelRatio()
+            return img.pixelColor(round(x * scale), round(y * scale))
+
+        empty = pixel(empty_x, origin.y() + y)
+        dialog_bg = pixel(10, d.height() - 80)
         self.assertEqual(empty.name(), dialog_bg.name())
         # 药丸之间的间隙同理
         gap_x = origin.x() + bar.tabRect(1).x() - 2
-        gap = QtGui.QColor(img.pixel(gap_x, origin.y() + y))
+        gap = pixel(gap_x, origin.y() + y)
         self.assertEqual(gap.name(), dialog_bg.name())
         d.close()
 
 
 class SettingsNavigationTests(_Base):
+    def test_seven_categories_have_distinct_responsibilities_and_fit_both_layouts(self):
+        d = self.dialog(main_bg_image="scene.mp4")
+        groups = {
+            "look": (d.theme_seg, d.lang_seg, d.accent_picker, d.bg_pick_btn, d.bg_off_y, d.gpu_seg),
+            "input": (d.scroll_stepper, d.blank_exit_switch, d.sfx_switch, d.feel_seg),
+            "buttons": (d.btn_tree, d.btn_fold),
+            "migrate": (d.confirm_switch, d.countdown_slider, d.rename_switch, d.history_slider,
+                        d.rollback_toggle, d.extra_status_label),
+            "mods": (d.match_switch, d.tags_switch, d.cf_key_edit, d.cf_proxy_token, d.float_switch),
+            "alerts": (d.toast_switch, d.msg_outside_switch, d.silent_switch, d.close_cards),
+            "links": (d.open_cfg_btn, *d.link_buttons.values()),
+        }
+        tabs = d._tabs
+        self.assertEqual([tabs.widget(i).objectName() for i in range(tabs.count())], list(groups))
+        d.resize(960, 720)
+        d.show()
+        pump(60)
+        self.assertEqual(page(d, "look").verticalScrollBar().maximum(), 0)
+        for key, controls in groups.items():
+            with self.subTest(category=key):
+                self.assertTrue(all(page(d, key).isAncestorOf(widget) for widget in controls))
+        d.resize(660, 460)
+        d.rollback_toggle.setChecked(True)
+        d.cf_proxy_toggle.setChecked(True)
+        d.float_switch.setChecked(True)
+        pump(40)
+        bar = tabs.tabBar()
+        for index in range(tabs.count()):
+            with self.subTest(narrow=tabs.tabText(index)):
+                tabs.setCurrentIndex(index)
+                pump(30)
+                self.assertTrue(bar.rect().contains(bar.tabRect(index)))
+                self.assertEqual(tabs.currentWidget().horizontalScrollBar().maximum(), 0)
+                self.assertEqual(d.context_label.text(), tabs.tabText(index))
+        self.assertEqual(page(d, "buttons").verticalScrollBar().maximum(), 0)
+        self.assertGreater(d.btn_tree.verticalScrollBar().maximum(), 0)
+
+    def test_very_long_missing_folder_stays_inside_the_migration_page(self):
+        self.host.extra_text = QtWidgets.QPlainTextEdit("missing-folder-" * 12, self.host)
+        self.host.source_path = _tmp.name
+        d = self.dialog()
+        p = page(d, "migrate")
+        d._tabs.setCurrentWidget(p)
+        d.resize(660, 460)
+        d.show()
+        pump(60)
+        self.assertEqual(p.horizontalScrollBar().maximum(), 0)
+        self.assertIn("missing-folder-" * 12, d.extra_status_label.toolTip())
+        d.search.setText("missing-folder")
+        self.assertTrue(d.empty.isVisible())
+
+    def test_search_prefers_categories_and_titles_and_only_reveals_relevant_options(self):
+        self.host._apply_settings = mock.Mock()
+        d = self.dialog(main_bg_image="private-scene-447.mp4")
+        d.show()
+        d.cf_proxy_token.setText(FAKE_KEY)
+        d._tabs.setCurrentWidget(page(d, "buttons"))
+        for words, key, widget in (
+                ("历史", "migrate", d.history_slider),
+                ("配置", "links", d.open_cfg_btn),
+                ("模组", "mods", d.match_switch),
+                ("按钮", "buttons", d.btn_tree),
+                ("按钮音效", "input", d.sfx_switch),
+                ("按钮 排序", "buttons", d.btn_tree),
+                ("选择主题色", "look", d.accent_picker),
+                ("网络延迟", "mods", d.float_switch),
+                ("回滚 存档", "migrate", d._rollback_switches["saves"]),
+                ("中转令牌", "mods", d.cf_proxy_token),
+                ("浮标 阴影", "mods", d.float_shadow_switch),
+                ("gPu", "look", d.gpu_seg)):
+            with self.subTest(words=words):
+                d.search.setText(words)
+                self.assertIs(d._tabs.currentWidget(), page(d, key))
+                self.assertTrue(widget.isVisible())
+                self.assertFalse(d.float_switch.isChecked())
+        self.assertEqual(d.context_label.text(), "匹配 1 个分区")
+        d.search.setText("迁移")
+        self.assertFalse(d.rollback_toggle.isChecked())
+        d.search.setText("模组平台")
+        self.assertFalse(d.cf_proxy_toggle.isChecked())
+        self.assertTrue(d.float_shadow_switch.isHidden())
+        for private in ("private-scene-447", FAKE_KEY):
+            d.search.setText(private)
+            self.assertTrue(d.empty.isVisible())
+        d.search.clear()
+        self.assertIs(d._tabs.currentWidget(), page(d, "buttons"))
+        self.assertEqual(d.cf_proxy_token.text(), FAKE_KEY)
+        self.host._apply_settings.assert_not_called()
+
+    def test_search_locates_collapsed_button_and_restores_group_and_inner_scroll(self):
+        self.host._apply_settings = mock.Mock()
+        d = self.dialog()
+        d.resize(760, 520)
+        d._tabs.setCurrentWidget(page(d, "buttons"))
+        d.show()
+        pump(70)
+        tree = d.btn_tree
+        group = tree.topLevelItem(tree.topLevelItemCount() - 1)
+        group.setExpanded(False)
+        tree.verticalScrollBar().setValue(80)
+        d.search.setText("按钮 清空日志")
+        pump(50)
+        item = group.child(group.childCount() - 1)
+        self.assertTrue(group.isExpanded())
+        self.assertTrue(tree.viewport().rect().contains(tree.visualItemRect(item).center()))
+        self.assertIn("log_clear", tree._search_rows)
+        d.search.clear()
+        pump(30)
+        self.assertFalse(group.isExpanded())
+        self.assertEqual(tree.verticalScrollBar().value(), 80)
+        self.assertFalse(tree._search_rows)
+        self.host._apply_settings.assert_not_called()
+
+    def test_rollback_disclosure_reveals_options_and_updates_count_without_saving_on_open(self):
+        self.host._apply_settings = mock.Mock()
+        d = self.dialog(rollback_parts=["mods", "config"])
+        d.resize(660, 460)
+        p = page(d, "migrate")
+        d._tabs.setCurrentWidget(p)
+        d.show()
+        pump(40)
+        self.assertIn("2 / 5", d.rollback_toggle.text())
+        self.assertFalse(d._rollback_switches["saves"].isVisible())
+        p.ensureWidgetVisible(d.rollback_toggle, 0, 2)
+        d.rollback_toggle.click()
+        pump(60)
+        self.host._apply_settings.assert_not_called()
+        last = d._rollback_switches["extras"]
+        self.assertTrue(last.isVisible())
+        self.assertTrue(p.viewport().rect().contains(last.mapTo(p.viewport(), last.rect().center())))
+        last.toggle()
+        self.assertIn("3 / 5", d.rollback_toggle.accessibleName())
+        self.assertEqual(d.values()["rollback_parts"], ["mods", "config", "extras"])
+        self.host._apply_settings.assert_called_once()
+
+    def test_keyboard_switches_theme_and_close_action(self):
+        from PySide6.QtTest import QTest
+        self.host._apply_settings = mock.Mock()
+        d = self.dialog(theme="light", close_action="ask")
+        d.show()
+        d.theme_seg.setFocus()
+        QTest.keyClick(d.theme_seg, QtCore.Qt.Key_Right)
+        self.assertEqual(d.values()["theme"], "dark")
+        d._tabs.setCurrentWidget(page(d, "alerts"))
+        d.close_cards.setFocus()
+        QTest.keyClick(d.close_cards, QtCore.Qt.Key_Left)
+        self.assertEqual(d.values()["close_action"], "exit")
+        self.assertEqual(self.host._apply_settings.call_count, 2)
+
     def test_main_background_selection_also_updates_card_view_backgrounds(self):
         from ui import qt_card_surface
         from ui.qt_main import backdrop
         d = self.dialog()
+        d.show()
+        self.assertFalse(d.bg_off_x.isVisible())
         self.assertIn("弹窗沿用主窗口取景", d.bg_pick_btn.toolTip())
         self.assertIn("视频和动图取一帧模糊显示", d.bg_pick_btn.toolTip())
         for path in ("custom-card-backdrop.png", "custom-card-video.mp4", ""):
@@ -177,6 +340,8 @@ class SettingsNavigationTests(_Base):
                 d._set_background(path)
                 self.assertEqual(d._cfg["main_bg_image"], path)
                 card_bg.assert_called_once_with(path)
+                for widget in (d.bg_off_x, d.bg_off_y, d.bg_center_btn, d.bg_clear_btn):
+                    self.assertEqual(widget.isVisible(), bool(path))
 
     def test_resize_keeps_page_and_long_background_name_does_not_widen_form(self):
         name = "scene" * 38 + ".mp4"
@@ -188,36 +353,43 @@ class SettingsNavigationTests(_Base):
         self.assertEqual(d.bg_name.toolTip(), name)
         self.assertLess(len(d.bg_name.text()), len(name))
         self.assertTrue(d.bg_name.text().endswith(".mp4"))
-        d._tabs.setCurrentIndex(3)
+        d._tabs.setCurrentWidget(page(d, "buttons"))
         d.resize(760, 620)
         pump(200)
         self.assertEqual(d._tabs.tabPosition(), QtWidgets.QTabWidget.North)
-        self.assertEqual(d._tabs.currentIndex(), 3)
+        self.assertIs(d._tabs.currentWidget(), page(d, "buttons"))
         self.assertTrue(d.btn_tree.isVisible())
 
     def test_search_and_escape_restore_page_scroll_and_values(self):
         from PySide6 import QtTest
+        self.host._apply_settings = mock.Mock()
         d = self.dialog()
+        d.resize(760, 520)
+        d._tabs.setCurrentWidget(page(d, "mods"))
+        d.cf_proxy_toggle.setChecked(True)
         d.show()
         pump(60)
         saved = d.values()
-        scroll = d._tabs.widget(0).verticalScrollBar()
+        scroll = page(d, "mods").verticalScrollBar()
         scroll.setValue(180)
         self.assertEqual(scroll.value(), 180)
         d.search.setText("回滚 存档")
         pump(40)
-        self.assertEqual(d._tabs.currentIndex(), 1)
+        self.assertIs(d._tabs.currentWidget(), page(d, "migrate"))
         self.assertTrue(d._rollback_switches["saves"].isVisible())
         self.assertFalse(d.cf_key_edit.isVisible())
         d.search.setText("托盘")
-        self.assertEqual(d._tabs.currentIndex(), 4)
+        self.assertIs(d._tabs.currentWidget(), page(d, "alerts"))
         self.assertTrue(d.close_cards.isVisible())
         QtTest.QTest.keyClick(d.search, QtCore.Qt.Key_Escape)
         pump(60)
         self.assertTrue(d.isVisible())
-        self.assertEqual(d._tabs.currentIndex(), 0)
+        self.assertIs(d._tabs.currentWidget(), page(d, "mods"))
+        self.assertTrue(d.cf_proxy_toggle.isChecked())
+        self.assertFalse(d.rollback_toggle.isChecked())
         self.assertEqual(scroll.value(), 180)
         self.assertEqual(d.values(), saved)
+        self.host._apply_settings.assert_not_called()
 
     def test_empty_search_results_and_return_do_not_trigger_actions(self):
         from PySide6 import QtTest
@@ -236,7 +408,131 @@ class SettingsNavigationTests(_Base):
         self.assertEqual(d.cf_key_edit.text(), FAKE_KEY)
         self.assertFalse(SECRET.exists())
         d.search.clear()
-        self.assertTrue(all(d._tabs.isTabEnabled(i) for i in range(5)))
+        self.assertTrue(all(d._tabs.isTabEnabled(i) for i in range(d._tabs.count())))
+
+
+class SettingsScrollTests(_Base):
+    def setUp(self):
+        super().setUp()
+        self.d = self.dialog(theme="dark")
+        self.d.resize(900, 580)
+        # 在确实有长内容的页验证惯性和快照。默认外观页不应为测试人为撑长。
+        self.d._tabs.setCurrentWidget(page(self.d, "migrate"))
+        self.d.rollback_toggle.setChecked(True)
+        self.d.show()
+        pump(60)
+        self.page = self.d._tabs.currentWidget()
+        self.bar = self.page.verticalScrollBar()
+        self.assertGreater(self.bar.maximum(), 200)
+
+    def wheel(self, angle=-120, pixel=0):
+        vp = self.page.viewport()
+        pos = vp.rect().center()
+        event = QtGui.QWheelEvent(QtCore.QPointF(pos), QtCore.QPointF(vp.mapToGlobal(pos)),
+                                  QtCore.QPoint(0, pixel), QtCore.QPoint(0, angle),
+                                  QtCore.Qt.NoButton, QtCore.Qt.NoModifier, QtCore.Qt.NoScrollPhase, False)
+        APP.sendEvent(vp, event)
+        self.assertTrue(event.isAccepted())
+
+    def assert_still(self):
+        self.assertFalse(self.page._layers)
+        self.assertFalse(self.page._sw_busy())
+        self.assertFalse(self.page._watching)
+        self.assertFalse(self.page._idle.isActive())
+
+    def test_pixel_gesture_reuses_one_snapshot_and_restores_children(self):
+        from ui.qt_main.settings import _SectionCache
+        layer = self.page.findChildren(_SectionCache)[0]
+        self.assertFalse(layer.isEnabled())
+        layer.prepare()
+        self.assertIsNotNone(layer.pix)
+        key = layer.pix.cacheKey()
+        for n in (1, 2, 3):
+            self.wheel(0, -12)
+            self.page.viewport().grab()
+            self.assertEqual(self.bar.value(), n * 12)
+            self.assertTrue(layer.isEnabled())
+            self.assertEqual(layer.pix.cacheKey(), key)
+        pump(120)
+        self.assert_still()
+        self.assertFalse(layer.isEnabled())
+        self.assertIsNone(layer.pix)
+
+    def test_drag_and_key_press_cancel_cached_scroll(self):
+        from PySide6.QtTest import QTest
+        self.bar.setSliderDown(True)
+        self.bar.setValue(124)
+        self.assertTrue(self.page._layers)
+        self.bar.setSliderDown(False)
+        self.assert_still()
+        self.wheel()
+        self.page.tick_scroll(self.page._sw_last + .025)
+        self.assertTrue(self.page._layers)
+        QTest.keyClick(self.d.windowHandle(), QtCore.Qt.Key_F12)
+        self.assert_still()
+        stopped = self.bar.value()
+        pump(100)
+        self.assertEqual(self.bar.value(), stopped)
+
+    def test_first_press_before_and_during_motion_cancels_inertia(self):
+        from PySide6.QtTest import QTest
+        for before_first_frame in (True, False):
+            self.wheel()
+            if not before_first_frame:
+                self.page.tick_scroll(self.page._sw_last + .025)
+                self.assertTrue(self.page._layers)
+            self.assertTrue(self.page._sw_busy())
+            QTest.mouseClick(self.d.windowHandle(), QtCore.Qt.LeftButton,
+                             QtCore.Qt.NoModifier, QtCore.QPoint(4, 4))
+            self.assert_still()
+
+    def test_search_theme_resize_and_page_changes_discard_old_layers(self):
+        for action in ("search", "theme", "resize", "tab"):
+            self.wheel(0, -15)
+            layers = list(self.page._layers)
+            self.assertTrue(layers)
+            self.page.viewport().grab()
+            if action == "search":
+                self.d.search.setText("回滚")
+                self.d.search.clear()
+            elif action == "theme":
+                self.d.set_theme("light")
+            elif action == "resize":
+                self.d.resize(820, 540)
+            else:
+                self.d._tabs.setCurrentWidget(page(self.d, "input"))
+            self.assert_still()
+            self.assertTrue(all(not layer.isEnabled() and layer.pix is None for layer in layers))
+            pump(30)
+
+    def test_preparation_invalidates_when_a_child_repaints_or_page_hides(self):
+        from ui.qt_main.settings import _SectionCache
+        layer = self.page.findChildren(_SectionCache)[0]
+        layer.prepare()
+        self.assertIsNotNone(layer.pix)
+        self.d.confirm_switch.repaint()
+        self.assertIsNone(layer.pix)
+        layer.prepare()
+        self.d.hide()
+        self.assertIsNone(layer.pix)
+        self.assertFalse(self.page._warm.isActive())
+
+    def test_settings_switch_keeps_description_and_supports_space(self):
+        from PySide6.QtTest import QTest
+        self.d._tabs.setCurrentWidget(page(self.d, "mods"))
+        sw = self.d.match_switch
+        self.assertTrue(sw.isChecked())
+        self.assertNotIn("main_window_backend", self.d.values())
+        self.assertNotIn("qt_enabled", self.d.values())
+        self.assertTrue(sw.description())
+        self.assertEqual(sw.accessibleDescription(), sw.description())
+        self.assertGreater(sw.width(), 300)
+        before = sw.isChecked()
+        QTest.keyClick(sw, QtCore.Qt.Key_Space)
+        self.assertNotEqual(sw.isChecked(), before)
+        self.assertFalse(self.d.values()["card_matching"])
+        QTest.mouseClick(sw, QtCore.Qt.LeftButton, pos=QtCore.QPoint(sw.width() - 20, 14))
+        self.assertEqual(sw.isChecked(), before)
 
 
 class ButtonsPageTreeTests(_Base):
@@ -252,16 +548,18 @@ class ButtonsPageTreeTests(_Base):
         from PySide6 import QtTest
         d = self._dialog()
         d.show()
-        d._tabs.setCurrentIndex(3)
+        d._tabs.setCurrentWidget(page(d, "buttons"))
         pump(200)
         tree = d.btn_tree
         tree.topLevelItem(0).setExpanded(False)
         group = tree.topLevelItem(2)
         item = group.child(1)
+        tree.scrollToItem(item, QtWidgets.QAbstractItemView.PositionAtCenter)
         pump(40)
 
         def click(action):
             pos = tree._actions(item)[action].center()
+            self.assertTrue(tree.viewport().rect().contains(pos))
             QtTest.QTest.mouseClick(tree.viewport(), QtCore.Qt.LeftButton, pos=pos)
             pump(20)
 
@@ -280,6 +578,45 @@ class ButtonsPageTreeTests(_Base):
         click(0)
         self.assertEqual(d.values()["buttons_hidden"], [])
         self.assertEqual(group.text(1), "6 / 6")
+
+    def test_press_on_partially_visible_switch_keeps_the_row_under_the_mouse(self):
+        from PySide6.QtTest import QTest
+        d = self._dialog()
+        d.resize(660, 460)
+        d._tabs.setCurrentWidget(page(d, "buttons"))
+        d.show()
+        pump(60)
+        tree = d.btn_tree
+        item = tree.topLevelItem(2).child(1)
+        tree.verticalScrollBar().setValue(tree.visualItemRect(item).top() + 19)
+        before = tree.visualItemRect(item)
+        self.assertLess(before.top(), 0)
+        pos = QtCore.QPoint(tree._actions(item)[0].center().x(), 6)
+        self.assertEqual(tree._hit(pos), (item, 0))
+        QTest.mousePress(tree.viewport(), QtCore.Qt.LeftButton, pos=pos)
+        self.assertEqual(tree.visualItemRect(item), before)
+        QTest.mouseRelease(tree.viewport(), QtCore.Qt.LeftButton, pos=pos)
+        self.assertEqual(d.values()["buttons_hidden"], ["add_mods"])
+
+    def test_row_cache_tracks_hidden_state_and_reuses_unmodified_rows(self):
+        d = self._dialog()
+        d.show()
+        d._tabs.setCurrentWidget(page(d, "buttons"))
+        pump(220)
+        t = d.btn_tree
+        group = t.topLevelItem(2)
+        item = group.child(1)
+        t.scrollToItem(item)
+        t.setCurrentItem(item)
+        t.viewport().grab()
+        key = t._rows[id(item)][1].cacheKey()
+        t.viewport().grab()
+        self.assertEqual(t._rows[id(item)][1].cacheKey(), key)
+        d._toggle_btn_visible()
+        t.viewport().grab()
+        self.assertNotEqual(t._rows[id(item)][1].cacheKey(), key)
+        t.clear()
+        self.assertFalse(t._rows)
 
     def test_first_column_stretches_and_status_column_is_fixed(self):
         d = self._dialog()
@@ -352,12 +689,13 @@ class OnlineTagsTests(_Base):
         self.assertTrue(d._cfg["online_tags"])                       # 改完立刻写进配置
         self.assertTrue(self.dialog(online_tags=True).values()["online_tags"])
 
-    def test_cache_label_shows_count_and_path(self):
+    def test_cache_label_shows_count_and_keeps_path_in_tooltip(self):
         with mock.patch("core.mod_search.tag_cache_size", return_value=42):
             d = self.dialog()
         txt = d.tag_cache_label.text()
         self.assertIn("42", txt)
-        self.assertIn(".minecraft_migrate_tags.json", txt)
+        self.assertNotIn(".minecraft_migrate_tags.json", txt)
+        self.assertIn(".minecraft_migrate_tags.json", d.tag_cache_label.toolTip())
 
 
 class ApplySettingsTests(unittest.TestCase):
@@ -393,6 +731,49 @@ class ApplySettingsTests(unittest.TestCase):
         reopened._reset_btns()
         self.assertFalse(self.w._btn_widgets["copy_target"].isHidden())
         self.assertEqual(_cfg.load_raw_config()["buttons_hidden"], [])
+
+    def test_fast_reopen_cannot_lose_the_new_settings_window(self):
+        self.w._open_settings()
+        old = self.w._settings_dlg
+        old.close()
+        self.w._open_settings()
+        current = self.w._settings_dlg
+        self.assertIsNot(current, old)
+        QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
+        self.assertIs(self.w._settings_dlg, current)
+        self.w._open_settings()
+        self.assertIs(self.w._settings_dlg, current)
+        current.close()
+        QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
+        self.assertIsNone(self.w._settings_dlg)
+
+    def test_custom_badge_size_is_preserved_instead_of_appearing_as_small(self):
+        from ui.qt_main.settings import SettingsDialog
+        d = SettingsDialog(self.w, dict(net_float_size=64, net_float_on=True))
+        self.assertEqual(d.values()["net_float_size"], 64)
+        self.assertIn(("64 px", "64", None), d.float_size_seg.items())
+        d.close()
+
+    def test_desktop_badge_stays_in_sync_with_main_window_without_recursive_saves(self):
+        self.w.config["net_float_on"] = False
+        self.w._sync_net_float()
+        self.w._open_settings()
+        d = self.w._settings_dlg
+        d._tabs.setCurrentWidget(page(d, "mods"))
+        self.assertFalse(d.float_shadow_switch.isVisible())
+        with mock.patch.object(self.w, "_apply_settings", wraps=self.w._apply_settings) as apply:
+            d.float_switch.toggle()
+            self.assertTrue(d.float_dock_switch.isVisible())
+            self.assertIsNotNone(self.w._net_float)
+            self.assertTrue(_cfg.load_raw_config()["net_float_on"])
+            apply.assert_called_once()
+            self.w._toggle_net_float()
+            self.assertIsNone(self.w._net_float)
+            self.assertFalse(d.float_switch.isChecked())
+            self.assertFalse(d.float_dock_switch.isVisible())
+            self.assertFalse(_cfg.load_raw_config()["net_float_on"])
+            apply.assert_called_once()
+        d.close()
 
     def test_online_tags_applied_persisted_and_announced(self):
         self.w.config["online_tags"] = False

@@ -226,7 +226,9 @@ def _analyse(logs, ctx, rules=None, include_generic=True, include_static=True):
             allowed = (
                 log.type in rule.log_types
                 or (log.type == LogType.CRASH_REPORT and rule.name in _CRASH_REPORT_EXTRA_RULES)
-                or (log.type == LogType.DEBUG_LOG and LogType.LOG in rule.log_types and rule.name in _CRASH_REPORT_EXTRA_RULES)
+                or (log.type == LogType.DEBUG_LOG and LogType.LOG in rule.log_types)
+                or (log.type in (LogType.LAUNCHER_LOG, LogType.STDERR_STREAM)
+                    and rule.name in {"OutOfMemoryError", "UnsupportedClassVersion", "DiskSpaceEnded"})
             )
             if not allowed:
                 continue
@@ -289,7 +291,7 @@ def _analyse(logs, ctx, rules=None, include_generic=True, include_static=True):
 
     if include_generic:
         specific_log_ids = {id(log) for item in ordered for log in item.logs}
-        ordered.extend(_generic_findings(logs, has_specific=bool(ordered), specific_log_ids=specific_log_ids))
+        ordered.extend(_generic_findings(logs, has_specific=bool(specific_log_ids), specific_log_ids=specific_log_ids))
 
     return ordered
 
@@ -341,7 +343,7 @@ def _generic_findings(logs, has_specific=False, specific_log_ids=()):
         return out
 
     for log in logs:
-        if log.type not in (LogType.LOG, LogType.DEBUG_LOG, LogType.LAUNCHER_LOG):
+        if log.type not in (LogType.LOG, LogType.DEBUG_LOG, LogType.LAUNCHER_LOG, LogType.STDERR_STREAM):
             continue
         try:
             summary = parse_log_exception(log)
@@ -356,4 +358,5 @@ def _generic_findings(logs, has_specific=False, specific_log_ids=()):
             priority=-20,
             logs=[log],
         ))
+        break  # 同一异常常同时出现在 latest / debug / 启动器中。
     return out

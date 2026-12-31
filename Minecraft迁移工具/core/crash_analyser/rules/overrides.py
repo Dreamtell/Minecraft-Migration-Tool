@@ -14,8 +14,8 @@
 import html
 import re
 
-from . import MESSAGES
-from .extended import EXTENDED_OVERRIDES
+from . import MESSAGES, current_language
+from .extended import EXTENDED_OVERRIDES, non_heap_oom
 from .mixin_apply import match as mixin_apply
 from .. import module_finder
 from ..hs_err_parser import (
@@ -88,8 +88,15 @@ def _ends(rule, log, token, pattern):
 
 # --------------------------------------------------------------------------- log/
 
+def disk_space_ended(rule, log, ctx):
+    return _super(rule, log) or bool(re.search(
+        r"java\.(?:io\.IOException|nio\.file\.FileSystemException): [^\r\n]{0,512}"
+        r"(?:No space left on device|磁盘空间不足|磁盘已满|There is not enough space on the disk)",
+        _text(log), re.I))
+
+
 def out_of_memory(rule, log, ctx):
-    if not _super(rule, log):
+    if not _super(rule, log) or non_heap_oom(_text(log)):
         return False
     memory = " ".join(ctx.jvm_args) if ctx.jvm_args else "UNDEFINED"
     _fill(rule, "$CURRENT_MEMORY_ARGS$", "<strong>%s</strong>" % _esc(memory))
@@ -125,12 +132,23 @@ def legacy_too_many_ids(rule, log, ctx):
 def unsupported_class_version(rule, log, ctx):
     if not rule.patterns:
         return False
-    match = compile_java(rule.patterns[0]).search(_text(log))
+    # 不同启动器会把全限定类名渲染成点号或斜杠，JAR 内部还可带 $。
+    pattern = rule.patterns[0].replace(r"[\w/]+", r"[\w/.$]+")
+    match = compile_java(pattern).search(_text(log))
     if not match:
         return False
-    module_name, compiled, runtime = match.group(1), match.group(2), match.group(3)
+    module_name, compiled, runtime = match[1].replace(".", "/"), match[2], match[3]
+    # 游戏主类也可能由更高版本的 Java 编译；这时无需在 mods/ 中寻找原版类。
     if module_name.startswith("net/minecraft/"):
-        return False   # MixinApply.isInternalClass
+        template = (
+            "游戏主类 <code>%s</code> 需要 Java <strong>%d</strong>，启动器实际使用 Java <strong>%d</strong>。"
+            "请切换这个实例的 Java 运行时，无需移除模组。"
+            if current_language() == "zh" else
+            "Game class <code>%s</code> requires Java <strong>%d</strong>. "
+            "The launcher uses Java <strong>%d</strong>. Switch this instance's Java runtime, not its mods."
+        )
+        rule.message = template % (_esc(module_name), int(compiled) - 44, int(runtime) - 44)
+        return True
     jars = module_finder.find_jars_in_folder(
         [module_name], ctx.mods, ctx.mods_folder, module_finder.CLASS_OR_PACKAGE)
     jars_html = ("<strong style='color: red;'>%s</strong>" % "\n".join(_esc(j) for j in jars)) if jars else ""
@@ -705,6 +723,7 @@ OVERRIDES = {
     "AzureLibAddons": azure_lib_addons,
     "EpicFightAddons": epic_fight_addons,
     "Create6Addons": create6_addons,
+    "DiskSpaceEnded": disk_space_ended,
     "OutOfMemoryError": out_of_memory,
     "DuplicatedMods": duplicated_mods,
     "LegacyTooManyIds": legacy_too_many_ids,

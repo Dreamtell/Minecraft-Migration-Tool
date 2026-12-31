@@ -1,6 +1,6 @@
 """Modrinth 项目详情。只在用户打开项目后加载，网络任务不持有窗口。"""
 from functools import partial
-from html import escape
+from html import escape, unescape
 from html.parser import HTMLParser
 import re
 import webbrowser
@@ -9,6 +9,7 @@ from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 from shiboken6 import isValid
 
 from core import mod_search as api
+from ui.qt_button_icons import IconButton
 from ui.qt_frame_anim import FrameAnim, draw_slide, translate_slide
 from ui.qt_mod_style import ModTabs, SingleLineLabel, fallback_icon, draw_icon
 from ui.qt_project_media import AnimatedImage, ImageCache, decode_image, discard_movie, play_visible
@@ -126,18 +127,32 @@ class _ProjectTags(HTMLParser):
     """HTML 和 Markdown 混排共用嵌入内容规则，不创建浏览器、不自动加载视频。"""
 
     _skip_tags = ("iframe", "script", "style")
+    _aliases = {"ins": "u", "kbd": "code", "strike": "s"}
 
     def __init__(self, images, *, markdown=False):
-        super().__init__(convert_charrefs=not markdown)
+        # 整段接收文字，避免把 Markdown 链接查询串的 &name= 当成实体并补上分号。
+        super().__init__()
         self.images = images
         self.markdown = markdown
         self.parts = []
         self.skip = 0
         self.frame_ends = 0
 
+    def feed(self, data):
+        # HTMLParser 默认会把网址里的 &region=、&copy= 误读成没有分号的实体。
+        # 保留原文，Markdown 正文中的实体交给 Qt 解析，避免 &gt; 被识别成引用。
+        super().feed(data.replace("&", "&amp;"))
+
+    @staticmethod
+    def _decode(text):
+        if not text or "&" not in text:
+            return text
+        return re.sub(r"&(?:[a-zA-Z][a-zA-Z0-9]*|#[0-9]+|#[xX][0-9a-fA-F]+);",
+                      lambda m: unescape(m[0]), text)
+
     def handle_data(self, data):
         if not self.skip:
-            self.parts.append(self.images.markdown(data) if self.markdown else escape(data))
+            self.parts.append(self.images.markdown(data) if self.markdown else escape(self._decode(data)))
 
     def handle_startendtag(self, tag, attrs):
         if tag == "iframe":
@@ -147,6 +162,7 @@ class _ProjectTags(HTMLParser):
             super().handle_startendtag(tag, attrs)
 
     def handle_starttag(self, tag, attrs):
+        attrs = [(name, self._decode(value)) for name, value in attrs]
         if tag in self._skip_tags:
             if tag == "iframe" and not self.skip:
                 self._video(attrs)
@@ -160,7 +176,7 @@ class _ProjectTags(HTMLParser):
             if src.startswith("https://") and not any(c in src for c in "<>\r\n"):
                 self.parts.append(self.images.add(src, attrs))
         elif not self.skip:
-            self._start(tag, attrs)
+            self._start(self._aliases.get(tag, tag), attrs)
 
     def handle_endtag(self, tag):
         if tag in self._skip_tags:
@@ -168,7 +184,7 @@ class _ProjectTags(HTMLParser):
                 self.frame_ends = max(0, self.frame_ends - 1)
             self.skip = max(0, self.skip - 1)
         elif not self.skip:
-            self._end(tag)
+            self._end(self._aliases.get(tag, tag))
 
     def _video(self, attrs):
         src = (dict(attrs).get("src") or "").strip()
@@ -186,7 +202,7 @@ class _Article(_ProjectTags):
     """整篇 HTML 仅保留文档结构和安全链接，不采纳来源的颜色、样式或外部资源。"""
 
     tags = {"p", "b", "strong", "i", "em", "u", "s", "del", "sub", "sup", "pre",
-            "code", "blockquote", "ul", "ol", "li", "table", "tr", "td", "th",
+            "code", "blockquote", "ul", "ol", "li", "dl", "dt", "dd", "table", "tr", "td", "th",
             "h1", "h2", "h3", "h4", "h5", "h6", "div", "br", "hr"}
 
     def __init__(self, images):
@@ -221,11 +237,36 @@ class _Article(_ProjectTags):
 class _MarkdownTags(_ProjectTags):
     """转换项目说明里常见的排版标签，不交给浏览器执行。"""
 
+    _delimiters = {"b": "**", "strong": "**", "i": "*", "em": "*", "code": "`", "del": "~~", "s": "~~"}
+    _wrappers = ("center", "sup", "sub", "details", "div", "span", "mark", "small", "font", "abbr",
+                 "picture", "source", "thead", "tbody", "tfoot", "colgroup", "col")
+    _blocks = ("br", "p", "summary", "ul", "ol", "pre", "blockquote", "article", "section",
+               "dl", "dt", "dd", "figure", "figcaption", "table", "caption", "tr")
+    # 行内代码会把首尾标签分到不同片段，不能只检测起始标签。
+    _markup = re.compile(r"</?(?:" + "|".join((
+        *_ProjectTags._skip_tags, *_ProjectTags._aliases, *_delimiters, *_wrappers,
+        *_blocks, "u", "a", "img", "h[1-6]", "li", "hr", "td", "th",
+    )) + r")(?=[\s/>])", re.I)
+
     def __init__(self, images):
         super().__init__(images, markdown=True)
         self.links = []
+        self.in_code = False
+        self.row_cells = None
+        self.underlines = []
+        self._prefix = C.QUuid.createUuid().toString(C.QUuid.Id128)
+
+    def handle_data(self, data):
+        if self.in_code and not self.skip:
+            self.parts.append(self._decode(data))  # <code> 内的 ![示例](...) 不是待下载图片。
+        else:
+            if self.row_cells is not None and "\n" in data:
+                data = data.strip()  # HTML 缩进不能让整行变成 Markdown 代码块。
+            super().handle_data(data)
 
     def _start(self, tag, attrs):
+        if tag == "code":
+            self.in_code = True
         if tag == "a":
             href = dict(attrs).get("href") or ""
             if href.startswith(("https://", "#")) and not any(c in href for c in "<>\r\n"):
@@ -233,54 +274,102 @@ class _MarkdownTags(_ProjectTags):
                 self.links.append(f"](<{href}>)")
             else:
                 self.links.append("")
-        elif tag in ("br", "p", "summary", "ul", "ol"):
+        elif tag in self._blocks:
+            if tag == "tr":
+                self.row_cells = 0
             self.parts.append("\n\n")
+        elif tag in ("td", "th"):
+            # 混排里的表格逐行显示，避免相邻单元格的文字粘在一起。
+            if self.row_cells:
+                self.parts.append(" · ")
+            self.row_cells = (self.row_cells or 0) + 1
         elif tag == "li":
             self.parts.append("\n- ")
         elif tag == "hr":
             self.parts.append("\n\n---\n\n")
         elif tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
             self.parts.append("\n\n" + "#" * int(tag[1]) + " ")
-        elif tag in ("b", "strong", "i", "em", "code", "del", "s"):
-            self._end(tag)
-        elif tag not in ("center", "sup", "sub", "details", "div", "span"):
+        elif tag == "u":
+            self._underline(True)
+        elif tag in self._delimiters:
+            self.parts.append(self._delimiters[tag])
+        elif tag not in self._wrappers:
             self.parts.append(self.get_starttag_text())
 
     def _end(self, tag):
+        if tag in ("tr", "table"):
+            self.row_cells = None
+        if tag == "code":
+            self.in_code = False
         if tag == "a" and self.links:
             self.parts.append(self.links.pop())
-        elif tag in ("b", "strong", "i", "em", "code", "del", "s"):
-            self.parts.append({"code": "`", "i": "*", "em": "*", "del": "~~", "s": "~~"}.get(tag, "**"))
-        elif tag in ("h1", "h2", "h3", "h4", "h5", "h6", "p", "summary", "details", "center"):
+        elif tag == "u":
+            self._underline(False)
+        elif tag in self._delimiters:
+            self.parts.append(self._delimiters[tag])
+        elif tag in self._blocks or tag in ("h1", "h2", "h3", "h4", "h5", "h6", "details", "center"):
             self.parts.append("\n\n")
 
-    def handle_entityref(self, name):
-        self.handle_data("&" + name + ";")
+    # Qt 的 _text_ 在相邻汉字、空格和行内代码旁不一定生效。导入后只合并
+    # 下划线，不替换已有的粗体、链接和等宽字，也不打开 Markdown 的 HTML 支持。
+    def _underline(self, opening):
+        # 边界必须是标点，否则紧邻 **问句？** 的星号会被 Qt 当成普通字符。
+        marker = f"⟦{self._prefix}{len(self.underlines)}⟧"
+        self.underlines.append((marker, opening))
+        self.parts.append(marker)
 
-    def handle_charref(self, name):
-        self.handle_data("&#" + name + ";")
+    def apply_underlines(self, doc):
+        if not self.underlines:
+            return
+        style = G.QTextCharFormat()
+        style.setFontUnderline(True)
+        starts = []
+        pos = 0
+        edit = G.QTextCursor(doc)
+        edit.beginEditBlock()
+        for marker, opening in self.underlines:
+            cursor = doc.find(marker, pos)
+            if cursor.isNull():
+                continue
+            cursor.removeSelectedText()
+            pos = cursor.position()
+            if opening:
+                starts.append(pos)
+            elif starts:
+                cursor.setPosition(starts.pop(), G.QTextCursor.KeepAnchor)
+                cursor.mergeCharFormat(style)
+        edit.endEditBlock()
 
+    # 成对的反引号必须等长。平台截断的围栏延伸到文末，内部不能识别标签或请求图片。
+    _literal = re.compile(
+        r"^ {0,3}(?P<fence>`{3,}|~{3,})[^`\n]*\n.*?(?:^ {0,3}(?P=fence)[`~]*[ \t]*$|\Z)"
+        r"|(?<!`)(?P<ticks>`+)(?!`)[^\n]+?(?<!`)(?P=ticks)(?!`)"
+        r"|(?P<comment><!--.*?-->)"
+        r"|```.*?```|(?<!\\)\\<|(?:\A|(?<=\n\n))(?: {4}|\t)[^\n]*(?:\n(?: {4}|\t)[^\n]*)*",
+        re.M | re.S)
 
-def _markdown(text, images):
-    # 代码示例保留原文。整段共用解析器，以免遇到反引号就漏出嵌入内容。
-    chunks = re.split(r"(?ms)(^ {0,3}~~~[^\n]*\n.*?^ {0,3}~~~+[ \t]*$|```.*?```|`[^`\n]+`|"
-                      r"(?:\A|(?<=\n\n))(?: {4}|\t)[^\n]*(?:\n(?: {4}|\t)[^\n]*)*)", text)
-    parser = _MarkdownTags(images)
-    parser.frame_ends = sum(chunk.lower().count("</iframe>") for chunk in chunks[::2])
-    for i, chunk in enumerate(chunks):
-        if i % 2:
-            if not parser.skip:
-                parser.parts.append(chunk)
-        else:
-            # Qt 的 Markdown 导入器会直接略过 alt 为空的图片。
-            chunk = chunk.replace("![](", "![ ](")
-            if parser.skip or re.search(r"<(?:iframe|script|style|a|img|details|center|h[1-6]|summary|br|"
-                                        r"b|strong|i|em|del|s|p|div|span|sup|sub|ul|ol|li|hr)\b", chunk, re.I):
-                parser.feed(chunk)
+    def render(self, text):
+        # 代码示例与转义尖括号保留原文。整段共用解析器，避免遇到反引号就漏出嵌入内容。
+        chunks = []
+        pos = 0
+        for match in self._literal.finditer(text):
+            chunks.extend((text[pos:match.start()], "" if match["comment"] else match[0]))
+            pos = match.end()
+        chunks.append(text[pos:])
+        self.frame_ends = sum(chunk.lower().count("</iframe>") for chunk in chunks[::2])
+        for i, chunk in enumerate(chunks):
+            if i % 2:
+                if not self.skip:
+                    self.parts.append(chunk)
             else:
-                parser.handle_data(chunk)
-    parser.close()
-    return "".join(parser.parts)
+                # Qt 的 Markdown 导入器会直接略过 alt 为空的图片。
+                chunk = chunk.replace("![](", "![ ](")
+                if self.skip or self._markup.search(chunk):
+                    self.feed(chunk)
+                else:
+                    self.handle_data(chunk)
+        self.close()
+        return "".join(self.parts)
 
 
 class _Body(_SolidListView, W.QTextBrowser):
@@ -320,14 +409,18 @@ class _Body(_SolidListView, W.QTextBrowser):
         self.failed.clear()
         doc = self.document()
         images = _InlineImages()
-        if re.match(r"\s*<(?:p|h[1-6]|div|ul|ol|article|html)\b", text, re.I) and not re.search(
-                r"(?m)^\s{0,3}(?:#{1,6} |[-*] |```)|!?\[[^\]\n]*\]\(|\*\*[^*\n]+\*\*", text):
+        text = text.replace("\r\n", "\n")
+        if re.match(r"\s*<(?:p|h[1-6]|div|ul|ol|dl|table|article|html)\b", text, re.I) and not re.search(
+                r"(?m)^\s{0,3}(?:#{1,6} |[-*] |```|~~~)|`[^`\n]+`|\\<|"
+                r"\n\n[ \t]*<(?:ins|u)\b|!?\[[^\]\n]*\]\(|\*\*[^*\n]+\*\*", text, re.I):
             prefix = f"<h2>{escape(heading)}</h2>" if heading else ""
             doc.setHtml(prefix + _Article(images).render(text))
         else:
             prefix = f"## {heading}\n\n" if heading else ""
-            doc.setMarkdown(prefix + _markdown(text, images),
+            parser = _MarkdownTags(images)
+            doc.setMarkdown(prefix + parser.render(text),
                             G.QTextDocument.MarkdownDialectGitHub | G.QTextDocument.MarkdownNoHTML)
+            parser.apply_underlines(doc)
         images.insert(doc)
         self.urls = tuple(dict.fromkeys(fmt.name() for _, fmt in self.pictures()
                                        if api.project_image_url(fmt.name())))
@@ -762,6 +855,7 @@ class _Changelog(W.QWidget):
 
 class ProjectPage(W.QWidget):
     back = C.Signal()
+    descriptionReady = C.Signal()
 
     def __init__(self, hit, filters, icon_path, theme, parent):
         super().__init__(parent)
@@ -770,7 +864,10 @@ class ProjectPage(W.QWidget):
         self.setFont(G.QFont("Microsoft YaHei", 10))
         self.hit = dict(hit)
         self.pid = hit["project_id"]
-        self.project_url = hit.get("project_url") or "https://modrinth.com/mod/" + self.pid
+        self.source = hit.get("source", "modrinth")
+        self.project_url = hit.get("project_url") or ""
+        if self.source == "modrinth" and not self.project_url:
+            self.project_url = "https://modrinth.com/mod/" + self.pid
         self.filters = filters
         self.page = self.photo_index = 0
         self.version_row = 0
@@ -789,15 +886,19 @@ class ProjectPage(W.QWidget):
         layout.setSpacing(10)
         toolbar = W.QHBoxLayout()
         toolbar.setSpacing(12)
-        self.back_button = W.QPushButton(tr("← 返回搜索"))
+        self.back_button = IconButton(tr("← 返回搜索"))
         self.back_button.setToolTip("Esc")
         self.back_button.clicked.connect(self.close)
         toolbar.addWidget(self.back_button)
-        source = SingleLineLabel("Modrinth")
+        platform = "CurseForge" if self.source == "curseforge" else "Modrinth"
+        if hit.get("match_kind") == "exact":
+            platform += "  ·  " + tr("精确匹配")
+        source = SingleLineLabel(platform)
         source.setObjectName("muted")
         toolbar.addWidget(source, 1)
         home = W.QPushButton(tr("项目主页 ↗"))
         home.setObjectName("primary")
+        home.setEnabled(bool(self.project_url))
         home.clicked.connect(self._home)
         toolbar.addWidget(home)
         layout.addLayout(toolbar)
@@ -812,7 +913,7 @@ class ProjectPage(W.QWidget):
         self.icon.setFixedSize(72, 72)
         self.set_icon(icon_path)
         head.addWidget(self.icon, 0, 0, 3, 1)
-        title = SingleLineLabel(hit["title"])
+        self.title = title = SingleLineLabel(hit["title"])
         title.setObjectName("title")
         self.subtitle = SingleLineLabel(hit.get("description") or "")
         self.subtitle.setObjectName("muted")
@@ -859,8 +960,8 @@ class ProjectPage(W.QWidget):
         self.note.setObjectName("muted")
         nav.addWidget(self.note, 1)
         self.retry = W.QPushButton(tr("重试"))
-        self.previous = W.QPushButton("‹")
-        self.next = W.QPushButton("›")
+        self.previous = IconButton("‹")
+        self.next = IconButton("›")
         self.counter = W.QLabel()
         self.open_version = W.QPushButton(tr("版本详情 ↗"))
         self.copy_link = W.QPushButton(tr("复制下载链接"))
@@ -887,12 +988,37 @@ class ProjectPage(W.QWidget):
         self.set_theme(theme)
         # 按文件命中时已取到项目资料。留到切页后排版，避免重复请求和阻塞点击。
         data = hit.get("project_data")
-        if data and data.get("id") == self.pid:
+        if self.source == "curseforge":
+            # 文件核对已带回平台的项目摘要。只展示已取得的字段，不向 Modrinth
+            # 发送 CurseForge ID，也不为显示详情额外要求中转权限。
+            self.project = self.hit
+            for tab in range(1, self.tabs.count()):
+                self.tabs.setTabVisible(tab, False)
+            self.tabs.tabBar().hide()
+            self.body.setHtml(self._file_summary())
+        elif data and data.get("id") == self.pid:
             self.pending.add("project")
             C.QTimer.singleShot(0, self, lambda: self._received("project", data))
         else:
             self._request("project", partial(api.fetch_modrinth_project, self.pid))
         self._render()
+
+    def _file_summary(self):
+        hit = self.hit
+        info = [
+            (tr("项目 ID"), self.pid),
+            (tr("匹配文件"), hit.get("matched_filename")),
+            (tr("文件 ID"), hit.get("matched_file_id")),
+            (tr("发布版本"), hit.get("matched_version")),
+            (tr("适用版本"), " · ".join(map(str, hit.get("matched_games") or ()))),
+        ]
+        rows = "".join("<tr><td><b>%s</b></td><td>%s</td></tr>" % (escape(label), escape(str(value)))
+                       for label, value in info if value)
+        # 标题区只能展示一行，窄窗在这里换行显示平台返回的简介。
+        summary = escape(str(hit.get("description") or "")).replace("\n", "<br>")
+        intro = "<p>%s</p>" % summary if summary else ""
+        return "%s<h3>%s</h3><table cellpadding='6'>%s</table>" % (
+            intro, escape(tr("本地 JAR 的发布信息")), rows)
 
     def _stats(self, data):
         tags = api.categories_cn(data.get("categories") or self.hit.get("categories"))
@@ -1031,10 +1157,14 @@ class ProjectPage(W.QWidget):
         self.pending.discard(key)
         direction = 0
         if key == "project":
+            if data and data.get("id", self.pid) != self.pid:
+                data = None
             self.project = data
             if data is None:
                 self.body.setPlainText(self.hit.get("description") or tr("（该模组未提供描述）"))
             else:
+                if data.get("title"):
+                    self.title.setText(data["title"])
                 self._stats(data)
                 self.version_filters.populate(data, self.version_filters.values())
                 self.subtitle.setText(data.get("description") or self.subtitle.text())
@@ -1072,6 +1202,9 @@ class ProjectPage(W.QWidget):
             direction, self._page_direction = self._page_direction, 0
             self._fill_versions(data or [])
         self._render()
+        if key == "project" and self.tabs.currentIndex() == 0:
+            # 缓存命中时描述会在外层过渡期间排好，立刻替换“正在加载”的快照。
+            self.descriptionReady.emit()
         if direction and data:
             self._page_entrance(direction)
 

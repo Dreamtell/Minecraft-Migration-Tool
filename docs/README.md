@@ -15,6 +15,7 @@
 | 了解多 agent 协作规则 | [协作与接手指南](AGENT_COLLAB.md) |
 | 维护崩溃分析模块 | [崩溃分析集成说明](CRASH_ANALYSER_INTEGRATION.md) |
 | 维护区域文件和区块 NBT 读写 | [core/mca 模块说明](MCA_MODULE.md) |
+| 回看已退役的 Tk 界面 | [Tk 纪念存档](../archive/tk/README.md)，仅供查阅，正式运行与构建不依赖它 |
 | 查性能经验 | [Tk 性能笔记](tk-perf-notes.md) 与 [通用性能笔记](perf-notes.md) |
 | 查看尚未实施的设计方案 | [Qt 智能日志方案](PLAN-qt-smart-log.md) 与 [Qt 视觉打磨方案](PLAN-qt-visual-polish.md) |
 | 查历史阶段记录 | [Qt 第一阶段状态](QT_MAIN_STATUS.md) 与 [重构审计报告](REFACTOR-AUDIT-2026-12-16.md) |

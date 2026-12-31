@@ -1,27 +1,17 @@
 # -*- coding: utf-8 -*-
 """日志里普通信息行的细分上色（ui/log_kinds.py）的回归测试。
 
-分类函数是纯函数；上色那几条用真实的 LiveLogView + Text，不需要显示器。
+分类和主题颜色都是纯函数，无需显示器。
 """
 
 import os
 import sys
-import tempfile
 import unittest
-from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                 "Minecraft迁移工具"))
 
-try:
-    import tkinter as tk
-    from tkinter.scrolledtext import ScrolledText
-except Exception as exc:                                   # pragma: no cover
-    raise unittest.SkipTest("没有 tkinter: %s" % exc)
-
-from ui.log_kinds import KIND_TAGS, LINE_KINDS, classify, configure_tags, kind_color   # noqa: E402
-from ui.log_overview import marks_of                                                    # noqa: E402
-from utils.session_log import SessionLog                                                # noqa: E402
+from ui.log_kinds import LINE_KINDS, classify, kind_color  # noqa: E402
 from utils.theme import DARK_THEME, LIGHT_THEME                                         # noqa: E402
 
 
@@ -137,76 +127,6 @@ class ThemeColorTests(unittest.TestCase):
     def test_missing_keys_fall_back_to_existing_theme_colors(self):
         theme = {k: v for k, v in DARK_THEME.items() if not k.startswith("log_phase")}
         self.assertEqual(kind_color(theme, "phase"), theme["card_sel_bar"])
-
-
-class RenderTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.store = SessionLog(self.temp.name)
-        self.root = tk.Tk()
-        self.root.geometry("600x400+40+40")
-        self.text = ScrolledText(self.root, wrap="word", height=20)
-        self.text.pack(fill="both", expand=True)
-        from ui.live_log import LiveLogView
-        self.view = LiveLogView(self.text, self.root, self.store, LIGHT_THEME)
-        for tag in ("INFO", "WARNING", "ERROR", "SUCCESS", "SIMULATE"):
-            self.text.tag_configure(tag)
-        configure_tags(self.text, LIGHT_THEME)
-
-    def tearDown(self):
-        try:
-            self.root.destroy()
-        except Exception:
-            pass
-        self.store.close()
-        self.temp.cleanup()
-
-    def _tags(self, ln):
-        return set(self.text.tag_names("%d.0" % ln))
-
-    def test_info_lines_get_a_subtype_tag_and_keep_their_level(self):
-        self.store.append("📦 待迁移文件 3 个，总大小 1.0 MB", "INFO")
-        self.store.append("普通的一句话", "INFO")
-        self.store.append("❌ 复制失败", "ERROR")
-        self.view.refresh(force=True)
-        a, b, c = self._tags(1), self._tags(2), self._tags(3)
-        self.assertIn("INFO", a)
-        self.assertIn(LINE_KINDS["stat"][0], a)
-        self.assertEqual({t for t in b if t in KIND_TAGS}, set())
-        self.assertIn("ERROR", c)
-        self.assertEqual({t for t in c if t in KIND_TAGS}, set())     # 非 INFO 不叠子类
-
-    def test_subtype_does_not_leak_into_overview_marks(self):
-        """总览条/缩略图只认四种级别：子类标签叠在 INFO 上，不能让 INFO 行被当成别的级别。"""
-        self.store.append("📦 待迁移文件 3 个，总大小 1.0 MB", "INFO")
-        self.store.append("【复制阶段】mods", "INFO")
-        self.store.append("出错了", "ERROR")
-        self.view.refresh(force=True)
-        self.assertEqual([t for _ln, t in marks_of(self.text)], ["ERROR"])
-
-    def test_subtype_color_wins_over_info_gray(self):
-        self.text.tag_configure("INFO", foreground="#6e6e6e")
-        configure_tags(self.text, LIGHT_THEME)       # 子类标签在 INFO 之后定义，优先级更高
-        self.store.append("📍 已定位到「x」", "INFO")
-        self.view.refresh(force=True)
-        self.text.update_idletasks()
-        names = self.text.tag_names("1.0")
-        self.assertLess(names.index("INFO"), names.index(LINE_KINDS["action"][0]))
-
-    def test_theme_switch_recolors_subtypes(self):
-        configure_tags(self.text, DARK_THEME)
-        self.assertEqual(self.text.tag_cget(LINE_KINDS["phase"][0], "foreground"),
-                         DARK_THEME["log_phase_fg"])
-        configure_tags(self.text, LIGHT_THEME)
-        self.assertEqual(self.text.tag_cget(LINE_KINDS["phase"][0], "foreground"),
-                         LIGHT_THEME["log_phase_fg"])
-
-    def test_phase_is_bold(self):
-        from utils.helpers import log_font
-        configure_tags(self.text, LIGHT_THEME, font=log_font())
-        f = self.text.tag_cget(LINE_KINDS["phase"][0], "font")
-        self.assertTrue(f)
-        self.assertFalse(self.text.tag_cget(LINE_KINDS["stat"][0], "font"))
 
 
 if __name__ == "__main__":

@@ -45,7 +45,7 @@ rem        set MCTOOL_CF_PROXY_TOKEN=your-app-token
 rem        set MCTOOL_CF_KEY=your-key-here        (optional, private build only)
 rem        打包_命令行.bat
 rem    Not set -> the build has no built-in key/proxy; users can still paste
-rem    their own key in Settings -> Migration & Categories.
+rem    their own key in Settings / Mod platforms / CurseForge connection.
 rem ============================================================
 set "ROOT=%~dp0"
 set "PROJ=%ROOT%Minecraft迁移工具"
@@ -100,9 +100,7 @@ set "MCTOOL_CF_PROXY_URL="
 set "MCTOOL_CF_PROXY_TOKEN="
 if defined GUI_BUILD goto build_gui
 cd /d "%PROJ%" || goto build_failed
-rem 网络延迟图改用 matplotlib（TkAgg 后端），它依赖 numpy —— 不能再排除 numpy，
-rem 否则打包后的 exe 里图表会 import 失败；代价是产物大约多 20MB。
-rem TkAgg 是运行时动态 import 的，PyInstaller 的钩子不一定能扫到，显式加上。
+rem Qt draws charts and handles drag-and-drop directly. Keep numpy for the map renderer.
 rem 不要 --uac-admin：迁移只写用户自己的实例目录，不需要管理员；带上它会让
 rem 普通双击弹 UAC，且非提权进程（快捷启动器、脚本、自动化测试）根本拉不起来。
 py -3.12 -m PyInstaller --clean --noconfirm --onedir --windowed ^
@@ -112,9 +110,12 @@ py -3.12 -m PyInstaller --clean --noconfirm --onedir --windowed ^
   --add-data "%PROJ%\assets\sfx;assets\sfx" ^
   --add-data "%PROJ%\ui\CardSurface.qml;ui" ^
   --add-data "%PROJ%\core\mca\data;core\mca\data" ^
-  --additional-hooks-dir "%PROJ%" ^
-  --hidden-import tkinterdnd2 ^
-  --hidden-import matplotlib.backends.backend_tkagg ^
+  --add-data "%PROJ%\core\crash_analyser\rules\*.json;core\crash_analyser\rules" ^
+  --exclude-module tkinter ^
+  --exclude-module _tkinter ^
+  --exclude-module tkinterdnd2 ^
+  --exclude-module PIL.ImageTk ^
+  --exclude-module matplotlib ^
   --exclude-module cv2 ^
   --hidden-import PySide6.QtMultimedia ^
   --hidden-import PySide6.QtQuick ^
@@ -127,6 +128,7 @@ set "BUILD_RESULT=%ERRORLEVEL%"
 goto cleanup
 
 :build_gui
+cd /d "%PROJ%" || goto build_failed
 py -3.12 -m auto_py_to_exe
 set "BUILD_RESULT=%ERRORLEVEL%"
 goto cleanup
@@ -146,6 +148,22 @@ for %%F in (CardSurface.qml QtQuick.pyd Qt6Quick.dll QtQml.pyd qtquick2plugin.dl
   dir /s /b "%ROOT%dist\app\%%F" >nul 2>nul
   if errorlevel 1 (
     echo [Qt] Missing Qt dependency in dist\app: %%F
+    if not defined NOPAUSE pause
+    exit /b 1
+  )
+)
+
+for %%F in (catalog.json messages_zh.json messages_en.json) do (
+  if not exist "%ROOT%dist\app\_internal\core\crash_analyser\rules\%%F" (
+    echo [Crash] Missing diagnostic rules: %%F
+    if not defined NOPAUSE pause
+    exit /b 1
+  )
+)
+
+for %%F in (_tkinter.pyd tcl86t.dll tk86t.dll) do (
+  for /r "%ROOT%dist\app" %%P in (%%F) do if exist "%%P" (
+    echo [Qt] Unexpected legacy UI component: %%F
     if not defined NOPAUSE pause
     exit /b 1
   )

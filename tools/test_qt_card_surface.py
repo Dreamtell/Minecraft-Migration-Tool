@@ -423,6 +423,46 @@ class ProductionCards(unittest.TestCase):
         self.assertFalse(s.root.property("moving"))
 
     @unittest.skipUnless(GPU, "需要桌面渲染")
+    def test_exact_project_during_reveal_and_quick_return(self):
+        from core import mod_identify
+        from ui.qt_big_view import _SearchTask
+
+        win = self.win
+        self.bar.setValue(420)
+        hits = [dict(title="Test", project_id="test", source="modrinth", matched_file_id="ver",
+                     project_data=dict(id="test", body="# Example description"))]
+        with patch.object(C.QThreadPool, "globalInstance") as pool, patch.object(
+                mod_identify, "search_projects", return_value=(mod_identify.rank_results(hits, "", ""), [])):
+            panel = win._open_detail(7, online=True)._search_panel
+            panel._initial_lookup()
+            task = pool.return_value.start.call_args.args[0]
+            self.assertIsInstance(task, _SearchTask)
+            task.run()
+            self.assertIsNone(panel._project)
+            panel.cards.doubleClicked.emit(panel.card_model.index(0, 0))
+            self.assertEqual(panel._project.pid, "test")
+            self.assertTrue(win.pages.reveal.isVisible())
+            self.assertTrue(panel.cards.surface.suspended)
+            self.assertFalse(panel.entrance.isVisible())
+            win.pages.finish()
+            wait(100)
+            self.assertFalse(panel.cards.surface.scene.isExposed())
+            self.assertFalse(win.cards.surface.scene.isExposed())
+            self.assertIn("Example description", panel._project.body.toPlainText())
+            panel._project.back_button.click()
+            panel.entrance.finish()
+            wait(100)
+            self.assertEqual(panel._sel_row, 0)
+            self.assertTrue(panel.cards.surface.scene.isExposed())
+            self.assertFalse(panel.cards.surface.suspended)
+            win.pages.back()
+            win.pages.finish()
+            wait(100)
+            self.assertTrue(win.cards.surface.scene.isExposed())
+            self.assertFalse(win.cards.surface.suspended)
+            self.assertEqual(self.bar.value(), 420)
+
+    @unittest.skipUnless(GPU, "需要桌面渲染")
     def test_search_wallpaper_after_project_return_and_resize(self):
         win = self.win
         with tempfile.TemporaryDirectory() as temp, \
@@ -565,6 +605,46 @@ class ProductionCards(unittest.TestCase):
         APP.sendEvent(v.surface.scene, C.QEvent(C.QEvent.Leave))
         self.assertIsNone(v.surface.pointer)
         self.assertEqual(self.win.card_delegate.hover_row, -1)
+
+    def test_verified_right_click_keeps_search_separate_and_restores_scrolled_cards(self):
+        win, v = self.win, self.view
+        self.bar.setValue(530)
+        wait(100)
+        pos = C.QPoint(90, 100)
+        item = win.store.at(v.indexAt(pos).row())
+        item.status = "✅ 存在"
+        item.path = "matched.jar"
+        project = dict(source="modrinth", match_kind="exact", project_id="verified",
+                       matched_file_id="v1", project_data=dict(id="verified", body="Verified project"))
+        target = v.surface.scene if v.surface else v.viewport()
+        with patch.object(win._matches, "lookup", return_value=project) as lookup, \
+                patch.object(C.QThreadPool, "globalInstance") as pool:
+            QTest.mouseClick(target, C.Qt.RightButton, pos=pos)
+            win.pages.finish()
+            detail = win.pages.detail
+            lookup.assert_called_once_with(item.path)
+            self.assertIs(detail.tabs.currentWidget(), detail.matched_page)
+            self.assertEqual(detail.matched_page.pid, "verified")
+            self.assertFalse(hasattr(detail, "_search_panel"))
+            self.assertFalse(item.checked)
+            detail.tabs.setCurrentIndex(1)
+            detail.entrance.finish()
+            panel = detail._search_panel
+            panel._initial_lookup()
+            self.assertTrue(pool.return_value.start.called)
+            self.assertTrue(panel._searching)
+            self.assertIsNone(panel._project)
+            detail.tabs.setCurrentWidget(detail.matched_page)
+            detail.entrance.finish()
+            self.assertIs(detail.tabs.currentWidget(), detail.matched_page)
+            win.pages.back()
+            win.pages.finish()
+            wait(100)
+        self.assertEqual(self.bar.value(), 530)
+        self.assertFalse(item.checked)
+        if GPU:
+            self.assertTrue(v.surface.scene.isExposed())
+            self.assertFalse(v.surface.suspended)
 
     @unittest.skipUnless(GPU, "需要桌面渲染")
     def test_native_detail_and_fallback(self):

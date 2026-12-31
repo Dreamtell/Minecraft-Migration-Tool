@@ -2,7 +2,37 @@
 
 import json
 import sys
-from pathlib import Path
+
+
+def _classify_findings(findings, primary):
+    """同一异常链只在总览列一次；保留外层入口和旁证，方便追溯。"""
+    wrappers = {"FabricModEntrypointError", "ModEventBusError"}
+    direct = [f for f in findings if f.logs and f.priority >= 0 and f.reason_name not in wrappers]
+    primary_hit = primary is not None and any(primary in f.logs for f in findings)
+    direct_ids = {id(log) for f in direct for log in f.logs}
+
+    def kind(f):
+        if not f.logs:
+            return "health"
+        if f.priority < 0:
+            return "summary"
+        if primary_hit and primary not in f.logs:
+            return "context"
+        if f.reason_name in wrappers and any(id(log) in direct_ids for log in f.logs):
+            return "context"
+        return "rule"
+
+    return [(finding, kind(finding)) for finding in findings]
+
+
+def _finding_rank(item):
+    # 仅有结构化报告、没有专门规则时，仍先展示报告，再给同一时间的日志旁证。
+    order = {"rule": 0, "summary": 1, "context": 2, "health": 3}
+    # 部分原版强特征规则的默认分值是 0，避免它们排到一般性警告之后。
+    critical = {"OutOfMemoryError", "DiskSpaceEnded", "UnsupportedClassVersion", "MissingUnsupportedDependencies"}
+    finding, kind = item
+    score = 1000 if finding.reason_name in critical else finding.priority
+    return order[kind], -score
 
 
 def run_analysis_payload(instance_dir="", language=None, custom_files=None):
@@ -13,13 +43,12 @@ def run_analysis_payload(instance_dir="", language=None, custom_files=None):
     from core.crash_analyser import (
         analyse,
         build_overview_plain,
-        collect_custom_logs,
         diff_and_update,
         explain_finding,
-        from_instance_dir,
         from_logs,
         infer_instance_dir,
         load_mods,
+        select_logs,
         skipped_rules,
     )
 
@@ -29,50 +58,45 @@ def run_analysis_payload(instance_dir="", language=None, custom_files=None):
         from utils import i18n
         language = i18n.language()
     lang = language
-    extra_logs = collect_custom_logs(custom) if custom else []
-
-    # 反推实际用于加载 mods 与写快照的实例目录：
-    # 若主路径本身是实例目录（含 mods/），用它；若是 crash-reports 或自选文件，
-    # 向上反推父级是否存在 mods/，没有就纯按日志分析（不强行写快照）。
-    mod_root = None
-    if inst:
-        p = Path(inst)
-        if p.is_dir() and ((p / "mods").is_dir() or (p / ".minecraft" / "mods").is_dir()):
-            mod_root = p / ".minecraft" if (not (p / "mods").is_dir() and (p / ".minecraft" / "mods").is_dir()) else p
-        else:
-            mod_root = infer_instance_dir([p])
-    if mod_root is None and custom:
-        mod_root = infer_instance_dir(custom)
-
+    selected = select_logs(inst, custom)
+    # 优先使用手选文件所属的实例，避免把预填路径的模组归到另一个整合包。
+    inputs = custom or ([inst] if inst else [])
+    roots = {infer_instance_dir([path]) for path in inputs}
+    mod_root = next(iter(roots)) if len(roots) == 1 else None
     jar_health = {}
     mods = load_mods(mod_root, jar_health=jar_health) if mod_root is not None else []
-    if inst:
-        p = Path(inst)
-        if p.is_dir():
-            ctx = from_instance_dir(p, mods=mods, extra_logs=extra_logs)
-            # 主路径直接指 crash-reports/logs 等子目录但反推出了实例根，修正 instance_dir 供规则找 mods_folder
-            if mod_root is not None and ctx.instance_dir != mod_root:
-                ctx.instance_dir = mod_root
-        else:
-            # 主路径框里直接填了单个日志文件路径
-            single = collect_custom_logs([p])
-            ctx = from_logs(single + extra_logs, instance_dir=mod_root, mods=mods)
-    else:
-        ctx = from_logs(extra_logs, instance_dir=mod_root, mods=mods)
+    # 同一实例只做一次模组差分。多来源不能让第一份日志的版本、规则互斥或摘要
+    # 去重影响另一份日志；一份目录中的主报告和旁证则必须一起分析。
+    mod_diff = diff_and_update(mod_root, mods) if mod_root is not None else None
+    sources = {log.path: source for log, source in zip(selected.logs, selected.sources)}
+    groups = {}
+    for log in selected.failure_logs or selected.logs:
+        groups.setdefault(sources[log.path]["input"], []).append(log)
 
-    # 只在存在真实实例目录（有 mods/）时写快照差分，避免给临时散装日志目录写无意义快照
-    if mod_root is not None:
-        ctx.jar_health = jar_health
-        ctx.mod_diff = diff_and_update(mod_root, mods)
+    contexts, classified = [], []
+    for group in groups.values() or [[]]:
+        # 全部正常停止时也要逐组推断环境，不能用 A 的游戏版本搭配 B 的 Java。
+        ctx = from_logs(group, instance_dir=mod_root, mods=mods, evidence_order=True)
+        ctx.jar_health, ctx.mod_diff = jar_health, mod_diff
+        logs = []
+        for log in group:
+            source = sources[log.path]
+            if source["normal_stop"]:
+                continue
+            if source["reason"] != "manual" and log.reader.focus_failure():
+                source["focused"] = True
+            logs.append(log)
+        findings = analyse(logs, ctx, language=lang, include_static=not contexts and len(roots) <= 1)
+        primary = None
+        if group and sources[group[0].path]["reason"] in ("report", "referenced"):
+            primary = group[0]
+        classified.extend(_classify_findings(findings, primary))
+        contexts.append(ctx)
 
-    findings = analyse(ctx.logs, ctx, language=lang)
     items = []
-    for finding in findings:
-        names = []
-        for log in finding.logs:
-            name = getattr(log, "file_name", None) or Path(log.path).name
-            if name not in names:
-                names.append(name)
+    for finding, kind in sorted(classified, key=_finding_rank):
+        evidence = [sources[log.path] for log in finding.logs]
+        names = [source.get("label", source["name"]) for source in evidence]
         plain = explain_finding(finding.reason_name, finding.message, language=lang)
         items.append({
             "title": finding.reason_name,
@@ -80,21 +104,30 @@ def run_analysis_payload(instance_dir="", language=None, custom_files=None):
             "plain_title": plain.title,
             "plain_message": plain.to_rich_html(language=lang),
             "priority": finding.priority,
+            "kind": kind,
             "logs": names,
+            "input": evidence[0]["input"] if evidence else None,
             "actions": [dict(a) for a in (finding.actions or [])],
         })
     overview_plain = build_overview_plain(items, language=lang) if items else None
+
+    def common(field):
+        # 全局环境栏只列各次运行一致的字段，避免拼出一套并不存在的配置。
+        values = {getattr(ctx, field) or "" for ctx in contexts}
+        return values.pop() if len(values) == 1 else ""
+
     env_info = {
-        "mc_version": ctx.minecraft_version or "",
-        "loader": ctx.loader or "",
-        "loader_version": ctx.loader_version or "",
-        "java_version": ctx.java_version or "",
-        "renderer": ctx.renderer or "",
+        "mc_version": common("minecraft_version"),
+        "loader": common("loader"),
+        "loader_version": common("loader_version") if common("loader") else "",
+        "java_version": common("java_version"),
+        "renderer": common("renderer"),
         "mods_count": len(mods),
         "mod_root": str(mod_root) if mod_root is not None else "",
     }
     return {
-        "logs": len(ctx.logs),
+        "logs": len(selected.logs),
+        "selection": selected.payload(),
         "findings": items,
         "overview_plain": overview_plain,
         "skipped": len(skipped_rules()),

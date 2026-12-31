@@ -1,4 +1,4 @@
-"""联网搜索时识别用户打开的一个 JAR。只读文件，版本匹配与最新构建查询分开。"""
+"""模组卡片与联网搜索共用的文件识别。只读文件，版本匹配与最新构建查询分开。"""
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import difflib
@@ -57,13 +57,17 @@ _CHUNK = 1024 * 1024
 _WS = b"\t\n\r "
 
 
-def _cf_fingerprint(stream, length):
+def _cf_fingerprint(stream, length, cancel=None):
     """CurseForge 使用去掉四种空白后的 MurmurHash2（32 位，seed=1）。"""
     stream.seek(0)
     mask, m = 0xffffffff, 0x5bd1e995
     h = (length ^ 1) & mask
     tail = b""
-    for block in iter(lambda: stream.read(_CHUNK), b""):
+    # 后台无原生加速时用小块主动让出 GIL，不让纯 Python 循环独占一帧。
+    step = _CHUNK if cancel is None else 8192
+    for block in iter(lambda: stream.read(step), b""):
+        if cancel is not None and cancel.wait(.0002):
+            raise InterruptedError
         data = tail + block.translate(None, _WS)
         end = len(data) & ~3
         for (k,) in struct.iter_unpack("<I", memoryview(data)[:end]):
@@ -79,7 +83,11 @@ def _cf_fingerprint(stream, length):
 
 @lru_cache(maxsize=32)
 def _read_jar(path, stamp, with_fingerprint):
-    # 仅缓存本机计算结果，切换游戏版本或加载器不必反复读大文件。
+    return read_identity(path, stamp, with_fingerprint)
+
+
+def read_identity(path, stamp, with_fingerprint=False, *, metadata=True, cancel=None):
+    """卡片在扫描线程中已读元数据；静默核对只需摘要，不再逐个解包。"""
     sha512, sha1 = hashlib.sha512(), hashlib.sha1()
     # 原生库需要一段连续字节。大包或缺少扩展时用两遍流式处理，限制峰值内存。
     buffer = io.BytesIO() if with_fingerprint and _murmur2 and stamp[2] <= 64 * _CHUNK else None
@@ -87,12 +95,20 @@ def _read_jar(path, stamp, with_fingerprint):
     with path.open("rb") as f:
         if _stamp(os.fstat(f.fileno())) != stamp:
             raise OSError("JAR changed")
-        with zipfile.ZipFile(f) as archive:
-            info = get_full_mod_metadata(path, _archive=archive)
+        if metadata:
+            with zipfile.ZipFile(f) as archive:
+                info = get_full_mod_metadata(path, _archive=archive)
+        else:
+            if not zipfile.is_zipfile(f):
+                raise zipfile.BadZipFile
+            info = {}
         f.seek(0)
         for block in iter(lambda: f.read(_CHUNK), b""):
+            if cancel is not None and cancel.is_set():
+                raise InterruptedError
             sha512.update(block)
-            sha1.update(block)
+            if with_fingerprint or metadata:
+                sha1.update(block)
             if with_fingerprint:
                 filtered = block.translate(None, _WS)
                 if buffer is not None:
@@ -102,7 +118,7 @@ def _read_jar(path, stamp, with_fingerprint):
         if buffer is not None:
             fingerprint = _murmur2(buffer.getvalue(), 1)
         elif with_fingerprint:
-            fingerprint = _cf_fingerprint(f, length)
+            fingerprint = _cf_fingerprint(f, length, cancel)
         if _stamp(os.fstat(f.fileno())) != stamp or _stamp(path.stat()) != stamp:
             raise OSError("JAR changed")
     return JarIdentity(sha512.hexdigest(), sha1.hexdigest(), stamp[2], fingerprint,
@@ -122,16 +138,41 @@ def identify_jar(jar_path, *, with_fingerprint=False):
     return None
 
 
+def _file_text(value):
+    return value if isinstance(value, str) else ""
+
+
+def _file_labels(value):
+    return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+
+def modrinth_release(jar, version):
+    """单查与批查共用校验。不能只相信回包字典的键或版本中的第一个附件。"""
+    if not isinstance(version, dict) or not isinstance(version.get("files"), list):
+        return None
+    pid = version.get("project_id")
+    if not all(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]+", value)
+               for value in (pid, version.get("id"))):
+        return None
+    file = next((f for f in version["files"]
+                 if isinstance(f, dict) and isinstance(f.get("hashes"), dict)
+                 and f["hashes"].get("sha512") == jar.sha512 and f.get("size") == jar.size), None)
+    if not file:
+        return None
+    return dict(project_id=pid, matched_file_id=version["id"],
+                matched_filename=_file_text(file.get("filename")),
+                matched_version=_file_text(version.get("version_number")),
+                matched_loaders=_file_labels(version.get("loaders")),
+                matched_games=_file_labels(version.get("game_versions")))
+
+
 def _modrinth_file(jar):
     version = api._json_get("https://api.modrinth.com/v2/version_file/" + jar.sha512
                             + "?algorithm=sha512", timeout=6)
-    pid = version.get("project_id")
-    file = next((f for f in version.get("files") or []
-                 if isinstance(f, dict) and (f.get("hashes") or {}).get("sha512") == jar.sha512
-                 and f.get("size", jar.size) == jar.size), None)
-    if (not file or not version.get("id") or not isinstance(pid, str)
-            or not re.fullmatch(r"[A-Za-z0-9_-]+", pid)):
+    release = modrinth_release(jar, version)
+    if not release:
         return None
+    pid = release["project_id"]
     try:
         project = api.fetch_modrinth_project(pid)
     except (OSError, RuntimeError, ValueError):
@@ -142,10 +183,7 @@ def _modrinth_file(jar):
             return None
         hit = api.modrinth_hit(project)
         hit["project_data"] = project
-    hit.update(matched_file_id=version["id"], matched_filename=file.get("filename", ""),
-               matched_version=version.get("version_number") or "",
-               matched_loaders=version.get("loaders") or [],
-               matched_games=version.get("game_versions") or [])
+    hit.update(release)
     return hit
 
 
@@ -155,21 +193,23 @@ def _matches_cf(jar, file, pid):
             and type(file.get("id")) is int and file["id"] > 0 and file.get("modId") == pid
             and file.get("gameId", api.CURSEFORGE_GAME_ID) == api.CURSEFORGE_GAME_ID
             and file.get("fileLength") == jar.size
+            and isinstance(file.get("hashes"), list)
             and any(isinstance(h, dict) and h.get("algo") == 1
                     and str(h.get("value")).lower() == jar.sha1
-                    for h in file.get("hashes") or []))
+                    for h in file["hashes"]))
 
 
 def _cf_matched(hit, file):
     version = api.curseforge_file_version(file)
-    hit.update(matched_file_id=file["id"], matched_filename=file.get("fileName", ""),
-               matched_version=version, matched_games=file.get("gameVersions") or [])
+    hit.update(matched_file_id=file["id"], matched_filename=_file_text(file.get("fileName")),
+               matched_version=version, matched_games=_file_labels(file.get("gameVersions")))
     return hit
 
 
-def _curseforge_file(jar):
+def _curseforge_file(jar, *, cancel=None):
     reply = api._cf_get(f"/fingerprints/{api.CURSEFORGE_GAME_ID}", timeout=6,
                         payload={"fingerprints": [jar.fingerprint]})
+    matches = {}
     for match in (reply.get("data") or {}).get("exactMatches") or []:
         file = match.get("file") if isinstance(match, dict) else None
         if not isinstance(file, dict) or file.get("fileFingerprint") != jar.fingerprint:
@@ -177,14 +217,18 @@ def _curseforge_file(jar):
         pid = file.get("modId")
         if not _matches_cf(jar, file, pid):
             continue
-        # 中转仅为上游命中项附带项目资料，不开放任意 /mods/{id} 请求。
-        project = match.get("project")
-        if project is None and not api.curseforge_uses_proxy():
-            project = api._cf_get(f"/mods/{pid}", timeout=6).get("data")
-        if (isinstance(project, dict) and project.get("id") == pid
-                and project.get("gameId") == api.CURSEFORGE_GAME_ID
-                and project.get("classId") == api.CURSEFORGE_MOD_CLASS):
-            return _cf_matched(api.curseforge_hit(project), file)
+        matches[pid, file["id"]] = match
+    if len(matches) != 1 or (cancel is not None and cancel.is_set()):
+        return None
+    (pid, _), match = next(iter(matches.items()))
+    # 中转仅为上游命中项附带项目资料，不开放任意 /mods/{id} 请求。
+    project = match.get("project")
+    if project is None and not api.curseforge_uses_proxy():
+        project = api._cf_get(f"/mods/{pid}", timeout=6).get("data")
+    if (isinstance(project, dict) and project.get("id") == pid
+            and project.get("gameId") == api.CURSEFORGE_GAME_ID
+            and project.get("classId") == api.CURSEFORGE_MOD_CLASS):
+        return _cf_matched(api.curseforge_hit(project), match["file"])
     return None
 
 

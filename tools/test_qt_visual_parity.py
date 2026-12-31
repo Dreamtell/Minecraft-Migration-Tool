@@ -258,8 +258,7 @@ class LogColorTests(_Win):
 
 class GradientButtonHeightTests(_Win):
     def test_qss_does_not_stretch_self_drawn_buttons(self):
-        """全局 QSS 的 kind 规则有 min-height:30，会把 28 高（快捷链接）和
-        20 高（底栏 📌）的自绘按钮一起撑高，圆角与内留白全错位。"""
+        """全局 QSS 不能覆盖自绘高度。底栏保留小图钉，设置页快捷链接使用 40 逻辑像素。"""
         from ui.qt_main.grad_button import GradientButton
         pump(40)
         self.assertEqual(self.w.bottom_bar.pin_btn.height(), 20)
@@ -269,7 +268,8 @@ class GradientButtonHeightTests(_Win):
         d = self.w._settings_dlg
         for btn in d.link_buttons.values():
             self.assertIsInstance(btn, GradientButton)
-            self.assertEqual(btn.height(), 28, btn.text())
+            self.assertEqual(btn.height(), 40, btn.text())
+            self.assertGreaterEqual(btn.height(), btn.fontMetrics().height() + 12)
         d.close()
 
 

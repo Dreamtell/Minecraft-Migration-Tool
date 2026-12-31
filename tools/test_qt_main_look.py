@@ -65,18 +65,15 @@ class ColorMathTests(unittest.TestCase):
         self.assertEqual(look.tone("garbage", 0.14), "#c8c8c8")
         self.assertEqual(look.tone("garbage", 0.68), "#707070")
 
-    def test_tone_matches_tk_source(self):
-        """抽出 Tk 里 _tone 的源码在隔离命名空间里执行,和这边逐点比。"""
-        src = (Path(__file__).resolve().parents[1] / "Minecraft迁移工具" / "utils" / "helpers.py")
-        text = src.read_text(encoding="utf-8")
-        a = text.index("def _tone(bg, t):")
-        b = text.index("def hover_pair(colors):")
-        ns = {}
-        exec(text[a:b], ns)
+    def test_disabled_surface_and_text_tones(self):
         from ui.qt_main import look
-        for bg in ("#2e2e2e", "#f0f0f0", "#3e3e3e", "#ffffff", "#000000", "#808080"):
-            for t in (0.14, 0.68):
-                self.assertEqual(look.tone(bg, t), ns["_tone"](bg, t), (bg, t))
+        for bg, surface, text in (("#2e2e2e", "#4b4b4b", "#bcbcbc"),
+                                  ("#f0f0f0", "#cecece", "#4d4d4d"),
+                                  ("#3e3e3e", "#595959", "#c1c1c1"),
+                                  ("#ffffff", "#dbdbdb", "#525252"),
+                                  ("#000000", "#242424", "#adadad"),
+                                  ("#808080", "#6e6e6e", "#292929")):
+            self.assertEqual((look.tone(bg, .14), look.tone(bg, .68)), (surface, text), bg)
 
     def test_three_d_shades_match_tk_pixels(self):
         """深底 #2e2e2e 的两色就是 Tk LabelFrame 实际画出来的 #979797 / #1b1b1b。"""

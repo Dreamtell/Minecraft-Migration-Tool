@@ -9,6 +9,8 @@ from shiboken6 import isValid
 
 from ui.qt_main import backdrop
 
+_PREVIEW_SIDE = 512
+
 
 def _blur(image):
     """先缩到小图再高斯模糊，耗时和缓存不随屏幕尺寸增长。保留预乘透明度。"""
@@ -16,8 +18,8 @@ def _blur(image):
         return QtGui.QImage()
     from PIL import Image, ImageFilter
 
-    if max(image.width(), image.height()) > 512:
-        image = image.scaled(512, 512, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
+    if max(image.width(), image.height()) > _PREVIEW_SIDE:
+        image = image.scaled(_PREVIEW_SIDE, _PREVIEW_SIDE, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
     fmt = QtGui.QImage.Format_RGBA8888_Premultiplied
     image = image.convertToFormat(fmt)
     size = image.width(), image.height()
@@ -59,7 +61,8 @@ class Source(QtCore.QObject):
     def frame(self):
         if self.image.isNull() and self.media is not None and isValid(self.media) and self.media.has_image():
             bd = self.media
-            frame = bd._current_anim_image() if bd.is_animated() else bd._src.toImage()
+            frame = (bd._current_anim_image(preview_side=_PREVIEW_SIDE)
+                     if bd.is_animated() else bd._src.toImage())
             if frame is not None and not frame.isNull():
                 self.image = _blur(frame)
             elif bd.is_video() and not self._waiting:
@@ -94,8 +97,8 @@ class Source(QtCore.QObject):
             else:
                 reader = QtGui.QImageReader(self.path)
                 size = reader.size()
-                if size.isValid() and max(size.width(), size.height()) > 512:
-                    reader.setScaledSize(size.scaled(512, 512, QtCore.Qt.KeepAspectRatio))
+                if size.isValid() and max(size.width(), size.height()) > _PREVIEW_SIDE:
+                    reader.setScaledSize(size.scaled(_PREVIEW_SIDE, _PREVIEW_SIDE, QtCore.Qt.KeepAspectRatio))
                 self.image = _blur(reader.read())
         self.changed.emit()
 

@@ -149,6 +149,20 @@ class PopupTests(unittest.TestCase):
         self.assertFalse(d._popup_bg.has_image())
         self.assertIsNone(d._popup_bg.pixmap)
 
+    def test_video_preview_is_frozen_without_full_frame_conversion(self):
+        self.start_video()
+        from unittest.mock import Mock
+        planes = Mock()
+        planes.isNull.return_value = False
+        planes.preview_image.return_value = solid("red")
+        planes.toImage.return_value = solid("blue")
+        self.bd._video_img = planes
+        for _ in range(2):
+            self.assertEqual(self.source.frame().pixelColor(0, 0), G.QColor("red"))
+        planes.preview_image.assert_called_once_with(512)
+        planes.toImage.assert_not_called()
+        self.assertEqual(self.bd._current_anim_image().pixelColor(0, 0), G.QColor("blue"))
+
     def test_failed_or_replaced_video_does_not_leave_a_listener(self):
         self.start_video()
         d = self.show(W.QDialog(self.host))
@@ -227,25 +241,38 @@ class PopupTests(unittest.TestCase):
         finally:
             tip.close()
 
-    def test_rounded_custom_popups_and_toast(self):
+    def test_rounded_custom_popups(self):
         from ui.qt_main.messages import MessageDock
         from ui.qt_main.preset_menu import PresetMenu
-        from ui.qt_main.toast import ToastHost
 
         with patch("utils.fx.anim_scale", return_value=0):
             check = self.show(precheck._Card(self.host, precheck.配色(DARK_THEME), "检查提示"))
             dock = self.show(MessageDock(self.host, self.host._msg_store, DARK_THEME))
-            toast = ToastHost(self.host, DARK_THEME)
-            self.addCleanup(toast.deleteLater)
-            self.addCleanup(toast.clear)
-            card = toast.show("文件已添加", sticky=True)
             menu = self.show(PresetMenu(self.host, DARK_THEME), (445, 370))
-            for widget in (check, dock.panel, card, menu):
+            for widget in (check, dock.panel, menu):
                 with self.subTest(widget=type(widget).__name__):
                     shot = widget.grab().toImage()
                     self.assertIs(widget._popup_bg.source, self.source)
                     self.assertEqual(corners(shot), [0] * 4)
                     self.assertGreater(shot.pixelColor(shot.rect().center()).alpha(), 240)
+
+    def test_toast_uses_solid_theme_colors_even_with_wallpaper(self):
+        from ui.qt_main.toast import ToastHost, LEVELS
+
+        toast = ToastHost(self.host, DARK_THEME)
+        self.addCleanup(toast.deleteLater)
+        self.addCleanup(toast.clear)
+        with patch("utils.fx.anim_scale", return_value=0):
+            card = toast.show("文件已添加", level="ok", sticky=True)
+        for theme, bg in ((DARK_THEME, "#2e2e2e"), (LIGHT_THEME, "#ffffff")):
+            toast.set_theme(theme)
+            shot = card.grab().toImage()
+            self.assertIsNone(getattr(card, "_popup_bg", None))
+            self.assertEqual(corners(shot), [0] * 4)
+            y = shot.height() // 2
+            for x in (shot.width() // 2, shot.width() * 3 // 4):
+                self.assertEqual(shot.pixelColor(x, y), G.QColor(bg))
+            self.assertEqual(shot.pixelColor(round(4 * card.devicePixelRatioF()), y), G.QColor(LEVELS["ok"]))
 
     def test_settings_theme_and_fallback(self):
         from ui.qt_main.settings import SettingsDialog

@@ -2,7 +2,6 @@
 import ast
 import json
 import os
-import queue
 import sys
 import tempfile
 import threading
@@ -20,7 +19,6 @@ from core.migration_plan import build_migration_plan, backup_size
 from core.restore_plan import build_restore_plan
 from utils import history_store
 from utils.file_io import check_writable, atomic_json
-from utils.jsonl_channel import JsonlReader
 
 
 def extract_methods(rel, cls_name, methods, namespace):
@@ -624,21 +622,6 @@ class OtherRegressions(unittest.TestCase):
                 scanner.detect_instance_env(root)
                 self.assertEqual(read.call_count, 2)
 
-    def test_jsonl_appends_partial_utf8_and_batch_limits(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'ipc.jsonl'
-            reader = JsonlReader(path)
-            line = json.dumps({'action': 'apply', 'name': '世界'}, ensure_ascii=False).encode('utf-8') + b'\n'
-            path.write_bytes(b'{"action":"ready"}\n' + line[:-4])
-            self.assertEqual(reader.read(), [{'action': 'ready'}])
-            self.assertEqual(reader.read(), [])
-            with path.open('ab') as stream:
-                stream.write(line[-4:] + b'{"action":"close"}\n')
-            self.assertEqual(reader.read(limit=1), [{'action': 'apply', 'name': '世界'}])
-            self.assertEqual(reader.read(), [{'action': 'close'}])
-            self.assertEqual(reader.read(), [])
-            self.assertTrue(path.exists())
-
     def test_network_failure_and_legacy_negative_cache_recover(self):
         from core import mod_search as search
         with mock.patch.object(search, '_TAG_CACHE', {'example': []}), \
@@ -668,85 +651,6 @@ class OtherRegressions(unittest.TestCase):
                 for value in ('[]', 'null', '1', '"string"'):
                     path.write_text(value, encoding='utf-8')
                     self.assertEqual(config.load_raw_config(), {})
-
-    def test_qt_exit_during_poll_does_not_drop_final_append(self):
-        namespace = {'JsonlReader': JsonlReader}
-        cls = extract_methods('ui/mw_qt.py', 'QtMixin', ['_poll_qt_host'], namespace)
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'results.jsonl'
-            path.write_text('{"action":"ready"}\n', encoding='utf-8')
-            obj = cls()
-            obj.root = types.SimpleNamespace(after=mock.Mock())
-            obj._unlock_edit, obj.log = mock.Mock(), mock.Mock()
-            proc = types.SimpleNamespace(poll=mock.Mock(return_value=None), returncode=0)
-            delivered = []
-            def handle(kind, info, message):
-                delivered.append(message['action'])
-                if message['action'] == 'ready':
-                    with path.open('a', encoding='utf-8') as stream:
-                        stream.write('{"action":"apply"}\n')
-                    proc.poll.return_value = 0
-            obj._handle_qt_host = handle
-            obj._qt_hosts = {'diff': {'proc': proc, 'res': path}}
-            obj._poll_qt_host()
-            self.assertIn('diff', obj._qt_hosts)
-            obj._poll_qt_host()
-            self.assertEqual(delivered, ['ready', 'apply'])
-            self.assertEqual(obj._qt_hosts, {})
-
-    def test_progress_cannot_release_worker_or_erase_cancellation(self):
-        cls = extract_methods('ui/mw_migration.py', 'MigrationMixin', ['_poll_progress'], {'queue': queue})
-        obj = cls()
-        obj._migration_cancel = threading.Event()
-        obj.progress_window = types.SimpleNamespace(cancelled=True, update_progress=mock.Mock())
-        obj.progress_queue = queue.Queue()
-        obj.progress_queue.put(None)
-        obj._migration_running = True
-        obj.root = types.SimpleNamespace(after=mock.Mock(return_value='timer'))
-        obj._poll_progress()
-        obj._poll_progress()
-        self.assertTrue(obj._migration_cancel.is_set())
-        self.assertTrue(obj._migration_running)
-        self.assertIsNotNone(obj.progress_window)
-
-    def test_prepare_cancel_is_not_an_error_dialog(self):
-        namespace = {'build_migration_plan': mock.Mock(side_effect=m.MigrationCancelled()),
-                     'MigrationCancelled': m.MigrationCancelled, 'trp': lambda s, *a: s.format(*a)}
-        cls = extract_methods('ui/mw_migration.py', 'MigrationMixin', ['_prepare_migration'], namespace)
-        obj = cls()
-        obj.log, obj._ui_post, obj._complete_migration = mock.Mock(), mock.Mock(), mock.Mock()
-        params = dict.fromkeys(['src_path', 'tgt_path', 'world', 'modlist', 'configlist', 'extralist',
-                               'overwrite', 'extra_overwrite', 'marker'])
-        params['cancel_event'] = threading.Event()
-        obj._prepare_migration(params)
-        obj._ui_post.assert_called_once_with(obj._complete_migration, False)
-
-    def test_completion_posted_only_after_worker_returns(self):
-        entered, release = threading.Event(), threading.Event()
-        def run(*args, **kw):
-            entered.set()
-            release.wait(3)
-            return not kw['check_cancel']()
-        namespace = {'threading': threading, 'do_backup': mock.Mock(), 'run_migration': run,
-                     'prune_legacy_backup': mock.Mock(), 'MigrationCancelled': m.MigrationCancelled,
-                     'trp': lambda s, *a: s.format(*a)}
-        cls = extract_methods('ui/mw_migration.py', 'MigrationMixin', ['_run_migration_thread'], namespace)
-        obj = cls()
-        obj.progress_queue = queue.Queue()
-        obj._ui_post, obj._complete_migration, obj.log = mock.Mock(), mock.Mock(), mock.Mock()
-        cancel = threading.Event()
-        worker = threading.Thread(target=obj._run_migration_thread,
-                                  args=(None, None, '', [], [], True, True), kwargs={'cancel_event': cancel})
-        worker.start()
-        try:
-            self.assertTrue(entered.wait(2))
-            cancel.set()
-            obj._ui_post.assert_not_called()
-        finally:
-            release.set()
-            worker.join(3)
-        self.assertFalse(worker.is_alive())
-        obj._ui_post.assert_called_once_with(obj._complete_migration, False, None)
 
     def test_english_status_buttons_keep_internal_status_keys(self):
         tree = ast.parse((SOURCE / 'ui/qt_diff_view.py').read_text(encoding='utf-8'))

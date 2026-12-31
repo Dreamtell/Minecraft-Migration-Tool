@@ -1524,9 +1524,11 @@ class Backdrop(QtWidgets.QWidget):
         fy_ratio = 0.5 + 0.5 * (self._off[1] / 100.0)
         return QtCore.QPointF(-over_w * fx_ratio, -over_h * fy_ratio)
 
-    def _current_anim_image(self):
-        """返回当前动态帧 QImage（视频优先，其次动图）；尚无帧时返回 None。"""
+    def _current_anim_image(self, *, preview_side=None):
+        """取当前帧。弹窗可指定预览尺寸，普通绘制和换肤仍取原图。"""
         if self.is_video() and not self._video_img.isNull():
+            if preview_side and hasattr(self._video_img, "preview_image"):
+                return self._video_img.preview_image(preview_side)
             return _as_image(self._video_img)
         if self._movie is not None and not self._movie_img.isNull():
             return self._movie_img

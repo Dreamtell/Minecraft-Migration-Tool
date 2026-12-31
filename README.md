@@ -10,8 +10,8 @@ have tuned for months.
 
 - 🆓 Free and open source (MIT) — no ads, no donations, no paid tier, **no telemetry**
 - 📴 The core job (migration) works fully offline
-- 🪟 Windows 10 / 11 · Python 3.12 · Tk main window (default) + optional PySide6 Qt main window
-- 🌐 Chinese / English UI — switch it in *Settings → Appearance & startup → Language*
+- 🪟 Windows 10 / 11 · Python 3.12 · Qt desktop interface (PySide6)
+- 🌐 Chinese / English UI — switch it in *Settings → Appearance → Language*
 
 ---
 
@@ -49,20 +49,19 @@ have tuned for months.
 - Drag & drop files and folders into the lists; paste paths in the Qt big view.
 
 ### 🌐 Language
-- Ships in Chinese and English. Switch it in **Settings → 🎨 Appearance & startup → Language**;
+- Ships in Chinese and English. Switch it in **Settings → Appearance → Language**;
   the change applies the next time you start the app (the interface is built once at startup).
-- Coverage today: **the whole interface** — main window, settings, every Tk dialog and fallback
-  window, the Qt windows (big view, mod diff; rendered by the `--qt-host` child process under the
-  Tk main window and in-process under the Qt main window, through their own translation layer),
-  the execution log, and the system message boxes. Two independent checks
-  report **zero** untranslated strings: a source scan over ~380 text-API literals, and a walk of
-  the real widget tree in English mode.
+- Translations cover the main window, settings, card views, dialogs and execution log.
 - The dictionary (`utils/i18n.py`, ~1,700 entries) is the only thing you touch to add a string, and
   values assembled from several pieces use `trf`/`trp` templates so they can be translated too.
 - Under the hood: in Chinese (the default) the translation layer is **not installed at all**, so
   the behaviour is byte-for-byte what it was before.
 
 ### 🎨 UI
+- Settings are grouped by task. Use the sidebar or, in smaller windows, the tabs at the top.
+  Press `Ctrl+F` to find a setting or a toolbar button by name. Press `Esc` to clear the search
+  and return to your original position. Preferences save automatically; connection credentials
+  have their own Save buttons.
 - Dark / light themes, applied consistently — including the Qt windows (see *Architecture*
   below for how they are hosted).
 - Customisable toolbar: hide the buttons you never use and reorder the rest.
@@ -70,15 +69,29 @@ have tuned for months.
 - Each Windows account can run one main window. Starting another copy from source or from the
   packaged app restores that window, even when it is minimized or in the tray.
 - Animated splash screen that stays smooth (60 fps) while the main window is being built.
-- **Optional Qt main window** — *Settings → Main window implementation*: keep the classic Tk
-  window (default) or switch to the PySide6 build (includes custom main-window background image &
-  framing controls, animated settings backdrop, crisp physical-pixel rounded inputs, and the
-  🩺 Crash Diagnostics window). Both run the same `core/` engine and read the same config; the
-  switch takes effect on the next start.
+- **Qt desktop interface** with custom image or video backgrounds, framing controls,
+  a cached settings backdrop and crisp rounded inputs. No backend selection is needed.
 
 ---
 
+### Crash diagnostics in Qt
+
+Select an instance folder to inspect the latest run. Hover over the log name beside the results
+to see which files were used and how many were skipped. To investigate an older failure, add
+the specific report or archived log. Once you add files, only your selection is used.
+Large logs are sampled at the beginning and end. Diagnosis runs locally.
+Choose **Copy report** or press `Ctrl+Shift+C` to copy a plain-text report. You can also
+copy the overview or one finding instead of sharing the entire report.
+
 ## 🔍 Online mod search (optional)
+
+Opening mod cards in **Big view** or **Mod diff** starts a background file check.
+Right-click a verified match to read its Modrinth project or CurseForge file summary.
+Until there is a match, right-click shows local information. Double-click always shows local details.
+
+**Online search** stays on the results list, even for exact matches. Pick the platform
+you want, then double-click a result or use its project link. To disable automatic
+matching, open **Settings → Mod platforms → Mod cards**. This does not disable manual search.
 
 Two sources, both **read-only**:
 
@@ -95,7 +108,8 @@ Two sources, both **read-only**:
   the **official CurseForge project / file page**, and the download happens there — on CurseForge,
   on the author's own page, with their monetisation untouched. The tool deliberately does **not**
   use the CDN `downloadUrl` returned by the API, because that would bypass the author's page.
-- Searches, file identification and connection tests run on request. The network indicator
+- Background matching checks Modrinth in batches, then tries configured CurseForge for misses.
+  Keyword searches only run in Online search. The network indicator
   separately checks connectivity without calling the API or spending quota.
 - The desktop client identifies itself with a project contact URL. The Worker uses its own
   User-Agent for requests to CurseForge.
@@ -114,7 +128,7 @@ Two sources, both **read-only**:
 Modrinth needs no key. CurseForge is available with a personal key or a configured proxy.
 Release builds may include a default proxy. Only the Worker needs the upstream key in that mode.
 
-- In **Settings → Migration & Categories**, enter a personal key or expand **Custom proxy**
+- In **Settings → Mod platforms → CurseForge connection**, enter a personal key or expand **Custom proxy**
   and save a trusted HTTPS base URL and APP_TOKEN together. Leave the personal key field empty
   to test the active route. A pending key is tested directly against CurseForge.
 - The app checks the environment proxy first, then the saved proxy, your saved key,
@@ -136,31 +150,18 @@ Release builds may include a default proxy. Only the Worker needs the upstream k
 ## 📦 Download & install
 
 ### Option 1 — prebuilt executable (recommended)
-Download the released `.exe` and run it. No Python installation required.
-
-> If drag & drop does not work in that build, `tkinterdnd2`'s platform files were not bundled —
-> use option 2 and rebuild (the repository ships the PyInstaller hook it needs).
+Extract the entire release folder, then run `app.exe`. No Python installation required.
 
 ### Option 2 — run from source
 
 ```bash
+python -m pip install -r requirements.txt
 cd Minecraft迁移工具
-pip install winotify comtypes tkinterdnd2 pillow pywin32 pywinstyles matplotlib numpy
 python app.py
 ```
 
-`requirements.txt` in the repository root is the authoritative list (`pip install -r requirements.txt`).
-
-Optional extras:
-
-- `pywin32` — system tray (without it, closing the window exits the app)
-- `pywinstyles` — native dark title bars / Win11 rounded corners
-- `PySide6` — the big-view / diff windows, the out-of-process splash screen, and the
-  **optional Qt main window** (without it the tool falls back to classic Tk windows automatically)
-- `matplotlib` — the network-latency chart (without it that window just shows no curve)
-- `numpy` — vectorised particle drawing in the network widget (pulled in by matplotlib anyway)
-- `comtypes` — **required**, not optional: native multi-select folder dialogs (already in the
-  command above)
+Use Python 3.12 and the full PySide6 distribution, including Qt Quick and multimedia.
+The Qt interface handles file drops, the system tray and the platform latency chart.
 
 ---
 
@@ -199,8 +200,7 @@ per-row selection, notes, and the distribution bar on the right:
 ![Mod diff scan](docs/mod-diff.png)
 
 **Card view** — the big view and diff windows use the card layout; both share
-the same data, selection state and search (the table view remains only in the Tk fallback used
-when PySide6 is unavailable):
+selection and search controls:
 
 ![Card view](docs/card-view.png)
 
@@ -235,23 +235,17 @@ only prepares the local build module.
 Minecraft迁移工具/
 ├── app.py                 # entry point: single instance, splash, tray, close policy
 ├── core/                  # migrator (backup/rollback/history), scanner, Modrinth+CurseForge client
-├── ui/                    # Tk main window + mw_*.py mixins, Qt subprocess windows, dialogs
-│   └── qt_main/           # Qt main window (the v5 mainline; runs in-process)
+├── ui/                    # card views, mod details, dialogs, Qt rendering
+│   └── qt_main/           # Qt main window (the v6 mainline; runs in-process)
 └── utils/                 # self-drawn widgets, theme, config, secrets (API key handling)
 ```
 
 ### Architecture note
 
-Tkinter and PySide6 cannot share one main thread in this application — doing so repeatedly caused
-fatal GIL errors, so the two never run together in one process:
-
-- **Default (Tk) main window** — all Qt windows (big view, mod diff) run in a child process
-  (`app.py --qt-host <request.json>`) and the main process never imports Qt.
-- **Qt main window** (`main_window_backend=qt`, or `MCTOOL_MAIN=qt`) — the whole application
-  *is* the Qt process; the big view and diff windows are created in-process.
-
-In the child-process layout the two processes exchange small JSON files, and the request, command
-and result files are scrubbed of secrets before they are written.
+The main window, card views and mod details share one Qt event loop. The splash and
+crash analysis use separate processes. Legacy interface preferences are ignored.
+The [classic Tk sources](archive/tk/README.md) are preserved for reference only;
+they are not imported, tested or packaged with the current app.
 
 ---
 
@@ -259,7 +253,7 @@ and result files are scrubbed of secrets before they are written.
 
 - [Documentation index](docs/README.md) — choose the right guide for users, developers, testing,
   hand-off work and release preparation.
-- [Developer guide](docs/DEVELOPMENT.md) — source setup, Tk/Qt startup modes, configuration,
+- [Developer guide](docs/DEVELOPMENT.md) — source setup, Qt startup, configuration,
   test commands, troubleshooting and packaging.
 - [Project hand-off](docs/HANDOFF.md) — current implementation details and known pitfalls for
   maintainers taking over the codebase.
@@ -270,10 +264,9 @@ Everything the tool writes stays on your machine:
 
 | File | Contents |
 |---|---|
-| `~/.minecraft_migrate_config.json` | paths, lists, preferences (safe to share) |
+| `~/.minecraft_migrate_config.json` | paths, lists, preferences (review before sharing) |
 | `~/.minecraft_migrate_secret.json` | personal CurseForge API key and optional custom proxy URL and token |
 | `~/migration_logs/` | one log file per run (the newest 30 are kept) |
-| `~/.minecraft_migrate_hang.log` | main-thread stack dumps when the UI freezes |
 | `~/.minecraft_migrate_clicks.log` | UI click trace, used to diagnose crashes |
 | `~/.minecraft_migrate_tags.json` | cached Modrinth category names |
 | `~/.minecraft_migrate_icons/` | project icons downloaded by the online search |
@@ -282,17 +275,23 @@ Everything the tool writes stays on your machine:
 | `<target>/.migrate_backup/` | the backup taken before a migration |
 | `<target>/.migration_history.json` | legacy per-instance history file (still written for older installs) |
 
-The app has no telemetry or analytics. Network features include connectivity checks, optional
-category and project lookups, images and links you open. See [API key handling](#api-key-handling)
+The app has no telemetry or analytics. Network features include connectivity checks, background file matching (on by default),
+optional category and project lookups, images and links you open. See [API key handling](#api-key-handling)
 for the information shared during online mod identification.
 
 ---
 
 ## 📝 Changelog
 
-The detailed, up-to-date changelog is written in Chinese:
-[README.zh-CN.md](README.zh-CN.md). Current version: **5.0.0** — highlights of the 5.0 line
-(notification centre + toasts) are in the Chinese changelog. Earlier, the 4.0 line brought:
+**v6.0.0** uses Qt throughout. It adds background card matching, keeps search results
+selectable across platforms, and supports copying the crash report in one click.
+The settings layout and scrolling have also been updated. Click the update reminder to read
+the modpack upgrade guidance. Preview the last migration record and confirm before it
+fills in paths, the world name and file lists. You can undo the changes. Migration only
+starts when you choose to run it.
+
+See the [Chinese changelog](README.zh-CN.md) for earlier versions, including the 5.0
+notification centre and toasts. The 4.0 line introduced the following changes.
 
 - All Qt windows moved into a child process (root fix for the fatal GIL crashes; since v5 the
   optional Qt main window runs in-process)

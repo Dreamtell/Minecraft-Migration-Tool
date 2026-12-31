@@ -6,6 +6,7 @@
 （`None` / `0`）—— 删错一份，调用点的语义就悄悄变了。这个测试把这类问题挡住。
 """
 import ast
+import json
 import unittest
 from pathlib import Path
 
@@ -14,18 +15,8 @@ SOURCE = Path(__file__).resolve().parents[1] / "Minecraft迁移工具"
 
 def _py_files():
     for p in SOURCE.rglob("*.py"):
-        if "__pycache__" not in p.parts:
+        if not {"__pycache__", "_qt"}.intersection(p.parts) and p.name != "_build_seed.py":
             yield p
-
-
-# 建了无边框窗口、但**故意**不标 mark_overlay 的模块：它们是"用户的另一个窗口"
-# 或者跟浮标无关的独立窗口，浮标应该为他们让位。
-_不是浮层 = {
-    "ui/message_center.py": "消息中心抽屉：贴在主界面右下，浮标必须让它、不能被压在它上面",
-    "ui/rollback_pick.py": "回滚选择窗：真正的对话框",
-    "ui/precheck_dialog.py": "自检窗：真正的对话框",
-    "ui/splash.py": "启动画面：那时候还没有浮标",
-}
 
 
 class SourceHygieneTests(unittest.TestCase):
@@ -58,24 +49,38 @@ class SourceHygieneTests(unittest.TestCase):
                             类内.add(sub.name)
         self.assertEqual(重复, [], "重复的顶层定义会被后一个静默覆盖")
 
-    def test_overlay_windows_are_marked(self):
-        """建了无边框窗口的模块必须调 mark_overlay，否则浮标会把它当成"别的窗口"。
+    def test_product_does_not_load_retired_ui(self):
+        forbidden = ("tkinter", "_tkinter", "tkinterdnd2", "pywinstyles", "PIL.ImageTk",
+                     "ui.main_window", "ui.qt_host", "archive")
+        found = []
+        for path in _py_files():
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Import):
+                    names = [item.name for item in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    names = [node.module, *(node.module + "." + item.name for item in node.names)]
+                else:
+                    continue
+                for name in names:
+                    if any(name == old or name.startswith(old + ".") for old in forbidden):
+                        found.append((str(path.relative_to(SOURCE)), node.lineno, name))
+        self.assertEqual(found, [])
 
-        浮标靠 `_has_other_window()` 判断要不要抬升，而它只认显式标记过的浮层；
-        新加一个无边框浮层又忘了标记，就会复现「浮标时有时无」。
-        """
-        漏标 = []
-        for p in _py_files():
-            rel = p.relative_to(SOURCE).as_posix()
-            src = p.read_text(encoding="utf-8", errors="replace")
-            if "overrideredirect(True)" not in src:
-                continue
-            if "mark_overlay" in src:
-                continue
-            if rel in _不是浮层:
-                continue
-            漏标.append(rel)
-        self.assertEqual(漏标, [], "这些模块建了无边框窗口却没调 mark_overlay")
+    def test_both_build_profiles_bundle_diagnostic_rules_and_exclude_tk(self):
+        command = (SOURCE.parent / "打包_命令行.bat").read_text(encoding="utf-8").replace("\\", "/")
+        options = json.loads((SOURCE / "1.json").read_text(encoding="utf-8"))["pyinstallerOptions"]
+        rules = "core/crash_analyser/rules"
+        data = f"{rules}/*.json;{rules}"
+        self.assertIn(f'--add-data "%PROJ%/{data}"', command)
+        self.assertIn({"optionDest": "datas", "value": data}, options)
+        for filename in ("catalog.json", "messages_zh.json", "messages_en.json"):
+            self.assertTrue((SOURCE / rules / filename).is_file())
+            self.assertIn(filename, command)
+        for name in ("tkinter", "_tkinter", "tkinterdnd2", "PIL.ImageTk"):
+            self.assertIn(f"--exclude-module {name}", command)
+            self.assertIn({"optionDest": "excludes", "value": name}, options)
+            self.assertNotIn(f"--hidden-import {name}", command)
+            self.assertNotIn({"optionDest": "hiddenimports", "value": name}, options)
 
     def test_no_merge_conflict_markers(self):
         # 只看行首的完整标记；单独的 ======= 在注释分隔线里很常见，不算

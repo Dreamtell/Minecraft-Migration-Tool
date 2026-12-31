@@ -1,46 +1,61 @@
 # 会话交接（Hand-off）
 
 > 基线提交：**不写死**——分支和提交号常变，一律以 `git branch --show-current` 与 `git log -1` 为准
-> 最近更新：2026-12-07（v5.0.0 已发布；**v5 之后的开发主线是 Qt 主界面**，见下方「先读这里」
-> 与 `docs/HANDOFF-qt-main.md`；换机器上手看仓库根 `AGENTS.md`）
+> 当前源码版本为 v6.0.0。Qt 主界面的开发说明见下方「先读这里」与 `docs/HANDOFF-qt-main.md`。
+> 换机器上手看仓库根 `AGENTS.md`。
 > 这份文件是跨会话的记忆。新会话开工前先读它，能省掉一轮"你重新熟悉环境"。
 > 文中的路径与提交号都经过实测核对；与旧版记录冲突时**以本文为准**。
 
 ---
 
-## 先读这里：Qt 主界面（v5 之后的主线）
+## 先读这里：Qt 主界面（v6）
+
+### v6 当前入口与兼容范围
+
+- 正式产品仅保留 Qt。旧的 `main_window_backend`、`qt_enabled` 和 `MCTOOL_MAIN` 不再选择界面。Tk 源码、测试和拆分前的混合文件见 [纪念存档](../archive/tk/README.md)。后文涉及旧界面、事件泵、桥接或全量重建配置的段落为历史记录。
+- 卡片视图开启时预匹配文件，右键进入已核验的平台详情，双击走本地详情。联网搜索一律保留候选；`card_matching` 在「设置 → 模组平台 → 模组卡片」中即时开关。细节见 [Qt 分册 §19](HANDOFF-qt-main.md)。
+- 崩溃分析的「一键复制」与 `Ctrl+Shift+C` 复制完整报告，各卡片可独立复制。区块预览空状态不再叠加底部风景图。
+- 验证拆分时请用 `python tools/run_all.py`，常规 Qt 测试仍用 `python tools/run_all.py qt`。打包须保留 Qt Quick、多媒体和区块资源，排除旧 GUI 运行库。
+
+### v6.0.0 设置与清单入口
+
+- 设置按用途分为七类。宽窗使用侧栏，窄窗或低矮窗口改用顶部标签。按 `Ctrl+F` 筛选设置和按钮名，按 `Esc` 恢复搜索前的位置。分区画面在空闲时分批准备，滚动时复用。
+  新增控件要保留真实输入响应，验证触控板、滚轮和拖条三种操作。详见 [Qt 分册](HANDOFF-qt-main.md)。
+- 清单页的更新提醒单击查看。应用上次记录先预览，确认后回填，可以撤销。确认不会启动迁移。
+  只有独立的「还原清单」仍要按住一秒，它只覆盖三份清单。
+- Qt 窗口标题及启动文案使用 v6。打包资源 `Minecraft迁移工具/version_info.txt` 的文件和产品版本均为 6.0.0.0。
 
 ### 2026-12-20 Qt 界面的 GPU 加速
 
-- Qt「设置 → 外观与启动 → GPU 加速」可选自动、优先 GPU、关闭，重启生效。默认自动。
-  `ui/qt_gpu.py` 在每个 Qt 进程单独选取绘制方式。Tk 主窗仍然使用 Tk，在设置读写时保留偏好。
+- Qt「设置 → 外观与显示 → GPU 加速」可选自动、优先 GPU、关闭，重启生效。默认自动。
+  `ui/qt_gpu.py` 在每个 Qt 进程单独选取绘制方式。
 - 范围、驱动回退、排查开关和桌面验收见 [Qt 分册](HANDOFF-qt-main.md) 开头。文件迁移、校验、
   地图数据读取等工作仍走原业务代码。
 
-### 2026-12-20 Qt 与 Tk 窗口插画
+### Qt 窗口插画
 
-- `ui/window_art.py` 用 Pillow 绘制并缓存 9 组昼夜像素风景。两端共用 `fit_scene`，宽度不足先裁两翼，
+- `ui/window_art.py` 用 Pillow 绘制并缓存 9 组昼夜像素风景。使用 `fit_scene`，宽度不足先裁两翼，
   宽小于 100 或高小于 26 时不画。只占工具条留白或空状态，不给日志、搜索结果、实际地图叠图。
 - Qt 用 `ui/qt_scenery.py`。主窗口和子窗换肤时同步更新。主窗口的自选图片、动图或视频生效时，
   `ui/qt_main/backdrop.py` 隐藏顶栏列车，清除或加载失败后恢复。媒体每帧刷新时无需处理插画。
-- Tk 用 `ui/tk_scenery.py`，同排操作控件先布局，最后调用 `pack_scene`。顶栏换序动画依赖独立按钮容器，
-  场景放在它旁边。切换主题沿用 `set_corner_bg`。两端均无新增计时器、配置键或外部素材。
-- 回归用 `python tools/run_all.py scenery`，让 Qt 和 Tk 分进程运行。
+- 回归用 `python tools/run_all.py qt_scenery qt_chunk_page`。地图空状态保留原提示、点阵与图标，禁止重新绘制底部瀑布。
 
 ### 2026-12-20 主程序单实例
 
-Windows 账户 SID 决定主窗口的单实例范围。源码版与打包版、Qt 与 Tk 使用同一个互斥量和唤起事件。
-入口在 `app.py`，实现见 `utils/single_instance.py`。二次启动在选择后端之前通知原窗口。
-切换语言、管理员重启和回落 Tk 时由新进程等待旧进程退出。无需在临时目录查找或删除锁文件。
+Windows 账户 SID 决定主窗口的单实例范围。源码版与打包版 使用同一个互斥量和唤起事件。
+入口在 `app.py`，实现见 `utils/single_instance.py`。二次启动在加载主窗口之前通知原窗口。
+切换语言、管理员重启时由新进程等待旧进程退出。无需在临时目录查找或删除锁文件。
 升级后先退出使用旧文件锁的程序，并用更新后的代码重新打包。详见 Qt 分册 §1.4 和 §1.5。
 
 ### 2026-12-16 Qt 交互动效
 
-- `ui/qt_main/app_qt.py` 和独立 Qt 宿主 `ui/qt_host.py` 在创建应用后调用一次
-  `ui.qt_motion.install(app)`。通用反馈只覆盖普通文字按钮按下、普通输入框键盘聚焦、
-  标准进度条完成和文件拖放。按 `utils.fx` 档位调整时长，反馈统一用蓝色，深色主题下提亮，不随自定义强调色变化。
-  窗口、菜单、列表、页签、工具按钮及自绘控件默认使用自身样式，不再叠加扫光、波纹或行标。
-  消息抽屉的两个筛选按钮单独调用 `hover_edge`，在抽屉落位后显示蓝色悬停光带。
+- `ui/qt_main/app_qt.py` 在创建应用后调用一次
+  `ui.qt_motion.install(app)`。普通按钮、工具按钮、色块及显式加入的链接在鼠标进入时沿底边扫光一次。
+  光带只覆盖按钮下沿，移开、隐藏或禁用时停止。消息抽屉的两个筛选按钮和清空按钮等抽屉落位后再播放。
+  普通文字按钮保留按下反馈，输入框保留键盘聚焦反馈，另有进度条完成和文件拖放反馈。
+  通用反馈统一用蓝色，深色主题下提亮。时长跟随 `utils.fx` 档位，关闭特效时停用。
+- 有动态图标的按钮沿用 `ui/qt_button_icons.py` 的窗口时钟，只在鼠标悬停时更新图标。
+  设置页的排序箭头和右下角通知的关闭图标只刷新各自的命中区。自绘按钮、菜单、列表和页签使用自身动效。
 - 设置页的滑杆、选项卡片在 `ui/qt_main/settings_widgets.py` 内用 `FrameAnim` 绘制。
   滑杆仍在松手时提交，卡片切换立即改值。不要给地图画布或 Y 切层结果做延迟过渡。
 - 关闭区块窗口会暂停后续地形渲染派发，避免等待工作线程结束后定时器又启动线程。
@@ -48,16 +63,8 @@ Windows 账户 SID 决定主窗口的单实例范围。源码版与打包版、Q
 
 ### 主界面结构
 
-v5 之后**开发主线是 Qt 主界面**（`Minecraft迁移工具/ui/qt_main/`，38 个 `.py`：32 个正式模块
-+ 3 个 `*_demo` 预览入口 + 1 个孤儿 `star_slider.py`，外加 `__init__` / `__main__`），但**运行
-缺省仍是 Tk 后端**；Tk 版仍在，做修复与打磨。两套界面共用同一份 `core/` 与 `utils/`，也共用
-同一份配置 JSON。
-
-- **入口分流**由 `app.py` 的 `_运行主界面()` 调用 `ui/qt_main/app_qt.run()`。`MCTOOL_MAIN=tk|qt` 强制覆盖，
-  否则看配置 `main_window_backend`（**缺省仍是 `"tk"`**）。PySide6 缺失或被关掉时静默回落 Tk。
-- **进程模型**：Qt 主界面跑在**主进程**里（`app_qt.run` 起 QApplication + 托盘 + 事件循环）；
-  Tk 主进程需要 Qt 时（放大查看、差异扫描）才起 `python app.py --qt-host` **子进程**。
-  两个方向不能混：主进程一旦 import 过 PySide6，就绝不同进程建 `Tk()`（`app.py:238-261` 改为重启成纯 Tk 进程）。
+- `app.py` 调用 `ui.qt_main.app_qt.run()` 创建 QApplication、主窗口、托盘和事件循环。PySide6 加载失败时由原生消息框或 stderr 提示并退出，不启动旧界面。
+- 放大查看和差异窗口在主进程创建；单独分流的子进程包括闪屏、崩溃分析与计算进程池。不要把旧宿主导入产品或将归档目录加入模块搜索路径。
 - **细节分册**：`docs/HANDOFF-qt-main.md` —— 模块地图、主窗口结构、子窗、线程/帧契约、
   配置契约、14 条坑、测试套路、主窗口背景图实现与历次修补。
 - `docs/QT_MAIN_STATUS.md` 是第一阶段开发日志，**只作历史存档**，不要当现状读。
@@ -72,7 +79,7 @@ v5 之后**开发主线是 Qt 主界面**（`Minecraft迁移工具/ui/qt_main/`�
 | 源码根 | `Minecraft迁移工具\`（两套主界面共用 `core/` / `utils/`，进程模型见下方「架构」） |
 | Python | 3.12（`python -V` 自行确认；作者机器 3.12.4） |
 | 远端 | `https://github.com/Dreamtell/Minecraft-Migration-Tool.git` |
-| 依赖 | `pip install -r requirements.txt`（必需 Pillow · winotify · comtypes；可选 tkinterdnd2 · matplotlib · numpy · pywin32 · pywinstyles；`core/mca` 另需 nbtlib · lz4 · xxhash；打包用 PyInstaller）；**PySide6 6.11.2 在 site-packages 或仓库根 `_qt\`（约 213 MB，不进 git）都行**，走 `_qt\` 要 `pip install "PySide6==6.11.2" --target _qt`（`requirements.txt` 注释里写的 6.12.0 没在本机验证过，按 6.11.2 装） |
+| 依赖 | `python -m pip install -r requirements.txt`；PySide6 是必需项，也支持完整的便携 `_qt/`。详见 [开发者指南](DEVELOPMENT.md)。 |
 | 配置 | `~/.minecraft_migrate_config.json`；测试可用环境变量 `MCTOOL_CONFIG` 指向临时文件 |
 | 密钥 | `~/.minecraft_migrate_secret.json`（个人 CurseForge Key 和自定义中转地址、令牌，**永不提交**） |
 | 档案目录 | **`~/migration_history`**（= `Path(CONFIG_FILE).parent / "migration_history"`，见 `utils/history_store.py:_root()`） |
@@ -82,17 +89,6 @@ v5 之后**开发主线是 Qt 主界面**（`Minecraft迁移工具/ui/qt_main/`�
 > `%USERPROFILE%\migration_history`（当前有 6 份档案）—— 它跟着配置文件所在目录走，
 > 所以 `MCTOOL_CONFIG` 指向临时文件时档案也跟着搬走。
 
-**架构**：两套主界面共用 `core/` / `utils/` 和同一份配置，由 `main_window_backend`（缺省 `"tk"`）
-与 `MCTOOL_MAIN=tk|qt` 决定主进程跑哪套：
-
-- **Tk 后端（缺省）**：主进程是 Tk；放大查看 / 差异扫描要 Qt 时走 `python app.py --qt-host`
-  **子进程**，两个进程只交换 JSON 小文件，写盘前会剥掉密钥。**这个主进程绝不 import Qt。**
-- **Qt 后端**：主进程**就是** Qt 应用（`ui/qt_main/app_qt.run()` 起 QApplication + 托盘 +
-  事件循环），QApplication、放大查看、差异窗口全在**同一进程**内建，不加载 Tk。
-
-一个进程里绝不同时建 Tk 与 Qt 窗口（共享主线程 = GIL 致命错误）；Qt 后端中途失败时
-`app.py:238-261` 会重启成纯 Tk 进程。
-
 **约定**：
 
 - 源码 CRLF；
@@ -100,10 +96,8 @@ v5 之后**开发主线是 Qt 主界面**（`Minecraft迁移工具/ui/qt_main/`�
 - 打印别用 ✓ 之类符号（会 `UnicodeEncodeError`）；
 - 中文是安装态零成本路径：中文下翻译层根本不装；新增文案只改 `utils/i18n.py`，
   拼接串走 `trf` / `trp` 模板；
-- 目录结构、换机器时怎么装依赖（含 `_qt`），见仓库根 `AGENTS.md`；
-- 新增配置键**必须同时出现在 `ui/main_window.py` 的 `save_config()` 里**，
-  否则用户下次改任何设置都会把它抹掉（`save_config()` 是整体重建字典）。
-- **Qt 侧还要登记写入范围**。`ui/qt_main/window.py` 的 `save_config()` 使用
+- 新环境与依赖见 [开发者指南](DEVELOPMENT.md)；协作要求见根目录 `AGENTS.md`。
+- **新增设置要登记写入范围**。`ui/qt_main/window.py` 的 `save_config()` 使用
   `core/config_schema.py` 的 `qt_write_plan()` 筛选控件值和内存值。
   `utils/config.py` 的 `save_raw_config()` 会保留写入范围以外的磁盘键。
 
@@ -213,7 +207,7 @@ Qt 和 Tk 共用 `ui/migration_notice.py`。任务启动时记录模拟运行和
   （否则前半程闪一下）；背面永不灰（否则「迁移中」只剩一块灰）
 - 点下去翻红、跑完翻回；入口 `mw_migration.py:1431 _flip_start_btn` 用 getattr 兜底，
   按钮降级回老工厂时不报错
-- 手感三档（设置 → 🎨 外观与启动）：干脆 340ms / 标准 460ms / 沉 720ms，`over` 分别
+- 手感三档（设置 → 操作与音效 → 按钮反馈）：干脆 340ms / 标准 460ms / 沉 720ms，`over` 分别
   1.20 / 0.85 / 0.45（`sink` 0.05 / 0.06 / 0.10，配置键 `start_btn_feel`）。
   **手感由独立配置键 `start_btn_feel` 决定，不再随「特效强度」变化**（94d865a 起从
   `fx` 里摘出来了，见第三节）；Tk 与 Qt 的 `PRESETS` 同值
@@ -258,6 +252,7 @@ Qt 和 Tk 共用 `ui/migration_notice.py`。任务启动时记录模拟运行和
   还须在本地核对大小、项目归属和原始 SHA-1，单靠指纹不标为精确匹配。旧中转通过文字候选的
   `latestFiles` 或最可信项目的一页文件列表核对。凭据或限流错误会停止该平台的补查。
   不上传 JAR 和路径。手动改词后只查关键词。无结果时保留用户筛选，已核实的本地文件身份独立于最新构建筛选。
+  Qt 首次进入联网搜索时，已核验的文件可以直接进入应用内详情。多个平台同时命中优先 Modrinth。
   本地摘要按路径、设备、文件标识、大小、修改时间与是否计算指纹保留最近 32 个结果。
   中转部署、配置优先级和构建清理见 [开发说明](DEVELOPMENT.md#curseforge-连接和构建)。
   可选扩展 `murmurhash2` 加速不超过 64 MiB 的文件。缺少扩展或更大的文件使用分块实现。
@@ -392,18 +387,12 @@ Qt 和 Tk 共用 `ui/migration_notice.py`。任务启动时记录模拟运行和
 
 ### 崩溃诊断（Qt 独有，2026-11 接进界面）
 
-内核在 `core/crash_analyser/`（15 个 `.py`、3,328 行）：读实例的 `logs/`、`crash-reports/`、
-`hs_err_pid*.log` 和 `mods/` 元数据，按版本兼容层解析，再跑规则引擎得出 findings；
-`snapshots.py` 每次诊断往 `Path(CONFIG_FILE).parent / "crash_snapshots"` 写一份 mod 快照
-（第一次没有旧快照 → 差分为空，这是设计，不是 bug）。
+内核在 `core/crash_analyser/`。`runner.run_analysis_payload()` 通过 `selection.select_logs()` 先按运行筛选，再推断环境、扫模组和执行规则。手选文件与目录覆盖预填路径。能确定所属实例时，`snapshots.py` 往 `Path(CONFIG_FILE).parent / "crash_snapshots"` 写 mod 快照，第一次差分为空。
 
-界面在 `ui/qt_main/crash_page.py`（805 行）：`CrashWindow`（非模态、单例）+ `CrashWorker`
-（`QObject` 放进 `QThread`，线程**不挂窗口**、登记在模块级 `_LIVE_THREADS`，所以分析途中
-关窗不会 abort 进程）+ `make_crash_link`。
+界面在 `ui/qt_main/crash_page.py`。`CrashWindow` 是非模态单例，支持顶栏和实例路径卡入口。`CrashWorker` 在独立的 `QThread` 调度分析子进程，失败时可回退到工作线程。线程登记在模块级 `_LIVE_THREADS`，关闭诊断窗时继续收尾。
 
-- 两个入口：顶栏 🩺 崩溃诊断（`window.py:1212` → `_open_crash_diag`，定义在 `window.py:1034`）；
-  源路径卡第二行「诊断这个实例的崩溃 ›」（`window.py:1284-1287`，工厂 `crash_page.py:187`）。
-- 规则命中后的动作按钮还没有落点：`ACTION_HANDLERS = {}`（`crash_page.py:57`）。
+- `selection` 提供筛选说明。总览、具体原因、补充线索与静态检查按证据分组，支持复制报告。
+- `ACTION_HANDLERS` 为空时不显示动作按钮。
 - Tk 版**没有**这个入口。
 - 细节见 `docs/CRASH_ANALYSER_INTEGRATION.md`；回归 `tools/test_crash_*.py` 与
   `tools/test_qt_crash_page.py`。
@@ -705,7 +694,7 @@ CoarseTimer 与 PreciseTimer 都能排到 4ms（p50 4.00 / 4.01）。选 Precise
 | 低 | 档案卡列表每帧 4.6ms 里 Tk 重绘占 3.6~4.4ms；要再降只能改画法（Tk 原生绘制/减图元） |
 | 低 | 未改动的动画仍是老节奏：曲线图 4fps、进度条 30fps、标签页滑动 12ms（本轮只做滚动）；流动边已随迁移锁屏在 2026-10-31 整体移除 |
 | 低 | 翻转按钮只接了「开始迁移」一颗；其余按钮要不要跟进（以及 hover 浮起/扫光）未定 |
-| 低 | Qt 侧遗留：`ui/mw_qt.py:118-179` 的 `_pump_qt`/`_flush_qt_deletes` 是「Tk 内 processEvents 驱动 Qt」时代产物，`_qt_views` 全仓无 append → 空转（静态结论，未运行验证）；`ui/qt_main/__init__.py:14-17` 列的 `paths.py`/`lists.py`/`log.py` 已不存在；`ui/qt_main/window.py:1959` 的 `_open_button_prefs` 全仓无调用点、也没有信号连过来，它内部的 `ButtonPrefsDialog`（`ui/qt_main/buttons.py:113`）因此永远不会弹出 ——「界面按钮」真正的入口在设置窗第 4 页 |
+| 低 | Qt 侧遗留：`ui/mw_qt.py:118-179` 的 `_pump_qt`/`_flush_qt_deletes` 是「Tk 内 processEvents 驱动 Qt」时代产物，`_qt_views` 全仓无 append → 空转（静态结论，未运行验证）；`ui/qt_main/__init__.py:14-17` 列的 `paths.py`/`lists.py`/`log.py` 已不存在；`ui/qt_main/window.py:1959` 的 `_open_button_prefs` 全仓无调用点、也没有信号连过来，它内部的 `ButtonPrefsDialog`（`ui/qt_main/buttons.py:113`）因此永远不会弹出 ——按钮显隐与排序的现行入口是「设置 → 按钮布局」 |
 
 ---
 
@@ -803,7 +792,7 @@ Tk 控件**没有真透明**：圆角只能靠"四角填父容器底色"假装�
   1. `border: none` 之后 QLineEdit 会退回原生 frame 画一圈**方形**边框，必须 `setFrame(False)`；
   2. QSS 的 `QLineEdit:focus` 规则会压过普通的 `[roundedEdit="true"]` 选择器，状态必须一起列上。
 - 已接：主界面「源路径 / 目标路径 / 存档名」三个框，`_apply_theme` 里跟着换主题。
-  未接：设置窗 CurseForge 密钥框、崩溃诊断窗路径框（仍是旧 QSS 画法，分数缩放下有同样问题）。
+  设置窗的 CurseForge 个人 Key、中转地址和令牌框也已接入。崩溃诊断窗路径框仍使用原样式。
 - 测试：`tools/test_qt_rounded_edit.py`，在 100 / 125 / 150 / 200% 下量四边厚度、圆角、内边距。
 
 ### 主题切换揭示动画（分数缩放）

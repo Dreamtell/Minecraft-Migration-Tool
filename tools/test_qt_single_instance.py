@@ -26,7 +26,7 @@ sys.path.insert(0, sys.argv[1])
 from utils import single_instance as si
 si._PREFIX = sys.argv[2]
 work = Path.cwd()
-frozen = os.environ["MCTOOL_MAIN"] == "tk"
+frozen = os.environ["TEST_FROZEN"] == "1"
 sys.argv = [str(work / ("renamed.exe" if frozen else "app.py"))]
 sys.executable = str(work / "python.exe")
 import app
@@ -74,7 +74,7 @@ class SingleInstanceTests(unittest.TestCase):
         cfg.write_text('{"language":"zh","splash":false,"net_float_on":false}', encoding="utf-8")
         env = dict(os.environ, USERPROFILE=str(work), LOCALAPPDATA=str(work),
                    TEMP=str(tmp), TMP=str(tmp), TMPDIR=str(tmp), MCTOOL_CONFIG=str(cfg),
-                   MCTOOL_LANG="zh", MCTOOL_MAIN="tk" if index % 2 else "qt",
+                   MCTOOL_LANG="zh", TEST_FROZEN="1" if index % 2 else "0",
                    QT_QPA_PLATFORM="offscreen", TEST_CLOSING="1" if closing else "")
         proc = subprocess.Popen([sys.executable, "-B", "-c", _CHILD, str(PRODUCT), si._PREFIX],
                                 env=env, cwd=work)

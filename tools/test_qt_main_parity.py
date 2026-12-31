@@ -445,8 +445,7 @@ class ScrollSpeedTests(unittest.TestCase):
         self.SW.set_speed(3)
 
     def test_levels_map_to_tk_scales_and_clamp(self):
-        from utils.helpers import SmoothScroller
-        for lvl, scale in zip(range(1, 6), SmoothScroller._SPEED_SCALES):
+        for lvl, scale in zip(range(1, 6), (1.60, 1.30, 1.00, 0.85, 0.75)):
             self.assertEqual(self.SW.set_speed(lvl), lvl)
             self.assertEqual(self.SW.GLIDE_SCALE, scale)
         self.assertEqual(self.SW.set_speed(0), 1)
@@ -528,9 +527,8 @@ class ScrollSpeedSettingsTests(unittest.TestCase):
 
     def test_apply_settings_takes_effect_immediately_and_persists(self):
         from ui.qt_big_view import _SmoothWheel
-        from utils.helpers import SmoothScroller
         self.w._apply_settings({"theme": "dark", "scroll_speed": 4})
-        self.assertEqual(_SmoothWheel.GLIDE_SCALE, SmoothScroller._SPEED_SCALES[3])
+        self.assertEqual(_SmoothWheel.GLIDE_SCALE, 0.85)
         self.assertEqual(self.w.config["scroll_speed"], 4)
         self.assertEqual(_cfg.load_raw_config()["scroll_speed"], 4)     # 写进了共用配置,Tk 版读得到
 

@@ -38,8 +38,8 @@ _卡半径 = 10
 _内边 = 11
 _卡间距 = 6
 _正文行上限 = 3          # 点击长消息可展开全文
-_滑入ms = 230
-_滑出ms = 190
+_滑入ms = 128
+_滑出ms = 108
 
 _MSG_TITLE_PT = 10
 _MSG_BODY_PT = 10        # 正文
@@ -118,6 +118,16 @@ class _MessageDelegate(QtWidgets.QStyledItemDelegate):
         self._fm_title_bold = QtGui.QFontMetrics(self.f_title_bold)
         self._fm_meta = QtGui.QFontMetrics(self.f_meta)
         self._wrap_cache = {}
+        self.update_metrics()
+
+    def update_metrics(self):
+        # 各行共用这些尺寸。按批次读取缩放，量高、绘制和展开采用同一套边距。
+        self.pad = _u(_内边)
+        self.gap = _u(_卡间距)
+        self.title_h = max(self._fm_title_bold.height(), _u(18))
+        self.text_gap = _u(4)
+        self.more_h = _u(14)
+        self.min_height = 2 * self.pad + self.title_h + self.text_gap + self.gap
 
     def clear_cache(self):
         self._wrap_cache.clear()
@@ -170,23 +180,14 @@ class _MessageDelegate(QtWidgets.QStyledItemDelegate):
         self._wrap_cache[key] = result
         return result
 
-    def _metrics(self, index, width):
-        pad = _u(_内边)
-        title_h = max(self._fm_title_bold.height(), _u(18))
-        _, height, clipped = self._body(index, width - 2 * pad)
-        return pad, title_h, height + (_u(14) if clipped else 0)
-
-    def _card_height(self, index, width):
-        pad, title_h, body_h = self._metrics(index, width)
-        return 2 * pad + title_h + _u(4) + body_h
-
     # ------------------------------------------------------------ 绘制
     def sizeHint(self, option, index):
         row = self._row(index)
         if row is None:
             return super().sizeHint(option, index)
         width = self._width(option)
-        return QtCore.QSize(width, self._card_height(index, width) + _u(_卡间距))
+        _, height, clipped = self._body(index, width - 2 * self.pad)
+        return QtCore.QSize(width, self.min_height + height + (self.more_h if clipped else 0))
 
     def paint(self, painter, option, index):
         row = self._row(index)
@@ -203,10 +204,9 @@ class _MessageDelegate(QtWidgets.QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
         rect = option.rect
-        gap = _u(_卡间距)
         card = QtCore.QRectF(rect.left() + 2, rect.top() + 1,
                              max(10, rect.width() - 4),
-                             max(10, rect.height() - gap - 1))
+                             max(10, rect.height() - self.gap - 1))
         radius = _u(_卡半径)
 
         hovered = index.row() == view.hover_row()
@@ -217,7 +217,7 @@ class _MessageDelegate(QtWidgets.QStyledItemDelegate):
         painter.setBrush(QtGui.QColor(colors[bg_key]))
         painter.setPen(QtGui.QPen(QtGui.QColor(colors["accent"] if hovered else colors["edge"]), 1))
         painter.drawPath(path)
-        pad, title_h, _ = self._metrics(index, width)
+        pad, title_h = self.pad, self.title_h
         top = card.top() + pad
         x, right = card.left() + pad, card.right() - pad
         center = top + title_h / 2
@@ -256,19 +256,21 @@ class _MessageDelegate(QtWidgets.QStyledItemDelegate):
                          self._fm_title_bold.elidedText(title, QtCore.Qt.ElideRight, avail))
 
         layout, height, clipped = self._body(index, width - 2 * pad)
-        pos = QtCore.QPointF(card.left() + pad, top + title_h + _u(4))
+        pos = QtCore.QPointF(card.left() + pad, top + title_h + self.text_gap)
         painter.setPen(QtGui.QColor(colors["muted"] if old else colors["fg"]))
-        # 第五行仅用于判断省略，不能随 layout 一起画到第一行。
+        # 超过正文上限的行只用于判断省略。
         for i in range(_正文行上限 if clipped else layout.lineCount()):
             layout.lineAt(i).draw(painter, pos)
         if clipped:
             painter.setPen(QtGui.QColor(colors["accent"]))
-            painter.drawText(QtCore.QRectF(pos.x(), pos.y() + height, width - 2 * pad, _u(14)),
+            painter.drawText(QtCore.QRectF(pos.x(), pos.y() + height, width - 2 * pad, self.more_h),
                              QtCore.Qt.AlignCenter, "···")
         painter.restore()
 
 
-class _FilterTab(QtWidgets.QToolButton):
+class _DrawerButton(QtWidgets.QToolButton):
+    """滑动快照结束后再开始悬停动画。"""
+
     def enterEvent(self, event):
         super().enterEvent(event)
         if not self.window()._slide_cache.isEnabled():
@@ -277,6 +279,11 @@ class _FilterTab(QtWidgets.QToolButton):
     def leaveEvent(self, event):
         hover_edge(self, False)
         super().leaveEvent(event)
+
+    def changeEvent(self, event):
+        if event.type() == QtCore.QEvent.EnabledChange and not self.isEnabled():
+            hover_edge(self, False)
+        super().changeEvent(event)
 
 
 class _SlideCache(QtWidgets.QGraphicsEffect):
@@ -402,7 +409,7 @@ class MessageDock(QtWidgets.QDockWidget):
         tools.addWidget(self.search)
         tabs = QtWidgets.QHBoxLayout()
         tabs.setSpacing(_u(6))
-        self.all_tab, self.issues_tab = _FilterTab(), _FilterTab()
+        self.all_tab, self.issues_tab = _DrawerButton(), _DrawerButton()
         self.filters = QtWidgets.QButtonGroup(self)
         for tab in (self.all_tab, self.issues_tab):
             self.filters.addButton(tab)
@@ -489,7 +496,7 @@ class MessageDock(QtWidgets.QDockWidget):
         self.footnote_label.setWordWrap(True)
         self.footnote_label.setFont(fonts.role_font(_MSG_META_PT))
         f.addWidget(self.footnote_label, 1)
-        self.clear_btn = QtWidgets.QToolButton(footer)
+        self.clear_btn = _DrawerButton(footer)
         self.clear_btn.setText(tr("清空"))
         self.clear_btn.setFont(fonts.role_font(9))
         self.clear_btn.setAutoRaise(True)
@@ -515,7 +522,7 @@ class MessageDock(QtWidgets.QDockWidget):
                 parent.installEventFilter(self)
         except Exception:
             pass
-        self.refresh()
+        # 等 showEvent 确定抽屉尺寸后再排版，避免按构造时的临时宽度换行。
         self.set_close_on_outside_click(close_on_outside_click)
 
     # ------------------------------------------------------------ 颜色/主题
@@ -631,20 +638,22 @@ class MessageDock(QtWidgets.QDockWidget):
         self.closing = closing
         end = 1.0 if closing else 0.0
         distance = abs(end - self._slide)
-        if fx.anim_scale() <= 0 or distance * self.width() < 1:
+        # “全开”也保持快速响应，轻档仍缩短时长。
+        scale = min(1.0, fx.anim_scale())
+        if scale <= 0 or distance * self.width() < 1:
             self._finish_slide()
             return
         # 避免收回快照把半帧光带定格在按钮上。
-        for tab in self.filters.buttons():
-            hover_edge(tab, False)
+        for button in (self.all_tab, self.issues_tab, self.clear_btn):
+            hover_edge(button, False)
         self._slide_cache.setEnabled(True)
         # 反转时短距离也要留出起停时间，避免在几毫秒内突然消失。
-        duration = round(fx.ms(_滑出ms if closing else _滑入ms) * distance ** 0.5)
+        duration = round((_滑出ms if closing else _滑入ms) * scale * distance ** 0.5)
         # QVariantAnimation 更换端点时会按旧进度重算当前值，不能把这些中间值画出来。
         with QtCore.QSignalBlocker(anim):
             anim.setCurrentTime(0)
             anim.setDuration(duration)
-            anim.setEasingCurve(QtCore.QEasingCurve.InOutSine)
+            anim.setEasingCurve(QtCore.QEasingCurve.InOutSine if closing else QtCore.QEasingCurve.OutQuad)
             anim.setStartValue(self._slide)
             anim.setEndValue(end)
         anim.start()
@@ -655,9 +664,9 @@ class MessageDock(QtWidgets.QDockWidget):
             self.hide()
         else:
             self._apply_slide(0.0)
-            for tab in self.filters.buttons():
-                if tab.underMouse():
-                    hover_edge(tab, True)
+            for button in (self.all_tab, self.issues_tab, self.clear_btn):
+                if button.underMouse():
+                    hover_edge(button, True)
 
     def dismiss(self):
         if self.isVisible() and not self.closing:
@@ -807,7 +816,7 @@ class MessageDock(QtWidgets.QDockWidget):
         if not index.isValid():
             return
         row = self._rows[index.row()]
-        width = self.delegate._width() - 2 * _u(_内边)
+        width = self.delegate._width() - 2 * self.delegate.pad
         if self._expanded == row["identity"]:
             self._expanded = None
         elif self.delegate._body(index, width)[2]:
@@ -856,8 +865,8 @@ class MessageDock(QtWidgets.QDockWidget):
         bar = self.list.verticalScrollBar()
         pos = bar.value()
         follow = not keep_position or pos >= bar.maximum() - 2
-        anchor = self.list.indexAt(QtCore.QPoint(4, 0)).row()
-        if not follow and 0 <= anchor < len(self._rows):
+        anchor = -1 if follow else self.list.indexAt(QtCore.QPoint(4, 0)).row()
+        if 0 <= anchor < len(self._rows):
             stamp = self._rows[anchor]["identity"]
             offset = self.list.visualItemRect(self.list.item(anchor)).top()
         else:
@@ -875,17 +884,26 @@ class MessageDock(QtWidgets.QDockWidget):
         self.issues_tab.setText(tr("警告与错误") + "  " + str(len(issues)))
         self._rows = issues if self.issues_tab.isChecked() else matches
         self._hover = self._press = -1
+        self.delegate.update_metrics()
         self.list.clear()
+        # 从空页切到长列表时，先预留必需的滚动条，免得视口变窄后整批重新换行。
+        reserve_bar = (self.stack.currentWidget() is self.empty_page
+                       and len(self._rows) * self.delegate.min_height > self.panel.height())
+        if reserve_bar:
+            self.list.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOn)
         for row in self._rows:
             item = QtWidgets.QListWidgetItem()
             item.setData(QtCore.Qt.AccessibleTextRole, row["text"])
             self.list.addItem(item)
         if self._rows:
             self.stack.setCurrentWidget(self.list_holder)
-            self.list.doItemsLayout()
+            if reserve_bar:
+                self.list.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
             if follow:
+                # scrollToBottom 会完成待处理的布局，避免再强制量一遍全部行高。
                 self.list.scrollToBottom()
             else:
+                self.list.doItemsLayout()
                 # 超过容量后最老的消息会被移除，尽量让阅读中的卡片停在原处。
                 if stamp is not None:
                     for i, row in enumerate(self._rows):
@@ -904,13 +922,13 @@ class MessageDock(QtWidgets.QDockWidget):
         self.list.viewport().update()
 
     def _read_messages(self):
+        # 重开或清空时只刷新一次，防止上次的筛选条件遮住新消息。
+        with QtCore.QSignalBlocker(self.search), QtCore.QSignalBlocker(self.issues_tab):
+            self.search.clear()
+            self.all_tab.setChecked(True)
+        self._expanded = None
+        self.refresh()
         if self.store is not None:
-            # 重开时恢复全部消息，防止上次的筛选条件遮住新消息。
-            with QtCore.QSignalBlocker(self.search), QtCore.QSignalBlocker(self.issues_tab):
-                self.search.clear()
-                self.all_tab.setChecked(True)
-            self._expanded = None
-            self.refresh()
             self.store.标记已读()
             p = self._overlay_parent()
             if hasattr(p, "_refresh_msg_badge"):
@@ -920,12 +938,7 @@ class MessageDock(QtWidgets.QDockWidget):
         if self.store is None:
             return
         self.store.clear()
-        self.search.clear()
-        self.all_tab.setChecked(True)
-        self.refresh()
-        p = self._overlay_parent()
-        if hasattr(p, "_refresh_msg_badge"):
-            p._refresh_msg_badge()
+        self._read_messages()
 
     def closeEvent(self, event):
         # 只关面板，**不拆**「点外面就收起」的事件过滤器：铃铛再打开时它还要继续生效

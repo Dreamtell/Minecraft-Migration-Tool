@@ -4,6 +4,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
@@ -281,6 +282,7 @@ class NetFloatDockTests(unittest.TestCase):
     def tearDown(self):
         self.f.close()
         self.win.close()
+        self.win.deleteLater()
 
     def _drop_at_right_edge(self):
         g = self.win.geometry()
@@ -294,6 +296,159 @@ class NetFloatDockTests(unittest.TestCase):
                                QtCore.QPointF(5, 5), QtCore.Qt.LeftButton,
                                QtCore.Qt.NoButton, QtCore.Qt.NoModifier)
         self.f.mouseReleaseEvent(ev)
+
+    def test_reading_separates_units_and_follows_platform_not_dict_order(self):
+        f = self.f
+        self.assertIn("正在检测", f.toolTip())
+        for raw, label in ((0, ("0", "ms")), (629, ("629", "ms")), (999, ("999", "ms")),
+                           (1000, ("1.0", "s")), (1234, ("1.2", "s")), (12100, ("12.1", "s"))):
+            self.assertEqual(f._latency_label(raw), label)
+        for mod, curse, state, value, links in (
+                (0, 0, "ok", 0, ("ok", "ok")),
+                (60, 1240, "ok", 1240, ("ok", "ok")),
+                (629, None, "warn", 629, ("ok", "warn")),
+                (None, 629, "warn", 629, ("warn", "ok")),
+                (None, None, "fail", None, ("fail", "fail"))):
+            f.update_state({"CurseForge": curse, "Modrinth": mod})
+            self.assertEqual((f._state, f._ms, f._links), (state, value, links))
+            self.assertIn("左环 · Modrinth", f.toolTip())
+            self.assertIn("右环 · CurseForge", f.toolTip())
+            self.assertEqual(f.accessibleDescription(), f.toolTip())
+            self.assertIn("单击", f.toolTip())
+        f.update_state({})
+        self.assertIn("检测失败", f.toolTip())
+        self.assertIsNone(f._ms)
+
+    def test_digits_and_unit_have_separate_ink_at_fractional_dpi(self):
+        # Windows 离屏插件不一定会枚举系统字体。
+        fonts = QtGui.QFontDatabase
+        if sys.platform == "win32" and not fonts.families():
+            for name in ("segoeuib.ttf", "seguisb.ttf"):
+                key = fonts.addApplicationFont(str(Path(os.environ["WINDIR"]) / "Fonts" / name))
+                self.addCleanup(fonts.removeApplicationFont, key)
+        f = self.f
+        f.set_theme({"bg": "#ffffff"})
+        for size in (40, 44, 56, 72, 96):
+            f.set_size(size)
+            for ms in (629, 1210, 10500):
+                f.update_state({"Modrinth": ms, "CurseForge": None})
+                for scale in (1., 1.25, 1.5, 1.75, 2.):
+                    with self.subTest(size=size, ms=ms, scale=scale):
+                        img = f._face(scale).toImage()
+                        self.assertEqual(img.width(), round(f._full() * scale))
+                        # 取去掉边缘的实际像素，含右半边的单位字形，不只测摆放矩形。
+                        edge = round(self.nf._MARGIN * scale)
+                        d = size * scale
+                        rows = [y for y in range(round(.20*d), round(.80*d))
+                                if any(img.pixelColor(edge + x, edge + y).lightness() < 180
+                                       for x in range(round(.25*d), round(.75*d)))]
+                        self.assertTrue(any(y < .47*d for y in rows))
+                        self.assertFalse(any(.56*d <= y < .59*d for y in rows))
+                        self.assertTrue(any(y >= .63*d for y in rows))
+                        self.assertTrue(any(
+                            img.pixelColor(edge + x, edge + y).lightness() < 180
+                            for y in range(round(.62*d), round(.76*d))
+                            for x in range(round(.52*d), round(.75*d))))
+
+    def test_size_changes_keep_center_and_collapsed_updates_keep_latest_value(self):
+        f = self.f
+        before = f.frameGeometry().center()
+        for size in (55, 72, 44, 57, 56):
+            f.set_size(size)
+            self.assertEqual(f.frameGeometry().center(), before)
+        self._drop_at_right_edge()
+        with patch.object(self.nf.fx, "anim_scale", return_value=0.):
+            f._set_peek(False)
+            f.update_state({"Modrinth": 47, "CurseForge": 123})
+            with patch.object(f, "update") as update:
+                f.update_state({"Modrinth": 47, "CurseForge": 250})
+                update.assert_not_called()
+            f._set_peek(True)
+            self.assertEqual(f._ms, 250)
+            self.assertIn("250 ms", f.toolTip())
+
+    def test_hover_reuses_face_and_does_not_run_at_rest(self):
+        f = self.f
+        f.update_state({"Modrinth": 46, "CurseForge": 629})
+        first = grab(f)
+        disk = f._disk.cacheKey()
+        with patch.object(f, "update") as update:
+            f.update_state({"Modrinth": 47, "CurseForge": 629})
+            update.assert_not_called()
+        self.assertIn("47 ms", f.toolTip())
+        with patch.object(self.nf, "time") as clock, patch.object(self.nf.fx, "anim_scale", return_value=1.):
+            clock.perf_counter.return_value = 10.
+            f.enterEvent(None)
+            self.assertTrue(f._anim.isActive())
+            clock.perf_counter.return_value += .2
+            f._anim_tick()
+            self.assertFalse(f._anim.isActive())
+            self.assertNotEqual(first, grab(f))
+            self.assertEqual(f._disk.cacheKey(), disk)
+            f.leaveEvent(None)
+            clock.perf_counter.return_value += .2
+            f._anim_tick()
+            self.assertEqual(first, grab(f))
+            self.assertFalse(f._anim.isActive())
+        f.set_theme({"bg": "#111111"})
+        self.assertNotEqual(first, grab(f))
+
+    def test_reverse_morph_preserves_progress_and_hide_stops_all_timers(self):
+        f = self.f
+        self._drop_at_right_edge()
+        with patch.object(self.nf, "time") as clock, patch.object(self.nf.fx, "anim_scale", return_value=1.):
+            clock.perf_counter.return_value = 50.
+            f._set_peek(False)
+            clock.perf_counter.return_value += .05
+            f._anim_tick()
+            middle = f._reveal.value
+            self.assertTrue(0 < middle < 1)
+            f._set_peek(True)
+            self.assertAlmostEqual(f._reveal.value, middle)
+            self.win.hide()
+            self.assertFalse(f._anim.isActive() or f._poll.isActive())
+        self.inside = False
+        self.win.show()
+        self.assertTrue(f._poll.isActive())
+        self.assertEqual(f.width(), self.nf._TAB_W)
+        with patch.object(self.nf.fx, "anim_scale", return_value=0.):
+            self.inside = True
+            f._poll_hover()
+            self.assertEqual(f._reveal.value, 1.)
+            self.assertFalse(f._anim.isActive())
+            self.assertEqual(f.width(), f._full())
+
+    def test_drag_snap_saves_the_real_edge_even_inside_hysteresis(self):
+        f = self.f
+        moved, clicks = [], []
+        f.moved.connect(lambda x, y: moved.append((x, y)))
+        f.clicked.connect(lambda: clicks.append(True))
+
+        def send(kind, pos):
+            button = QtCore.Qt.NoButton if kind == QtCore.QEvent.MouseMove else QtCore.Qt.LeftButton
+            held = QtCore.Qt.NoButton if kind == QtCore.QEvent.MouseButtonRelease else QtCore.Qt.LeftButton
+            ev = QtGui.QMouseEvent(kind, QtCore.QPointF(f.mapFromGlobal(pos)), QtCore.QPointF(pos),
+                                   button, held, QtCore.Qt.NoModifier)
+            QtWidgets.QApplication.sendEvent(f, ev)
+
+        g = self.win.geometry()
+        start = f.frameGeometry().center()
+        end = QtCore.QPoint(g.right() - f._full() // 2, start.y())
+        with patch.object(self.nf.fx, "anim_scale", return_value=1.), \
+                patch.object(self.nf.fx, "particle_scale", return_value=1.):
+            send(QtCore.QEvent.MouseButtonPress, start)
+            send(QtCore.QEvent.MouseMove, end)
+            self.assertTrue(f._glow.isVisible())
+            self.assertEqual(f.cursor().shape(), QtCore.Qt.ClosedHandCursor)
+            end -= QtCore.QPoint(16, 0)  # 仍在吸附范围，已超出下次冷启动的判定阈值
+            send(QtCore.QEvent.MouseMove, end)
+            send(QtCore.QEvent.MouseButtonRelease, end)
+        self.assertFalse(f._glow.isVisible())
+        self.assertFalse(clicks)
+        self.assertEqual(len(moved), 1)
+        self.assertEqual(moved[0][0], g.width() - f._full())
+        self.assertEqual(f._detect_edge(moved[0]), "right")
+        self.assertEqual(f.cursor().shape(), QtCore.Qt.PointingHandCursor)
 
     def test_edge_detection_matches_tk(self):
         self.assertEqual(self.f._detect_edge((0, 0)), "left")      # Tk: 左右优先

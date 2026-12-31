@@ -194,28 +194,55 @@ class Feedback(unittest.TestCase):
         self.assertIsNone(getattr(menu, "_interaction_accent", None))
         menu.hide()
 
-    def test_pointer_hover_and_composite_controls_do_not_add_overlays(self):
-        from ui.qt_button_icons import IconButton
+    @staticmethod
+    def enter(widget):
         from PySide6.QtGui import QEnterEvent
+        pos = C.QPointF(widget.rect().center())
+        APP.sendEvent(widget, QEnterEvent(pos, pos, pos))
+
+    def test_hover_is_local_to_unanimated_buttons_and_explicit_links(self):
+        from ui.qt_button_icons import IconButton
+        from ui.qt_main.crash_page import CrashLink
+        from ui.qt_main.pack_warning import _LinkLabel
         button = W.QPushButton("OK")
         edit = W.QLineEdit()
         check = W.QCheckBox("remember")
-        tool = W.QToolButton()
+        edit.setClearButtonEnabled(True)
+        edit.setText("abc")
         styled = W.QPushButton("styled")
         styled.setStyleSheet("border-radius: 8px")
+        styled.setCheckable(True)
         label = W.QLabel("link")
         label.setCursor(C.Qt.PointingHandCursor)
-        custom = IconButton("custom")
-        self.show(button, edit, check, tool, styled, label, custom)
-        pos = C.QPointF(button.rect().center())
-        APP.sendEvent(button, QEnterEvent(pos, pos, pos))
-        self.assertIsNone(getattr(button, "_interaction_accent", None))
-        QTest.mouseClick(edit, C.Qt.LeftButton)
-        self.assertIsNone(getattr(edit, "_interaction_accent", None))
-        for widget in (check, tool, styled, label, custom):
-            QTest.mouseClick(widget, C.Qt.LeftButton)
+        swatch = W.QToolButton()
+        swatch.setAccessibleName("#123456")
+        swatch.setFixedSize(26, 26)
+        link = CrashLink()
+        link.set_path_available("sample")
+        targets = (button, styled, swatch, IconButton("开始分析"), link,
+                   _LinkLabel("收起", "#111111", "#eeeeee", "#ffffff"))
+        untouched = (check, W.QToolButton(), label, IconButton("📂 打开"))
+        self.show(edit, *targets, *untouched)
+        for widget in targets:
+            with self.subTest(button=widget.text()):
+                geometry = widget.geometry()
+                self.enter(widget)
+                layer = widget._interaction_accent
+                self.assertTrue(layer.isVisible())
+                self.assertEqual(layer.mode, "edge")
+                self.assertEqual(layer.parentWidget(), widget)
+                self.assertTrue(layer.testAttribute(C.Qt.WA_TransparentForMouseEvents))
+                self.assertTrue(widget.rect().contains(layer.geometry()))
+                self.assertEqual(widget.geometry(), geometry)
+                APP.sendEvent(widget, C.QEvent(C.QEvent.Leave))
+                self.assertFalse(layer.isVisible())
+                self.assertEqual(layer.anim.state(), C.QAbstractAnimation.Stopped)
+        for widget in (*untouched, *edit.findChildren(W.QToolButton)):
+            self.enter(widget)
             self.assertFalse(getattr(widget, "_interaction_attached", False))
             self.assertIsNone(getattr(widget, "_interaction_accent", None))
+        QTest.mouseClick(edit, C.Qt.LeftButton)
+        self.assertIsNone(getattr(edit, "_interaction_accent", None))
         button.setFocus()
         QTest.keyClick(button, C.Qt.Key_Space)
         self.assertEqual(button._interaction_accent.mode, "press")
@@ -224,17 +251,59 @@ class Feedback(unittest.TestCase):
         button.setFocus()
         self.assertFalse(edit._interaction_accent.isVisible())
 
-    def test_message_filters_have_blue_hover_edges_only(self):
+    def test_hover_contrasts_with_blue_buttons_and_swatch_colors(self):
+        from ui.qt_main.dialog_style import apply_button_styles, set_button_kind
+        primary = W.QPushButton("选择文件")
+        set_button_kind(primary, "neutral")
+        apply_button_styles(self.win)
+        swatch = W.QToolButton()
+        swatch.setAccessibleName("#367be8")
+        swatch.setStyleSheet("background: #367be8")
+        self.show(primary, swatch)
+        for button in (primary, swatch):
+            self.enter(button)
+            self.assertGreater(button._interaction_accent.color.lightness(), 210)
+        swatch.setStyleSheet("background: #ffe330")
+        self.enter(swatch)
+        self.assertLess(swatch._interaction_accent.color.lightness(), 90)
+
+    def test_hover_finishes_once_and_stops_on_disable_hide_and_fx_off(self):
+        button = W.QPushButton("OK")
+        self.show(button)
+        self.enter(button)
+        layer = button._interaction_accent
+        layer.anim.setCurrentTime(layer.anim.duration())
+        self.assertFalse(layer.isVisible())
+        self.enter(button)
+        button.setEnabled(False)
+        self.assertFalse(layer.isVisible())
+        self.enter(button)
+        self.assertFalse(layer.isVisible())
+        button.setEnabled(True)
+        self.enter(button)
+        self.assertTrue(layer.isVisible())
+        self.win.hide()
+        self.assertFalse(layer.isVisible())
+        self.assertEqual(layer.anim.state(), C.QAbstractAnimation.Stopped)
+        fx.set_level("off")
+        self.win.show()
+        self.enter(button)
+        self.assertFalse(layer.isVisible())
+
+    def test_message_buttons_have_blue_hover_edges_only(self):
         from PySide6.QtGui import QEnterEvent
         from ui.qt_main.messages import MessageDock
         from utils.theme import LIGHT_THEME, DARK_THEME
-        dock = MessageDock(self.win, None, LIGHT_THEME)
+        from utils.message_store import MessageStore
+        store = MessageStore()
+        store.add("测试消息")
+        dock = MessageDock(self.win, store, LIGHT_THEME)
         self.show()
         dock.show()
         dock._slide_anim.setCurrentTime(dock._slide_anim.duration())
         for theme, blue in ((LIGHT_THEME, "#2563eb"), (DARK_THEME, "#60a5fa")):
             dock.set_theme(theme)
-            for tab in (dock.all_tab, dock.issues_tab):
+            for tab in (dock.all_tab, dock.issues_tab, dock.clear_btn):
                 pos = C.QPointF(tab.rect().center())
                 APP.sendEvent(tab, QEnterEvent(pos, pos, pos))
                 layer = tab._interaction_accent
@@ -247,10 +316,42 @@ class Feedback(unittest.TestCase):
                 self.assertGreater(pixel.blue(), pixel.green())
                 APP.sendEvent(tab, C.QEvent(C.QEvent.Leave))
                 self.assertFalse(layer.isVisible())
-        self.assertIsNone(getattr(dock.clear_btn, "_interaction_accent", None))
+        self.enter(dock.clear_btn)
+        dock.dismiss()
+        self.assertFalse(layer.isVisible())
+        self.enter(dock.clear_btn)
+        self.assertFalse(layer.isVisible())
+        dock.toggle()
+        dock._slide_anim.setCurrentTime(dock._slide_anim.duration())
         fx.set_level("off")
         APP.sendEvent(tab, QEnterEvent(pos, pos, pos))
         self.assertFalse(layer.isVisible())
+        dock.hide()
+
+    def test_clearing_filtered_messages_stops_hover_and_refreshes_once(self):
+        from unittest.mock import patch
+        from ui.qt_main.messages import MessageDock
+        from utils.theme import LIGHT_THEME
+        from utils.message_store import MessageStore
+        store = MessageStore()
+        store.add("测试消息")
+        dock = MessageDock(self.win, store, LIGHT_THEME)
+        self.show()
+        dock.show()
+        dock._slide_anim.setCurrentTime(dock._slide_anim.duration())
+        dock.issues_tab.click()
+        dock.search.setText("测试")
+        button = dock.clear_btn
+        button.click()
+        self.enter(button)
+        layer = button._interaction_accent
+        self.assertTrue(layer.isVisible())
+        with patch.object(dock, "refresh", wraps=dock.refresh) as refresh:
+            button.click()
+            refresh.assert_called_once_with()
+        self.assertFalse(button.isEnabled())
+        self.assertFalse(layer.isVisible())
+        self.assertEqual(layer.anim.state(), C.QAbstractAnimation.Stopped)
         dock.hide()
 
     def test_main_and_settings(self):
@@ -263,6 +364,8 @@ class Feedback(unittest.TestCase):
             main.show()
             pump(50)
             self.assertTrue(main.mod_text._interaction_attached)
+            self.enter(main.bottom_bar.net_badge)
+            self.assertTrue(main.bottom_bar.net_badge._interaction_accent.isVisible())
             dlg = SettingsDialog(main, {"theme": "dark"})
             dlg.show()
             pump(30)

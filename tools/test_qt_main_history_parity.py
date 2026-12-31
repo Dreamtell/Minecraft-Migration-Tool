@@ -75,21 +75,13 @@ class HistoryViewLogicTests(unittest.TestCase):
         # 顺序:同时出现 ❌ 和 ✅ 时错误优先
         self.assertEqual(infer_level("✅ 然后 ❌"), "ERROR")
 
-    def test_infer_level_matches_tk_on_the_same_lines(self):
-        """抽出 Tk 方法的源码对账(不 import Tk 模块)。Tk 返回的是标签名,这里换成级别名比。"""
-        src = (ROOT / "Minecraft迁移工具" / "ui" / "mw_migration.py").read_text(encoding="utf-8")
-        cls = next(c for c in ast.parse(src).body
-                   if isinstance(c, ast.ClassDef) and c.name == "MigrationMixin")
-        fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_日志级别标签")
-        ns = {}
-        exec(compile(ast.Module(body=[fn], type_ignores=[]), "mw_migration", "exec"), ns)
-        tk = ns["_日志级别标签"]
-        tag_to_level = {"log_error": "ERROR", "log_warning": "WARNING", "log_success": "SUCCESS",
-                        "log_simulate": "SIMULATE", "log_info": "INFO"}
+    def test_legacy_level_precedence(self):
         from core.history_view import infer_level
-        for line in ("❌ x", "ERROR x", "⚠️ x", "⏭️ x", "✅ x", "[模拟] x", "[SIMULATE] x", "plain",
-                     "✅ ❌", "⚠️ ✅", "", "[模拟] ✅"):
-            self.assertEqual(infer_level(line), tag_to_level[tk(line)], line)
+        lines = ("❌ x", "ERROR x", "⚠️ x", "⏭️ x", "✅ x", "[模拟] x", "[SIMULATE] x", "plain",
+                 "✅ ❌", "⚠️ ✅", "", "[模拟] ✅")
+        self.assertEqual([infer_level(line) for line in lines], [
+            "ERROR", "ERROR", "WARNING", "WARNING", "SUCCESS", "SIMULATE", "SIMULATE", "INFO",
+            "ERROR", "WARNING", "INFO", "SUCCESS"])
 
     def test_new_archives_use_stored_levels(self):
         from core.history_view import log_lines

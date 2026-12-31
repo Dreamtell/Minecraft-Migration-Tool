@@ -25,7 +25,7 @@ from ui import qt_card_surface, qt_gpu
 from utils.i18n import tr, trp  # noqa: E402
 from utils import fx, history_store  # noqa: E402
 from ui.qt_frame_anim import FrameAnim, TransitionInput, draw_slide  # noqa: E402
-from ui.qt_button_icons import IconButton  # noqa: E402
+from ui.qt_button_icons import IconButton, split as split_icon  # noqa: E402
 from ui.qt_main import popup_backdrop  # noqa: E402
 from ui.qt_main.dialog_style import apply_button_styles, set_button_kind, theme_for  # noqa: E402
 from ui.qt_big_view import SmoothTextEdit, _SolidListView  # noqa: E402
@@ -229,6 +229,123 @@ class _HistoryIcon(QtWidgets.QWidget):
         p.drawLine(21, 21, 25, 24)
         p.end()
 
+
+
+class ApplyPreviewDialog(QtWidgets.QDialog):
+    """非阻塞的窗口模态预览。只读查看，确认后由主窗口回填。"""
+
+    _keys = ("mods", "configs", "extras")
+
+    def __init__(self, window, record):
+        super().__init__(window)
+        self.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        self.setWindowTitle(tr("预览上次记录"))
+        fit_window(self, 500, 410, 650, 520, window.screen())
+        self.record = record
+        theme = theme_for(window)
+        colors = _palette(theme)
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(22, 18, 22, 18)
+        root.setSpacing(12)
+
+        head = QtWidgets.QHBoxLayout()
+        head.setSpacing(12)
+        head.addWidget(_HistoryIcon(colors))
+        caption = QtWidgets.QVBoxLayout()
+        caption.setSpacing(2)
+        title = QtWidgets.QLabel(self.windowTitle())
+        title.setStyleSheet("font-size: 19px; font-weight: bold;")
+        caption.addWidget(title)
+        mode = {"dry": tr("模拟运行"), "real": tr("实际迁移")}.get(record.get("mode"))
+        details = QtWidgets.QLabel()
+        details.setTextFormat(QtCore.Qt.PlainText)
+        details.setText("   ·   ".join(filter(None, (record.get("time"), mode))))
+        details.setVisible(bool(details.text()))
+        details.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        details.setStyleSheet("color: %s;" % colors["soft"])
+        caption.addWidget(details)
+        head.addLayout(caption, 1)
+        root.addLayout(head)
+
+        paths = QtWidgets.QFrame()
+        paths.setObjectName("previewPaths")
+        fields = QtWidgets.QGridLayout(paths)
+        fields.setContentsMargins(14, 10, 14, 10)
+        fields.setHorizontalSpacing(18)
+        fields.setVerticalSpacing(0)
+        fields.setColumnStretch(1, 1)
+        for i, (key, name) in enumerate((("source", tr("来源")), ("target", tr("目标")),
+                                         ("world", tr("存档")))):
+            label = QtWidgets.QLabel(name)
+            label.setStyleSheet("color: %s;" % colors["soft"])
+            fields.addWidget(label, i, 0)
+            value = QtWidgets.QLineEdit(record.get(key, ""))
+            value.setAccessibleName(name)
+            value.setReadOnly(True)
+            value.setPlaceholderText(tr("保留当前值"))
+            value.setCursorPosition(len(value.text()))
+            fields.addWidget(value, i, 1)
+        root.addWidget(paths)
+
+        self.tabs = QtWidgets.QTabBar()
+        self.tabs.setDrawBase(False)
+        self.tabs.setExpanding(True)
+        self.tabs.setCursor(QtCore.Qt.PointingHandCursor)
+        for key, name in zip(self._keys, (tr("模组"), tr("配置"), tr("其它文件"))):
+            count = len(record["lists"][key])
+            self.tabs.addTab(trp("{0}   {1}", name, count or tr("将清空")))
+        root.addWidget(self.tabs)
+        self.items = SmoothTextEdit()
+        self.items.setReadOnly(True)
+        self.items.setUndoRedoEnabled(False)
+        self.items.setPlaceholderText(tr("将清空此清单"))
+        root.addWidget(self.items, 1)
+        self.tabs.setCurrentIndex(next(i for i, k in enumerate(self._keys) if record["lists"][k]))
+        self.tabs.currentChanged.connect(self._show_list)
+        self._show_list(self.tabs.currentIndex())
+
+        hint = QtWidgets.QLabel(tr("仅更新主界面，应用后可撤销。不会启动迁移。"))
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: %s;" % colors["soft"])
+        root.addWidget(hint)
+        actions = QtWidgets.QHBoxLayout()
+        actions.addStretch()
+        self.cancel = QtWidgets.QPushButton(tr("取消"))
+        self.cancel.clicked.connect(self.reject)
+        self.confirm = QtWidgets.QPushButton(tr("确认应用"))
+        self.confirm.clicked.connect(self.accept)
+        for btn, kind in ((self.cancel, "tool"), (self.confirm, "neutral")):
+            btn.setAutoDefault(False)
+            btn.setMinimumWidth(88)
+            set_button_kind(btn, kind)
+            actions.addWidget(btn)
+        root.addLayout(actions)
+        self.cancel.setFocus()
+        apply_button_styles(self, theme)
+        self.setStyleSheet(self.styleSheet() + """
+            QDialog { background: %(bg)s; }
+            QLabel { color: %(ink)s; background: transparent; }
+            QFrame#previewPaths, QTextEdit { background: %(panel)s; border: none; border-radius: 12px; }
+            QTextEdit { color: %(ink)s; padding: 8px 10px; }
+            QLineEdit { color: %(ink)s; background: transparent; padding: 0; min-height: 26px;
+                        border: none; }
+            QTextEdit QScrollBar:vertical { background: transparent; border: none; width: 9px; }
+            QTextEdit QScrollBar::handle:vertical { background: %(rail)s; min-height: 24px;
+                                                  border-radius: 3px; margin: 0 1px; }
+            QTextEdit QScrollBar::handle:vertical:hover { background: %(accent)s; }
+            QTextEdit QScrollBar::sub-line, QTextEdit QScrollBar::add-line { height: 0; }
+            QTextEdit QScrollBar::add-page, QTextEdit QScrollBar::sub-page { background: transparent; }
+            QTabBar::tab { background: %(panel)s; color: %(soft)s; border-radius: 8px;
+                           font-weight: bold; padding: 7px 8px; margin: 0 2px; }
+            QTabBar::tab:hover { background: %(hover)s; color: %(ink)s; }
+            QTabBar::tab:selected { background: %(tint)s; color: %(accent)s; }
+        """ % colors)
+
+    def _show_list(self, index):
+        self.items._sw_cancel()
+        self.items.setAccessibleName(self.tabs.tabText(index))
+        self.items.setPlainText("\n".join(self.record["lists"][self._keys[index]]))
+        self.items.verticalScrollBar().setValue(0)
 
 
 def _card_name(path):
@@ -1041,7 +1158,8 @@ class HistoryDialog(QtWidgets.QDialog):
         btn_row.setSpacing(9)
 
         def action(label, slot, name, kind="neutral"):
-            button = QtWidgets.QPushButton(tr(label))
+            text = tr(label)
+            button = IconButton(text) if split_icon(text)[0] else QtWidgets.QPushButton(text)
             button.setObjectName(name)
             button.setProperty("kind", kind)
             button.setCursor(QtCore.Qt.PointingHandCursor)

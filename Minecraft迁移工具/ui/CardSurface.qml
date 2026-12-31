@@ -31,13 +31,14 @@ Rectangle {
             readonly property int row: first + (index - first % root.slotsCount + root.slotsCount) % root.slotsCount
             readonly property string serial: root.sources[row] || ""
             readonly property real remaining: row >= 10 || root.intro >= 1 ? 0
-                : Math.pow(1 - Math.min(1, Math.max(0, (root.intro - row * .04) / .64)), 3)
+                : Math.pow(1 - Math.min(1, Math.max(0, (root.intro - row * .03) / .73)), 3)
             // 125% 下 78 逻辑像素的行纹理有 98 个像素。按纹理原尺寸显示，
             // 避免压成 97.5 像素导致下沿变淡。运动结束才对齐行顶，滚动保留亚像素。
-            readonly property real topY: row * root.pitch - root.offset + 5 * remaining
+            readonly property real topY: row * root.pitch - root.offset + 4 * remaining
+            x: 14 * remaining
             smooth: root.moving || remaining > 0
             y: smooth ? topY : Math.round(topY * root.dpr) / root.dpr
-            opacity: 1 - .82 * remaining
+            opacity: 1 - .62 * remaining
             width: Math.round(root.width * root.dpr) / root.dpr
             height: Math.round(root.pitch * root.dpr) / root.dpr
             visible: row < root.rowsCount

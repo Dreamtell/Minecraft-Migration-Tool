@@ -6,7 +6,8 @@ CurseForge stdout 反混淆、上传链接、树形排序等留到 UI/上传那�
 """
 
 import gzip
-import os
+import re
+import zlib
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -36,12 +37,33 @@ class LogType(Enum):
     STARTUP_SCRIPTS = "STARTUP_SCRIPTS"
 
 
+# 只把明确的游戏启动行当成会话边界，不把资源重载或进服算作重启。
+_GAME_START = re.compile(
+    r"Loading Minecraft \S+ with (?:Fabric Loader|Quilt Loader|NeoForge) "
+    r"|ModLauncher running: args \["
+)
+
+
+_SERVER_START = re.compile(r"Starting minecraft server version ")
+_START_CLOCK = re.compile(r"\[(\d\d):(\d\d):(\d\d)")
+
+
+# 明确标出最后一个未捕获异常。普通 /ERROR、/FATAL 也可能是可恢复的加载器提示。
+_UNCAUGHT = (
+    "Unreported exception thrown!", "Reported exception thrown!", "Exception in server tick loop",
+    "Encountered an unexpected exception", 'Exception in thread "', 'Uncaught exception in thread "',
+    "Game crashed!", "---- Minecraft Crash Report ----",
+)
+# 仅从类名边界尝试匹配，避免遇到超长参数行时从每个字符重新扫描整条路径。
+_STACK_EXCEPTION = re.compile(r"(?<![\w$.])(?:[\w$]+\.)+[\w$]*(?:Error|Exception|Throwable)\b")
+_STACK_FRAME = re.compile(r"(?:^|\]: )\s*at\s+\S+\(", re.M)
+
+
 class LogReader:
     """惰性读取日志正文并缓存。
 
-    Java 版还有"只读前后 N 行""检测文件更新"等逻辑，那是给上传和 GUI 用的；
-    规则匹配只需要全文。解码用 UTF-8 + errors="replace"，对应 Java 的
-    new String(bytes, UTF_8) 对非法字节替换成 U+FFFD。
+    select_logs 调用 prepare() 固定有界的分析样本，环境推断和所有规则共用该样本。
+    未调用 prepare() 时沿用原有的全文读取行为。非 UTF-8 字节替换为 U+FFFD。
     """
 
     def __init__(self, log):
@@ -49,19 +71,97 @@ class LogReader:
         self._text = None
         self._lines = None
         self._normalized = None
+        self.truncated = self.session_trimmed = False
+        self.start_clock = None
 
     def read_all(self):
         if self._text is None:
-            path = Path(self._log.path)
-            data = path.read_bytes()
-            # 支持 .log.gz / .txt.gz 压缩历史日志（MC logs/ 目录里按日期归档）
-            if path.suffix.lower() == ".gz" or data[:2] == b"\x1f\x8b":
-                try:
-                    data = gzip.decompress(data)
-                except OSError:
-                    pass
-            self._text = data.decode("utf-8", errors="replace")
+            self._text = self._read_bytes().decode("utf-8", errors="replace")
         return self._text
+
+    def _read_bytes(self, limit=None, front=None):
+        """大日志只保留首尾。普通文件直接跳过中段，gzip 流式读取并限制解压量。"""
+        path = self._log.path
+        self.truncated = False
+        with path.open("rb") as fh:
+            if fh.peek(2)[:2] != b"\x1f\x8b":
+                if limit and path.suffix.lower() == ".gz":
+                    raise OSError("Unreadable gzip log")
+                if limit is None or fh.seek(0, 2) <= limit:
+                    fh.seek(0)
+                    return fh.read()
+                fh.seek(0)
+                head = fh.read(front)
+                fh.seek(front - limit, 2)
+                tail = fh.read(limit - front)
+            else:
+                try:
+                    with gzip.GzipFile(fileobj=fh) as stream:
+                        if limit is None:
+                            return stream.read()
+                        data = stream.read(limit + 1)
+                        if len(data) <= limit:
+                            return data
+                        head = data[:front]
+                        # 每块只拷贝一次，不把整个尾窗随每次读取反复拼接。
+                        keep = limit - front
+                        tail = bytearray(data[front + 1:])
+                        while chunk := stream.read(256 * 1024):
+                            if stream.tell() > 64 * 1024 * 1024:
+                                raise OSError("gzip size limit exceeded")
+                            tail.extend(chunk)
+                            if len(tail) >= 2 * keep:
+                                del tail[:-keep]
+                        tail = bytes(tail[-keep:])
+                except (EOFError, zlib.error) as exc:
+                    raise OSError("Unreadable gzip log") from exc
+        self.truncated = True
+        # 断点两侧不拼接半行，避免捏造一个并不存在的异常。
+        return head.rsplit(b"\n", 1)[0] + b"\n\n" + tail.split(b"\n", 1)[-1]
+
+    def prepare(self, *, manual=False):
+        """在运行环境推断和规则匹配之前固定本次分析所见的文本。"""
+        report = self._log.type in (LogType.CRASH_REPORT, LogType.HS_ERR, LogType.DISCONNECT_CLIENT)
+        limit = (8 if manual else 1) * 1024 * 1024
+        data = self._read_bytes(limit, limit * 3 // 4 if report else limit // 8)
+        text = data.decode("utf-8-sig", errors="replace")
+        self.session_trimmed = False
+        self.start_clock = None
+        if not manual and not report:
+            # 同一次服务端启动可能同时出现加载器、Starting minecraft server 两行。
+            starts = list(_GAME_START.finditer(text)) or list(_SERVER_START.finditer(text))
+            if starts:
+                pos = text.rfind("\n", 0, starts[-1].start()) + 1
+                clock = _START_CLOCK.search(text, pos, starts[-1].start())
+                if clock:
+                    self.start_clock = tuple(map(int, clock.groups()))
+                if len(starts) > 1 or (pos and self._log.type == LogType.LAUNCHER_LOG) or any(
+                        mark in text[:pos] for mark in ("Stopping!", "Crash report saved to:")):
+                    text = text[pos:]
+                    self.session_trimmed = True
+        self._text = text
+        self._lines = self._normalized = None
+        return text
+
+    def focus_failure(self):
+        """环境已从原样本提取后，仅在异常和调用栈都明确时聚焦最后一次致命错误。"""
+        if self._log.type not in (LogType.LOG, LogType.DEBUG_LOG, LogType.LAUNCHER_LOG, LogType.STDERR_STREAM):
+            return False
+        body = self.read_all()
+        marker = max(body.rfind(token) for token in _UNCAUGHT)
+        if marker < 0:
+            return False
+        start = body.rfind("\n", 0, marker) + 1
+        if not start or any(tag in body[start:marker] for tag in ("/WARN]", "/DEBUG]", "/TRACE]", "[CHAT]")):
+            return False
+        # 只有结束提示或截断的异常时保留前文，那里可能还有依赖表、脚本路径和 JVM 参数。
+        block = body[start:start + 16384]
+        error = _STACK_EXCEPTION.search(block)
+        if not error or not _STACK_FRAME.search(block, error.end()):
+            return False
+        self._text = body[start:]
+        self._lines = self._normalized = None
+        return True
 
     def get_all_lines_string(self):
         if self._lines is None:
@@ -117,6 +217,7 @@ class Log:
 
 _CRASH_REPORT_DIR_NAMES = frozenset({"crash-reports", "crash-report"})
 _LOG_FILE_SUFFIXES = frozenset({".log", ".txt", ".gz"})
+_ARCHIVE = re.compile(r"^(?:\d{4}-\d\d-\d\d-\d+|debug-\d+)\.log\.gz$", re.I)
 _KUBEJS_LOG_NAMES = frozenset({"client.log", "server.log", "startup.log"})
 _DISCONNECT_REPORT_RE = "disconnect-"
 
@@ -129,14 +230,14 @@ def _read_head_text(path, size=2048):
             try:
                 with gzip.open(path, "rb") as gfh:
                     raw = gfh.read(size)
-            except OSError:
-                pass
+            except (OSError, EOFError, zlib.error):
+                return ""
         return raw.decode("utf-8", errors="replace")
     except OSError:
         return ""
 
 
-def infer_log_type(path):
+def infer_log_type(path, *, read_header=True):
     """按文件名、父目录与头部内容推断日志类型，供自定义选文件/拖入使用。"""
     p = Path(path)
     name = p.name.lower()
@@ -155,7 +256,7 @@ def infer_log_type(path):
         return LogType.CRASH_REPORT
     if stem_name == "debug.log" or stem_name.startswith("debug-"):
         return LogType.DEBUG_LOG
-    if stem_name.startswith("launcher_log") or stem_name.startswith("launcher-") or stem_name == "hmcl.log" or stem_name.startswith("pcl"):
+    if stem_name.startswith(("launcher_log", "launcher-", "pcl")) or stem_name in ("hmcl.log", "launcher.log"):
         return LogType.LAUNCHER_LOG
     if "stderr" in stem_name:
         return LogType.STDERR_STREAM
@@ -166,6 +267,8 @@ def infer_log_type(path):
     if stem_name == "crafttweaker.log" or stem_name.startswith("crafttweaker"):
         return LogType.CRAFT_TWEAKER
 
+    if not read_header:
+        return LogType.LOG
     # 文件名看不出来（例如用户重命名的崩溃报告/hs_err/断连报告）时，读前 2KB 特征行兜底
     head = _read_head_text(p, 2048)
     if ("# A fatal error has been detected by the Java Runtime Environment" in head
@@ -411,14 +514,21 @@ def has_analyzable_logs(path):
         if not child.is_file():
             continue
         cname = child.name.lower()
-        if (cname == "latest.log"
-                or cname.startswith("hs_err")
-                or (cname.startswith("crash-") and child.suffix.lower() in _LOG_FILE_SUFFIXES)):
+        if child.suffix.lower() in _LOG_FILE_SUFFIXES and (
+                _ARCHIVE.match(cname) or cname.removesuffix(".gz") in ("latest.log", "debug.log")
+                or infer_log_type(child, read_header=False) in (
+                    LogType.HS_ERR, LogType.LAUNCHER_LOG, LogType.CRASH_REPORT, LogType.DISCONNECT_CLIENT,
+                    LogType.STDERR_STREAM, LogType.CRAFT_TWEAKER, LogType.KUBE_JS)):
             return True
     return False
 
 
 def _newest_first(paths):
-    items = [p for p in paths if p.is_file()]
-    items.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return items
+    items = []
+    for path in paths:
+        try:
+            if path.is_file():
+                items.append((path.stat().st_mtime_ns, path))
+        except OSError:
+            continue  # 枚举期间被启动器轮换
+    return [path for _, path in sorted(items, reverse=True)]

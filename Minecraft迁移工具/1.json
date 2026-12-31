@@ -7,7 +7,7 @@
   },
   {
    "optionDest": "filenames",
-   "value": "C:/Users/28278/Downloads/output/Minecraft\u8fc1\u79fb\u5de5\u5177/app.py"
+   "value": "app.py"
   },
   {
    "optionDest": "onefile",
@@ -19,11 +19,11 @@
   },
   {
    "optionDest": "icon_file",
-   "value": "C:/Users/28278/Downloads/output/Minecraft\u8fc1\u79fb\u5de5\u5177/1.ico"
+   "value": "1.ico"
   },
   {
    "optionDest": "clean_build",
-   "value": false
+   "value": true
   },
   {
    "optionDest": "strip",
@@ -39,11 +39,11 @@
   },
   {
    "optionDest": "version_file",
-   "value": "C:/Users/28278/Downloads/output/Minecraft\u8fc1\u79fb\u5de5\u5177/version_info.txt"
+   "value": "version_info.txt"
   },
   {
    "optionDest": "uac_admin",
-   "value": true
+   "value": false
   },
   {
    "optionDest": "uac_uiaccess",
@@ -59,23 +59,59 @@
   },
   {
    "optionDest": "datas",
-   "value": "C:/Users/28278/Downloads/output/Minecraft\u8fc1\u79fb\u5de5\u5177/1.ico;."
+   "value": "1.ico;."
   },
   {
-   "optionDest": "hookspath",
-   "value": "C:/Users/28278/Downloads/output/Minecraft\u8fc1\u79fb\u5de5\u5177"
+   "optionDest": "datas",
+   "value": "assets/sfx;assets/sfx"
   },
   {
-   "optionDest": "paths",
-   "value": "C:/Users/28278/Downloads/output/_qt"
+   "optionDest": "datas",
+   "value": "ui/CardSurface.qml;ui"
+  },
+  {
+   "optionDest": "datas",
+   "value": "core/mca/data;core/mca/data"
+  },
+  {
+   "optionDest": "datas",
+   "value": "core/crash_analyser/rules/*.json;core/crash_analyser/rules"
   },
   {
    "optionDest": "hiddenimports",
+   "value": "PySide6.QtMultimedia"
+  },
+  {
+   "optionDest": "hiddenimports",
+   "value": "PySide6.QtQuick"
+  },
+  {
+   "optionDest": "hiddenimports",
+   "value": "PySide6.QtQml"
+  },
+  {
+   "optionDest": "excludes",
+   "value": "tkinter"
+  },
+  {
+   "optionDest": "excludes",
+   "value": "_tkinter"
+  },
+  {
+   "optionDest": "excludes",
    "value": "tkinterdnd2"
   },
   {
    "optionDest": "excludes",
-   "value": "numpy\ncv2"
+   "value": "PIL.ImageTk"
+  },
+  {
+   "optionDest": "excludes",
+   "value": "matplotlib"
+  },
+  {
+   "optionDest": "excludes",
+   "value": "cv2"
   }
  ],
  "nonPyinstallerOptions": {

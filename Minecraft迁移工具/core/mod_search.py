@@ -259,6 +259,34 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def fetch_modrinth_files(hashes, timeout=6):
+    """后台一次核对一小批 SHA-512。无关键字、文件名、路径或重试。"""
+    from utils import netmeter
+    hashes = list(dict.fromkeys(hashes))
+    if not hashes:
+        return {}
+    if len(hashes) > 64 or any(not re.fullmatch(r"[0-9a-f]{128}", h) for h in hashes):
+        raise ValueError("Expected a batch of SHA-512 hashes")
+    body = json.dumps({"algorithm": "sha512", "hashes": hashes}).encode("ascii")
+    url = "https://api.modrinth.com/v2/version_files"
+    req = urllib.request.Request(url, data=body,
+                                 headers={"User-Agent": USER_AGENT, "Content-Type": "application/json"})
+    sent = len(url) + len(body) + sum(len(k) + len(v) for k, v in req.headers.items())
+    netmeter.add_request()
+    netmeter.add_sent(sent)
+    limit = 8 * 1024 * 1024
+    with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as resp:
+        raw = resp.read(limit + 1)
+    netmeter.add_recv(len(raw))
+    netmeter.add_event(sent, len(raw))
+    if len(raw) > limit:
+        raise ValueError("Oversized version response")
+    versions = json.loads(raw)
+    if not isinstance(versions, dict):
+        raise ValueError("Invalid version response")
+    return versions
+
+
 def fetch_project_image(url):
     """远端 Markdown 不得任意触发第三方请求或读取本地文件。"""
     if not project_image_url(url):

@@ -100,6 +100,61 @@ def _extract_culprits(plain_msg, limit=4):
 
 # 规则名 -> (zh_title, zh_summary, [zh_steps], en_title, en_summary, [en_steps])
 _RULE_PLAIN_MAP = {
+    "MissingLaunchClass": (
+        "启动器找不到游戏或加载器的主类", "Java 在进入游戏前就找不到启动所需的入口。",
+        ["确认启动项对应正确的游戏版本和加载器，再用启动器修复文件与依赖库。", "自定义脚本还需检查主类和 classpath。"],
+        "The launcher's main class is missing", "Java could not find the entry point needed to start the game.",
+        ["Check the selected game and loader, then repair their files and libraries in the launcher.",
+         "If using a custom launch script, verify the main class and classpath."],
+    ),
+    "MissingRuntimeClass": (
+        "模组找不到它要用的类", "调用方需要的代码在当前环境中不可用，可能是缺少前置或版本不匹配。",
+        ["对照详情里的类名和调用位置，检查该模组的依赖清单。", "核对游戏、加载器和前置版本，先别删除调用方。"],
+        "A required class is unavailable", "A dependency may be absent or incompatible with the calling mod.",
+        ["Compare the class and caller with the mod's dependencies.", "Verify game, loader and library versions."],
+    ),
+    "ModRequirements": (
+        "模组的安装要求没满足", "加载器指出了哪个模组缺少组件或版本不符合要求。",
+        ["按详情中箭头右侧的要求检查实际版本。", "补齐前置或换成匹配当前游戏和加载器的版本。"],
+        "Unmet mod requirements", "The loader reports a missing component or an incompatible version.",
+        ["Compare the listed requirements with installed versions.", "Install a matching dependency or mod build."],
+    ),
+    "StackOverflow": (
+        "代码反复调用，调用栈满了", "重复调用可能来自模组、脚本或数据中的循环引用，不是游戏堆内存不够。",
+        ["查看反复出现的调用位置，在实例副本中逐个停用近期改动验证。"],
+        "The call stack filled up", "Repeated or recursive calls can exhaust the stack regardless of heap size.",
+        ["Check recurring calls and test recent mod or script changes in a copy of the instance."],
+    ),
+    "NativeLibraryLink": (
+        "Java 没能加载系统库", "游戏依赖的原生库可能缺失、架构不匹配或版本不兼容。",
+        ["核对启动器使用的 Java 架构。", "用启动器修复运行库，避免从第三方网站单独下载 DLL。"],
+        "Java could not link a native library", "The library may be missing, incompatible or built for a different architecture.",
+        ["Verify the selected Java architecture.", "Repair game libraries in the launcher."],
+    ),
+    "NativeThreadExhausted": (
+        "系统没法再创建线程", "可能是线程太多或系统可用内存不足。调大游戏内存反而可能让情况变差。",
+        ["关闭不必要的程序，检查是否自定义了过多工作线程。", "如果每次运行线程数都持续上升，排查近期添加的模组。"],
+        "No more threads available", "Too many threads or insufficient system memory can prevent thread creation.",
+        ["Check custom worker counts and free system memory.", "Check recent mods if thread counts keep increasing."],
+    ),
+    "DirectBufferExhausted": (
+        "堆外缓冲区不够用", "游戏在 Java 堆之外申请缓冲区失败，单独调大游戏最大内存不一定有效。",
+        ["检查自定义的 MaxDirectMemorySize，给系统和堆外缓冲区留出空间。"],
+        "Not enough direct buffer memory", "Allocation outside the Java heap failed. A larger heap may not help.",
+        ["Check MaxDirectMemorySize and leave free memory outside the game heap."],
+    ),
+    "MetaspaceExhausted": (
+        "加载类的空间用完了", "Java 存放类信息的区域耗尽，和常规游戏堆内存不同。",
+        ["先备份启动参数，检查是否限制了类元数据空间，尝试恢复启动器默认值。"],
+        "Class metadata memory exhausted", "Java ran out of space for class information, not ordinary heap data.",
+        ["Back up JVM flags, check class metadata limits and try the launcher defaults."],
+    ),
+    "HeapReservationFailed": (
+        "Java 启动时无法预留内存", "游戏还没有开始加载，申请的内存就超出了限制，或初始内存大于最大内存。",
+        ["检查初始内存是否超过最大值，降低过高的分配，确认选用的 Java 位数。"],
+        "Java could not reserve memory at startup", "The requested heap is too large or its initial size exceeds the maximum.",
+        ["Check initial and maximum RAM, reduce excessive allocation and verify Java bitness."],
+    ),
     # ---- 内存 / JVM ----
     "OutOfMemoryError": (
         "游戏分到的内存不够用了",
@@ -175,14 +230,14 @@ _RULE_PLAIN_MAP = {
         ],
     ),
     "UnsupportedClassVersion": (
-        "你用的 Java 版本太老了，带不动这些模组",
-        "整合包里有模组是用更新版本的 Java 做的，但你现在启动游戏用的是旧版 Java。",
+        "当前 Java 版本低于运行要求",
+        "游戏或模组使用了比启动器当前所选 Java 更新的版本。",
         [
             "看下面专业详情里标出的「需要 Java 几」（通常是 Java 17 或 Java 21）。",
             "下载并安装对应的新版本 Java（推荐 Adoptium Temurin），在启动器里手动选中它后再启动。",
         ],
-        "Your Java version is too old for these mods",
-        "One or more mods require a newer Java runtime than the one currently selected.",
+        "Your Java version is too old",
+        "The game or a mod needs a newer Java runtime than the one selected.",
         [
             "Install the required Java version (usually Java 17 or Java 21) and select it in your launcher.",
         ],
@@ -1300,24 +1355,46 @@ def _explain_generic_summary(reason_name, plain_msg, zh):
 
     if zh:
         return PlainExplanation(
-            title="游戏运行中遇到模组报错闪退",
-            summary="日志里抓到了明确的异常堆栈，大概率是下面涉及到的某个模组存在 Bug 或版本互相不兼容。",
+            title="发现异常调用栈，原因仍需确认",
+            summary="日志记录了异常，但仅凭调用栈不能断定是某个模组引起的。",
             steps=[
-                "先看下方「重点检查对象」和专业详情里的「嫌疑模组 / 堆栈涉及模组」，排越靠前的嫌疑越大。",
-                "如果刚新加或更新过模组，先把最近动过的那几个移出去测试，很快就能锁定元凶。",
-                "如果自己看不懂，可以点右下角「📋 复制诊断报告」直接发给群友或整合包作者求助。",
+                "先看专业详情中最深层的异常，再核对附近的调用位置和涉及的模组。",
+                "在实例副本里逐项验证最近的改动，避免直接删除模组或存档。",
             ],
             culprits=culprits,
         )
     return PlainExplanation(
-        title="Game crashed due to a mod error",
-        summary="An exception stacktrace was found in the logs, most likely caused by one of the mods involved.",
+        title="An exception was recorded",
+        summary="A stack trace alone does not identify a faulty mod.",
         steps=[
-            "Check the top suspected/stacktrace mods in details—recently added or updated mods are prime suspects.",
-            "Click 'Copy report' at the bottom to share this summary when asking for help.",
+            "Check the deepest cause and the nearby stack frames in the details.",
+            "Verify recent changes one at a time on a copy of the instance.",
         ],
         culprits=culprits,
     )
+
+
+def _specific_summary(name, message, summary, zh):
+    """大白话模式看不到专业详情，保留最有用的一条具体线索。"""
+    if name == "MissingRuntimeClass":
+        match = re.search(r"(?:NoClassDefFoundError|ClassNotFoundException): ([\w.$]+)", message)
+        if match:
+            return (("找不到类 %s。" if zh else "Missing class: %s. ") % match[1][:160]) + summary
+    elif name == "ModRequirements":
+        row = next((line.strip() for line in message.splitlines() if " → " in line), "")
+        if row:
+            return summary + " " + row[:200]
+    elif name == "FabricDependencyError":
+        row = next((line.strip() for line in message.splitlines()
+                    if line.strip().startswith(("- Install ", "- Replace ", "- Remove ", "- Mod "))), "")
+        if row:
+            return summary + " " + row[2:202]
+    elif name == "UnsupportedClassVersion":
+        versions = re.findall(r"Java\s+(\d+)\b", message)
+        if len(versions) >= 2 and ("游戏主类" in message or "Game class" in message):
+            return (("游戏需要 Java %s，但启动器实际使用 Java %s。" if zh else
+                     "The game requires Java %s, but the launcher is using Java %s.") % tuple(versions[:2]))
+    return summary
 
 
 def explain_finding(reason_name, message, language="zh"):
@@ -1331,7 +1408,7 @@ def explain_finding(reason_name, message, language="zh"):
         zh_title, zh_sum, zh_steps, en_title, en_sum, en_steps = entry
         return PlainExplanation(
             title=zh_title if zh else en_title,
-            summary=zh_sum if zh else en_sum,
+            summary=_specific_summary(reason_name, plain_msg, zh_sum if zh else en_sum, zh),
             steps=list(zh_steps if zh else en_steps),
             culprits=culprits,
         )
@@ -1343,6 +1420,27 @@ def build_overview_plain(findings, language="zh"):
     zh = (language != "en")
     if not findings:
         return None
+    # 不同自选项可能来自完全不同的整合包。每组只列首要结论，不给它们推断共同原因。
+    by_input = {}
+    for item in findings:
+        if isinstance(item, dict) and item.get("input"):
+            by_input.setdefault(item["input"], item)
+    if len(by_input) > 1:
+        lines = []
+        for number in sorted(by_input)[:4]:
+            item = by_input[number]
+            exp = explain_finding(item["title"], item["message"], language=language)
+            lines.append("<strong>[%d] %s</strong> — %s" % (number, _esc(exp.title), _esc(exp.summary)))
+        if len(by_input) > 4:
+            lines.append("其余来源请查看下方卡片。" if zh else "See the cards below for the other sources.")
+        return {"title": "按来源查看诊断结果" if zh else "Findings by source", "message": "\n".join(lines)}
+
+    # 日志摘要是佐证，静态检查是潜在风险。都不应算成另一条崩溃原因。
+    if isinstance(findings[0], dict) and findings[0].get("kind"):
+        findings = [item for item in findings if item.get("kind") == findings[0]["kind"]]
+        kind = findings[0]["kind"]
+    else:
+        kind = "rule"
     explanations = []
     for item in findings:
         if isinstance(item, dict):
@@ -1364,7 +1462,8 @@ def build_overview_plain(findings, language="zh"):
                 all_culprits.append(c)
 
     if zh:
-        lines = ["<strong>最可能的原因：</strong>%s —— %s" % (_esc(top.title), _esc(top.summary))]
+        label = {"health": "实例检查（不一定与本次崩溃有关）", "summary": "日志线索"}.get(kind, "最可能的原因")
+        lines = ["<strong>%s：</strong>%s —— %s" % (label, _esc(top.title), _esc(top.summary))]
         if len(explanations) > 1:
             others = "、".join(e.title for e in explanations[1:4])
             more = " 等共 %d 个问题" % len(explanations) if len(explanations) > 4 else ""
@@ -1379,7 +1478,8 @@ def build_overview_plain(findings, language="zh"):
             "message": "\n".join(lines),
         }
 
-    lines = ["<strong>Most likely cause:</strong> %s — %s" % (_esc(top.title), _esc(top.summary))]
+    label = {"health": "Instance check (not necessarily related)", "summary": "Log evidence"}.get(kind, "Most likely cause")
+    lines = ["<strong>%s:</strong> %s — %s" % (label, _esc(top.title), _esc(top.summary))]
     if len(explanations) > 1:
         others = ", ".join(e.title for e in explanations[1:4])
         lines.append("<strong>Also detected:</strong> %s" % _esc(others))

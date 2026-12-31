@@ -12,13 +12,13 @@ Tk 版为了真透明要 PIL 画图 + UpdateLayeredWindow；Qt 控件本身就�
   - 文案开头和等级图标重复的符号（⚠️ ✅ ❌ …）剥掉
   - 鼠标停在卡片上时暂停倒计时，左键点卡片任意位置收起，不删除消息记录
 
-⚠ 本模块只 import PySide6 与 utils（无 tkinter），可以放心在 Qt 主进程里用。
+关闭图标与其他 Qt 按钮共用窗口时钟，只有鼠标悬停在叉号上才播放。
 """
 import time
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from ui.qt_main import popup_backdrop
+from ui import qt_button_icons as icons
 from utils import fx
 
 LEVELS = {
@@ -156,10 +156,16 @@ class _Card(QtWidgets.QWidget):
         self.update()
         super().leaveEvent(e)
 
+    def hideEvent(self, e):
+        self.hover = self.hover_x = False
+        super().hideEvent(e)
+
     def mouseMoveEvent(self, e):
         hx = self._close_rect().adjusted(-4, -4, 4, 4).contains(e.position())
         if hx != self.hover_x:
             self.hover_x = hx
+            if not hx:
+                icons.forget(self)
             self.update()
         super().mouseMoveEvent(e)
 
@@ -180,7 +186,7 @@ class _Card(QtWidgets.QWidget):
         r = float(_u(_RADIUS))
         body = QtGui.QPainterPath()
         body.addRoundedRect(QtCore.QRectF(0.5, 0.5, w - 1.0, h - 1.0), r, r)
-        p.fillPath(body, popup_backdrop.brush(self, bg))
+        p.fillPath(body, QtGui.QColor(bg))
 
         # 左侧等级色条：裁在卡片轮廓里，左侧两个圆角和卡片重合、右边直切
         p.save()
@@ -210,15 +216,7 @@ class _Card(QtWidgets.QWidget):
         # 右侧 ×（悬停时加深）
         c = QtGui.QColor(fg)
         c.setAlphaF(0.95 if self.hover_x else (0.65 if self.hover else 0.45))
-        xp = QtGui.QPen(c)
-        xp.setWidthF(max(1.2, _u(1.7) * 0.8))
-        xp.setCapStyle(QtCore.Qt.RoundCap)
-        p.setPen(xp)
-        cr = self._close_rect()
-        q = _u(3.4)
-        cx, cy = cr.center().x(), cr.center().y()
-        p.drawLine(QtCore.QPointF(cx - q, cy - q), QtCore.QPointF(cx + q, cy + q))
-        p.drawLine(QtCore.QPointF(cx - q, cy + q), QtCore.QPointF(cx + q, cy - q))
+        icons.draw(self, p, "×", self._close_rect(), c, hovered=self.hover_x)
         p.end()
 
 

@@ -67,6 +67,145 @@ class ProjectTests(unittest.TestCase):
                                                             for i in range(count)]))
         self.d.tabs.setCurrentIndex(3)
 
+    def test_project_faq_underlines_questions_but_not_answers_or_config(self):
+        body = self.d.body
+        path = ".minecraft/config/bbm/AI_Improvements.cfg"
+        self.d._received("project", dict(body="### FAQ\n\n<ins>Server only?</ins>\n\nYes.\n\n"
+                                              f"<ins>Where is the config?</ins>\n\n`{path}`"))
+        self.assertEqual(body.toPlainText().splitlines(),
+                         ["FAQ", "Server only?", "Yes.", "Where is the config?", path])
+        self.d.set_theme(LIGHT_THEME)
+        doc = body.document()
+        for question in ("Server only?", "Where is the config?"):
+            self.assertTrue(doc.find(question).charFormat().fontUnderline())
+        self.assertFalse(doc.find("Yes.").charFormat().fontUnderline())
+        self.assertTrue(doc.find(path).charFormat().fontFixedPitch())
+        self.assertFalse(doc.find(path).charFormat().fontUnderline())
+
+    def test_mixed_underlines_keep_styles_and_close_across_code_spans(self):
+        body = self.d.body
+        body.markdown('位置<INS datetime="2025-01-01">**目录** `config`</INS>在这里，'
+                      '<u>查看 [Wiki](https://example.org/wiki)</u>。')
+        self.assertEqual(body.toPlainText(), "位置目录 config在这里，查看 Wiki。")
+        doc = body.document()
+        for word in ("目录", "config", "查看"):
+            self.assertTrue(doc.find(word).charFormat().fontUnderline(), word)
+        self.assertEqual(doc.find("目录").charFormat().fontWeight(), G.QFont.Bold)
+        self.assertTrue(doc.find("config").charFormat().fontFixedPitch())
+        self.assertFalse(doc.find("在这里").charFormat().fontUnderline())
+        self.assertEqual(doc.find("Wiki").charFormat().anchorHref(), "https://example.org/wiki")
+
+    def test_changelog_html_underlines_drop_attributes_and_scripts(self):
+        d = self.d
+        rows = versions(1)
+        rows[0]["changelog"] = ('<p><ins style="color:red">Added</ins> / <u>Changed</u></p>'
+                                '<script>hidden</script><p>After</p>')
+        d.tabs.setCurrentIndex(2)
+        d._received(("versions", 0, d.filters), rows)
+        self.assertEqual(d.log.toPlainText().splitlines(), ["Added / Changed", "After"])
+        doc = d.log.document()
+        for word in ("Added", "Changed"):
+            self.assertTrue(doc.find(word).charFormat().fontUnderline())
+        self.assertNotEqual(doc.find("Added").charFormat().foreground().color(), G.QColor("red"))
+        self.assertFalse(doc.find("After").charFormat().fontUnderline())
+
+    def test_underline_tags_in_examples_are_literal_and_unpaired_tags_do_not_spill(self):
+        body = self.d.body
+        sample = '<ins>demo</ins><u>text</u><img src="' + URL + 'example.png">'
+        body.markdown(f'<ins>Example</ins>\n\n`{sample}`\n\n```html\n{sample}\n```\n\n'
+                      f'    {sample}\n\n</ins>After<ins/>\n\n<u>Unclosed\n\nEnd')
+        self.assertEqual(body.toPlainText().splitlines(),
+                         ["Example", sample, sample, sample, "After", "Unclosed", "End"])
+        self.assertFalse(body.urls)
+        self.assertFalse(body.document().find("End").charFormat().fontUnderline())
+
+    def test_html_heading_does_not_override_markdown_code_or_escapes(self):
+        body = self.d.body
+        body.markdown("<h3>FAQ</h3>\n\n<ins>Question</ins>\n\n"
+                      "`<ins>literal</ins>`\n\n\\<u>escaped\\</u>\n\n"
+                      "~~~html\n<ins>source</ins>\n~~~")
+        self.assertEqual(body.toPlainText().splitlines(),
+                         ["FAQ", "Question", "<ins>literal</ins>", "<u>escaped</u>", "<ins>source</ins>"])
+        doc = body.document()
+        self.assertTrue(doc.find("Question").charFormat().fontUnderline())
+        self.assertTrue(doc.find("literal").charFormat().fontFixedPitch())
+        self.assertFalse(doc.find("escaped").charFormat().fontUnderline())
+
+    def test_mixed_inline_formatting_is_safe_around_headings_links_and_images(self):
+        body = self.d.body
+        url = URL + "badge.png"
+        body.markdown(f'## FAQ\n\n<mark><ins>Press <kbd>Ctrl</kbd></ins></mark>\n\n'
+                      '<strike>Old</strike> <small>New</small>\n\n'
+                      f'<ins>[<img src="{url}">](https://example.org/faq)</ins>\n\n'
+                      '<script><ins>hidden</ins></script>After')
+        self.assertEqual(body.toPlainText().splitlines(), ["FAQ", "Press Ctrl", "Old New", "\ufffc", "After"])
+        doc = body.document()
+        self.assertTrue(doc.find("Ctrl").charFormat().fontFixedPitch())
+        self.assertTrue(doc.find("Ctrl").charFormat().fontUnderline())
+        self.assertTrue(doc.find("Old").charFormat().fontStrikeOut())
+        self.assertFalse(doc.find("After").charFormat().fontUnderline())
+        self.assertEqual(body.urls, (url,))
+        self.assertEqual(next(body.pictures())[1].anchorHref(), "https://example.org/faq")
+
+    def test_mixed_questions_preserve_punctuation_and_link_parameters(self):
+        body = self.d.body
+        url = "https://example.org/wiki?game=1&version=2"
+        body.markdown(f"<h3>FAQ</h3>\r\n\r\n<ins>**Where?**</ins>\r\n\r\n[See here]({url})")
+        self.assertEqual(body.toPlainText().splitlines(), ["FAQ", "Where?", "See here"])
+        question = body.document().find("Where?").charFormat()
+        self.assertTrue(question.fontUnderline())
+        self.assertEqual(question.fontWeight(), G.QFont.Bold)
+        self.assertEqual(body.document().find("See here").charFormat().anchorHref(), url)
+        body.markdown("<h3>FAQ</h3>\n\n<ins>Question?</ins>\n\nAnswer.\n\n    <ins>example</ins>")
+        self.assertEqual(body.toPlainText().splitlines(), ["FAQ", "Question?", "Answer.", "<ins>example</ins>"])
+
+    def test_code_examples_with_nested_backticks_or_missing_fence_keep_source(self):
+        body = self.d.body
+        image = f"![example]({URL}sample.png)"
+        body.markdown("## Details\n\n<ins>Example</ins>\n\n``a ` <ins>raw</ins> ` b``\n\n"
+                      f"<code>{image}</code>\n\n```html\n<ins>literal</ins>\n{image}")
+        self.assertEqual(body.toPlainText().splitlines(),
+                         ["Details", "Example", "a ` <ins>raw</ins> ` b", image, "<ins>literal</ins>", image])
+        self.assertFalse(body.urls)
+        self.assertEqual([f.text() for f in body._fragments() if f.charFormat().fontUnderline()], ["Example"])
+
+    def test_mixed_faq_strips_picture_wrappers_and_comments_but_keeps_code(self):
+        body = self.d.body
+        logo = URL + "logo.png"
+        body.markdown("## FAQ\n\n<!-- draft `notes` ![hidden](" + URL + "draft.png) -->\n\n"
+                      "<ins>What is supported?</ins>\n\n"
+                      "<dl><dt>Client</dt><dd>Required</dd></dl>\n\n"
+                      f'<picture><source srcset="{URL}alternate.png"><img src="{logo}"></picture>\n\n'
+                      "`<!-- example -->`")
+        self.assertEqual(body.toPlainText().splitlines(),
+                         ["FAQ", "What is supported?", "Client", "Required", "\ufffc", "<!-- example -->"])
+        self.assertEqual(body.urls, (logo,))
+        self.assertTrue(body.document().find("What is supported?").charFormat().fontUnderline())
+        body.markdown("## FAQ\n\n<!-- hidden -->\n\nAnswer")
+        self.assertEqual(body.toPlainText().splitlines(), ["FAQ", "Answer"])
+
+    def test_mixed_indented_table_keeps_rows_and_links_without_source(self):
+        body = self.d.body
+        url = "https://example.org/forge?game=mc&region=en&copy=yes"
+        body.markdown("## Versions\n\n<table>\n  <thead>\n    <tr>\n"
+                      "      <th>Game</th>\n      <th>Loader</th>\n    </tr>\n  </thead>\n"
+                      "  <tbody>\n    <tr>\n      <td><ins>1.20.1</ins></td>\n"
+                      f'      <td><a href="{url}">Forge</a></td>\n    </tr>\n  </tbody>\n</table>\nEnd')
+        self.assertEqual(body.toPlainText().splitlines(), ["Versions", "Game · Loader", "1.20.1 · Forge", "End"])
+        self.assertEqual(body.document().find("Forge").charFormat().anchorHref(), url)
+        self.assertTrue(body.document().find("1.20.1").charFormat().fontUnderline())
+        self.assertFalse(body.document().find("End").charFormat().fontUnderline())
+
+    def test_query_names_are_not_html_entities_and_entities_are_not_markdown_syntax(self):
+        body = self.d.body
+        url = "https://example.org/wiki?game=mc&region=zh&copy=1&notebook=2"
+        body.markdown(f"<ins>[Wiki]({url})</ins>\n\n&gt; 1.20 &amp; &lt; 1.21\n\n<code>&lt;key&gt;</code>")
+        self.assertEqual(body.toPlainText().splitlines(), ["Wiki", "> 1.20 & < 1.21", "<key>"])
+        self.assertEqual(body.document().find("Wiki").charFormat().anchorHref(), url)
+        body.markdown(f'<p><a href="{url}&amp;loader=forge">Wiki</a> &amp; &#x4E2D;&#25991;</p>')
+        self.assertEqual(body.toPlainText(), "Wiki & 中文")
+        self.assertEqual(body.document().find("Wiki").charFormat().anchorHref(), url + "&loader=forge")
+
     def test_animated_article_scroll_pause_and_cleanup(self):
         d = self.d
         url = URL + "a.gif"

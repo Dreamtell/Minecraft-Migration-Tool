@@ -30,12 +30,13 @@ if _QT_DIR.is_dir() and str(_QT_DIR) not in sys.path:
 
 from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
+from ui.qt_button_icons import IconToolButton  # noqa: E402
 from ui.qt_frame_anim import FrameAnim  # noqa: E402
 from ui.qt_main import popup_backdrop  # noqa: E402
 from ui.qt_main.grad_button import GradientButton, tk  # noqa: E402
 from ui.qt_main.smooth import SmoothLogText, SmoothScrollArea  # noqa: E402
 from utils.dpi import px  # noqa: E402
-from utils.i18n import trp  # noqa: E402
+from utils.i18n import tr, trp  # noqa: E402
 
 # 弹出 / 收回的参数逐项照抄 Tk precheck_dialog._动画进 / _动画出：
 #   弹出 —— 150ms、OutCubic（Tk 里是 e = 1-(1-k)**3）、从下方 10px 滑到位、透明度 0.02→1
@@ -186,11 +187,16 @@ class _Card(QtWidgets.QDialog):
                           % (self._标题色 or 调色["字"]))
         题.setWordWrap(True)
         head.addWidget(题, 1)
-        叉 = QtWidgets.QLabel("✕", self._head)
+        叉 = IconToolButton(self._head)
+        叉.setText("✕")
+        叉.setAccessibleName(tr("关闭"))
+        叉.setFixedSize(_u(24), _u(24))
+        叉.setAutoRaise(True)
+        叉.setFocusPolicy(QtCore.Qt.NoFocus)
         叉.setFont(_字体(12))
         叉.setCursor(QtCore.Qt.PointingHandCursor)
-        叉.setStyleSheet("color: %s; background: transparent;" % 调色["弱"])
-        叉.mouseReleaseEvent = lambda _e: self._pick(self._last_value())
+        叉.setStyleSheet("color: %s; background: transparent; border: none; padding: 0;" % 调色["弱"])
+        叉.clicked.connect(lambda: self._pick(self._last_value()))
         head.addWidget(叉, 0, QtCore.Qt.AlignTop)
         self._outer.addWidget(self._head)
 

@@ -1,9 +1,8 @@
 # 崩溃分析模块（core/crash_analyser）集成说明
 
 > 来源：Crash Assistant（Java，仓库 `Crash-Assistant-app-common-config`）的业务逻辑移植，并扩展本工具内置的离线规则库与实例静态健康扫描。
-> 当前状态（2026-12-10）：core 内核 + hs_err 解析 + 通用崩溃报告/原生崩溃摘要（`report_parser.py`）+ 实例静态健康扫描（`mod_health.py`）+ **24 条内置离线扩展规则（`rules/extended.py`）** + **大白话离线解读引擎（`plain_guide.py`）** + mod 快照 + 中英消息 + **Qt 诊断页**（含大白话总览卡、三态展示切换 `大白话+专业 / 仅大白话 / 仅专业详情`、纯文本报告复制、`.log.gz` 读取与多日志自动收集）均已落地；
-> 规则集已扩展至 **79 条生效规则**（原版 55 条 + 内置离线扩展 24 条）+ **5 项实例静态健康检查**，全部配套中英文大白话解读。
-> 更新：2026-12-10（原 2026-12-08）
+> Qt 诊断窗按最近一次运行筛选证据，支持手选历史文件、三种阅读模式与复制纯文本报告。
+> 现有 **88 条生效规则**（55 条移植规则和 33 条离线扩展）及 **5 项实例静态检查**。结论和大白话解读均支持中英文。
 
 ## 1. 为什么这样切
 
@@ -15,7 +14,8 @@
 ────────────────────            ─────────────────────────────
 common_config：收集启动上下文      core/crash_analyser/
    ↓ context.json（可选）            ├─ context.py   运行上下文（无 context.json 时从实例目录推断）
-                                   ├─ logs.py      日志收集 + 正则检查
+                                   ├─ logs.py      文件识别、首尾读取和正则检查
+                                   ├─ selection.py 按一次运行筛选诊断证据
 app：规则匹配 + mod 差分 ────────→  ├─ modlist.py   modlist.txt 解析/写出
                                    ├─ versions.py  Maven 语义版本比较
                                    └─ regex_compat.py / java_compat.py
@@ -42,9 +42,7 @@ app：规则匹配 + mod 差分 ────────→  ├─ modlist.py  
   两者在普通版本号上一致，在 `sp` 这类限定词上**有意不同**，
   对账用例见 `tools/test_crash_core.py::VersionCrossCheckTests`。
   要统一得先拿真实 mod 语料跑一遍差异，不要在顺手改的时候动它。
-- **不碰 UI / 不 import Qt**：与 `core/` 其它模块一致；文案保持英文原文，
-  翻译留给 `utils/i18n.py`（和 `core/` 里 `tr`/`trp` 的用法不冲突，因为这里暂时没有面向用户的句子）。
-- **不联网**：日志上传、mod 在线查询是后续独立模块。
+- 核心层不依赖 Qt，也不联网。规则与大白话解读各自维护中英文。界面文案由 `utils/i18n.py` 维护。
 - **新增配置键**（如果 UI 阶段需要）必须同时写进 `ui/main_window.py::save_config()`，
   否则会被下一次保存抹掉。
 
@@ -65,29 +63,30 @@ app：规则匹配 + mod 差分 ────────→  ├─ modlist.py  
 
 ## 5. 当前状态
 
-已完成：
+结果栏「一键复制」或 `Ctrl+Shift+C` 复制完整纯文本报告（环境、实际采用的日志、总览和各条解读），不附上原始日志全文。总览和单条卡片可只复制当前阅读模式的内容。分析期间清空旧报告并禁用整份复制，写入结果由独立提示反馈。回归：`python tools/run_all.py qt_crash_page`。
 
-- 版本比较、modlist 解析/写出、日志对象与正则检查、运行上下文推断
-- **规则引擎**：`analyser.py`（catalog + overrides → Findings，按优先级去重排序）
-- **hs_err 解析**：`hs_err_parser.py`（Problematic frame / 页文件）
-- **大白话离线解读**：`plain_guide.py` 为全部 79 条规则、5 项静态健康扫描及通用崩溃报告/原生崩溃摘要提供通俗解读（通俗标题、一句话原因、重点检查的 `.jar`/`.toml` 文件、分步操作建议），支持中英文并生成顶部「💡 大白话总览（先看这里）」速览卡；Qt 诊断窗提供 `both`（大白话 + 专业，默认）/ `plain`（仅大白话）/ `tech`（仅专业详情）三态实时切换，复制报告也会同步输出大白话速览与明细。
-- **Qt 诊断页**（2026-11-29 起，2026-12-10 增强）：`ui/qt_main/crash_page.py` 独立窗口
-  （顶栏「🩺 崩溃诊断」+ 源路径卡里的「诊断这个实例的崩溃 ›」，非模态单例）；
-  支持直接分析整合包实例目录、`crash-reports` / `crash-report` / `logs` 文件夹，以及通过「➕ 添加文件」或**拖拽文件/文件夹进窗口**自选分析目标（自动按文件名与内容推断 `LogType`，并尽量反推所属实例的 `mods/`）；
-  后台 QThread 跑日志收集 + 可选 `load_mods` / `diff_and_update` + `analyse(language=界面语言)` → 结论卡片（标题 / RichText 正文 / 相关日志）；
-  空状态分开提示，状态行如实写「K 条规则未启用」。
-- **规则集：60 条里 55 条已移植**，5 条明确跳过（原因见 `rules/__init__.py::NOT_PORTED`）
-- 测试：`tools/test_crash_core.py`、`tools/test_crash_rules.py`、
-  `tools/test_crash_mixin.py`、`tools/test_crash_mods.py`、
-  `tools/test_crash_i18n.py`、`tools/test_qt_crash_page.py`，
-  `python tools/run_all.py crash` 全过
-- 注意：`collect_logs()` 默认只收集 `latest.log` / `crash-reports/` / `hs_err_pid*.log`，
-  故 55 条已移植规则里仅监听 `STDERR_STREAM` / `LAUNCHER_LOG` / `WIN_EVENT` 的 3 条
-  （`FerriteCoreNeighborTable`、`PhysX_64`、`WasClosedByWindows`）需由外部传入对应 `LogType` 才会触发。
+### 从目录定位到一次运行
+
+`ui/qt_main/crash_page.py` 的 `CrashWorker` 优先启动独立进程，不能启动时在后台线程回退。两条路径共用 `runner.run_analysis_payload()`。它先调用 `selection.select_logs()`，再把选中的日志交给 `from_logs()` 推断环境。直接调用 `collect_logs()`、`collect_custom_logs()` 或 `from_instance_dir()` 仍能枚举历史文件。
+
+- 一个目录取一组证据。识别实例及其 `.minecraft` 布局、直接提供的 `logs`、`crash-reports` 或 `crash-report`，以及散放常见日志的目录。先读取目录项和时间，历史报告无须逐份打开。
+- 优先使用运行日志明确记录的报告名，只配对已发现的文件。其余按报告名时间或修改时间判断。常规关联窗口为 120 秒，启动时钟、游戏版本和正常退出标记用于排除前一次启动。日期和时钟都可能因复制或系统设置而失真，需要精确指定时可手选文件。
+- 每个目录至多选一份主报告（游戏崩溃、JVM 原生错误或断连报告），按需补充同次运行日志。已有明确故障时跳过重复的 debug.log。结合启动器错误识别游戏日志生成前的失败。仅在存在相关脚本线索或缺少主日志时补一份脚本日志。压缩的 latest.log.gz / debug.log.gz 可作为同名当前日志使用，优先未压缩版本。仅当缺少运行日志、报告和启动器日志时才回退至轮换归档。按文件名中的日期和数字序号选择最近的可读归档，不与单独轮换的 debug 归档混用。
+- 有自选项时，路径框不再额外提供日志或模组。每个手选目录独立筛选，手选文件按路径去重，不按时间过滤或拆分启动。多个自选项按列表序号标识并分别推断环境、执行规则、去重和生成摘要，避免同名文件互相覆盖。自动识别到正常退出时，跳过本次运行的可恢复错误。选入不同实例时不共用模组快照。
+- 自动模式每份日志最多取约 1 MiB，手选文件约 8 MiB。超过上限保留首尾，报告偏重头部，运行日志偏重尾部。普通文件跳过中段，gzip 流式解压，超过 64 MiB 或损坏会记为不可读。若关键异常只在中段，可单独截取相关片段后手选。
+- 返回值 `selection.sources` 记录文件名、输入序号、选择原因、是否截取、是否仅用最后一次启动及停止标记。`ignored` 记录未入选候选数，`unreadable` 记录读取失败数。Qt 在结果标题旁显示摘要，悬停或复制报告可看完整列表。
+
+### 诊断结论
+
+- 目录自动选出的运行日志先提取游戏、Java 和加载器信息。出现明确的未捕获异常提示且紧随异常与堆栈时，规则只分析最后一次致命异常之后的片段，避免启动阶段已恢复的错误盖过根因。缺少完整调用栈、手选文件、独立报告都保留原样本。
+- `analyser.py` 执行规则并去重。`runner.py` 区分直接命中、报告摘要、补充线索和静态风险。总览避免把外层入口异常与同一日志里的具体原因重复列出。当前实例的损坏 JAR、加载器混装等检查单独标明。
+- `rules/extended.py` 增补主类缺失、运行时缺类、依赖版本表、调用栈溢出、原生库加载、原生线程不足、堆外缓冲区不足、元空间不足与 JVM 堆预留失败。内存建议按类型区分。
+- `report_parser.py` 支持现代 Java 堆栈中的模块与类加载器前缀。日志异常摘要沿同一条调用链找最深原因。`plain_guide.py` 为规则、静态检查和摘要提供中英文解释。
+- Qt 结果卡支持大白话、专业详情或两者并列。执行 `python tools/run_all.py crash` 可覆盖筛选、规则、快照、语言和界面。筛选边界见 `tools/test_crash_selection.py`，视口与复制回归见 `tools/test_qt_crash_page.py`。
 
 ### 规则怎么组织的
 
-规则**不是手抄的**，是从上游 Java 源码生成的：
+上游规则目录由 Java 源码生成。内置扩展独立注册在 `rules/extended.py`。
 
 ```
 _dctest/_build_catalog.py  ──→  core/crash_analyser/rules/catalog.json
@@ -97,7 +96,7 @@ _dctest/_build_catalog.py  ──→  core/crash_analyser/rules/catalog.json
 
 - `catalog.json`：60 条规则的元数据；`patterns` 已做过 Java 字符串转义解码。
 - `messages_en.json`：规则引用的英文原文（含 `$LANG.x$` 嵌套引用，生成时一并带出）。
-- `overrides.py`：**51 条**有自定义 `matches` 的规则在这里逐条翻译；键是 Java 类名。
+- `overrides.py` 包含移植规则的自定义 `matches` 和本地兼容处理，键是 Java 类名。
 - 引擎默认行为 = 用 `regex_compat.compile_java("|".join(patterns))` 搜全文，
   等价 Java 的 `RegexChecker`。
 
@@ -120,7 +119,7 @@ _dctest/_build_catalog.py  ──→  core/crash_analyser/rules/catalog.json
 - `mods.py::load_mods(instance_dir)`：优先读实例根的 `modlist.txt`（含 mixin 配置 / jar-in-jar），
   缺失时扫 `mods/*.jar` 元数据（复用 `core/scanner.get_mod_metadata`），mixin 配置用
   jar 顶层 `*.mixins.json` 兜底。
-- `snapshots.py`：每次诊断留一份 mod 快照到 `Path(CONFIG_FILE).parent / "crash_snapshots"`，
+- `snapshots.py` 在能确定所属实例且存在 `mods/` 时留一份 mod 快照到 `Path(CONFIG_FILE).parent / "crash_snapshots"`，
   下次对比得到 `ModDiff(added / removed / updated)`。首次运行没有上一份快照 → 差分为空
   （否则第一次点诊断会把三条组合规则全炸出来）。
 - 依赖差分的规则（AzureLib / EpicFight / Create6）在没有快照信息时**放行**、
@@ -168,13 +167,13 @@ findings = analyse(ctx.logs, ctx, language="en")  # 显式指定
 - 缺键回退英文，再缺回退调用方给的默认值；`tools/test_crash_i18n.py` 会逐键检查中文是否齐全。
 
 ⚠ 消息里仍是 HTML（`<strong>`、`<span style=color>`）。Qt 的 `QLabel` 富文本可以直接吃；
-Tk 侧将来要用的话需要先剥标签（core 里暂不提供，避免把展示格式写死）。
+复制时只移除展示格式，保留换行和 `<init>` 等堆栈内容。
 
 ## 6. 下一步
 
 1. **动作按钮**：`Finding.actions` 的 `find_missing_class` / `search_mods`
    接到现有"依赖分析""在 mods 里搜索"能力上。
-   ⚠ 目前 **Tk / Qt 两个界面都没有落点**：`crash_page.ACTION_HANDLERS` 为空时卡片
+   ⚠ 目前 **诊断窗口尚未注册处理器**：`crash_page.ACTION_HANDLERS` 为空时卡片
    不画按钮（不造假的按钮）。缺的能力是「按类名找 jar」和「按 mod 名搜索」；
    Qt 诊断页已留注册点 `kind -> handler(窗口, action_dict)`，接上哪个就长哪个按钮。
 2. **脚本规则**：`ScriptedAnalysis` 依赖 JEXL，单独决策（内嵌 JVM / 受限 AST / 不支持）。

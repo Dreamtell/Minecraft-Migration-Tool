@@ -290,9 +290,27 @@ class MessageDockTests(unittest.TestCase):
         self.assertFalse(cache.isEnabled())
         self.assertIsNone(cache.pix)
 
-    def test_drawer_eases_both_edges_and_limits_long_frame_jump(self):
+    def test_first_open_lays_out_long_history_once_and_follows_latest(self):
         from unittest.mock import patch
-        with patch("utils.anim.refresh_hz", return_value=144):
+        from ui.qt_main import messages
+        for i in range(80):
+            self.w._msg_store.add(str(i) + " 很长的消息正文" * 16)
+        with patch.object(messages, "_分组", wraps=messages._分组) as group:
+            dock = self.open_dock()
+            self.assertEqual(group.call_count, 1)
+        bar = dock.list.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 0)
+        self.assertEqual(bar.value(), bar.maximum())
+        self.assertEqual(dock.list.verticalScrollBarPolicy(), QtCore.Qt.ScrollBarAsNeeded)
+        self.assertEqual(len(dock.delegate._wrap_cache), dock.list.count())
+        dock.search.setText("79 很长")
+        pump(20)
+        self.assertEqual(dock.list.count(), 1)
+        self.assertFalse(bar.isVisible())
+
+    def test_drawer_opens_promptly_and_limits_long_frame_jump(self):
+        from unittest.mock import patch
+        with patch("utils.anim.refresh_hz", return_value=144), patch("utils.fx.anim_scale", return_value=1.4):
             self.w.toggle_message_center()
             dock = self.w._msg_dock
             anim = dock._slide_anim
@@ -302,12 +320,19 @@ class MessageDockTests(unittest.TestCase):
                 width = dock.widget().width()
                 anim.setCurrentTime(anim.duration() // 10)
                 origin = 0 if closing else width
-                self.assertLess(abs(dock.panel.x() - origin), width * 0.05)
-                anim.setCurrentTime(anim.duration() // 3)
+                self.assertLessEqual(anim.duration(), 115 if closing else 135)
+                if closing:
+                    self.assertLess(dock.panel.x(), width * 0.05)
+                else:
+                    self.assertGreater(width - dock.panel.x(), width * 0.15)
+                    self.assertLess(width - dock.panel.x(), width * 0.3)
+                anim.setCurrentTime(anim.duration() // 2)
+                if not closing:
+                    self.assertLess(dock.panel.x(), width * 0.30)
                 before = dock.panel.x()
                 anim._t0 -= 0.095
                 anim._step()
-                self.assertLess(abs(dock.panel.x() - before), width * 0.16)
+                self.assertLess(abs(dock.panel.x() - before), width * 0.25)
                 self.assertGreater(abs(dock.panel.x() - before), 0)
                 anim.setCurrentTime(anim.duration() * 9 // 10)
                 self.assertLess(abs(dock.panel.x() - (width - origin)), width * 0.05)

@@ -1,4 +1,4 @@
-"""Qt main window fallback: once PySide6 is loaded, never build Tk() in the same process."""
+"""Qt 唯一启动路径：重启交接、兼容旧设置、依赖缺失时安全退出。"""
 import os
 import sys
 import tempfile
@@ -28,15 +28,15 @@ class _Exit(Exception):
     pass
 
 
-class QtFallbackTests(unittest.TestCase):
-    def test_restart_forces_tk_and_waits_for_lock_handoff(self):
-        with mock.patch.object(sys, "argv", ["app.py", "--qt-host", "--wait-for-instance"]), \
+class QtStartupTests(unittest.TestCase):
+    def test_restart_passes_one_handoff_flag(self):
+        with mock.patch.object(sys, "argv", ["app.py", "--wait-for-instance"]), \
                 mock.patch("subprocess.Popen") as popen, \
                 mock.patch.object(app.os, "_exit", side_effect=_Exit):
             with self.assertRaises(_Exit):
-                app._重启为纯Tk进程()
+                app._重启Qt进程()
         self.assertEqual(popen.call_count, 1)
-        self.assertEqual(popen.call_args.kwargs["env"]["MCTOOL_MAIN"], "tk")
+        self.assertNotIn("env", popen.call_args.kwargs)
         self.assertEqual(popen.call_args.args[0], [
             sys.executable, os.path.abspath("app.py"), app._RESTART_FLAG])
 
@@ -98,13 +98,30 @@ class QtFallbackTests(unittest.TestCase):
         self.assertIn("denied", warning.call_args.args[1])
         gui.assert_not_called()
 
-    def test_env_tk_overrides_qt_backend(self):
-        Path(os.environ["MCTOOL_CONFIG"]).write_text(
-            '{"language":"zh","main_window_backend":"qt"}', encoding="utf-8")
-        with mock.patch.dict(os.environ, {"MCTOOL_MAIN": "tk"}):
-            self.assertFalse(app._想用Qt主界面())
-        with mock.patch.dict(os.environ, {"MCTOOL_MAIN": ""}):
-            self.assertTrue(app._想用Qt主界面())
+    def test_obsolete_settings_cannot_switch_away_from_qt(self):
+        Path(_CFG_PATH).write_text(
+            '{"language":"zh","main_window_backend":"tk","qt_enabled":false}', encoding="utf-8")
+        instance = object()
+        with mock.patch.dict(os.environ, {"MCTOOL_MAIN": "tk"}), \
+                mock.patch("ui.qt_main.app_qt.run", return_value=0) as run, \
+                mock.patch("subprocess.Popen") as child, self.assertRaises(SystemExit) as result:
+            app._运行主界面(instance)
+        self.assertEqual(result.exception.code, 0)
+        self.assertIs(run.call_args.kwargs["instance"], instance)
+        self.assertIs(run.call_args.kwargs["restart_app"], app._重启Qt进程)
+        child.assert_not_called()
+        self.assertNotIn("tkinter", sys.modules)
+
+    def test_missing_qt_reports_failure_once_without_relaunch(self):
+        with mock.patch.dict(sys.modules, {"ui.qt_main.app_qt": None}), \
+                mock.patch.object(app, "trace_exc"), mock.patch.object(app, "_启动报错") as warn, \
+                mock.patch("subprocess.Popen") as child, self.assertRaises(SystemExit) as result:
+            app._运行主界面(object())
+        self.assertEqual(result.exception.code, 1)
+        warn.assert_called_once()
+        self.assertIn("requirements.txt", warn.call_args.args[0])
+        child.assert_not_called()
+        self.assertNotIn("tkinter", sys.modules)
 
 
 if __name__ == "__main__":

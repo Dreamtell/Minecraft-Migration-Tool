@@ -2,7 +2,7 @@
 # core/crash_analyser/rules/extended.py
 """本工具内置的扩展崩溃诊断规则库（纯离线、自带中英文、不依赖上游 catalog.json）。
 
-覆盖 Crash Assistant 原始 55 条规则未覆盖、但实际游玩整合包/迁移后极高频出现的 24 类典型崩溃：
+覆盖 Crash Assistant 原始 55 条规则未覆盖、但实际游玩整合包/迁移后极高频出现的 33 类典型崩溃：
   1. FabricDependencyError        — Fabric / Quilt 依赖缺失或版本冲突（原版规则仅覆盖 Forge/NeoForge！）
   2. FabricModEntrypointError     — Fabric 入口点（main/client/server/preLaunch）加载崩溃
   3. ClientOnlyModOnServer        — 在专用服务端误装了纯客户端模组（Dist.CLIENT / Invalid dist）
@@ -27,16 +27,20 @@
   22. ModEventBusError            — Forge/NeoForge 模组事件总线注册或初始化异常
   23. KubeJsScriptError           — KubeJS 脚本运行/语法报错（含 logs/kubejs/*.log）
   24. CraftTweakerScriptError     — CraftTweaker ZenScript 报错（含 logs/crafttweaker.log）
+  25–32. 缺失类、加载器依赖链、调用栈溢出、原生库链接和 4 类特殊内存错误
+  33. MissingLaunchClass         — Java 未找到启动主类（游戏或加载器安装不完整、启动配置错误）
 
-所有规则通过 `build_extended_rules(language)` 返回标准 `Rule` 对象（或由 `analyser.py` 统一挂载），
+所有规则由 `analyser.py` 的 `build_rules()` 统一挂载，
 日志摘录全部经过 `html.escape(..., quote=False)`，兼容 Qt QLabel RichText。
 """
 
 import html
 import re
+from collections import Counter
 
 from .. import module_finder
 from ..logs import LogType
+from ..report_parser import extract_stack_mods
 from . import current_language
 
 _ALL_TEXT_LOGS = (
@@ -91,6 +95,8 @@ _FABRIC_DEP_MARKERS = (
 
 
 def _match_fabric_dependency(rule, log, ctx):
+    if not any(marker in _text(log) for marker in _FABRIC_DEP_MARKERS):
+        return False
     lines = _lines(log)
     start = -1
     for i, line in enumerate(lines):
@@ -1148,12 +1154,193 @@ def _match_crafttweaker_log(rule, log, ctx):
     return True
 
 
+# 强特征诊断：优先使用异常链和加载器明确列出的依赖，不从类名前缀猜模组。
+def _diagnosis(rule, evidence, zh, en):
+    rule.message = "<strong>$LOG_FILENAME$</strong>\n<code>%s</code>\n%s" % (
+        _esc(evidence), zh if _zh() else en)
+    return True
+
+
+_LAUNCH_CLASS = re.compile(
+    r"(?:Could not find or load main class|找不到或无法加载主类)\s+"
+    r"([a-zA-Z_$][\w$]*(?:[./][\w$]+)+)(?=\s|$)")
+
+
+def _match_launch_class(rule, log, ctx):
+    match = _LAUNCH_CLASS.search(_text(log))
+    if not match:
+        return False
+    return _diagnosis(rule, match[1].replace("/", "."),
+        "Java 无法加载启动主类。先核对所选游戏版本和加载器，再用启动器修复对应版本的游戏文件与依赖库。"
+        "使用自定义启动脚本时，请检查主类名称和 classpath。",
+        "Java cannot load the main class. Verify the game and loader profile and repair its game files "
+        "and libraries. For a custom launch script, check the main class and classpath.")
+
+
+_MISSING_CLASS = re.compile(
+    r"^(?:Caused by: |Exception message: |Exception in thread \"[^\"]+\" )?"
+    r"java\.lang\.(NoClassDefFoundError|ClassNotFoundException): "
+    r"([A-Za-z_$][\w$]*(?:[./][\w$]+)+)(?:\s|$)"
+)
+
+
+def _match_missing_class(rule, log, ctx):
+    if "NoClassDefFoundError:" not in _text(log) and "ClassNotFoundException:" not in _text(log):
+        return False
+    lines = _lines(log)
+    for i in range(len(lines) - 1, -1, -1):
+        line = lines[i].strip()
+        m = _MISSING_CLASS.match(line.split("]: ", 1)[-1])
+        if not m:
+            continue
+        header = next((s for s in reversed(lines[max(i - 24, 0):i + 1]) if "]: " in s), "")
+        if any(level in header for level in ("/WARN]", "/DEBUG]", "/TRACE]")):
+            continue
+        frames = []
+        for frame in lines[i + 1:i + 25]:
+            frame = frame.split("]: ", 1)[-1]
+            if not frame.lstrip().startswith("at "):
+                break
+            frames.append(frame)
+        # 可选联动常主动探测 ClassNotFoundException，单独出现不算崩溃。
+        if m[1] == "ClassNotFoundException" and not frames and "Caused by:" not in line:
+            continue
+        name = m[2].replace("/", ".")
+        if name.startswith(("java.", "javax.", "jdk.", "sun.")):
+            continue
+        if m[1] == "ClassNotFoundException" and any(
+                "NoClassDefFoundError: " + name in s.replace("/", ".") for s in lines[max(0, i - 60):i]):
+            continue  # 外层 NoClassDefFoundError 才有真正的调用方
+        evidence = m[1] + ": " + name
+        mods = extract_stack_mods(frames, limit=1)
+        if mods:
+            label, frame = mods[0]
+            jar = next((m.jar_name for m in ctx.mods if m.mod_id == label), label)
+            evidence += ("\n调用位置：" if _zh() else "\nCaller: ") + jar + " · " + frame
+        return _diagnosis(rule, evidence,
+            "运行时找不到这个类。先核对调用方要求的前置、游戏版本和加载器。调用位置不是缺失库的名字。",
+            "Class unavailable at runtime. Check the caller's dependencies, game version and loader. "
+            "The caller is not necessarily the missing library.")
+    return False
+
+
+_REQUIREMENT = re.compile(
+    r"^(?:Failure message:\s*)?(?:-\s*)?Mod\s+(.{1,100}?)\s+(?:requires|depends on)\s+(.{1,240})$", re.I)
+
+
+_DEPENDENCY_ROW = re.compile(
+    r"Mod ID:\s*'([\w.-]+)',\s*Requested by:\s*'([\w.-]+)',\s*"
+    r"Expected range:\s*'([^'\r\n]{1,160})',\s*Actual version:\s*'([^'\r\n]{1,160})'", re.I)
+
+
+def _match_mod_requirements(rule, log, ctx):
+    text = _text(log)
+    if not any(m in text for m in ("Failure message:", "ModLoadingException", "Requested by:")):
+        return False
+    rows = []
+    lines = _lines(log)
+    for i, line in enumerate(lines):
+        if "/DEBUG]" in line or "/TRACE]" in line:
+            continue
+        dependency = _DEPENDENCY_ROW.search(line)
+        if dependency:
+            # Forge 依赖表在用户粘贴的局部日志中经常缺失启动器和版本头。
+            name, owner, required, actual = dependency.groups()
+            row = "%s → %s %s" % (owner, name, required)
+            row += ("\n实际版本：" if _zh() else "\nInstalled: ") + actual
+        else:
+            candidate = line.split("]: ", 1)[-1].split("ModLoadingException: ", 1)[-1].strip()
+            match = _REQUIREMENT.match(candidate)
+            if not match or not ("Failure message:" in line or "ModLoadingException" in text):
+                continue
+            row = match[1] + " → " + match[2]
+            if i + 1 < len(lines) and lines[i + 1].strip().startswith("Currently,"):
+                row += "\n" + lines[i + 1].strip()[:240]
+        if row not in rows:
+            rows.append(row)
+        if len(rows) == 6:
+            break
+    if not rows:
+        return False
+    return _diagnosis(rule, "\n".join(rows),
+        "左侧是提出要求的模组，右侧是所需组件及版本。[MISSING] 表示未安装。先补齐缺失项，再核对版本范围。",
+        "Left: requesting mod. Right: required component and version. Check the installed version "
+        "and install the matching build.")
+
+
+def _match_stack_overflow(rule, log, ctx):
+    text = _text(log)
+    marker = "java.lang.StackOverflowError"
+    if marker not in text:
+        return False
+    calls = Counter()
+    for line in text.rsplit(marker, 1)[1][:128 * 1024].splitlines()[1:]:
+        if not line.lstrip().startswith("at "):
+            break
+        method = line.strip()[3:].partition("(")[0]
+        calls[method[:180]] += 1
+    evidence = [marker]
+    for call, count in calls.most_common(3):
+        if count >= 3:
+            evidence.append("%s × %d" % (call, count))
+    return _diagnosis(rule, "\n".join(evidence),
+        "调用栈耗尽，不是 Java 堆内存不足。查看反复出现的方法，检查对应模组、脚本或循环引用。",
+        "The call stack was exhausted, not the Java heap. Check repeated methods, scripts and circular references.")
+
+
+def _match_native_link(rule, log, ctx):
+    text = _text(log)
+    marker = "java.lang.UnsatisfiedLinkError:"
+    if marker not in text:
+        return False
+    detail = text.rsplit(marker, 1)[1].split("\n", 1)[0][:500]
+    lib = re.search(r"[\w.-]+\.(?:dll|dylib|so(?:\.\d+)*)\b|no [\w.-]+ in java.library.path", detail, re.I)
+    return _diagnosis(rule, marker.rstrip(":") + (" " + lib[0] if lib else ""),
+        "系统原生库加载或链接失败。检查 Java 与系统的架构是否一致，再用启动器校验运行库和 natives，"
+        "不要单独下载来历不明的 DLL。",
+        "Native library link failed. Verify the Java/OS architecture and repair libraries and natives "
+        "through the launcher rather than downloading individual binaries.")
+
+
+# 下列 OOM 不能套用「加大 -Xmx」。只返回命中的诊断短语，不回显启动器命令行。
+_MEMORY_ERRORS = {
+    "NativeThreadExhausted": (
+        r"java\.lang\.OutOfMemoryError: unable to create (?:new )?native thread",
+        "系统无法创建线程。检查模组线程池、进程资源限制及系统剩余内存。",
+        "The OS could not start another thread. Check thread pools, process limits and available memory."),
+    "DirectBufferExhausted": (
+        r"java\.lang\.OutOfMemoryError: (?:Direct buffer memory|Cannot reserve \d+ bytes of direct buffer memory)",
+        "堆外缓冲区分配失败。检查 MaxDirectMemorySize 和系统可用内存，保留堆外余量。",
+        "Direct buffer allocation failed. Check MaxDirectMemorySize and leave memory outside the heap."),
+    "MetaspaceExhausted": (
+        r"java\.lang\.OutOfMemoryError: (?:Metaspace|Compressed class space)",
+        "类元数据空间耗尽。检查是否限制了 MaxMetaspaceSize 或 CompressedClassSpaceSize。",
+        "Class metadata space ran out. Check MaxMetaspaceSize and CompressedClassSpaceSize."),
+    "HeapReservationFailed": (
+        r"Could not reserve enough space for (?:\d+\w* )?object heap|"
+        r"Initial heap size set to a larger value than the maximum heap size",
+        "JVM 在启动前就无法预留堆空间。检查 -Xms 不高于 -Xmx，核对 Java 位数并降低过高的分配。",
+        "The JVM could not reserve the heap at startup. Check -Xms ≤ -Xmx, Java bitness and the heap limit."),
+}
+
+
+def non_heap_oom(text):
+    return any(re.search(pattern, text, re.I) for name, (pattern, _, _) in _MEMORY_ERRORS.items()
+               if name != "HeapReservationFailed")
+
+
+def _match_memory_limit(rule, log, ctx):
+    pattern, zh, en = _MEMORY_ERRORS[rule.name]
+    match = re.search(pattern, _text(log), re.I)
+    return bool(match) and _diagnosis(rule, match[0], zh, en)
+
+
 # 扩展规则注册表：[(name, log_types, priority, conflicting, matcher), ...]
 EXTENDED_SPECS = (
     ("FabricDependencyError", _LOG_AND_CRASH, 900, (), _match_fabric_dependency),
     ("FabricModEntrypointError", _LOG_AND_CRASH, 650, ("McdaMcdwVsClumps",), _match_fabric_entrypoint),
     ("ClientOnlyModOnServer", _LOG_AND_CRASH, 800, (), _match_client_mod_on_server),
-    ("InvalidJvmArgument", _ALL_TEXT_LOGS, 1200, (), _match_invalid_jvm_arg),
+    ("InvalidJvmArgument", _ALL_TEXT_LOGS, 1200, ("HeapReservationFailed",), _match_invalid_jvm_arg),
     ("OpenGLContextCreationFailed", _ALL_TEXT_LOGS, 900, (), _match_opengl_context),
     ("OpenGLOutOfMemory", _LOG_AND_CRASH, 700, (), _match_opengl_oom),
     ("ShaderCompileError", _LOG_AND_CRASH, 600, (), _match_shader_compile),
@@ -1174,6 +1361,16 @@ EXTENDED_SPECS = (
     ("ModEventBusError", _LOG_AND_CRASH, 250, ("FabricModEntrypointError", "MissingUnsupportedDependencies", "FabricDependencyError"), _match_mod_event_bus),
     ("KubeJsScriptError", (LogType.KUBE_JS,), 200, (), _match_kubejs_script_log),
     ("CraftTweakerScriptError", (LogType.CRAFT_TWEAKER,), 200, (), _match_crafttweaker_log),
+    ("MissingLaunchClass", _ALL_TEXT_LOGS, 1100, ("UnsupportedClassVersion",), _match_launch_class),
+    ("MissingRuntimeClass", _ALL_TEXT_LOGS, 850, (
+        "MissingLaunchClass", "UnsupportedClassVersion",
+        "MixinApply", "FabricDependencyError", "MissingUnsupportedDependencies", "ModRequirements",
+        "ClientOnlyModOnServer", "Create6Addons", "AzureLibAddons", "EpicFightAddons",
+    ), _match_missing_class),
+    ("ModRequirements", _LOG_AND_CRASH, 950, ("MissingUnsupportedDependencies", "FabricDependencyError"), _match_mod_requirements),
+    ("StackOverflow", _ALL_TEXT_LOGS, 850, (), _match_stack_overflow),
+    ("NativeLibraryLink", _ALL_TEXT_LOGS, 900, ("JnaPermissionIssue",), _match_native_link),
+    *((name, _ALL_TEXT_LOGS, 1100, (), _match_memory_limit) for name in _MEMORY_ERRORS),
 )
 
 EXTENDED_OVERRIDES = {name: fn for name, _lt, _p, _c, fn in EXTENDED_SPECS}

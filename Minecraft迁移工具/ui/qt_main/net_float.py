@@ -4,7 +4,7 @@
 Tk 版(ui/net_float.py,1900 行)大半篇幅在对付 Tk 没有真透明:手写 UpdateLayeredWindow、
 自己算拖动、自己判断前台、贴边收纳全靠轮询。Qt 有 WA_TranslucentBackground 和
 Qt.Tool(从属窗口),这些都不用再手写:
-  · 圆形 + 抗锯齿边 + 阴影:QPainter 直接画,背景真透明
+  · 双平台状态弧 + 独立数字与单位区:QPainter 原生像素缓存,四角透明
   · 从属于主窗口(Qt.Tool + parent):主窗口最小化时系统自动带着隐藏,
     不会压住别的程序(不需要 -topmost)
   · 位置存「相对主窗口客户区左上角的偏移」,主窗口移动/缩放时跟着走、夹在窗口范围内
@@ -28,18 +28,19 @@ from utils import fx  # noqa: E402
 from ui import mw_net
 from ui.qt_frame_anim import FrameTimer, draw_slide
 from ui.qt_main import popup_backdrop
+from ui.qt_main.bottom_bar import platform_status
+from ui.qt_main.look import is_dark
 from ui.qt_main.dialog_style import set_muted_label
 from ui.qt_win import fit_window
 from ui.qt_scenery import Scenery
 from utils.i18n import tr, trp  # noqa: E402
 
-# 状态 → (底色, 环色, 悬停环色);取自 Tk 版 ui/net_float.py 的 _GOOD_* / _BAD_*
-_COLORS = {
-    "ok":      ((24, 55, 32), (67, 160, 71), (102, 187, 106)),
-    "warn":    ((60, 46, 16), (255, 160, 0), (255, 183, 77)),
-    "fail":    ((58, 24, 24), (229, 57, 53), (239, 83, 80)),
-    "unknown": ((38, 50, 56), (120, 144, 156), (144, 164, 174)),
-}
+# 两段弧按 mw_net.hosts() 的固定顺序排列，不以耗时或探测返回顺序换边。
+# 底盘不取壁纸像素，明暗视频帧切换时读数仍有固定对比度。
+_LIGHT = dict(top="#ffffff", bottom="#edf3fa", rim="#bccbdc", ink="#152940",
+              ok="#007d61", warn="#ad5406", fail="#cc3b51", unknown="#75879f")
+_DARK = dict(top="#29384e", bottom="#131c2b", rim="#495a71", ink="#f5f9ff",
+             ok="#53e6c0", warn="#ffbe62", fail="#ff798a", unknown="#9bacc4")
 _STALE_S = 2 * mw_net.INTERVAL_MS / 1000.0
 _MARGIN = 6          # 圆外留给阴影的边
 _DRAG_START = 4      # 按下后移动超过这么多像素才算拖动(否则算点击)
@@ -60,22 +61,26 @@ def _ease_out(t):
 
 
 class NetFloat(QtWidgets.QWidget):
-    """主窗口上的圆形网络浮标。clicked:单击;moved(dx, dy):拖动结束,新的相对偏移。"""
+    """主窗口上的模组平台延迟浮标。clicked:单击;moved(dx, dy):拖动结束,新的相对偏移。"""
 
     clicked = QtCore.Signal()
     moved = QtCore.Signal(int, int)
 
     def __init__(self, host, size=56, rel=None, dock=True, edge_fx=True, shadow=True):
         super().__init__(host, QtCore.Qt.Tool | QtCore.Qt.FramelessWindowHint
-                         | QtCore.Qt.NoDropShadowWindowHint)
+                         | QtCore.Qt.NoDropShadowWindowHint | QtCore.Qt.WindowDoesNotAcceptFocus)
         self.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
         self.setAttribute(QtCore.Qt.WA_ShowWithoutActivating, True)
         self._host = host
         self._d = max(40, min(96, int(size or 56)))
         self.setFixedSize(self._full(), self._full())
-        self._state = "unknown"
-        self._ms = None
+        self._colors = _DARK if is_dark(getattr(host, "theme", None)) else _LIGHT
+        self._face_key = None
+        self._state, self._ms, self._links = "unknown", None, ()
         self._hover = False
+        self._hot = _HoverTween(0.)
+        self._reveal = _HoverTween(1.)
+        self._placed = False
         self._press = None       # (按下时的全局坐标, 指针在浮标内的偏移)
         self._dragging = False
         self._rel = None
@@ -87,22 +92,18 @@ class NetFloat(QtWidgets.QWidget):
         self._out_polls = 0
         self._hint = None        # 拖动中"将要吸附"的那条边
         self._hint_t0 = 0.0
-        self._morph_t0 = None    # 正在交叉溶解换形态(开始时间)
         self._glow = None
         self._poll = QtCore.QTimer(self)
         self._poll.timeout.connect(self._poll_hover)
-        self._anim = QtCore.QTimer(self)
-        self._anim.setTimerType(QtCore.Qt.PreciseTimer)
+        self._anim = FrameTimer(self)
         self._anim.timeout.connect(self._anim_tick)
         if rel and all(isinstance(v, int) and v >= 0 for v in rel):
             self._rel = (int(rel[0]), int(rel[1]))
         self.setCursor(QtCore.Qt.PointingHandCursor)
-        self.setToolTip(tr("网络延迟浮标:单击看曲线,按住拖动换位置"))
+        self.update_state(None)
         host.installEventFilter(self)
         if host.isVisible():
-            self._restore_dock()
-            self._place()
-            self.show()
+            self._show_at_host()
 
     # ---------- 位置 ----------
     def _full(self):
@@ -122,7 +123,7 @@ class NetFloat(QtWidgets.QWidget):
 
     def _cur_wh(self):
         F = self._full()
-        if self._docked and not self._peek and self._morph_t0 is None:
+        if self._docked and not self._peek and not self._reveal.value:
             return (_TAB_W, F) if self._docked in ("left", "right") else (F, _TAB_W)
         return (F, F)
 
@@ -147,6 +148,28 @@ class NetFloat(QtWidgets.QWidget):
         if r.size() != self.size():
             self.setFixedSize(r.size())
         self.move(r.topLeft())
+
+    def _anchored_rel(self):
+        """持久化完整圆的真实位置，不记录小标签或吸附前的光标位置。"""
+        full = self._full()
+        pos = self._rect_for((full, full)).topLeft() - self._host.geometry().topLeft()
+        return self._clamp(pos.x(), pos.y())
+
+    def set_size(self, size):
+        """原窗原地改尺寸，保持圆心或停靠边；返回需要和设置一起保存的新偏移。"""
+        size = max(40, min(96, int(size or 56)))
+        if size == self._d:
+            return None
+        shift = (self._d - 1) // 2 - (size - 1) // 2  # 与 QRect.center 一致，奇偶切换可逆
+        self._d = size
+        if self._rel is not None:
+            x, y = self._rel
+            self._rel = (x + shift, y + shift)
+            self._rel = self._anchored_rel()
+        self._place()
+        self.update()
+        return self._rel
+
     # ---------- 贴边收纳 ----------
     def _detect_edge(self, rel=None):
         """离哪条边够近（**带迟滞**，别在阈值上闪）。
@@ -182,21 +205,29 @@ class NetFloat(QtWidgets.QWidget):
         """启动时:存的位置本来就贴着边,就直接收成小标签。"""
         self._docked = self._detect_edge() if self.dock_enabled else None
         self._peek = False
-        if self._docked:
+        self._reveal = _HoverTween(float(not self._docked))
+        if self._docked and self.isVisible():
             self._poll.start(_POLL_MS)
 
     def set_dock_enabled(self, on):
+        if self.dock_enabled == bool(on):
+            return
         self.dock_enabled = bool(on)
         if not self.dock_enabled and self._docked:
+            self._rel = self._anchored_rel()
             self._undock()
+        elif not self.dock_enabled and self._hint:
+            self._hint = None
+            self._anim_tick()
         elif self.dock_enabled and not self._docked:
             self._restore_dock()
         self._place()
         self.update()
 
     def set_shadow(self, on):
-        self.shadow = bool(on)
-        self.update()
+        if self.shadow != bool(on):
+            self.shadow = bool(on)
+            self.update()
 
     def set_edge_fx(self, on):
         self.edge_fx = bool(on)
@@ -206,7 +237,7 @@ class NetFloat(QtWidgets.QWidget):
     def _undock(self):
         self._docked = None
         self._peek = False
-        self._morph_t0 = None
+        self._reveal = _HoverTween(1.)
         self._poll.stop()
 
     def _cursor_inside(self):
@@ -214,9 +245,10 @@ class NetFloat(QtWidgets.QWidget):
 
     def _poll_hover(self):
         """贴边时每 120ms 按真实光标判定展开/收缩(不靠 Enter/Leave)。"""
-        if not self._docked or self._dragging or not self.isVisible():
+        if not self._docked or self._press is not None or not self.isVisible():
             return
         inside = self._cursor_inside()
+        self._set_hover(inside)
         if inside:
             self._out_polls = 0
             if not self._peek:
@@ -228,74 +260,77 @@ class NetFloat(QtWidgets.QWidget):
                 self._set_peek(False)
 
     def _set_peek(self, on):
-        """换形态:过渡期窗口先取完整尺寸,两张形态逐帧交叉溶解,结束落到目标尺寸。"""
+        """同时保留两种形态，反向时从当前透明度接续，不经过全透明帧。"""
         if on == self._peek:
             return
         self._peek = bool(on)
-        self._morph_t0 = time.perf_counter()
-        self._place()                    # 过渡期:_cur_wh 给完整尺寸
-        self._ensure_anim()
+        self._anim_tick()
+        self._place()
 
-    def _ensure_anim(self):
-        if not self._anim.isActive():
-            self._anim.start(8)
+    def _set_hover(self, on):
+        if self._hover != on:
+            self._hover = on
+            self._anim_tick()
 
     def _anim_tick(self):
-        busy = False
-        if self._morph_t0 is not None:
-            if (time.perf_counter() - self._morph_t0) * 1000.0 >= _MORPH_MS:
-                self._morph_t0 = None
-                self._place()            # 落到目标尺寸(贴边锚点不变,这一步看不见)
+        now = time.perf_counter()
+        scale = fx.anim_scale()
+        self._hot.follow(float(self._hover or self._dragging), now, .135 * scale)
+        was_open = self._reveal.value > 0
+        self._reveal.follow(float(not self._docked or self._peek), now, _MORPH_MS * scale / 1000)
+        if was_open and not self._reveal.value:
+            self._place()  # 溶解结束后才缩小命中区域，边缘锚点不动。
+        glow = self._hint and self.edge_fx and scale
+        if self._glow is not None and self._glow.isVisible():
+            if glow:
+                self._glow.advance(now)
             else:
-                busy = True
-        if self._hint is not None:
-            busy = True
+                self._glow.hide()
         self.update()
-        if not busy:
+        if self.isVisible() and (glow or self._hot.value != self._hot.target
+                                 or self._reveal.value != self._reveal.target):
+            if not self._anim.isActive():
+                self._anim.start()
+        else:
             self._anim.stop()
 
-    def _fade_glow(self, target):
-        """光带淡入淡出：直接改窗口不透明度，160ms 走完，避免"啪"地出现/消失。"""
-        g = self._glow
-        if g is None:
-            return
-        try:
-            今 = float(g.windowOpacity())
-        except Exception:
-            return
-        if abs(今 - target) < 0.01:
-            return
-        步 = 0.16 if target > 今 else -0.16
-        新 = max(0.0, min(1.0, 今 + 步))
-        try:
-            g.setWindowOpacity(新)
-        except Exception:
-            return
-        if target > 0 and 新 < 1.0:
-            QtCore.QTimer.singleShot(16, lambda: self._fade_glow(target))
-        elif target <= 0 and 新 > 0.0:
-            QtCore.QTimer.singleShot(16, lambda: self._fade_glow(target))
-        elif target <= 0:
-            try:
-                g.hide()
-            except Exception:
-                pass
-
     def _show_glow(self, edge):
-        if not self.edge_fx or edge is None:
-            if self._glow is not None:
+        if not edge or not self.edge_fx or not fx.particle_scale():
+            if self._glow is not None and self._glow.isVisible():
                 self._glow.hide()
             return
         if self._glow is None:
             self._glow = _EdgeGlow(self._host)
-            try:
-                self._glow.setWindowOpacity(0.0)
-            except Exception:
-                pass
-        c = self.frameGeometry().center()
-        self._glow.show_on(edge, c)
-        self._fade_glow(1.0)
-        self.raise_()                    # 光带在主窗口之上、浮标之下
+            self.destroyed.connect(self._glow.deleteLater)
+        first = not self._glow.isVisible()
+        self._glow.show_on(edge, self.frameGeometry().center())
+        if first:
+            self.raise_()                 # 光带在主窗口之上、浮标之下
+
+    def _show_at_host(self):
+        if not self._placed:
+            self._placed = True
+            self._restore_dock()
+        self._place()
+        self.show()
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if self._docked:
+            self._place()
+            self._poll.start(_POLL_MS)
+
+    def hideEvent(self, ev):
+        self._poll.stop()
+        self._anim.stop()
+        if self._glow is not None:
+            self._glow.hide()
+        self._press = self._hint = None
+        self._hover = self._peek = self._dragging = False
+        self._hot = _HoverTween(0.)
+        self._reveal = _HoverTween(float(not self._docked))
+        self.setCursor(QtCore.Qt.PointingHandCursor)
+        super().hideEvent(ev)
 
     def eventFilter(self, obj, ev):
         if obj is self._host:
@@ -303,32 +338,46 @@ class NetFloat(QtWidgets.QWidget):
             if t in (QtCore.QEvent.Move, QtCore.QEvent.Resize):
                 self._place()
             elif t == QtCore.QEvent.Show:
-                self._place()
-                self.show()
+                self._show_at_host()
             elif t == QtCore.QEvent.Hide:
-                # 主窗口收进托盘(hide)时浮标一起藏;最小化由系统带着从属窗口隐藏
                 self.hide()
-                if self._glow is not None:
-                    self._glow.hide()
         return False
 
     # ---------- 数据 ----------
+    def set_theme(self, theme):
+        colors = _DARK if is_dark(theme) else _LIGHT
+        if colors is not self._colors:
+            self._colors = colors
+            self.update()
+
     def update_state(self, result):
-        """result:{平台: 耗时ms 或 None}(mw_net.probe 的返回)。"""
-        result = dict(result or {})
-        ok = [v for v in result.values() if v]
-        if not result:
-            self._state, self._ms = "unknown", None
-        elif len(ok) == len(result):
-            self._state, self._ms = "ok", max(ok)
-        elif ok:
-            self._state, self._ms = "warn", max(ok)
-        else:
-            self._state, self._ms = "fail", None
-        self.setToolTip("\n".join(
-            ["%s:%s" % (k, ("%d ms" % v) if v else tr("不通")) for k, v in result.items()]
-            + [tr("单击看延迟曲线,按住拖动换位置")]))
-        self.update()
+        """只消费主窗口的探测结果；最高值用作读数，分段和提示则按平台保留。"""
+        state, summary = platform_status(result)
+        result = result or {}
+        ms = max((v for v in result.values() if v is not None), default=None)
+        links, lines = [], [summary]
+        for name, label in zip(mw_net.hosts(), ("左环 · {0}：{1}", "右环 · {0}：{1}")):
+            if name not in result:
+                links.append("unknown")
+                continue
+            value = result[name]
+            links.append("ok" if value is not None else state)
+            lines.append(trp(label, name, "%d ms" % value if value is not None else tr("不通")))
+        if state == "ok":
+            lines[0] = trp("{0} · 显示较高延迟", summary)
+        lines.append(tr("单击查看曲线，按住拖动"))
+        tip = "\n".join(lines)
+        if tip != self.toolTip():
+            self.setToolTip(tip)
+            self.setAccessibleName(tr("模组平台延迟浮标"))
+            self.setAccessibleDescription(tip)
+        # 收纳标签不显示数字；只有较快一侧耗时变化时，展开的表盘也无需重绘。
+        links = tuple(links)
+        changed = (state, links) != (self._state, self._links)
+        number_changed = ms != self._ms
+        self._state, self._ms, self._links = state, ms, links
+        if changed or (number_changed and self._reveal.value):
+            self.update()
 
     # ---------- 绘制 ----------
     def _circle_rect(self):
@@ -352,92 +401,170 @@ class NetFloat(QtWidgets.QWidget):
 
     def paintEvent(self, _ev):
         p = QtGui.QPainter(self)
-        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
-        if self._docked:
-            if self._morph_t0 is not None:
-                k = _ease_out((time.perf_counter() - self._morph_t0) * 1000.0 / _MORPH_MS)
-                a_circle = k if self._peek else 1.0 - k
-            else:
-                a_circle = 1.0 if self._peek else 0.0
-            if a_circle < 1.0:
-                p.setOpacity(1.0 - a_circle)
+        try:
+            p.setRenderHint(QtGui.QPainter.Antialiasing)
+            level = self._reveal.value
+            if level < 1.:
+                p.setOpacity(1. - level)
                 self._paint_tab(p)
-            if a_circle > 0.0:
-                p.setOpacity(a_circle)
+            if level > 0.:
+                p.setOpacity(level)
                 self._paint_circle(p)
-        else:
-            self._paint_circle(p)
-        p.end()
+        finally:
+            p.end()
 
     def _paint_tab(self, p):
-        """收纳态:贴边的胶囊小标签,只留状态色条(22px 放不下数字)。"""
-        tile, ring, ring_hover = _COLORS.get(self._state, _COLORS["unknown"])
+        """收纳也保留两段状态。纵向从上到下，横向从左到右。"""
         r = self._tab_rect()
-        rad = min(r.width(), r.height()) / 2.0
-        p.setPen(QtCore.Qt.NoPen)
-        p.setBrush(QtGui.QColor(*tile))
-        p.drawRoundedRect(r, rad, rad)
-        inner = r.adjusted(5, 5, -5, -5)
-        ir = min(inner.width(), inner.height()) / 2.0
-        p.setBrush(QtGui.QColor(*ring))
-        p.drawRoundedRect(inner, ir, ir)
+        rad = _TAB_W / 2
+        p.setPen(QtGui.QPen(QtGui.QColor(self._colors["rim"]), 1.))
+        p.setBrush(QtGui.QColor(self._colors["top"]))
+        p.drawRoundedRect(r.adjusted(.5, .5, -.5, -.5), rad, rad)
+        vertical = r.height() > r.width()
+        axis = QtCore.QPointF(0, 1) if vertical else QtCore.QPointF(1, 0)
+        for direction, key in zip((-1, 1), self._links):
+            color = self._colors["fail" if self._state == "fail" else key]
+            p.setPen(QtGui.QPen(QtGui.QColor(color), 3.5, QtCore.Qt.SolidLine,
+                                QtCore.Qt.RoundCap))
+            start = r.center() + axis * (direction * 4)
+            end = r.center() + axis * (direction * (self._d / 2 - 8))
+            if key in ("warn", "fail"):
+                mid = (start + end) / 2
+                p.drawLine(start, mid - axis * (direction * 3))
+                p.drawLine(mid + axis * (direction * 3), end)
+            else:
+                p.drawLine(start, end)
+
+    @staticmethod
+    def _latency_label(ms):
+        if ms < 1000:
+            return str(ms), "ms"
+        return "%.1f" % (ms / 1000.), "s"
+
+    @staticmethod
+    def _text_path(text, box, weight):
+        """按实际字形而非整行行高等比适配。数字和单位各有独立的可见边界。"""
+        font = QtGui.QFont("Segoe UI")
+        font.setPixelSize(100)
+        font.setWeight(weight)
+        path = QtGui.QPainterPath()
+        path.addText(0., 0., font, text)
+        ink = path.boundingRect()
+        if ink.isEmpty():
+            return path
+        scale = min(box.width() / ink.width(), box.height() / ink.height())
+        t = QtGui.QTransform()
+        t.translate(box.center().x(), box.center().y())
+        t.scale(scale, scale)
+        t.translate(-ink.center().x(), -ink.center().y())
+        return t.map(path)
+
+    def _paint_reading(self, p, r):
+        """在 100 × 100 的表盘坐标中排字；单位与数值间至少留出 8% 直径。"""
+        p.save()
+        p.translate(r.topLeft())
+        p.scale(self._d / 100., self._d / 100.)
+        accent = QtGui.QColor(self._colors[self._state])
+        if self._ms is not None:
+            number, unit = self._latency_label(self._ms)
+            value = self._text_path(number, QtCore.QRectF(16, 28, 68, 26), QtGui.QFont.Bold)
+            p.fillPath(value, QtGui.QColor(self._colors["ink"]))
+            label = self._text_path(unit, QtCore.QRectF(44, 63, 31, 11), QtGui.QFont.DemiBold)
+            # 折线只出现在单位左侧，绝不穿过读数。
+            wave = QtGui.QPolygonF([QtCore.QPointF(x, y) for x, y in (
+                (0, 69), (4, 69), (7, 62), (11, 75), (14, 69), (18, 69))])
+            p.translate((100 - 22 - label.boundingRect().width()) / 2, 0)
+            p.setPen(QtGui.QPen(accent, 2.6, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap,
+                                QtCore.Qt.RoundJoin))
+            p.drawPolyline(wave)
+            p.translate(22 - label.boundingRect().left(), 0)
+            p.fillPath(label, accent)
+        elif self._state == "unknown":
+            p.setPen(QtCore.Qt.NoPen)
+            p.setBrush(accent)
+            for x in (35, 50, 65):
+                p.drawEllipse(QtCore.QPointF(x, 50), 4., 4.)
+        elif "fail" in self._links:
+            p.setPen(QtGui.QPen(accent, 6., QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+            p.drawLine(39, 39, 61, 61)
+            p.drawLine(39, 61, 61, 39)
+        else:
+            p.fillPath(self._text_path("!", QtCore.QRectF(42, 32, 16, 36), QtGui.QFont.Bold), accent)
+        p.restore()
+
+    def _face(self, dpr):
+        """只留一份原生像素底图。悬停和贴边期间不重复排字、做阴影。"""
+        key = dpr, self._d, self.shadow, self._colors, self._state, self._ms, self._links
+        if key == self._face_key:
+            return self._disk
+        side = round(self._full() * dpr)
+        disk = QtGui.QPixmap(side, side)
+        disk.setDevicePixelRatio(dpr)
+        disk.fill(QtCore.Qt.transparent)
+        p = QtGui.QPainter(disk)
+        try:
+            p.setRenderHint(QtGui.QPainter.Antialiasing)
+            r = QtCore.QRectF(_MARGIN, _MARGIN, self._d, self._d)
+            if self.shadow:
+                radius = self._d / 2 + 4
+                shadow = QtGui.QRadialGradient(r.center() + QtCore.QPointF(0, 1.5), radius)
+                shadow.setColorAt(1 - 5 / radius, QtGui.QColor(5, 12, 25, 78))
+                shadow.setColorAt(1 - 2 / radius, QtGui.QColor(5, 12, 25, 29))
+                shadow.setColorAt(1., QtCore.Qt.transparent)
+                p.fillRect(QtCore.QRectF(0, 0, self._full(), self._full()), shadow)
+            fill = QtGui.QLinearGradient(r.topLeft(), r.bottomRight())
+            fill.setColorAt(0, QtGui.QColor(self._colors["top"]))
+            fill.setColorAt(1, QtGui.QColor(self._colors["bottom"]))
+            p.setBrush(fill)
+            pen = QtGui.QPen(QtGui.QColor(self._colors["rim"]), 1 / dpr)
+            p.setPen(pen)
+            half = pen.widthF() / 2
+            p.drawEllipse(r.adjusted(half, half, -half, -half))
+            self._paint_reading(p, r)
+        finally:
+            p.end()
+        self._face_key, self._disk = key, disk
+        return disk
 
     def _paint_circle(self, p):
-        tile, ring, ring_hover = _COLORS.get(self._state, _COLORS["unknown"])
+        p.drawPixmap(0, 0, self._face(p.device().devicePixelRatioF()))
         r = self._circle_rect()
-        # 阴影:往下偏 2px 的半透明黑圆(设置里可关,同 Tk 版 net_float_shadow)
-        p.setPen(QtCore.Qt.NoPen)
-        if self.shadow:
-            p.setBrush(QtGui.QColor(0, 0, 0, 70))
-            p.drawEllipse(r.translated(0, 2))
-        # 底 + 环
-        p.setBrush(QtGui.QColor(*tile))
-        pen = QtGui.QPen(QtGui.QColor(*(ring_hover if self._hover else ring)))
-        pen.setWidthF(max(2.0, self._d / 18.0))
-        p.setPen(pen)
-        inset = pen.widthF() / 2
-        p.drawEllipse(r.adjusted(inset, inset, -inset, -inset))
-        # 文字:数字 + 单位
-        p.setPen(QtGui.QColor("#ffffff"))
-        f = p.font()
-        if self._ms is not None:
-            num = str(self._ms) if self._ms < 1000 else "%.1fs" % (self._ms / 1000.0)
-            f.setPixelSize(int(self._d * (0.30 if len(num) <= 3 else 0.24)))
-            f.setBold(True)
-            p.setFont(f)
-            p.drawText(r.adjusted(0, -self._d * 0.10, 0, 0), QtCore.Qt.AlignCenter, num)
-            f.setPixelSize(max(8, int(self._d * 0.16)))
-            f.setBold(False)
-            p.setFont(f)
-            p.setPen(QtGui.QColor(255, 255, 255, 180))
-            p.drawText(r.adjusted(0, self._d * 0.34, 0, 0), QtCore.Qt.AlignHCenter
-                       | QtCore.Qt.AlignTop, "ms")
-        else:
-            f.setPixelSize(int(self._d * 0.34))
-            f.setBold(True)
-            p.setFont(f)
-            p.drawText(r, QtCore.Qt.AlignCenter, "×" if self._state == "fail" else "…")
-        # 拖动中"将要吸附":外圈一道呼吸的亮绿环
+        hot = self._hot.value
+        inset = self._d * (.075 - .012 * hot)
+        track = r.adjusted(inset, inset, -inset, -inset)
+        p.setBrush(QtCore.Qt.NoBrush)
+        # 上下留白。连通是整段，未连通是短划，颜色之外还有轮廓可辨。
+        width = max(2., self._d * (.045 + .009 * hot))
+        span = 152 + 15 * hot
+        for center, key in zip((180, 0), self._links):
+            pen = QtGui.QPen(QtGui.QColor(self._colors[key]), width, QtCore.Qt.SolidLine,
+                             QtCore.Qt.RoundCap)
+            p.setPen(pen)
+            count = 5 if key in ("warn", "fail") else 1
+            length = (span - (count - 1) * 14) / count
+            for i in range(count):
+                angle = center - span / 2 + i * (length + 14)
+                p.drawArc(track, round(angle * 16), round(length * 16))
         if self._hint is not None:
-            ph = (time.perf_counter() - self._hint_t0) * 2.0 * math.pi / 0.9
             c = QtGui.QColor(*_HINT_RGB)
-            c.setAlpha(int(110 + 110 * (0.5 + 0.5 * math.sin(ph))))
-            hp = QtGui.QPen(c)
-            hp.setWidthF(2.0)
-            p.setPen(hp)
-            p.setBrush(QtCore.Qt.NoBrush)
+            if self.edge_fx and fx.anim_scale():
+                phase = (time.perf_counter() - self._hint_t0) * 2.0 * math.pi / .9
+                c.setAlpha(round(168 + 54 * math.sin(phase)))
+            p.setPen(QtGui.QPen(c, 2.))
             p.drawEllipse(r.adjusted(-3, -3, 3, 3))
 
     # ---------- 鼠标 ----------
     def enterEvent(self, _ev):
-        self._hover = True
-        if self._docked and not self._peek and not self._dragging:
-            self._set_peek(True)          # 立刻展开;收回由 _poll_hover 按真实光标决定
-        self.update()
+        if self._docked and not self._cursor_inside():
+            return
+        self._set_hover(True)
+        if self._docked and not self._dragging:
+            self._out_polls = 0
+            self._set_peek(True)
 
     def leaveEvent(self, _ev):
-        self._hover = False
-        self.update()
+        if not self._docked or not self._cursor_inside():
+            self._set_hover(False)
 
     def mousePressEvent(self, ev):
         if ev.button() == QtCore.Qt.LeftButton:
@@ -451,8 +578,10 @@ class NetFloat(QtWidgets.QWidget):
         g = ev.globalPosition().toPoint()
         if not self._dragging and (g - self._press[0]).manhattanLength() < _DRAG_START:
             return
-        if not self._dragging:
+        starting = not self._dragging
+        if starting:
             self._dragging = True
+            self.setCursor(QtCore.Qt.ClosedHandCursor)
             if self._docked:
                 # 从边上拖走:先变回完整的圆,按圆的尺寸重算指针偏移,免得一拖就跳
                 off = self._press[1] - (self._circle_rect().topLeft().toPoint()
@@ -462,15 +591,17 @@ class NetFloat(QtWidgets.QWidget):
         # 拖动公式(Tk 版第 4 条坑):指针屏幕坐标 - 主窗口客户区屏幕坐标 - 指针在浮标内的偏移
         origin = self._host.geometry().topLeft()
         tl = g - origin - self._press[1]
-        self._rel = self._clamp(tl.x(), tl.y())
+        rel = self._clamp(tl.x(), tl.y())
+        if not starting and rel == self._rel:
+            return
+        self._rel = rel
         self._place()
         edge = self._detect_edge() if self.dock_enabled else None
-        if edge != self._hint:
+        self._show_glow(edge)
+        if starting or edge != self._hint:
             self._hint = edge
             self._hint_t0 = time.perf_counter()
-            if edge is not None:
-                self._ensure_anim()
-        self._show_glow(edge)
+            self._anim_tick()
 
     def mouseReleaseEvent(self, ev):
         if ev.button() != QtCore.Qt.LeftButton or self._press is None:
@@ -478,15 +609,17 @@ class NetFloat(QtWidgets.QWidget):
         self._press = None
         if self._dragging:
             self._dragging = False
+            self.setCursor(QtCore.Qt.PointingHandCursor)
             edge, self._hint = self._hint, None
             if self._glow is not None:
                 self._glow.hide()
             if edge is not None:
                 # 松手吸附:光标还在上面,先停在展开态,离开后由轮询收成小标签
                 self._docked, self._peek, self._out_polls = edge, True, 0
+                self._rel = self._anchored_rel()
                 self._place()
                 self._poll.start(_POLL_MS)
-            self.update()
+            self._anim_tick()
             self.moved.emit(*self._rel)
         else:
             self.clicked.emit()
@@ -514,10 +647,7 @@ class _EdgeGlow(QtWidgets.QWidget):
         self._focus = 0.5
         self._parts = []
         self._seed = 1
-        self._t_last = time.perf_counter()
-        self._timer = QtCore.QTimer(self)
-        self._timer.setTimerType(QtCore.Qt.PreciseTimer)
-        self._timer.timeout.connect(self._tick)
+        self._t_last = self._since = self._fade = 0.
 
     def _rand(self):
         # 不用 random 模块的全局状态:小 LCG 足够撒点
@@ -563,18 +693,17 @@ class _EdgeGlow(QtWidgets.QWidget):
         if self.geometry() != rect:
             self.setGeometry(rect)
         if not self.isVisible():
+            self._since = self._t_last = time.perf_counter()
+            self._fade = 0.
             self.show()
-        if not self._timer.isActive():
-            self._t_last = time.perf_counter()
-            self._timer.start(8)
 
     def hide(self):
         self._edge = None
-        self._timer.stop()
         super().hide()
 
-    def _tick(self):
-        now = time.perf_counter()
+    def advance(self, now):
+        # 和浮标共用帧时钟，不再为每条鼠标移动消息启动一串 singleShot。
+        self._fade = _ease_out((now - self._since) / .16)
         dt = now - self._t_last
         self._t_last = now
         for pt in self._parts:
@@ -598,7 +727,7 @@ class _EdgeGlow(QtWidgets.QWidget):
         else:
             y0, y1 = (0, H) if self._edge == "top" else (H, 0)
             lg = QtGui.QLinearGradient(0, y0, 0, y1)
-        lg.setColorAt(0.0, QtGui.QColor(r, g, b, 150))
+        lg.setColorAt(0.0, QtGui.QColor(r, g, b, round(150 * self._fade)))
         lg.setColorAt(1.0, QtGui.QColor(r, g, b, 0))
         p.fillRect(self.rect(), QtGui.QBrush(lg))
         if vertical:
@@ -634,6 +763,7 @@ class _EdgeGlow(QtWidgets.QWidget):
         p.setCompositionMode(QtGui.QPainter.CompositionMode_SourceOver)
         # 颗粒:从边上生成,往内侧飘、逐渐淡出
         p.setPen(QtCore.Qt.NoPen)
+        p.setOpacity(self._fade)
         for v, u, _age, rad in self._parts:
             depth = v * self.THICK
             along = u * length
@@ -652,8 +782,6 @@ class _EdgeGlow(QtWidgets.QWidget):
 
 # ---------------- 网络延迟曲线窗 ----------------
 def _chart_colors(theme):
-    from ui.qt_main.look import is_dark
-
     if is_dark(theme):
         return dict(bg="#202328", surface="#292d34", edge="#3c424c", ink="#f2f5fa",
                     muted="#b6c0ce", grid="#414852", tip="#181c23",
@@ -761,7 +889,7 @@ def _curve(points):
 
 
 class _HoverTween:
-    """沿用图表帧时钟。滑过多个点或中途折返时，从当前显示位置接续。"""
+    """由浮标或图表的帧时钟推进。悬停目标中途折返时从当前值接续。"""
 
     def __init__(self, value=None):
         self.value = self.target = value
@@ -1259,7 +1387,7 @@ class NetChartDialog(QtWidgets.QDialog):
         super().__init__(parent)
         from ui.qt_main.settings_widgets import SegmentedControl
 
-        self.setWindowTitle(tr("网络延迟"))
+        self.setWindowTitle(tr("模组平台连接延迟"))
         self.setObjectName("netChart")
         fit_window(self, 520, 340, 800, 490)
         layout = QtWidgets.QVBoxLayout(self)
