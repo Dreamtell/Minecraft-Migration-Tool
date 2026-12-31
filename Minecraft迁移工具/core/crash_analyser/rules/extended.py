@@ -106,6 +106,7 @@ def _match_fabric_dependency(rule, log, ctx):
     if start < 0:
         return False
     # 如果日志其实是 Forge/NeoForge 的 MissingUnsupportedDependencies 区块，避免重复命中
+    rule.mark_line(start)
     head_line = lines[start]
     if "Missing or unsupported mandatory dependencies:" in head_line:
         return False
@@ -153,7 +154,7 @@ _FABRIC_ENTRY_RE = re.compile(
 def _match_fabric_entrypoint(rule, log, ctx):
     text = _text(log)
     m = _FABRIC_ENTRY_RE.search(text)
-    if not m:
+    if not rule.mark_match(m):
         return False
     stage, mod_id = m.group(1), m.group(2)
     # 排除已被更具体规则 McdaMcdwVsClumps 覆盖的情况
@@ -207,7 +208,7 @@ def _match_client_mod_on_server(rule, log, ctx):
     matched = False
     for pat in _CLIENT_ON_SERVER_PATTERNS:
         m = pat.search(text)
-        if m:
+        if rule.mark_match(m):
             matched = True
             if m.lastindex:
                 hit_cls = m.group(1)
@@ -258,9 +259,9 @@ _INVALID_JVM_RE = re.compile(
 def _match_invalid_jvm_arg(rule, log, ctx):
     lines = _lines(log)
     hits = []
-    for line in lines:
+    for i, line in enumerate(lines):
         m = _INVALID_JVM_RE.search(line)
-        if m:
+        if rule.mark_match(m, index=i):
             hits.append(m.group(1).strip())
             if len(hits) >= 4:
                 break
@@ -301,7 +302,7 @@ _OPENGL_CTX_PATTERNS = (
 
 def _match_opengl_context(rule, log, ctx):
     text = _text(log)
-    hit = next((p for p in _OPENGL_CTX_PATTERNS if p in text), None)
+    hit = next((p for p in _OPENGL_CTX_PATTERNS if rule.mark_text(text, p)), None)
     if not hit:
         return False
     if _zh():
@@ -334,7 +335,10 @@ _GL_OOM_CODE_RE = re.compile(
 
 def _match_opengl_oom(rule, log, ctx):
     text = _text(log)
-    if not _GL_OOM_NAME_RE.search(text) and ("1285" not in text or not _GL_OOM_CODE_RE.search(text)):
+    match = _GL_OOM_NAME_RE.search(text)
+    if not match and "1285" in text:
+        match = _GL_OOM_CODE_RE.search(text)
+    if not rule.mark_match(match):
         return False
     if _zh():
         rule.message = (
@@ -369,8 +373,8 @@ _SHADER_ERR_RE = re.compile(
 def _match_shader_compile(rule, log, ctx):
     lines = _lines(log)
     hits = []
-    for line in lines:
-        if _SHADER_ERR_RE.search(line):
+    for i, line in enumerate(lines):
+        if rule.mark_match(_SHADER_ERR_RE.search(line), index=i):
             hits.append(line.strip())
             if len(hits) >= 4:
                 break
@@ -410,7 +414,7 @@ def _match_toml_corrupted(rule, log, ctx):
     cfg_type = ""
     mod_id = ""
     parse_err = ""
-    for line in lines:
+    for i, line in enumerate(lines):
         m = _TOML_FILE_RE.search(line)
         if m and not cfg_file:
             cfg_file = m.group(1)
@@ -418,6 +422,7 @@ def _match_toml_corrupted(rule, log, ctx):
             mod_id = m.group(3) or ""
         pm = _TOML_PARSE_RE.search(line)
         if pm and not parse_err:
+            rule.mark_match(pm, index=i)
             parse_err = pm.group(1).strip()
     if not parse_err:
         return False
@@ -462,7 +467,7 @@ def _match_json_corrupted(rule, log, ctx):
     err_msg = ""
     for i, line in enumerate(lines):
         m = _JSON_ERR_RE.search(line)
-        if m:
+        if rule.mark_match(m, index=i):
             err_idx = i
             err_msg = m.group(1).strip()
             break
@@ -526,6 +531,7 @@ def _match_world_corrupted(rule, log, ctx):
                     ctx_win = "\n".join(lines[max(0, i - 3):min(len(lines), i + 10)]).lower()
                     if not any(k in ctx_win for k in ("nbt", "level.dat", "region", "chunk", "saves", "anvil", "mca")):
                         continue
+                rule.mark_match(m, index=i)
                 hits.append(line.strip())
                 break
         if len(hits) >= 4:
@@ -566,7 +572,7 @@ _SESSION_LOCK_PATTERNS = (
 
 def _match_session_lock(rule, log, ctx):
     text = _text(log)
-    hit = next((p for p in _SESSION_LOCK_PATTERNS if p in text), None)
+    hit = next((p for p in _SESSION_LOCK_PATTERNS if rule.mark_text(text, p)), None)
     if not hit:
         return False
     if _zh():
@@ -600,7 +606,7 @@ _WATCHDOG_PATTERNS = (
 
 def _match_server_watchdog(rule, log, ctx):
     text = _text(log)
-    if not any(p in text for p in _WATCHDOG_PATTERNS):
+    if not any(rule.mark_text(text, p) for p in _WATCHDOG_PATTERNS):
         return False
     # 若 ModernFixWatchDog 已经覆盖 IntegratedWatchdog，不重复
     if "IntegratedWatchdog" in text and ctx.has_mod("modernfix"):
@@ -641,9 +647,10 @@ def _match_erroring_entity(rule, log, ctx):
         return False
     lines = _lines(log)
     desc = ""
-    for line in lines[:40]:
+    for i, line in enumerate(lines[:40]):
         s = line.strip()
         if s.startswith("Description:"):
+            rule.mark_line(i)
             desc = s.split(":", 1)[1].strip()
             break
     if desc not in ("Ticking entity", "Ticking block entity", "Rendering Block Entity", "Rendering entity in world"):
@@ -726,10 +733,10 @@ def _match_packet_network_error(rule, log, ctx):
         return False
     lines = _lines(log)
     hits = []
-    for line in lines:
+    for i, line in enumerate(lines):
         for pat in _PACKET_ERR_RE_LIST:
             m = pat.search(line)
-            if m:
+            if rule.mark_match(m, index=i):
                 hits.append(line.strip())
                 break
         if len(hits) >= 4:
@@ -781,7 +788,7 @@ _REGISTRY_MISMATCH_PATTERNS = (
 
 def _match_registry_mismatch(rule, log, ctx):
     text = _text(log)
-    if not any(pattern in text for pattern in _REGISTRY_MISMATCH_PATTERNS):
+    if not any(rule.mark_text(text, pattern) for pattern in _REGISTRY_MISMATCH_PATTERNS):
         return False
     lines = _lines(log)
     hits = [l.strip() for l in lines if any(p in l for p in _REGISTRY_MISMATCH_PATTERNS)][:5]
@@ -821,8 +828,8 @@ _MIXIN_FROM_MOD_RE = re.compile(r"(?:from mod\s+([A-Za-z0-9_.\-]+)|([A-Za-z0-9_.
 def _match_mixin_fallback(rule, log, ctx):
     lines = _lines(log)
     hit_line = ""
-    for line in reversed(lines[-1200:]):
-        if _MIXIN_GENERIC_RE.search(line):
+    for offset, line in enumerate(reversed(lines[-1200:]), 1):
+        if rule.mark_match(_MIXIN_GENERIC_RE.search(line), index=len(lines) - offset):
             hit_line = line.strip()
             break
     if not hit_line:
@@ -872,7 +879,7 @@ def _match_binary_incompat(rule, log, ctx):
         if "java.lang." not in line:
             continue
         m = _BINARY_INCOMPAT_RE.search(line)
-        if m:
+        if rule.mark_match(m, index=i):
             hit_idx = i
             exc_type, exc_detail = m.group(1), m.group(2).strip()
             break
@@ -932,7 +939,7 @@ _DATAPACK_ERR_PATTERNS = (
 
 def _match_datapack_error(rule, log, ctx):
     text = _text(log)
-    if not any(pattern in text for pattern in _DATAPACK_ERR_PATTERNS):
+    if not any(rule.mark_text(text, pattern) for pattern in _DATAPACK_ERR_PATTERNS):
         return False
     lines = _lines(log)
     hits = [l.strip() for l in lines if any(p in l for p in _DATAPACK_ERR_PATTERNS)][:6]
@@ -966,8 +973,8 @@ def _match_datapack_error(rule, log, ctx):
 # ---------------------------------------------------------------------------
 def _match_port_in_use(rule, log, ctx):
     text = _text(log)
-    if ("FAILED TO BIND TO PORT" not in text
-            and "java.net.BindException: Address already in use" not in text):
+    if not (rule.mark_text(text, "FAILED TO BIND TO PORT")
+            or rule.mark_text(text, "java.net.BindException: Address already in use")):
         return False
     if _zh():
         rule.message = (
@@ -996,7 +1003,7 @@ _SSL_PATTERNS = (
 
 def _match_ssl_error(rule, log, ctx):
     text = _text(log)
-    hit = next((p for p in _SSL_PATTERNS if p in text), None)
+    hit = next((p for p in _SSL_PATTERNS if rule.mark_text(text, p)), None)
     if not hit:
         return False
     if _zh():
@@ -1026,7 +1033,7 @@ _ACCESS_DENIED_RE = re.compile(
 
 def _match_access_denied(rule, log, ctx):
     m = _ACCESS_DENIED_RE.search(_text(log))
-    if not m:
+    if not rule.mark_match(m):
         return False
     err = m.group(1).strip()
     if _zh():
@@ -1065,7 +1072,7 @@ def _match_mod_event_bus(rule, log, ctx):
     hit_idx = -1
     for i, line in enumerate(lines):
         m = _EVENT_BUS_RE.search(line)
-        if m:
+        if rule.mark_match(m, index=i):
             hit_idx = i
             mod_id = m.group(1) or m.group(2) or ""
             cls = (m.group(3) or "").strip()
@@ -1108,7 +1115,11 @@ def _match_mod_event_bus(rule, log, ctx):
 def _match_kubejs_script_log(rule, log, ctx):
     if log.type != LogType.KUBE_JS:
         return False
-    errs = [l.strip() for l in _lines(log) if "[ERR" in l or "Error in '" in l or "TypeError:" in l or "ReferenceError:" in l]
+    errs = []
+    for i, line in enumerate(_lines(log)):
+        if "[ERR" in line or "Error in '" in line or "TypeError:" in line or "ReferenceError:" in line:
+            rule.mark_line(i)
+            errs.append(line.strip())
     if not errs:
         return False
     snippet = _fmt_snippet(errs[:6], max_lines=6)
@@ -1135,7 +1146,11 @@ def _match_kubejs_script_log(rule, log, ctx):
 def _match_crafttweaker_log(rule, log, ctx):
     if log.type != LogType.CRAFT_TWEAKER:
         return False
-    errs = [l.strip() for l in _lines(log) if "[ERROR]" in l]
+    errs = []
+    for i, line in enumerate(_lines(log)):
+        if "[ERROR]" in line:
+            rule.mark_line(i)
+            errs.append(line.strip())
     if not errs:
         return False
     snippet = _fmt_snippet(errs[:6], max_lines=6)
@@ -1168,7 +1183,7 @@ _LAUNCH_CLASS = re.compile(
 
 def _match_launch_class(rule, log, ctx):
     match = _LAUNCH_CLASS.search(_text(log))
-    if not match:
+    if not rule.mark_match(match):
         return False
     return _diagnosis(rule, match[1].replace("/", "."),
         "Java 无法加载启动主类。先核对所选游戏版本和加载器，再用启动器修复对应版本的游戏文件与依赖库。"
@@ -1211,6 +1226,7 @@ def _match_missing_class(rule, log, ctx):
         if m[1] == "ClassNotFoundException" and any(
                 "NoClassDefFoundError: " + name in s.replace("/", ".") for s in lines[max(0, i - 60):i]):
             continue  # 外层 NoClassDefFoundError 才有真正的调用方
+        rule.mark_line(i, column=lines[i].find(m[0]), pattern=m.re.pattern)
         evidence = m[1] + ": " + name
         mods = extract_stack_mods(frames, limit=1)
         if mods:
@@ -1257,6 +1273,8 @@ def _match_mod_requirements(rule, log, ctx):
             if i + 1 < len(lines) and lines[i + 1].strip().startswith("Currently,"):
                 row += "\n" + lines[i + 1].strip()[:240]
         if row not in rows:
+            hit = dependency or match
+            rule.mark_line(i, column=lines[i].find(hit[0]), pattern=hit.re.pattern)
             rows.append(row)
         if len(rows) == 6:
             break
@@ -1271,7 +1289,7 @@ def _match_mod_requirements(rule, log, ctx):
 def _match_stack_overflow(rule, log, ctx):
     text = _text(log)
     marker = "java.lang.StackOverflowError"
-    if marker not in text:
+    if not rule.mark_text(text, marker, last=True):
         return False
     calls = Counter()
     for line in text.rsplit(marker, 1)[1][:128 * 1024].splitlines()[1:]:
@@ -1291,7 +1309,7 @@ def _match_stack_overflow(rule, log, ctx):
 def _match_native_link(rule, log, ctx):
     text = _text(log)
     marker = "java.lang.UnsatisfiedLinkError:"
-    if marker not in text:
+    if not rule.mark_text(text, marker, last=True):
         return False
     detail = text.rsplit(marker, 1)[1].split("\n", 1)[0][:500]
     lib = re.search(r"[\w.-]+\.(?:dll|dylib|so(?:\.\d+)*)\b|no [\w.-]+ in java.library.path", detail, re.I)
@@ -1332,7 +1350,7 @@ def non_heap_oom(text):
 def _match_memory_limit(rule, log, ctx):
     pattern, zh, en = _MEMORY_ERRORS[rule.name]
     match = re.search(pattern, _text(log), re.I)
-    return bool(match) and _diagnosis(rule, match[0], zh, en)
+    return rule.mark_match(match) and _diagnosis(rule, match[0], zh, en)
 
 
 # 扩展规则注册表：[(name, log_types, priority, conflicting, matcher), ...]

@@ -181,7 +181,7 @@ Qt 不可用时显示原生提示并退出，外层 finally 释放锁。重启�
 | 消息和网络 | `bottom_bar.py`、`net_float.py`、`ui/mw_net.py`、`messages.py`、`toast.py` | 平台探测、延迟曲线、浮标、消息抽屉与通知 |
 | 模组卡片 | `ui/qt_big_view.py`、`ui/qt_diff_view.py`、`ui/qt_card_surface.py`、`ui/CardSurface.qml` | 放大查看、差异选择、列表滚动与卡片绘制 |
 | 联网项目 | `core/card_match.py`、`ui/qt_project.py`、`ui/qt_project_media.py`、`ui/qt_project_versions.py`、`ui/qt_project_art.py` | 文件匹配、项目描述、媒体、版本与更新日志 |
-| 崩溃诊断 | `crash_page.py`、`core/crash_analyser/` | 选择日志、分析、展示结果与复制报告 |
+| 崩溃诊断 | `crash_page.py`、`crash_detail.py`、`core/crash_analyser/` | 选择日志、分析、查看带行号的调用栈和规则、复制报告 |
 | 区块管理 | `chunk_page.py`、`chunk_tools.py`、`chunk_motion.py`、`core/mca/` | 地图预览、编辑工具、动画与存档读写 |
 
 独立预览和动效实验台见第 14 节。如需从界面一路跟到文件读写，查[迁移、差异与回滚的执行路径](HANDOFF.md#迁移差异与回滚的执行路径)。
@@ -320,6 +320,7 @@ Qt 不可用时显示原生提示并退出，外层 finally 释放锁。重启�
 - `history.py` 的 `_preview_rollback()` 在线程池里计算影响，支持取消。确认后才由 `RollbackWorker` 执行恢复。[总交接文档](HANDOFF.md#迁移差异与回滚的执行路径)列出了核心模块和目标选择规则。
 - **崩溃诊断**用 `CrashWorker` 调度独立进程和进程内回退，均先筛选日志。无 parent 的 `QThread` 登记在模块级 `_LIVE_THREADS`，只回传纯数据。诊断窗关闭时继续收尾，线程结束后由 `_forget_thread` 移除。
 - `crash_page._ResultTransition` 只抓取诊断结果视口。首屏排好即按卡片依次入场（标准档 215 ms），切换阅读模式（155 ms）先交付卡片、内容区与视口的布局请求，防止滚动到底时错位。滚动、按键、换主题、隐藏均释放快照。回归见 `tools/test_qt_crash_page.py`。
+- `CrashWindow` 在结果入场结束且未滚动时预建空的 `crash_detail.CrashDetail` 控件。提前点击会直接创建，日志在进入详情时才排版。结果页和详情页共用窗口与背景，`DetailSlide` 使用 `FrameAnim` 在两张前景快照之间做 210 ms 侧滑淡入，支持中途返回。缩放、隐藏、换主题和交互时结束动画并释放快照。返回保留原滚动位置与按钮焦点。新一轮分析清空上一轮片段。排查定位问题时先核对 [来源序号和样本行号](CRASH_ANALYSER_INTEGRATION.md#从结论查看日志与匹配依据)，再看 `_LogView.numbers` 对逻辑行、折行和省略标记的处理。
 - 主窗口的 `log()` 标记为 `@QtCore.Slot(str, str)`，支持从后台通过 `QMetaObject.invokeMethod` 排队调用。差异扫描结果走 `_scan_done = Signal(object)` 回到 `_show_diff_result()`。直接使用 `Q_ARG(object, ...)` 曾在 PySide6 报元类型错误。
 
 ---
@@ -389,7 +390,7 @@ python tools/run_all.py qt_main
 | 设置与配置保存 | `test_config_schema.py qt_main_settings_parity` |
 | 卡片匹配、双击与详情 | `test_card_match.py qt_big_view qt_mod_identify qt_project` |
 | 迁移、差异应用、历史与回滚 | `test_migration_regressions.py test_history_integrity.py qt_main_history_parity` |
-| 崩溃诊断与选取日志 | `test_crash_selection.py qt_crash_page` |
+| 崩溃诊断、选取日志与详情 | `test_crash_selection.py test_crash_evidence.py qt_crash_page` |
 | 主题、背景、滚动与帧 | `qt_update_fixes backdrop qt_frames_and_scroll qt_list_scrolling qt_scroll_regressions` |
 | 区块工具与读写 | `qt_chunk mca` |
 

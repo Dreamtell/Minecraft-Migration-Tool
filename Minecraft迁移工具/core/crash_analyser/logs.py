@@ -72,6 +72,7 @@ class LogReader:
         self._lines = None
         self._normalized = None
         self.truncated = self.session_trimmed = False
+        self.first_line = 1
         self.start_clock = None
 
     def read_all(self):
@@ -126,6 +127,7 @@ class LogReader:
         data = self._read_bytes(limit, limit * 3 // 4 if report else limit // 8)
         text = data.decode("utf-8-sig", errors="replace")
         self.session_trimmed = False
+        self.first_line = 1
         self.start_clock = None
         if not manual and not report:
             # 同一次服务端启动可能同时出现加载器、Starting minecraft server 两行。
@@ -137,6 +139,7 @@ class LogReader:
                     self.start_clock = tuple(map(int, clock.groups()))
                 if len(starts) > 1 or (pos and self._log.type == LogType.LAUNCHER_LOG) or any(
                         mark in text[:pos] for mark in ("Stopping!", "Crash report saved to:")):
+                    self.first_line += text.count("\n", 0, pos)
                     text = text[pos:]
                     self.session_trimmed = True
         self._text = text
@@ -159,24 +162,34 @@ class LogReader:
         error = _STACK_EXCEPTION.search(block)
         if not error or not _STACK_FRAME.search(block, error.end()):
             return False
+        self.first_line += body.count("\n", 0, start)
         self._text = body[start:]
         self._lines = self._normalized = None
         return True
 
-    def get_all_lines_string(self):
+    def _cached_lines(self):
         if self._lines is None:
             self._lines = self.read_all().splitlines()
+        return self._lines
+
+    def get_all_lines_string(self):
         if self._normalized is None:
-            self._normalized = "\n".join(self._lines)
+            self._normalized = "\n".join(self._cached_lines())
         return self._normalized
 
     def get_all_lines_list(self):
-        if self._lines is None:
-            self._lines = self.read_all().splitlines()
-        return list(self._lines)
+        return list(self._cached_lines())
 
     def get_last_n_lines(self, count):
-        return self.get_all_lines_list()[-count:] if count > 0 else []
+        return self._cached_lines()[-count:] if count > 0 else []
+
+    @property
+    def line_count(self):
+        return len(self._cached_lines())
+
+    def line_at(self, index):
+        """按样本的零基行索引取证，不为小片段拷贝整张行表。"""
+        return self._cached_lines()[index]
 
 
 @dataclass

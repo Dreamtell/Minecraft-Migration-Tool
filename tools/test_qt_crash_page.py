@@ -154,6 +154,261 @@ class CrashWindowTests(unittest.TestCase):
         self.assertTrue(w.clear_files_btn.isHidden())
         self.assertTrue(w.files_list.isHidden())
 
+    def test_详情使用原分析片段且复制报告不带原文(self):
+        from ui.qt_main.crash_page import format_plain_report
+        tmp, root = make_instance(OOM_TEXT + "    at demo.Boot.init(Boot.java:42)\n--accessToken hidden\n")
+        self.addCleanup(tmp.cleanup)
+        w = self.win
+        w.show()
+        cards = self._analyse(root)
+        payload = w._last_payload
+        report = format_plain_report(payload)
+        self.assertNotIn("Boot.java:42", report)
+        self.assertNotIn("hidden", report)
+        (root / "logs/latest.log").unlink()
+        self.assertTrue(pump_until(lambda: w.detail is not None))
+        self.assertEqual(w.pages.currentIndex(), 0)
+        self.assertTrue(w.detail.code.document().isEmpty())
+        self.assertFalse(w.detail.payload)
+        with mock.patch("ui.qt_main.crash_page._run_analysis_in_subprocess", side_effect=AssertionError):
+            cards[0].detail_btn.click()
+            detail = w.detail
+            self.assertEqual(w.pages.currentIndex(), 1)
+            self.assertIn("Boot.java:42", detail.code.toPlainText())
+            self.assertNotIn("hidden", detail.code.toPlainText())
+            self.assertIn("已遮蔽", detail.status.text())
+            self.assertIn("命中规则", detail.analysis.toPlainText())
+            self.assertIn("OutOfMemoryError", detail.analysis.toPlainText())
+            self.assertIn("匹配表达式", detail.analysis.toPlainText())
+            self.assertEqual(detail.code.target, 3)
+            self.assertEqual(detail.code.textCursor().blockNumber(), 2)
+            self.assertTrue(detail.code.isReadOnly())
+            self.assertTrue(detail.analysis.isReadOnly())
+            detail.back_btn.click()
+            cards[0].detail_btn.click()
+            self.assertIs(w.detail, detail)
+            self.assertIs(w._last_payload, payload)
+            self.assertEqual(format_plain_report(payload), report)
+            w._show_invalid("test")
+            self.assertEqual(w.pages.currentIndex(), 0)
+            self.assertIsNone(w._last_payload)
+            self.assertFalse(detail.payload)
+            self.assertTrue(detail.code.document().isEmpty())
+            self.assertTrue(detail.analysis.document().isEmpty())
+
+    def _show_detail(self, text, width=880, height=680):
+        from ui.qt_main.crash_page import run_analysis_payload
+        tmp, root = make_instance(text)
+        self.addCleanup(tmp.cleanup)
+        w = self.win
+        w.resize(width, height)
+        w.show()
+        w._set_busy(True)
+        w._on_analysis_done(run_analysis_payload("", "zh", [root / "logs/latest.log"]))
+        self.assertTrue(pump_until(lambda: not w._busy))
+        w.cards[0].detail_btn.click()
+        return w.detail
+
+    def test_详情查找折行高亮和两次结论的行号(self):
+        from PySide6 import QtGui
+        text = ("header <init> & <img src='file'> 🚀 [main/ERROR]\n"
+                "java.lang.RuntimeException: Could not execute entrypoint stage 'main' due to errors, provided by 'demo'!\n"
+                "    at demo.Boot.init(Boot.java:42)\n"
+                "Caused by: java.lang.NoClassDefFoundError: org/foo/api/Bridge\n"
+                "    at demo.Boot.init(Boot.java:52)\n"
+                "Caused by: java.lang.ClassNotFoundException: org.foo.api.Bridge\n"
+                "    at demo.Load.find(Load.java:71)\n")
+        d = self._show_detail(text, 660, 460)
+        w, code = self.win, d.code
+        w.slide.finish()
+        pump(30)
+        self.assertEqual(code.toPlainText(), text.rstrip())
+        self.assertEqual(code.target, 4)
+        self.assertEqual(d.counter.text(), "1 / 2")
+        self.assertTrue(d.next.isEnabled())
+        block = code.document().findBlockByNumber(3)
+        self.assertEqual(block.blockFormat().background().color(), QtGui.QColor(d.colors["focus"]))
+        for token, color, row in (("NoClassDefFoundError", "error", 3), ("Boot.java:52", "file", 4),
+                                  ("ERROR", "error", 0)):
+            b = code.document().findBlockByNumber(row)
+            pos = len(b.text().split(token, 1)[0].encode("utf-16-le")) // 2
+            self.assertTrue(any(f.start <= pos < f.start + f.length and
+                                f.format.foreground().color() == QtGui.QColor(d.colors[color])
+                                for f in b.layout().formats()))
+        code_revision = code.document().revision()
+        analysis_revision = d.analysis.document().revision()
+        d.display(w._last_payload, 0)
+        self.assertEqual(code.document().revision(), code_revision)
+        self.assertEqual(d.analysis.document().revision(), analysis_revision)
+        d.query.setText("boot.java")
+        d.next_hit.click()
+        self.assertEqual(d.status.text(), "第 5 行")
+        d.next_hit.click()
+        self.assertEqual(d.status.text(), "第 3 行")
+        d.prev_hit.click()
+        self.assertEqual(code.textCursor().selectedText(), "Boot.java")
+        self.assertEqual(code.textCursor().blockNumber(), 4)
+        d.query.setText("not-found")
+        d.next_hit.click()
+        self.assertIn("没有匹配", d.status.text())
+        d.locate_btn.click()
+        self.assertEqual(code.textCursor().blockNumber(), 3)
+        self.assertNotIn("没有匹配", d.status.text())
+        d.wrap.click()
+        self.assertEqual(code.lineWrapMode(), QtWidgets.QTextEdit.NoWrap)
+        d.next.click()
+        self.assertEqual(code.target, 2)
+        self.assertEqual(block.blockFormat().background().style(), QtCore.Qt.NoBrush)
+        self.assertIn("FabricModEntrypointError", d.analysis.toPlainText())
+        self.assertFalse(d.query.text())
+        d.previous.click()
+        self.assertEqual(code.target, 4)
+        w.set_theme(DARK_THEME)
+        self.assertEqual(code.target, 4)
+        self.assertEqual(block.blockFormat().background().color(), QtGui.QColor(d.colors["focus"]))
+        self.assertTrue(d.rect().contains(d.back_btn.geometry()))
+        self.assertTrue(d.rect().contains(d.next.geometry()))
+        self.assertGreater(d.query.width(), 45)
+        self.assertGreater(code.viewport().height(), 80)
+
+    def test_长行关闭换行后仍能定位到异常本身(self):
+        from PySide6 import QtGui
+        text = "[main/" + "x" * 3000 + "🚀]: Caused by: java.lang.NoClassDefFoundError: mod/api/Demo\n"
+        d = self._show_detail(text, 660, 460)
+        self.win.slide.finish()
+        d.wrap.click()
+        pump(30)
+        d.code.horizontalScrollBar().setValue(0)
+        d.locate_btn.click()
+        cursor = d.code.textCursor()
+        self.assertTrue(d.code.cursorRect(cursor).intersects(d.code.viewport().rect()))
+        self.assertGreater(d.code.horizontalScrollBar().value(), 0)
+        cursor.movePosition(QtGui.QTextCursor.EndOfBlock, QtGui.QTextCursor.KeepAnchor)
+        self.assertTrue(cursor.selectedText().startswith("Caused by:"))
+
+    def test_详情正则分色保留可复制的原式(self):
+        from PySide6 import QtGui
+        d = self._show_detail(OOM_TEXT)
+        pattern = r"^(?:demo  <init>&|\d{2,4})[a-z]+$"
+        d.refs[0]["pattern"] = pattern
+        d.display(self.win._last_payload, 0)
+        doc = d.analysis.document()
+        self.assertTrue(doc.toPlainText().endswith(pattern))
+        for token, color in (("(?:", "accent"), (r"\d", "file"), ("{2,4}", "warn"), ("[a-z]", "file")):
+            match = doc.find(token)
+            self.assertEqual(match.selectedText(), token)
+            self.assertEqual(match.charFormat().foreground().color(), QtGui.QColor(d.colors[color]))
+
+    def test_详情折返恢复滚动和禁用动效(self):
+        from PySide6.QtTest import QTest
+        w = self.win
+        with mock.patch("utils.fx.anim_scale", return_value=1):
+            d = self._show_detail(OOM_TEXT, 660, 460)
+            d.back_btn.click()
+            w.slide.finish()
+            pump(40)
+            bar = w.scroll.verticalScrollBar()
+            y = bar.maximum() // 2
+            self.assertGreater(y, 0)
+            bar.setValue(y)
+            w.cards[0].detail_btn.click()
+            self.assertTrue(w.slide.isVisible())
+            self.assertFalse(w._transition.isVisible())
+            w.slide.anim.stop()
+            w.slide._step(.42)
+            before = w.slide.detail
+            QTest.keyClick(d.back_btn, QtCore.Qt.Key_Escape)
+            self.assertEqual(w.pages.currentIndex(), 0)
+            self.assertAlmostEqual(w.slide.progress, .42, places=2)
+            self.assertIs(w.slide.detail, before)
+            self.assertEqual(bar.value(), y)
+            w.resize(750, 530)
+            pump(15)
+            self.assertIsNone(w.slide.report)
+            self.assertIsNone(w.slide.detail)
+            w.open_detail(0)
+            w.set_theme(DARK_THEME)
+            self.assertFalse(w.slide.isVisible())
+            QTest.mouseClick(d.code.viewport(), QtCore.Qt.BackButton)
+            self.assertEqual(w.pages.currentIndex(), 0)
+            w.slide.finish()
+        with mock.patch("utils.fx.anim_scale", return_value=0):
+            w.open_detail(0)
+            self.assertTrue(d.isVisible())
+            self.assertTrue(w.slide.isHidden())
+            self.assertIsNone(w.slide.detail)
+            w.close()
+            self.assertEqual(w.pages.currentIndex(), 0)
+            self.assertTrue(w.slide.isHidden())
+
+    def test_无匹配也可打开日志而无日志不展示入口(self):
+        d = self._show_detail(QUIET_TEXT)
+        self.assertIsNone(d.index)
+        self.assertIsNone(d.code.target)
+        self.assertEqual(d.code.toPlainText(), QUIET_TEXT.rstrip())
+        self.assertFalse(d.locate_btn.isVisible())
+        self.assertFalse(d.previous.isVisible())
+        self.assertNotIn("命中规则", d.analysis.toPlainText())
+        tmp, root = make_instance(with_logs=False)
+        self.addCleanup(tmp.cleanup)
+        cards = self._analyse(root)
+        self.assertEqual(self.win.pages.currentIndex(), 0)
+        self.assertFalse(hasattr(cards[0], "detail_btn"))
+
+    def test_同一规则的多个来源分别展示对应的类名和建议(self):
+        tmp, root = make_instance(
+            "Caused by: java.lang.NoClassDefFoundError: secondary/api/Demo\n"
+            "    at org.demo.Init.load(Init.java:42)\nCrash report saved to: crash-extra.txt\n")
+        self.addCleanup(tmp.cleanup)
+        (root / "crash-reports").mkdir()
+        (root / "crash-reports/crash-extra.txt").write_text(
+            "---- Minecraft Crash Report ----\nDescription: Unexpected error\n"
+            "Caused by: java.lang.NoClassDefFoundError: primary/api/Library\n"
+            "    at org.other.Example.func(Example.java:5)\n", encoding="utf-8")
+        self.win.show()
+        cards = self._analyse(root)
+        cards[0].detail_btn.click()
+        d = self.win.detail
+        self.assertEqual(d.source.count(), 2)
+        for index, line, name, other in ((0, 3, "primary.api.Library", "secondary.api.Demo"),
+                                         (1, 1, "secondary.api.Demo", "primary.api.Library")):
+            d.source.setCurrentIndex(index)
+            self.assertEqual(d.code.target, line)
+            self.assertIn(name, d.analysis.toPlainText())
+            self.assertNotIn(other, d.analysis.toPlainText())
+            self.assertIn(name.replace(".", "/"), d.code.toPlainText())
+        self.assertIn("primary.api.Library", self.win._last_payload["findings"][0]["message"])
+
+    def test_多份同名日志切换和实例检查没有伪命中(self):
+        d = self._show_detail(OOM_TEXT)
+        w = self.win
+        data = w._last_payload
+        data["selection"]["sources"] = [{"label": "[1] latest.log"}, {"label": "[2] latest.log"}]
+        data["excerpts"].append({"rows": [[101, "intro"], [113, "secondary line"]], "partial": True,
+                                 "sample_numbers": True})
+        data["findings"][0]["evidence"].append({"source": 1, "line": 113})
+        data["findings"].append({"title": "DuplicateMod", "message": "foo.jar", "kind": "health"})
+        d.display(data, 0)
+        self.assertTrue(d.source.isVisible())
+        self.assertEqual(d.source.currentText(), "[1] latest.log")
+        d.source.setCurrentIndex(1)
+        self.assertEqual(d.source.currentText(), "[2] latest.log")
+        self.assertEqual(d.code.numbers, [101, None, 113])
+        self.assertEqual(d.code.target, 113)
+        self.assertIn("样本行号", d.status.text())
+        self.assertEqual(d.locate_btn.text(), "定位样本第 113 行")
+        d.query.setText("intro")
+        d.next_hit.click()
+        self.assertEqual(d.status.text(), "样本第 101 行")
+        self.assertNotIn("Java heap space", d.code.toPlainText())
+        d.next.click()
+        self.assertFalse(d.log_panel.isVisible())
+        self.assertIn("实例检查", d.analysis.toPlainText())
+        self.assertIsNone(d.code.target)
+        self.assertTrue(d.code.document().isEmpty())
+        d.previous.click()
+        self.assertEqual(d.code.target, 3)
+
     def test_诊断滚轮按视口调整步长且反向立即接管(self):
         from PySide6 import QtGui
 

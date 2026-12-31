@@ -16,6 +16,7 @@ import html
 import re
 from dataclasses import dataclass, field
 
+from .hs_err_parser import parse_hs_err
 from .logs import LogType
 from .mod_health import scan_instance_health
 from .regex_compat import compile_java
@@ -68,6 +69,15 @@ def expand_lang(message, language=None):
         return message
 
 
+@dataclass(frozen=True)
+class MatchLocation:
+    """规则真正使用的样本位置（零基）。不持有 re.Match 或额外的日志副本。"""
+
+    index: int | None = None
+    column: int = 0
+    pattern: str = ""
+
+
 class Rule:
     """一条规则的运行时实例（可修改 message，所以每次分析单独 clone）。"""
 
@@ -83,6 +93,8 @@ class Rule:
         self.dont_show_key = dont_show_key
         self.actions = []
         self._compiled = compiled
+        self.location = MatchLocation()
+        self.matched_log = None
 
     def compiled_pattern(self):
         if not self.patterns:
@@ -100,14 +112,44 @@ class Rule:
             self._compiled = compile_java("|".join(parts))
         return self._compiled
 
+    def mark_line(self, index, *, column=0, pattern=""):
+        """组合判断只标出首个有把握的依据，不拿无关 ERROR 行凑数。"""
+        if self.location.index is None:
+            self.location = MatchLocation(index, column, pattern)
+
+    def mark_match(self, match, *, index=None):
+        """记录全文或单行正则的真实起点；传入的 match 只在此处临时使用。"""
+        if not match:
+            return False
+        pos = match.start()
+        column = pos
+        if index is None:
+            text = match.string
+            index = text.count("\n", 0, pos)
+            column -= text.rfind("\n", 0, pos) + 1
+        self.mark_line(index, column=column, pattern=match.re.pattern)
+        return True
+
+    def mark_text(self, text, marker, *, last=False):
+        pos = text.rfind(marker) if last else text.find(marker)
+        if pos < 0:
+            return False
+        self.mark_line(text.count("\n", 0, pos), column=pos - text.rfind("\n", 0, pos) - 1)
+        return True
+
     def matches(self, log, ctx):
         override = OVERRIDES.get(self.name) or EXTENDED_OVERRIDES.get(self.name)
         if override is not None:
-            return bool(override(self, log, ctx))
+            hit = bool(override(self, log, ctx))
+            if hit and log.type == LogType.HS_ERR and self.location.index is None:
+                frame = parse_hs_err(log)
+                if frame is not None:
+                    self.mark_line(frame.frame_index)
+            return hit
         pattern = self.compiled_pattern()
         if pattern is None:
             return False
-        return pattern.search(log.reader.get_all_lines_string()) is not None
+        return self.mark_match(pattern.search(log.reader.get_all_lines_string()))
 
     def clone(self):
         return Rule(self.name, self.java_path, self.log_types, self.message,
@@ -126,6 +168,9 @@ class Finding:
     dont_show_key: str = None
     java_path: str = ""
     actions: list = field(default_factory=list)
+    locations: list[MatchLocation] = field(default_factory=list)  # 与 logs 顺序对应
+    rule_type: str = ""
+    other_messages: dict = field(default_factory=dict)  # 同名规则在不同来源可能给出不同的类名和调用点
 
     @property
     def log(self):
@@ -240,21 +285,29 @@ def _analyse(logs, ctx, rules=None, include_generic=True, include_static=True):
                 hit = False
             if not hit:
                 continue
-            message = render_message(instance.message, log)
+            # Mixin 规则可能优先采用同次运行的 stderr 或 crash-report。
+            origin = instance.matched_log or log
+            message = render_message(instance.message, origin)
             existing = findings.get(instance.name)
             if existing is None:
                 findings[instance.name] = Finding(
                     reason_name=instance.name,
                     message=message,
                     priority=instance.priority,
-                    logs=[log],
+                    logs=[origin],
+                    locations=[instance.location],
+                    rule_type=("extended" if instance.name in EXTENDED_OVERRIDES else
+                               "custom" if instance.name in OVERRIDES else "regex"),
                     dont_show_key=instance.dont_show_key,
                     java_path=instance.java_path,
                     actions=list(instance.actions),
                 )
                 matched_rules[instance.name] = instance
-            else:
-                existing.logs.append(log)
+            elif origin not in existing.logs:
+                existing.logs.append(origin)
+                existing.locations.append(instance.location)
+                if message != existing.message:
+                    existing.other_messages[origin.path] = message
 
     # 静态实例健康检查（损坏 jar / 跨加载器混装 / 重复 mod_id / 互斥模组对 / Java-MC 版本错配）
     if include_static and ctx is not None:
@@ -324,6 +377,7 @@ def _generic_findings(logs, has_specific=False, specific_log_ids=()):
                 message=body,
                 priority=-10,
                 logs=[log],
+                locations=[MatchLocation(summary.exception_index)],
             ))
         elif log.type == LogType.HS_ERR and id(log) not in specific_log_ids:
             try:
@@ -337,6 +391,7 @@ def _generic_findings(logs, has_specific=False, specific_log_ids=()):
                     message=body,
                     priority=-15,
                     logs=[log],
+                    locations=[MatchLocation(parse_hs_err(log).frame_index)],
                 ))
 
     if out or has_specific:
@@ -357,6 +412,7 @@ def _generic_findings(logs, has_specific=False, specific_log_ids=()):
             message=body,
             priority=-20,
             logs=[log],
+            locations=[MatchLocation(summary.exception_index)],
         ))
         break  # 同一异常常同时出现在 latest / debug / 启动器中。
     return out

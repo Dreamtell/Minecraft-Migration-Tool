@@ -25,6 +25,7 @@ class HsErrParsingResult:
     problematic_frame_full_string: str = None
     physical_memory: int = None
     page_file_size: int = None
+    frame_index: int | None = None
 
     def append_full(self, text):
         if not text:
@@ -62,10 +63,12 @@ def parse_hs_err(log):
                         and "error occurred during error reporting" in lines[i + 2]):
                     frame = lines[i + 2]
                     full_string += "\n" + frame
+                result.frame_index = i + full_string.count("\n")
                 result.problematic_frame = frame
                 result.problematic_frame_full_string = full_string
                 break
         elif _INSUFFICIENT_MEMORY_LINE in line:
+            result.frame_index = i
             result.problematic_frame = line
             result.problematic_frame_full_string = line
             is_insufficient_memory = True

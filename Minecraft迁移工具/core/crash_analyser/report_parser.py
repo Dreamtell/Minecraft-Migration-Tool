@@ -283,6 +283,7 @@ class CrashReportSummary:
     java_version: str = ""
     gpu: str = ""
     memory: str = ""
+    exception_index: int | None = None
 
     @property
     def is_meaningful(self):
@@ -320,21 +321,23 @@ def _esc(text):
 
 
 def _split_sections(lines):
-    """把 `-- Section Name --` 分割成 [(section_title, [lines...]), ...]。"""
+    """分割报告并保留每段正文在样本中的起始行。"""
     sections = []
     cur_title = None
     cur_lines = []
-    for line in lines:
+    start = 0
+    for i, line in enumerate(lines):
         s = line.strip()
         if s.startswith("-- ") and s.endswith(" --") and len(s) > 6:
             if cur_title is not None:
-                sections.append((cur_title, cur_lines))
+                sections.append((cur_title, cur_lines, start))
+            start = i + 1
             cur_title = s[3:-3].strip()
             cur_lines = []
         elif cur_title is not None:
             cur_lines.append(line)
     if cur_title is not None:
-        sections.append((cur_title, cur_lines))
+        sections.append((cur_title, cur_lines, start))
     return sections
 
 
@@ -479,7 +482,8 @@ def _extract_exceptions(lines):
     """从崩溃报告头部（或整段堆栈）提取主异常与最深层 Caused by。"""
     primary = ""
     root_cause = ""
-    for line in lines:
+    index = None
+    for i, line in enumerate(lines):
         s = line.strip()
         if not s:
             continue
@@ -487,10 +491,13 @@ def _extract_exceptions(lines):
             break
         if s.startswith("Caused by:"):
             root_cause = s[len("Caused by:"):].strip()
+            index = i
             continue
         if not primary and _EXC_LINE_RE.match(s):
             primary = s
-    return primary, root_cause
+            if not root_cause:
+                index = i
+    return primary, root_cause, index
 
 
 def _parse_system_details(sec_lines, summary):
@@ -547,13 +554,13 @@ def parse_crash_report(log):
         if tm and not summary.embeddium_tainted:
             summary.embeddium_tainted = [x.strip() for x in tm.group(1).split(",") if x.strip()]
 
-    primary, root_cause = _extract_exceptions(lines[:200])
+    primary, root_cause, summary.exception_index = _extract_exceptions(lines[:200])
     summary.exception = primary
     summary.root_cause = root_cause
 
     sections = _split_sections(lines)
     head_section_lines = []
-    for title, sec_lines in sections:
+    for title, sec_lines, start in sections:
         if title == "Head":
             head_section_lines = sec_lines
             for sl in sec_lines:
@@ -566,11 +573,13 @@ def parse_crash_report(log):
             fm = _parse_failed_mod(mod_label, sec_lines)
             summary.failed_mods.append(fm)
             # MOD 节里往往有真正的 Caused by 堆栈
-            sub_p, sub_r = _extract_exceptions(sec_lines)
+            sub_p, sub_r, index = _extract_exceptions(sec_lines)
             if sub_r and not summary.root_cause:
                 summary.root_cause = sub_r
+                summary.exception_index = start + index
             elif sub_p and not summary.root_cause and summary.exception.startswith("java.lang.Exception: Mod Loading has failed"):
                 summary.root_cause = sub_p
+                summary.exception_index = start + index
         elif title in ("Entity being ticked", "Entity being rendered"):
             for sl in sec_lines:
                 st = sl.strip()
@@ -652,6 +661,7 @@ def parse_log_exception(log):
             chain = []
     if last:
         summary.exception = last[0][1]
+        summary.exception_index = len(lines) - len(tail) + last[-1][0]
         if len(last) > 1:
             summary.root_cause = last[-1][1]
         frames = []

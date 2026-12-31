@@ -52,6 +52,8 @@ def run_analysis_payload(instance_dir="", language=None, custom_files=None):
         skipped_rules,
     )
 
+    from .evidence import collect_evidence
+
     inst = str(instance_dir or "").strip()
     custom = [str(p) for p in (custom_files or ()) if str(p or "").strip()]
     if not language:
@@ -93,8 +95,17 @@ def run_analysis_payload(instance_dir="", language=None, custom_files=None):
         classified.extend(_classify_findings(findings, primary))
         contexts.append(ctx)
 
+    classified.sort(key=_finding_rank)
+    excerpts, references = collect_evidence(selected.logs, (f for f, _ in classified))
     items = []
-    for finding, kind in sorted(classified, key=_finding_rank):
+    for (finding, kind), refs in zip(classified, references):
+        # 卡片与复制报告仍沿用主结论。详情切换来源时不能把 A 的模组和建议套给 B。
+        for log, ref in zip(finding.logs, refs):
+            alternative = finding.other_messages.get(log.path)
+            if alternative is not None:
+                other = explain_finding(finding.reason_name, alternative, language=lang)
+                ref.update(message=alternative, plain_message=other.to_rich_html(language=lang),
+                           plain_title=other.title)
         evidence = [sources[log.path] for log in finding.logs]
         names = [source.get("label", source["name"]) for source in evidence]
         plain = explain_finding(finding.reason_name, finding.message, language=lang)
@@ -105,6 +116,8 @@ def run_analysis_payload(instance_dir="", language=None, custom_files=None):
             "plain_message": plain.to_rich_html(language=lang),
             "priority": finding.priority,
             "kind": kind,
+            "rule_type": finding.rule_type,
+            "evidence": refs,
             "logs": names,
             "input": evidence[0]["input"] if evidence else None,
             "actions": [dict(a) for a in (finding.actions or [])],
@@ -128,6 +141,7 @@ def run_analysis_payload(instance_dir="", language=None, custom_files=None):
     return {
         "logs": len(selected.logs),
         "selection": selected.payload(),
+        "excerpts": excerpts,
         "findings": items,
         "overview_plain": overview_plain,
         "skipped": len(skipped_rules()),

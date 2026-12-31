@@ -52,6 +52,7 @@ from ui.qt_button_icons import IconButton  # noqa: E402
 from ui import qt_button_icons as icons
 from ui.qt_mod_style import SingleLineLabel
 from ui.qt_main import fonts, look  # noqa: E402
+from ui.qt_main.crash_detail import CrashDetail, DetailSlide  # noqa: E402
 from ui.qt_main.dialog_style import theme_for  # noqa: E402
 from ui.qt_main.grad_button import GradientButton, tk  # noqa: E402
 from ui.qt_main.smooth import SmoothList, SmoothScrollArea  # noqa: E402
@@ -387,6 +388,15 @@ class _ReportBody(QtWidgets.QLabel):
         super().changeEvent(event)
 
 
+def _detail_button(parent, label):
+    button = IconButton(label, parent)
+    button.setAutoDefault(False)
+    button.setProperty("diagnostic", True)
+    button.setObjectName("crashDetailButton")
+    button.setCursor(QtCore.Qt.PointingHandCursor)
+    return button
+
+
 class FindingCard(_CardBase):
     """一条命中结论：标题 + 大白话解读区 + 专业详情正文（RichText）+ 相关日志 + 动作按钮。"""
 
@@ -456,6 +466,9 @@ class FindingCard(_CardBase):
         self.copy_btn.setCursor(QtCore.Qt.PointingHandCursor)
         self.copy_btn.clicked.connect(self._copy_card)
         header.addWidget(self.copy_btn)
+        if not overview:
+            self.detail_btn = _detail_button(self, tr("ℹ 查看详情"))
+            header.addWidget(self.detail_btn)
         lay.addLayout(header)
         lay.addWidget(self.plain_box)
         lay.addWidget(self.tech_header_label)
@@ -948,7 +961,13 @@ class CrashWindow(QtWidgets.QDialog):
         self.setAcceptDrops(True)
         fit_window(self, 660, 460, 880, 680)
 
-        root = QtWidgets.QVBoxLayout(self)
+        self.pages = QtWidgets.QStackedLayout(self)
+        self.pages.setContentsMargins(0, 0, 0, 0)
+        self.report_page = QtWidgets.QWidget()
+        self.pages.addWidget(self.report_page)
+        self.detail = None
+        self.slide = DetailSlide(self)
+        root = QtWidgets.QVBoxLayout(self.report_page)
         self.setObjectName("crashWindow")
         root.setContentsMargins(18, 16, 18, 14)
         root.setSpacing(12)
@@ -1133,12 +1152,15 @@ class CrashWindow(QtWidgets.QDialog):
             return
         if getattr(self, "_busy", False):
             return
+        if str(path) != self.path_edit.text():
+            self._back_to_report(animate=False)
         self.path_edit.setText(str(path))
 
     def set_theme(self, theme):
         """主窗口切了主题且这个窗口还开着时跟着换（幂等）。"""
         if not isinstance(theme, dict) or not theme:
             return
+        self.slide.finish()
         self._transition.cancel()
         self._theme = dict(theme)
         self._apply_style()
@@ -1184,6 +1206,7 @@ class CrashWindow(QtWidgets.QDialog):
         c = card_colors(th)
         dark = look.is_dark(th)
         bg = "#141d2c" if dark else "#f2f6fc"
+        self.slide.background = QtGui.QColor(bg)
         self._transition.background = QtGui.QColor(bg)
         self._transition.accent = QtGui.QColor(c["accent"])
         fg, muted, edge = c["fg"], c["muted"], c["edge"]
@@ -1209,6 +1232,14 @@ class CrashWindow(QtWidgets.QDialog):
             QPushButton#crashCopyCard:hover, QPushButton#crashCopyCard:focus {{
                 background: {hover}; border-color: {edge};
             }}
+            QPushButton#crashDetailButton {{
+                background: {hover}; color: {c['accent']}; border-color: transparent;
+                min-height: 26px; padding: 0 9px;
+            }}
+            QPushButton#crashDetailButton:hover, QPushButton#crashDetailButton:focus {{
+                border-color: {c['accent']};
+            }}
+            QPushButton#crashDetailButton:pressed {{ background: {edge}; }}
             QPushButton#crashAnalyse {{
                 background: #2064cf; color: white; border: 1px solid #2064cf;
                 min-width: 92px; font-weight: bold;
@@ -1245,6 +1276,8 @@ class CrashWindow(QtWidgets.QDialog):
                 selection-background-color: {sel_bg}; selection-color: {sel_fg};
             }}
         """)
+        if self.detail is not None:
+            self.detail.set_theme(th, c)
         # 内容区与结果面板同色，保留实底让 Qt 滚动时复用已画好的富文本。
         palette = self.inner.palette()
         palette.setColor(self.inner.backgroundRole(), QtGui.QColor(bg))
@@ -1283,6 +1316,9 @@ class CrashWindow(QtWidgets.QDialog):
         self.set_display_mode(DISPLAY_MODES[(idx + 1) % len(DISPLAY_MODES)])
 
     def _clear_cards(self, preparing=False):
+        self._back_to_report(animate=False)
+        if self.detail is not None:
+            self.detail.reset()
         self.scroll._sw_cancel()
         self._transition.begin(preparing=preparing)
         if not preparing:
@@ -1315,6 +1351,8 @@ class CrashWindow(QtWidgets.QDialog):
     def _add_card(self, item):
         card = FindingCard(item, self._theme, self.inner, display_mode=self.display_mode)
         card.copy_requested.connect(self._copy_text)
+        index = len(self.cards)
+        card.detail_btn.clicked.connect(lambda: self.open_detail(index))
         self._add_widget(card)
         # 立刻参与布局，让下一轮取快照时滚动条已经占好宽度。
         card.show()
@@ -1333,6 +1371,69 @@ class CrashWindow(QtWidgets.QDialog):
         card.copy_requested.connect(self._copy_text)
         self.overview_card = card
         self.overview_card.setVisible(self.display_mode in ("both", "plain"))
+
+    def _prepare_detail(self):
+        if self.detail is None:
+            self.detail = CrashDetail(_empty_conclusion)
+            self.pages.addWidget(self.detail)
+            self.detail.set_theme(self._theme, card_colors(self._theme))
+            self.detail.back_requested.connect(self._back_to_report)
+
+    def _warm_detail(self):
+        # 只在结果入场和滚动都结束后预建空控件，不排版日志，也不持续轮询。
+        if (self.isVisible() and self.cards and hasattr(self.cards[0], "detail_btn")
+                and not self._busy and not self._transition.isVisible()
+                and not getattr(self.scroll, "_sw_active", False)):
+            self._prepare_detail()
+
+    def open_detail(self, index=None):
+        """复用本轮子进程的样本。没有结论时仍可浏览已读取的片段。"""
+        data = self._last_payload
+        if not data or self.pages.currentIndex() != 0:
+            return
+        if index is None:
+            if not data.get("excerpts"):
+                return
+        elif not 0 <= index < len(data.get("findings") or ()):
+            return
+        self._transition.cancel()
+        self.scroll._sw_cancel()
+        self._report_y = self.scroll.verticalScrollBar().value()
+        self._origin = index if index is not None else 0
+        self._prepare_detail()
+        if self.detail.index != index:
+            self.slide.finish()  # 返回途中又点了另一条结论，旧快照不能复用
+        self.detail.display(data, index)
+        self.slide.switch(self.pages, True)
+        self.detail.back_btn.setFocus(QtCore.Qt.OtherFocusReason)
+
+    def _back_to_report(self, *, animate=True):
+        if self.pages.currentIndex() != 1:
+            if not animate:
+                self.slide.finish()
+            return
+        self.detail.code._sw_cancel()
+        self.detail.analysis._sw_cancel()
+        self.slide.switch(self.pages, False, animate=animate)
+        if self._origin < len(self.cards):
+            button = getattr(self.cards[self._origin], "detail_btn", None)
+            if button is not None:
+                button.setFocus(QtCore.Qt.OtherFocusReason)
+        self.scroll.verticalScrollBar().setValue(self._report_y)
+
+    def keyPressEvent(self, event):
+        if event.key() == QtCore.Qt.Key_Escape and self.pages.currentIndex() == 1:
+            self._back_to_report()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == QtCore.Qt.BackButton and self.pages.currentIndex() == 1:
+            self._back_to_report()
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
     # ---------------- 交互 ----------------
     def _browse(self):
@@ -1372,6 +1473,7 @@ class CrashWindow(QtWidgets.QDialog):
             self.custom_files.append(str(p))
             added += 1
         if added:
+            self._back_to_report(animate=False)
             self._refresh_custom_files_ui()
         return added
 
@@ -1631,6 +1733,11 @@ class CrashWindow(QtWidgets.QDialog):
         self.evidence_label.setAccessibleDescription(details)
         if not items:
             self._add_info(*_empty_conclusion(data))
+            if any(sample.get("rows") for sample in data.get("excerpts", ())):
+                card = self.cards[0]
+                card.detail_btn = _detail_button(card, tr("查看日志片段"))
+                card.detail_btn.clicked.connect(lambda: self.open_detail())
+                card.layout().addWidget(card.detail_btn, 0, QtCore.Qt.AlignHCenter)
         if items and data.get("overview_plain"):
             self._set_overview_card(data["overview_plain"])
         self._card_timer.start()
@@ -1646,6 +1753,8 @@ class CrashWindow(QtWidgets.QDialog):
             self._card_timer.start()
             return
         self._set_busy(False)
+        if self.detail is None and self.cards and hasattr(self.cards[0], "detail_btn"):
+            QtCore.QTimer.singleShot(360, self, self._warm_detail)
         self.copy_report_btn.setEnabled(bool(items or self._last_payload.get("logs")))
         logs_n = int(self._last_payload.get("logs") or 0)
         status = status_text(logs_n, len(items), self.skipped_count)
@@ -1699,6 +1808,7 @@ class CrashWindow(QtWidgets.QDialog):
         self._transition.begin(opening=True)
 
     def hideEvent(self, event):
+        self._back_to_report(animate=False)
         self._transition.cancel()
         super().hideEvent(event)
 
