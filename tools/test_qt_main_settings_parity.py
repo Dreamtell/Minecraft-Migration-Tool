@@ -204,6 +204,8 @@ class SettingsNavigationTests(_Base):
         bar = tabs.tabBar()
         for index in range(tabs.count()):
             with self.subTest(narrow=tabs.tabText(index)):
+                self.assertEqual(bar.tabToolTip(index), "")
+                self.assertEqual(bar.accessibleTabName(index), tabs.tabText(index))
                 tabs.setCurrentIndex(index)
                 pump(30)
                 self.assertTrue(bar.rect().contains(bar.tabRect(index)))

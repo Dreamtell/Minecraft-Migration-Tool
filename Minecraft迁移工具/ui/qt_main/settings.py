@@ -995,7 +995,6 @@ class SettingsDialog(QtWidgets.QDialog):
         bar = self._tabs.tabBar()
         bar.setTabData(index, (key, tr(short), tr(hint)))
         bar.setAccessibleTabName(index, tr(title))
-        bar.setTabToolTip(index, tr(title) + " · " + tr(hint))
 
     def _update_context(self):
         if self._search_origin is None:
