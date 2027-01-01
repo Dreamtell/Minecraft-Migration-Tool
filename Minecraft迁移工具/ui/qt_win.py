@@ -9,10 +9,10 @@
   屏幕特别小（或缩放特别大）时，宁可让窗口略小于设计值，也不能超出屏幕。
 - **初始尺寸** = 想开多大（各窗口自己给），同样夹在 [最小尺寸, 屏幕 90%] 之间。
 
-只碰尺寸，不碰样式；主进程（Tk）不 import 本模块。
+同时提供按窗口生命周期管理的一次性定时器，供卡片、差异窗口共用。
 """
 
-from PySide6 import QtWidgets
+from PySide6 import QtCore, QtWidgets
 
 # 窗口最多占屏幕可用区域的多少：留一圈边，别顶到任务栏
 SCREEN_MARGIN = 0.90
@@ -58,10 +58,26 @@ def fit_window(win, min_w, min_h, want_w, want_h, screen=None):
         win.setMinimumSize(min_w, min_h)
         win.resize(want_w, want_h)
         if av is not None:
-            # 居中（同 Tk 的 window_geometry）。不设位置时 Qt 由窗口管理器决定，
-            # 实测会开在左上角，和 Tk 版观感差很远。
+            # 显式居中，避免窗口管理器把窗口放到左上角。
             win.move(av.x() + max(0, (av.width() - want_w) // 2),
                      av.y() + max(0, (av.height() - want_h) // 2))
     except Exception:
         pass
     return want_w, want_h
+
+
+def timer_hooks(owner):
+    """图标和卡片动画的可取消任务：窗口销毁时由 Qt 一并释放。"""
+    def after(ms, callback):
+        timer = QtCore.QTimer(owner)
+        timer.setSingleShot(True)
+        timer.timeout.connect(timer.deleteLater)
+        timer.timeout.connect(callback)
+        timer.start(max(0, int(ms)))
+        return timer
+
+    def cancel(timer):
+        timer.stop()
+        timer.deleteLater()
+
+    return {"after": after, "after_cancel": cancel}

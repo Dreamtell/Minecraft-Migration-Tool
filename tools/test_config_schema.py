@@ -1,15 +1,5 @@
 # -*- coding: utf-8 -*-
-"""配置键契约：core/config_schema.py 必须与两份 save_config / 各处赋值一致。
-
-为什么用 ast 解析而不是 import：
-    这两份 `save_config` 分别住在 Tk 主窗口和 Qt 主窗口里，import 它们会拉起
-    tkinter / PySide6，还得真建窗口。这里只关心**字面量里的键名**，解析源码
-    是最便宜、也最不受运行环境影响的做法。
-
-为什么需要这组测试：
-    Tk 保存时把 55 个键整份重建再覆盖写盘 —— 任何没写进那份字典的键都会从
-    磁盘上消失。Qt 只管自己那 40 来个。两边一旦不同步，症状是「在 Qt 里改好
-    的设置，回 Tk 改任意一项就没了」，而且不会报错。
+"""配置键契约：用 AST 检查主窗口 save_config 和各处赋值，无须创建窗口。
 
 历史教训（这组用例的由来）：
     只对账 `save_config` 里的**字面量**是不够的。`ui/qt_main/history.py:149`
@@ -30,16 +20,8 @@ from _testcfg import use_temp_config  # noqa: E402
 from core import config_schema  # noqa: E402
 from utils.config import load_raw_config, save_raw_config  # noqa: E402
 
-TK_FILE = PKG / "ui" / "main_window.py"
 QT_MAIN = PKG / "ui" / "qt_main"
 QT_FILE = QT_MAIN / "window.py"
-
-# 这些键由各自模块直接 save_raw_config 落盘，故意不进 QT_WRITE_KEYS：
-# 桌面浮标的坐标在拖动结束时单独写；塞进 save_config 反而会让启动快照
-# 覆盖掉磁盘上更新的位置（backdrop.py 的背景路径/偏移同理，但那些根本没
-# 赋给 config，扫不到）。
-DIRECT_WRITE_KEYS = frozenset({"net_float_x", "net_float_y"})
-
 
 def _string_keys(node):
     return {k.value for k in node.keys
@@ -118,28 +100,20 @@ class SchemaContractTests(unittest.TestCase):
     def test_invariants_hold(self):
         self.assertEqual(config_schema.check_invariants(), [])
 
-    def test_invariants_reject_qt_only_key_missing_from_tk(self):
-        problems = config_schema.check_invariants(
-            tk={"a"}, qt={"a", "b"}, droppable=set())
-        self.assertEqual(len(problems), 1, problems)
-        self.assertIn("b", problems[0])
+    def test_retired_preferences_are_preserved_not_written(self):
+        old = {"main_window_backend": "tk", "qt_enabled": False, "diff_backend": "tk"}
+        self.assertEqual(config_schema.unknown_keys(old), [])
+        self.assertEqual(config_schema.qt_write_plan(old, old), {})
 
-    def test_invariants_reject_droppable_overlap(self):
-        problems = config_schema.check_invariants(
-            tk={"a"}, qt=set(), droppable={"a"})
-        self.assertEqual(len(problems), 1, problems)
+    def test_background_matching_is_owned_and_can_be_disabled(self):
+        self.assertEqual(config_schema.qt_write_plan({"card_matching": False}, {}),
+                         {"card_matching": False})
 
-    def test_tk_literal_matches_schema(self):
-        funcs = _save_config_funcs(TK_FILE)
-        self.assertEqual(len(funcs), 1, "ui/main_window.py 里 save_config 不止一个")
-        actual = _biggest(_save_config_dicts(funcs[0]))
-        self.assertEqual(
-            sorted(config_schema.TK_SAVE_KEYS - actual), [],
-            "core/config_schema.py 登记了 Tk 的 save_config 没写的键")
-        self.assertEqual(
-            sorted(actual - config_schema.TK_SAVE_KEYS), [],
-            "Tk 的 save_config 写了没登记进 core/config_schema.py 的键 —— "
-            "登记之前它会被当成「可删除」")
+    def test_key_groups_must_be_disjoint(self):
+        from unittest.mock import patch
+        for group in ("DROPPABLE", "LEGACY_KEYS", "DIRECT_WRITE_KEYS", "QT_RENDERED_KEYS"):
+            with patch.object(config_schema, group, {"card_matching"}):
+                self.assertTrue(config_schema.check_invariants())
 
     def test_qt_literal_matches_schema(self):
         funcs = _save_config_funcs(QT_FILE)
@@ -163,7 +137,7 @@ class SchemaContractTests(unittest.TestCase):
         """扫全包 config[...] = ...：漏登记的键会在保存时被静默丢弃。"""
         allowed = (config_schema.QT_WRITE_KEYS
                    | config_schema.DROPPABLE
-                   | DIRECT_WRITE_KEYS)
+                   | config_schema.DIRECT_WRITE_KEYS)
         offenders = []
         for path in sorted(QT_MAIN.rglob("*.py")):
             unknown = _config_assign_targets(path) - allowed
@@ -183,10 +157,10 @@ class QtWritePlanTests(unittest.TestCase):
         plan = config_schema.qt_write_plan(snapshot, {})
         self.assertEqual(plan.get("mod_list"), "a")
         self.assertEqual(plan.get("theme"), "dark")
-        self.assertNotIn("lock_mode", plan, "Tk 专有的键必须留给磁盘")
+        self.assertNotIn("lock_mode", plan, "已退役的键必须留给磁盘")
 
     def test_deleted_on_disk_key_is_not_resurrected(self):
-        """回归用例：启动快照里有、用户已从磁盘删掉的 Tk 专有键不能复活。"""
+        """回归用例：启动快照里有、用户已从磁盘删掉的 已退役键不能复活。"""
         snapshot = {k: "旧值" for k in config_schema.ALL_KEYS}
         plan = config_schema.qt_write_plan(snapshot, {})
         for key in ("lock_mode", "lock_wait_key", "double_click_sec",
@@ -224,7 +198,7 @@ class MergeKeepsDiskTruthTests(unittest.TestCase):
         self.cfg_path.write_text(json.dumps(data, ensure_ascii=False),
                                  encoding="utf-8")
 
-    def test_tk_only_keys_survive_a_qt_save(self):
+    def test_legacy_keys_survive_a_qt_save(self):
         self._write({
             "lock_mode": "all",
             "main_bg_image": "C:/背景.png",
@@ -237,7 +211,7 @@ class MergeKeepsDiskTruthTests(unittest.TestCase):
 
         after = load_raw_config()
         self.assertEqual(after["mod_list"], "新清单")
-        self.assertEqual(after["lock_mode"], "all", "Tk 专有键必须保持磁盘真值")
+        self.assertEqual(after["lock_mode"], "all", "已退役键必须保持磁盘真值")
         self.assertEqual(after["main_bg_image"], "C:/背景.png")
         self.assertNotIn("手删的键", after, "用户手删的键不能被启动快照复活")
 

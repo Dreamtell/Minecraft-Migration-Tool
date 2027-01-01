@@ -212,23 +212,17 @@ class MainTabsTests(unittest.TestCase):
         self.addCleanup(t.deleteLater)
         return t
 
-    def test_geometry_constants_match_tk(self):
+    def test_geometry_constants_for_main_tabs(self):
         from ui.qt_main import main_tabs as m
         self.assertEqual((m.BAR_H, m.PILL_H, m.PILL_Y, m.PAD_X, m.GAP, m.RADIUS),
                          (44, 34, 5, 22, 4, 12))
         self.assertEqual((m.SLIDE_MS, m.PAGE_MS, m.LEFT, m.LONG_PRESS_S), (170, 150, 6, 1.0))
-        # 同一份数在 Tk 源码里
-        tk = (Path(__file__).resolve().parents[1] / "Minecraft迁移工具" / "ui" / "rounded_tabs.py"
-              ).read_text(encoding="utf-8")
-        for name, val in (("PAD_X", 22), ("GAP", 4), ("BAR_H", 44), ("PILL_H", 34),
-                          ("PILL_Y", 5), ("RADIUS", 12), ("SLIDE_MS", 170), ("PAGE_MS", 150)):
-            self.assertRegex(tk, r"(?m)^%s\s*=\s*%d\b" % (name, val), name)
 
     # ---- 尾部药丸:放不下时按 priority 省 / 压缩,绝不越界 ----
     PACK, RESTORE, APPLY = "⚠ 更新提醒", "↩ 还原清单", "🔁 应用上次记录"
 
     def _add_three(self, t):
-        # 优先级和 window.py 一致:restore=1 最先走,pack=2 其次,apply=9 永远是最后一颗
+        # 通用长按入口使用三档优先级。主窗两颗单击按钮同级，另有窄窗测试。
         t.add_tail("pack", "warn", self.PACK, lambda: None, priority=2)
         t.add_tail("restore", "apply", self.RESTORE, lambda: None, priority=1)
         t.add_tail("apply", "apply", self.APPLY, lambda: None, priority=9)
@@ -281,6 +275,25 @@ class MainTabsTests(unittest.TestCase):
         self.assertAlmostEqual(w, self._pill_w(t, self.APPLY), places=0)
         self.assertLessEqual(x + w, t.bar.width() + 0.5)
         self.assertEqual(t.bar._hit_tail(int(x + w / 2)), 0)               # 点得到
+
+    def test_large_tab_counters_never_cover_click_actions(self):
+        t = self.make(labels=("🧩 Mods 800", "⚙️ Config 800", "📦 Other files 800"))
+        t.add_tail("pack", "warn", self.PACK, None, priority=9, hold=False)
+        t.add_tail("apply", "apply", self.APPLY, None, priority=9, hold=False)
+        t.setCurrentIndex(2, animate=False)
+        for width in (850, 440, 318, 720):
+            t.resize(width, 300)
+            pump(20)
+            tabs, tails = t.bar.layout_items()
+            self.assertEqual(len(tails), 2)
+            self.assertLessEqual(sum(tabs[-1]) + 4, tails[0][0])
+            self.assertAlmostEqual(t.bar._sel_x, tabs[2][0])
+            self.assertAlmostEqual(t.bar._sel_w, tabs[2][1])
+            for idx, (x, w) in enumerate(tails):
+                self.assertGreaterEqual(w, 40)
+                self.assertEqual(t.bar._hit(x + w / 2), -1)
+                self.assertEqual(t.bar._hit_tail(x + w / 2, 22), idx)
+                self.assertEqual(t.bar._hit_tail(x + 1, 6), -1)
 
     def test_only_one_pill_left_still_never_overflows(self):
         """只剩一颗也不能画出控件外:按可用宽度压窄,压到下限 40 就贴着右端收。
@@ -711,21 +724,79 @@ class MainTabsTests(unittest.TestCase):
         h.click()
         self.assertEqual(fired, [1])
 
-    def test_pills_colors_match_tk(self):
+    def test_tail_theme_has_legible_text_and_distinct_notice_and_record_accents(self):
+        from ui.qt_main import accent
         t = self.make()
-        t.add_tail("a", "warn", "x", None)
-        t.add_tail("b", "apply", "y", None)
+        t.add_tail("pack", "warn", self.PACK, None, hold=False)
+        t.add_tail("apply", "apply", self.APPLY, None, hold=False)
         bar = t.bar
-        self.assertEqual(bar._tail_color("normal", "warn"), "#4d1517")
-        self.assertEqual(bar._tail_color("hover", "warn"), "#5f1b1e")
-        self.assertEqual(bar._tail_color("normal", "apply"), "#12496e")
-        self.assertEqual(bar._tail_color("hover", "apply"), "#155a86")
-        self.assertEqual(bar._tail_fg("warn"), "#ff6b70")
-        self.assertEqual(bar._tail_fg("apply"), "#66c6ff")
-        t.set_theme(LIGHT_THEME)
-        self.assertEqual(bar._tail_color("normal", "warn"), "#fde5e1")
-        self.assertEqual(bar._tail_color("normal", "apply"), "#d6ecfb")
-        self.assertEqual(bar._tail_fg("apply"), "#1565a8")
+        for theme in (DARK_THEME, LIGHT_THEME):
+            t.set_theme(theme)
+            notice = bar._tail_colors("warn", True)
+            record = bar._tail_colors("apply", True)
+            self.assertEqual(notice[:2], record[:2])
+            self.assertNotEqual(notice[2], record[2])
+            self.assertEqual(bar._tail_colors("warn", False), bar._tail_colors("apply", False))
+            for value in ("", "#8056de", "#000000", "#ffffff"):
+                t.set_theme(accent.palette(theme, value))
+                self.assertEqual(bar._tail_colors("warn", True), notice)
+                if value:
+                    self.assertNotEqual(bar._tail_colors("apply", True)[2], record[2])
+                for j, (x, width) in enumerate(bar.layout_items()[1]):
+                    _, ink, _ = bar._tail_colors(t._tails[j]["kind"], True)
+                    bar._press = j
+                    image = grab(bar)
+                    bar._reset_pointer()
+                    for dx in (12, width / 2, width - 12):
+                        self.assertGreaterEqual(accent._contrast(ink, px(image, int(x + dx), 10)), 4.5)
+
+    def test_tail_hover_settles_to_icon_only_and_cancels_when_locked(self):
+        from utils import fx
+        self.addCleanup(fx.set_level, fx.current())
+        fx.set_level("standard")
+        t = self.make()
+        t.add_tail("pack", "warn", self.PACK, None, hold=False)
+        t.add_tail("apply", "apply", self.APPLY, None, hold=False)
+        bar = t.bar
+        geometry = bar.layout_items()
+        for j, (x, width) in enumerate(geometry[1]):
+            bar._reset_pointer()
+            still = grab(bar)
+            bar._tail_hover = j
+            grab(bar)
+            clock = t._button_icon_clock
+            self.assertGreaterEqual(clock.targets[bar].width(), width)
+            bar._icon_started -= .6
+            hot = grab(bar)
+            self.assertNotEqual(hot, still)
+            self.assertLessEqual(clock.targets[bar].width(), 20)
+            self.assertEqual(bar.layout_items(), geometry)
+            other, size = geometry[1][1 - j]
+            region = QtCore.QRect(int(other), 5, int(size), 34)
+            self.assertEqual(still.copy(region), hot.copy(region))
+            t.set_locked(True)
+            self.assertFalse(clock.isActive())
+            self.assertEqual(bar._tail_hover, -1)
+            t.set_locked(False)
+            self.assertEqual(grab(bar), still)
+        fx.set_level("off")
+        bar._tail_hover = 0
+        self.assertEqual(grab(bar), grab(bar))
+        self.assertFalse(clock.isActive())
+
+    def test_tail_buttons_trim_decoration_before_a_long_caption(self):
+        t = self.make()
+        t.add_tail("pack", "warn", self.PACK, None, hold=False)
+        t.add_tail("apply", "apply", self.APPLY, None, hold=False)
+        natural = self._pill_w(t, self.PACK) + self._pill_w(t, self.APPLY) + 4
+        # 原先直接等分可用空间，短按钮留白过多，右边的长标题先被截断。
+        t.resize(self._fit_width(t, natural - 22), 300)
+        pump(20)
+        _, tails = t.bar.layout_items()
+        for j, (x, width) in enumerate(tails):
+            self.assertAlmostEqual(width, self._pill_w(t, t._tails[j]["text"]) - 11)
+            self.assertEqual(t.bar._tail_text(j, width), t._tails[j]["text"])
+            self.assertEqual(t.bar._hit_tail(x + 12), j)
 
     def test_selected_pill_and_number_colors(self):
         t = self.make()
@@ -776,10 +847,33 @@ class BottomBarTests(unittest.TestCase):
 
     def test_height_and_background_follow_tk(self):
         b = self.make()
-        self.assertEqual(b.height(), 22)
+        self.assertEqual(b.height(), 30)
         self.assertEqual(px(grab(b), 500, 1), DARK_THEME["bottom_bg"])
         b.set_theme(LIGHT_THEME)
         self.assertEqual(px(grab(b), 500, 1), LIGHT_THEME["bottom_bg"])
+
+    def test_network_badge_has_theme_aware_status_and_readable_backdrop_style(self):
+        from ui.qt_main import backdrop
+        b = self.make(LIGHT_THEME)
+        b.set_network_status("● 模组平台已连通", "ok_fg")
+        self.assertEqual(b.net_label.text(), "模组平台已连通")
+        self.assertEqual(b.net_label.accessibleName(), "模组平台已连通")
+        self.assertIn(LIGHT_THEME["ok_fg"], b.net_dot.styleSheet())
+        self.assertIn(LIGHT_THEME["fg"], b.net_label.styleSheet())
+        self.assertIn("border-radius:10px", b.net_badge.styleSheet())
+
+        b.set_network_status("部分模组平台未连通", "warn_fg")
+        self.assertIn(LIGHT_THEME["warn_fg"], b.net_dot.styleSheet())
+        b.set_network_status("模组平台未连通", "fail_fg")
+        self.assertIn(LIGHT_THEME["fail_fg"], b.net_dot.styleSheet())
+
+        with mock.patch.object(backdrop, "is_active_for", return_value=True):
+            # paintEvent 会在图片背景启用后检测状态变化并切到磨砂高对比样式。
+            grab(b)
+            self.assertIn("rgba(20,27,38,218)", b.net_badge.styleSheet())
+            self.assertIn("#f5f8fc", b.net_label.styleSheet())
+            active_dot = QtGui.QColor(b.net_dot.styleSheet().split("color:", 1)[1].split(";", 1)[0])
+            self.assertGreaterEqual(active_dot.lightness(), 150)
 
     def test_declaration_is_centered_on_the_whole_bar(self):
         """声明要在整条底栏居中,不是「左边控件之后的剩余空间」里居中(那样会偏右)。"""
@@ -790,24 +884,124 @@ class BottomBarTests(unittest.TestCase):
         pump(20)
         self.assertLessEqual(abs(b.decl.geometry().center().x() - b.width() / 2), 2)
 
+    def test_declaration_avoids_badge_and_bell_after_status_changes(self):
+        b = self.make()
+        b.resize(820, b.height())
+        for label in ("模组平台已连通", "Some mod platforms unreachable", "模组平台未连通"):
+            b.set_network_status(label)
+            pump(20)
+            self.assertGreater(b.decl.width(), 0)
+            self.assertGreater(b.decl.x(), b.pin_btn.geometry().right())
+            self.assertLess(b.decl.geometry().right(), b.bell.x())
+
+    def test_status_change_repaints_old_and_new_latency_capsules(self):
+        # grab()/render() 会主动重画整个底栏，掩盖子控件移动时圆角底板的残影。
+        class Paints(QtCore.QObject):
+            def eventFilter(self, obj, event):
+                if event.type() == QtCore.QEvent.Paint:
+                    self.region = self.region.united(event.region())
+                return False
+
+        b = self.make()
+        b.set_network_status("正在检测模组平台…")
+        pump(30)
+        paints = Paints(b)
+        b.installEventFilter(paints)
+
+        def bounds():
+            return b.spark.geometry().united(b.pin_btn.geometry()).adjusted(-7, -3, 3, 3)
+
+        for status in ("模组平台已连通", "Some mod platforms unreachable", "模组平台未连通"):
+            before = bounds()
+            paints.region = QtGui.QRegion()
+            b.set_network_status(status)
+            pump(30)
+            after = bounds()
+            self.assertNotEqual(before.x(), after.x())
+            for rect in (before, after):
+                missing = QtGui.QRegion(rect).subtracted(paints.region)
+                self.assertTrue(missing.isEmpty(), (status, missing.boundingRect()))
+        b.removeEventFilter(paints)
+
+    def test_pin_is_a_compact_checkable_button_without_emoji(self):
+        pin = self.make().pin_btn
+        self.assertIsInstance(pin, QtWidgets.QAbstractButton)
+        self.assertTrue(pin.isCheckable())
+        self.assertEqual(pin.text(), "")
+        self.assertEqual(pin.height(), 20)
+        before = grab(pin)
+        with mock.patch("utils.fx.anim_scale", return_value=0):
+            pin.setChecked(True)
+        self.assertNotEqual(grab(pin), before)
+
     def test_spark_size_and_placeholder(self):
         b = self.make()
-        self.assertEqual((b.spark.width(), b.spark.height()), (84, 16))
-        with mock.patch.object(b.spark, "_history", return_value=[]):
-            img = grab(b.spark)
-        self.assertEqual(px(img, 1, 1), DARK_THEME["bottom_bg"])
+        self.assertEqual((b.spark.width(), b.spark.height()), (92, 18))
+        for theme in (DARK_THEME, LIGHT_THEME):
+            b.set_theme(theme)
+            with mock.patch.object(b.spark, "_history", return_value=[]):
+                img = grab(b)
+            # 无数据时仍显示占位线，图表底色与主题底栏只应有轻微差别。
+            origin = b.spark.mapTo(b, QtCore.QPoint())
+            bg = QtGui.QColor(theme["bottom_bg"])
+            fill = img.pixelColor(origin + QtCore.QPoint(4, 2))
+            self.assertNotEqual(fill, bg)
+            self.assertLess(abs(fill.lightness() - bg.lightness()), 45)
+            self.assertTrue(any(img.pixelColor(origin + QtCore.QPoint(x, y)) != fill
+                                for x in range(8, 36) for y in range(2, 17)))
 
-    def test_spark_draws_green_when_up_red_when_down(self):
+    def test_spark_reading_distinguishes_zero_latency_from_offline(self):
+        spark = self.make().spark
+        now = time.time()
+
+        def reading(history):
+            with mock.patch.object(spark, "_history", return_value=history):
+                img = grab(spark)
+            return img.copy(52, 0, img.width() - 52, img.height())
+
+        empty = reading([])
+        good = [(now - 4, 237, 1, 2)]
+        zero = reading(good + [(now - 2, 0, 2, 2)])
+        self.assertNotEqual(zero, empty)
+        self.assertNotEqual(zero, reading(good))
+        self.assertEqual(reading(good + [(now - 2, 0, 0, 2)]), empty)
+        self.assertEqual(reading([(now - 121, 237, 2, 2)]), empty)
+
+    def test_spark_curve_and_reading_share_latency_grade(self):
         b = self.make()
         now = time.time()
-        up = [(now - 20 + i * 2, 40 + i, 2, 2) for i in range(10)]
-        down = [(now - 20 + i * 2, 0, 0, 2) for i in range(10)]
-        def colors(hist):
-            with mock.patch.object(b.spark, "_history", return_value=hist):
-                img = grab(b.spark)
-            return {px(img, x, y) for x in range(84) for y in range(16)}
-        self.assertTrue(any(c.startswith("#81") or c == "#81c784" for c in colors(up)))
-        self.assertTrue(any(c in ("#c62828",) or c.startswith("#c6") for c in colors(down)))
+        for theme in (DARK_THEME, LIGHT_THEME):
+            b.set_theme(theme)
+            for online, ms, key in ((2, 40, "ok_fg"), (1, 149, "ok_fg"),
+                                    (2, 150, "warn_fg"), (1, 499, "warn_fg"),
+                                    (2, 500, "fail_fg"), (2, 1168, "fail_fg"), (0, 0, "fail_fg")):
+                samples = [(now - 20 + i * 2, ms, online, 2) for i in range(10)]
+                for history in (samples, samples[-1:]):
+                    with self.subTest(color=theme[key], count=len(history)), \
+                            mock.patch.object(b.spark, "_history", return_value=history):
+                        img = grab(b.spark)
+                        self.assertTrue(any(px(img, x, y) == theme[key].lower()
+                                            for x in range(img.width()) for y in range(img.height())))
+                        # 2 倍采样可区分小圆点/细线的实色部分和抗锯齿边缘。
+                        img = grab(b.spark, dpr=2)
+                        xs = [x for x in range(42 * 2) for y in range(img.height())
+                              if px(img, x, y) == theme[key].lower()]
+                        self.assertTrue(xs, "第一条采样也要有对应颜色的实色点")
+                        self.assertLess(min(xs), 8 * 2)
+                        if len(history) > 1:
+                            self.assertGreater(max(xs) - min(xs), 8 * 2)
+                        if online:
+                            self.assertTrue(any(px(img, x, y) == theme[key].lower()
+                                                for x in range(52 * 2, img.width()) for y in range(img.height())),
+                                            (online, ms, key))
+
+    def test_spark_uses_one_history_snapshot_per_paint(self):
+        b = self.make()
+        now = time.time()
+        samples = [(now - 10 + i, 30 + i, 2, 2) for i in range(8)]
+        with mock.patch.object(b.spark, "_history", return_value=samples) as history:
+            grab(b.spark)
+        self.assertEqual(history.call_count, 1)
 
     def test_spark_y_max_only_rises_quickly(self):
         """上限只升不骤降:新目标比旧上限小时只往下走 10%,曲线不会忽大忽小。"""
@@ -832,12 +1026,12 @@ class BottomBarTests(unittest.TestCase):
         self.assertEqual(seen, [1])
 
     def test_bottom_bar_and_spark_let_backdrop_show_through(self):
-        """有背景图时底栏与折线全透明，直接透出底层背景图（不能压出黑带/补丁）。"""
+        """壁纸只在延迟胶囊内有深色半透明底，曲线不应压出不透明矩形。"""
         from ui.qt_main import backdrop
         host = QtWidgets.QWidget()
         host.resize(600, 60)
-        # 放一块纯红底层模拟背景图，上面叠 BottomBar
-        host.setStyleSheet("background: #ff0000;")
+        host.setObjectName("wallpaperHost")
+        host.setStyleSheet("#wallpaperHost {background: #ff0000;}")
         lay = QtWidgets.QVBoxLayout(host)
         lay.setContentsMargins(0, 10, 0, 10)
         from ui.qt_main.bottom_bar import BottomBar
@@ -847,22 +1041,31 @@ class BottomBarTests(unittest.TestCase):
         pump(30)
         self.addCleanup(host.deleteLater)
 
-        # 无背景图：底栏和折线都是纯 bottom_bg（不透红）；x=220 避开居中在 x=300 的声明文字
+        # 胶囊和声明之外的底栏，普通主题铺底，启用背景图时完全透出壁纸。
         plain = grab(host)
         bar_y = b.geometry().y() + b.height() // 2
-        self.assertEqual(px(plain, 220, bar_y), DARK_THEME["bottom_bg"])
-
-        # 有背景图：底栏和折线全透明，直接透出底层纯红 #ff0000
-        with mock.patch.object(backdrop, "is_active_for", lambda w: w is host):
+        self.assertEqual(px(plain, 450, bar_y), DARK_THEME["bottom_bg"])
+        with mock.patch.object(backdrop, "is_active_for", lambda w: w is host), \
+                mock.patch.object(b.spark, "_history", return_value=[]):
             b.update()
             b.spark.update()
             pump(20)
-            img = grab(host)
-        self.assertEqual(px(img, 220, bar_y), "#ff0000",
-                         "有背景图时底栏应全透明直接透出底图")
-        spark_x = b.geometry().x() + b.spark.geometry().x() + 4
-        self.assertEqual(px(img, spark_x, bar_y), "#ff0000",
-                         "有背景图时折线应全透明直接透出底图")
+            red = grab(host)
+            host.setStyleSheet("#wallpaperHost {background: #0000ff;}")
+            pump(20)
+            blue = grab(host)
+        self.assertEqual(px(red, 450, bar_y), "#ff0000")
+        self.assertEqual(px(blue, 450, bar_y), "#0000ff")
+        corner = b.spark.mapTo(host, QtCore.QPoint(-5, -3))
+        self.assertEqual(red.pixelColor(corner).name(), "#ff0000")
+        # 曲线、读数、间隙、图钉的空白处都应透出壁纸，亮度和透光量比外侧低。
+        for widget, x, y in ((b.spark, 4, 2), (b.spark, b.spark.width() - 5, 2),
+                             (b.pin_btn, -2, 9), (b.pin_btn, 3, 9)):
+            pt = widget.mapTo(host, QtCore.QPoint(x, y))
+            over_red, over_blue = red.pixelColor(pt), blue.pixelColor(pt)
+            self.assertTrue(0 < over_red.red() - over_blue.red() < 128)
+            self.assertTrue(0 < over_blue.blue() - over_red.blue() < 128)
+            self.assertLess(max(over_red.lightness(), over_blue.lightness()), 128)
 
 
 # ====================================================================
@@ -893,26 +1096,22 @@ class WindowWiringTests(unittest.TestCase):
         w.deleteLater()
         pump(30)
 
-    def test_button_order_and_labels_follow_tk(self):
-        """默认顺序 = Tk 的 _DEFAULT_BUTTON_ORDER;标签 = Tk 的 _BUTTON_LABELS。"""
+    def test_button_order_and_labels_cover_all_main_actions(self):
         from ui.qt_main.buttons import DEFAULT_ORDER, LABELS
-        src = (Path(__file__).resolve().parents[1] / "Minecraft迁移工具" / "ui" / "mw_common.py"
-               ).read_text(encoding="utf-8")
-        ns = {}
-        a = src.index("_DEFAULT_BUTTON_ORDER = {")
-        b = src.index("# 窗口工具栏按钮")
-        exec(src[a:b].replace("_DEFAULT_BUTTON_ORDER = {", "TK_ORDER = {", 1), ns)
-        a = src.index("_BUTTON_LABELS = {")
-        b = src.index("_BUTTON_LABELS.update")
-        exec(src[a:b].replace("_BUTTON_LABELS = {", "TK_LABELS = {", 1), ns)
-        for g in ("path", "path_target", "mods", "config", "extra", "action"):
-            qt = [k for k in DEFAULT_ORDER[g] if k in ns["TK_ORDER"][g]]       # 去掉 Qt 独有的按钮
-            tk = [k for k in ns["TK_ORDER"][g] if k in DEFAULT_ORDER[g]]       # 去掉 Tk 独有的(回滚)
-            self.assertEqual(qt, tk, g)
-        for key, text in ns["TK_LABELS"].items():
-            if key in LABELS and key not in ("history", "scan_diff"):
-                self.assertEqual(LABELS[key], text, key)
-        # 这两个 Tk 本来就有两种叫法(设置窗列表里一个名字、界面上另一个):以设置窗为准
+        expected = {
+            "path": ["browse_source", "copy_target"],
+            "path_target": ["browse_target"],
+            "mods": ["mod_magnify", "add_mods", "scan_diff", "clear_mods", "check_mods", "changelog"],
+            "config": ["cfg_magnify", "add_cfg_dir", "add_cfg_file", "clear_cfg", "check_cfg"],
+            "extra": ["add_extra_dir", "add_extra_file", "add_extra_options", "add_extra_preset",
+                      "clear_extra", "check_extra"],
+            "action": ["history", "start"],
+            "log": ["log_big", "fail_locate", "log_open", "log_clear"],
+        }
+        self.assertEqual(DEFAULT_ORDER, expected)
+        for group in expected.values():
+            for key in group:
+                self.assertTrue(LABELS[key].strip(), key)
         self.assertEqual(LABELS["history"], "📦 迁移历史")
         self.assertEqual(LABELS["scan_diff"], "🔍 扫描模组差异")
 
@@ -949,22 +1148,114 @@ class WindowWiringTests(unittest.TestCase):
         self.assertIs(w.net_label, w.bottom_bar.net_label)
         self.assertIs(w.msg_bell, w.bottom_bar.bell)
         self.assertEqual(w.bottom_bar.decl.text(), "本工具完全免费，仅供个人学习交流使用。严禁倒卖或用于商业目的。")
-        self.assertEqual(w.bottom_bar.height(), 22)
+        self.assertEqual(w.bottom_bar.height(), 30)
         self.assertFalse(w.statusBar().isVisible())               # 不再另造一条状态栏
+        self.assertEqual(w.net_label.text(), "正在检测模组平台…")
+        self.assertIn("模组平台", w.bottom_bar.spark.toolTip())
+        self.assertIn("模组平台", w.bottom_bar.pin_btn.toolTip())
+        self.assertIn("模组平台", w.bottom_bar.net_badge.toolTip())
+        for payload, text, key in (
+                ('{"Modrinth":42,"CurseForge":23}', "模组平台已连通", "ok_fg"),
+                ('{"Modrinth":null,"CurseForge":null}', "模组平台未连通", "fail_fg"),
+                ('{}', "模组平台检测失败", "fail_fg"),
+                ('{"Modrinth":42,"CurseForge":null}', "部分模组平台未连通", "warn_fg")):
+            w._on_net_result(payload)
+            self.assertEqual(w.net_label.text(), text)
+            self.assertEqual(w.net_label.accessibleName(), text)
+            self.assertEqual(w.bottom_bar._net_color_key, key)
+            self.assertIn("点击查看模组平台连接延迟", w.net_label.toolTip())
+            self.assertEqual(w.bottom_bar.net_badge.toolTip(), w.net_label.toolTip())
+        self.assertIn("Modrinth:42 ms", w.bottom_bar.net_badge.toolTip())
+        self.assertIn("CurseForge:不通", w.bottom_bar.net_badge.toolTip())
+
+    def test_network_badge_click_opens_latency_chart(self):
+        w = self.make()
+        QtTest = __import__("PySide6.QtTest", fromlist=["QTest"]).QTest
+        for target in (w.bottom_bar.net_badge, w.net_label):
+            with mock.patch.object(w, "_open_net_chart") as open_chart:
+                QtTest.mouseClick(target, QtCore.Qt.LeftButton,
+                                  pos=QtCore.QPoint(target.width() // 2, target.height() // 2))
+                self.assertEqual(open_chart.call_count, 1)
+
+    def test_float_resizes_in_place_and_keeps_dock_theme_and_reading(self):
+        from PySide6.QtTest import QTest
+        from utils.theme import LIGHT_THEME
+        with mock.patch.object(self.W, "_probe_network"), mock.patch.object(self.W, "_open_net_chart") as chart:
+            w = self.make(net_float_on=True, net_float_size=72, net_float_dock=True,
+                          net_float_x=10000, net_float_y=150)
+            f = w._net_float
+            f._cursor_inside = lambda: False
+            w._on_net_result('{"Modrinth":629,"CurseForge":null}')
+            self.assertEqual(f._docked, "right")
+            w.config["net_float_size"] = 44
+            w._sync_net_float()
+            self.assertIs(w._net_float, f)
+            self.assertEqual(f._d, 44)
+            self.assertEqual(f._docked, "right")
+            self.assertEqual(w.config["net_float_x"], w.width() - f._full())
+            self.assertEqual(f.geometry().right(), w.geometry().right())
+            self.assertEqual(f._ms, 629)
+            before = f.grab().toImage()
+            w._switch_theme(LIGHT_THEME)
+            self.assertNotEqual(before, f.grab().toImage())
+            QTest.mouseClick(f, QtCore.Qt.LeftButton)
+            chart.assert_called_once()
+            w._on_net_result('{"Modrinth":0,"CurseForge":0}')
+            self.assertEqual(w.net_label.text(), "模组平台已连通")
+            self.assertEqual(f._ms, 0)
+            self.assertIn("0 ms", f.toolTip())
 
     def test_pin_toggles_the_float_and_persists(self):
         w = self.make()
+        pin = w.bottom_bar.pin_btn
+        self.assertFalse(pin.isChecked())
         with mock.patch.object(w, "toast") as toast:
-            w.bottom_bar.pin_btn.click()
+            pin.click()
+        self.assertTrue(pin.isChecked())
         self.assertTrue(w.config["net_float_on"])
         self.assertTrue(_cfg.load_raw_config()["net_float_on"])
         self.assertIsNotNone(w._net_float)
         self.assertIn("桌面浮标已显示", toast.call_args.args[0])
+        self.assertIn("单击看曲线", toast.call_args.args[0])
         with mock.patch.object(w, "toast") as toast:
-            w.bottom_bar.pin_btn.click()
+            pin.click()
+        self.assertFalse(pin.isChecked())
         self.assertFalse(w.config["net_float_on"])
+        self.assertFalse(_cfg.load_raw_config()["net_float_on"])
         self.assertIsNone(w._net_float)
         self.assertIn("桌面浮标已关闭", toast.call_args.args[0])
+
+    def test_pin_tracks_startup_settings_and_failed_float_creation(self):
+        with mock.patch.object(self.W, "_probe_network"), \
+                mock.patch("utils.secrets.SECRET_FILE", CFG.with_name("secret.json")):
+            w = self.make(net_float_on=True)
+            pin = w.bottom_bar.pin_btn
+            self.assertTrue(pin.isChecked())
+            w._open_settings()
+            dlg = w._settings_dlg
+            self.addCleanup(dlg.close)
+
+            def check(enabled):
+                self.assertEqual(pin.isChecked(), enabled)
+                self.assertEqual(dlg.float_switch.isChecked(), enabled)
+                self.assertEqual(w._net_float is not None, enabled)
+                self.assertEqual(w.config["net_float_on"], enabled)
+                self.assertEqual(_cfg.load_raw_config()["net_float_on"], enabled)
+
+            check(True)
+            dlg.float_switch.toggle()
+            check(False)
+            dlg.float_switch.toggle()
+            check(True)
+            pin.click()
+            check(False)
+            with mock.patch("ui.qt_main.net_float.NetFloat", side_effect=RuntimeError("test")), \
+                    mock.patch.object(w, "toast") as toast:
+                for toggle in (pin.click, dlg.float_switch.toggle):
+                    toast.reset_mock()
+                    toggle()
+                    check(False)
+                    self.assertIn("浮标打不开", toast.call_args.args[0])
 
     def test_switches_are_switchrows_and_keep_state_when_locked(self):
         from ui.qt_main.switch_row import SwitchRow
@@ -1034,7 +1325,7 @@ class WindowWiringTests(unittest.TestCase):
         self.assertIs(w.log_overview.parentWidget(), log_row)
         self.assertTrue(kinds[2])                                         # 脚注行
         self.assertEqual(w.log_full_btn.text(), "打开完整日志")
-        self.assertEqual(w.log_hint_label.text(), "💡 双击日志行可定位到清单里的那条")
+        self.assertEqual(w.log_hint_label.text(), "双击警告或错误可定位清单项")
         # 工具栏里的顺序:放大查看 | 💡提示 | 定位错误 …弹簧… 打开日志文件夹 | 清空日志
         tools = lay.itemAt(0).layout()
         order = []

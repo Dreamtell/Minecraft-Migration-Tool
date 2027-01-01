@@ -29,7 +29,8 @@ _CONFLICT_MARKERS = (" merged by ", " was not located in the target class ", " p
 
 
 class MixinParsingResult:
-    def __init__(self, mixin_config, conflicting_jar_name=None):
+    def __init__(self, mixin_config, conflicting_jar_name=None, *, index=None):
+        self.index = index
         self.mixin_config = mixin_config
         self.conflicting_jar_name = conflicting_jar_name
         self.required_java_version = None
@@ -78,6 +79,7 @@ def get_major_java_version(ctx):
 def parse_latest_mixin_error(log, config_to_jar_map, ctx):
     lines = (log.reader.get_all_lines_list() if log.type == LogType.CRASH_REPORT
              else log.reader.get_last_n_lines(1000))
+    offset = log.reader.line_count - len(lines)
     for i in range(len(lines) - 1, -1, -1):
         line = lines[i]
         if "org.spongepowered.asm." not in line:
@@ -99,7 +101,7 @@ def parse_latest_mixin_error(log, config_to_jar_map, ctx):
                              and "' was invalid or could not be read" in next_line)
                 if not required_java and not corrupted:
                     break
-                result = MixinParsingResult(config)
+                result = MixinParsingResult(config, index=offset + i)
                 if required_java:
                     result.required_java_version = next_line.split(
                         "Caused by: java.lang.IllegalArgumentException: The requested compatibility level ")[1].split(" ")[0]
@@ -118,7 +120,7 @@ def parse_latest_mixin_error(log, config_to_jar_map, ctx):
 
         if "org.spongepowered.asm.mixin.throwables.ClassMetadataNotFoundException: " in line:
             missing = line.split("org.spongepowered.asm.mixin.throwables.ClassMetadataNotFoundException: ")[1].strip()
-            result = MixinParsingResult(None)
+            result = MixinParsingResult(None, index=offset + i)
             result.missing_class = missing
             return result
 
@@ -134,8 +136,8 @@ def parse_latest_mixin_error(log, config_to_jar_map, ctx):
                     [package_name], ctx.mods, ctx.mods_folder, module_finder.CLASS_OR_PACKAGE)
                 if not jars:
                     continue
-                return MixinParsingResult(next(iter(configs)), jars[0])
-        return MixinParsingResult(next(iter(configs)))
+                return MixinParsingResult(next(iter(configs)), jars[0], index=offset + i)
+        return MixinParsingResult(next(iter(configs)), index=offset + i)
     return None
 
 
@@ -173,6 +175,8 @@ def match(rule, log, ctx):
         if result is None:
             continue
 
+        rule.matched_log = candidate
+        rule.mark_line(result.index)
         if result.is_missing_class:
             _append(rule, "warnings.mixin_apply_missing_class")
             rule.message = rule.message.replace(

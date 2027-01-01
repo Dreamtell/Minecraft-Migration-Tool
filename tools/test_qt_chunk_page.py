@@ -49,6 +49,12 @@ def setUpModule():
     use_config(CFG)
 
 
+def grab_color(image, x, y):
+    """grab() 的图像使用设备像素，测试坐标来自控件的逻辑像素。"""
+    ratio = image.devicePixelRatio()
+    return image.pixelColor(int((x + .5) * ratio), int((y + .5) * ratio))
+
+
 def pump(ms):
     end = time.perf_counter() + ms / 1000.0
     while time.perf_counter() < end:
@@ -487,6 +493,21 @@ class WindowTests(TmpBase):
         self.assertIn("区块网格", [a.text() for a in self.win.menu_bar.actions()[0].menu().actions()])
         self.assertIn("坐标框选", [a.text() for a in self.win.menu_bar.actions()[1].menu().actions()])
 
+    def test_color_menu_remains_clickable_beside_credit(self):
+        bar = self.win.menu_bar
+        action = bar.actions()[3]
+        self.assertEqual(action.text(), "地图配色")
+        credit = bar.cornerWidget()
+        self.assertIn("Querz", credit.toolTip())
+        for extra in (135, 700, 135):
+            bar.setFixedWidth(bar.actionGeometry(action).right() + extra)
+            pump(25)
+            rect = bar.actionGeometry(action)
+            self.assertFalse(rect.intersects(credit.geometry()))
+            self.assertEqual(bar.actionAt(rect.center()), action)
+            if extra == 700:
+                self.assertEqual(credit.text(), credit.accessibleName())
+
     def test_world_dir_fills_dimensions(self):
         self.win.set_world_dir(self.world)
         self.assertEqual(self.win.dim_combo.count(), 1)
@@ -593,8 +614,231 @@ class WindowTests(TmpBase):
             or w._terrain_timer.isActive())))
         w.preview_map.grab()
 
-    def test_terrain_batch_commits_tiles_together(self):
+    def test_palette_import_refresh_and_reset_keep_view_selection_and_history(self):
+        w, view = self.win, self.win.preview_map
+        w.set_world_dir(self.world)
+        w.start_scan(select_all=True)
+        self._wait_for_map()
+        w._invert_selection()
+        view.go_to(8, 8)
+        offset = QtCore.QPointF(view._offset)
+        selection, undo = w.selection_dump(), list(w._undo)
+        original = view._render_key
+        file = self.tmp / "client.json"
+        file.write_text('{"format":1,"colors":{"minecraft:oak_log":"#ff0000"}}', encoding="utf-8")
+        with mock.patch.object(QtWidgets.QFileDialog, "getOpenFileName", return_value=(str(file), "")):
+            w._menu_actions["palette_table"].trigger()
+            self._wait_for_map()
+        self.assertEqual(view.palette_plan.count, 1)
+        first = view._render_key
+        self.assertNotEqual(first, original)
+        red = view._region_image(0, 0).toImage().pixelColor(8, 8)
+        self.assertGreater(red.red(), red.blue())
+        file.write_text('{"format":1,"colors":{"minecraft:oak_log":"#0000ff"}}', encoding="utf-8")
+        w._menu_actions["palette_refresh"].trigger()
+        self._wait_for_map()
+        blue = view._region_image(0, 0).toImage().pixelColor(8, 8)
+        self.assertGreater(blue.blue(), blue.red())
+        self.assertNotEqual(first, view._render_key)
+        file.write_text("broken", encoding="utf-8")
+        before = view._render_key
+        w._menu_actions["palette_refresh"].trigger()
+        self._wait_for_map()
+        self.assertEqual(view._render_key, before)
+        self.assertIn("已保留", w.status_label.text())
+        w._menu_actions["palette_auto"].trigger()
+        self._wait_for_map()
+        self.assertEqual(view._render_key, original)
+        self.assertEqual(view._offset, offset)
+        self.assertEqual(w.selection_dump(), selection)
+        self.assertEqual(list(w._undo), undo)
+
+    def test_link_before_preview_and_isolate_source_and_other_world(self):
+        w, view = self.win, self.win.preview_map
+        w.set_world_dir(self.world)
+        instance = self.tmp / "整合包"
+        instance.mkdir()
+        table = instance / "mct-colors.json"
+        table.write_text('{"format":1,"colors":{"minecraft:stone":"#22cc44"}}', encoding="utf-8")
+        with mock.patch.object(QtWidgets.QFileDialog, "getExistingDirectory", return_value=str(instance)):
+            w._menu_actions["palette_instance"].trigger()
+            self._wait_for_map()
+        self.assertEqual(view.palette_plan.table, str(table))
+        self.assertEqual(w._palette_options, {"instance": str(instance)})
+        other = make_world(self.tmp / "different")
+        self.assertTrue(w.add_import_source(other))
+        w._on_scan_done(page.ChunkScanWorker(other, render=False)._work(), "import_scan")
+        self.assertFalse(view.palette_plan.table)
+        self.assertFalse(w._menu_actions["palette_table"].isEnabled())
+        w.start_scan()
+        self._wait_for_map()
+        self.assertEqual(view.palette_plan.table, str(table))
+        w.set_world_dir(other)
+        self.assertFalse(w._palette_options)
+        w.start_scan()
+        self._wait_for_map()
+        self.assertFalse(view.palette_plan.table)
+
+    def test_pack_change_stops_stale_jobs_until_refresh(self):
+        from core.mca.pack_sources import SourceChangedError
         w = self.win
+        w.set_world_dir(self.world)
+        with mock.patch("core.mca.maprender.render_chunk", side_effect=SourceChangedError("file")) as run:
+            w.start_scan()
+            self._wait_for_map()
+            self.assertTrue(w._palette_stale)
+            self.assertIn("刷新方块颜色", w.status_label.text())
+            w._queue_visible_regions()
+            w._on_region_needed(0, 0)
+            self.assertFalse(w._terrain_queue)
+            self.assertEqual(run.call_count, 1)
+        w._menu_actions["palette_refresh"].trigger()
+        self._wait_for_map()
+        self.assertFalse(w._palette_stale)
+        self.assertIsNotNone(w.preview_map._region_image(0, 0))
+
+    def test_surface_batch_presents_near_tiles_before_completion_and_reads_cache_off_gui(self):
+        import threading
+        from core.mca import maprender
+        w, view = self.win, self.win.preview_map
+        view.setFixedSize(1100, 1100)
+        coords = [(x, z) for x in (-2, -1, 0, 1) for z in (-1, 0)]
+        for x, z in coords:
+            write_region(self.world / "region" / f"r.{x}.{z}.mca", {
+                0: (modern_chunk(32 * x, 32 * z), C.ZLIB, 10)})
+        w.set_world_dir(self.world)
+        gate = threading.Event()
+        started = threading.Event()
+        loads = []
+        load, render = maprender.load_region_tile, maprender.render_chunk
+
+        def track(*args, **kwargs):
+            loads.append(QtCore.QThread.currentThread() == APP.thread())
+            return load(*args, **kwargs)
+
+        def pause_second_region(*args, **kwargs):
+            if started.is_set():
+                gate.wait(5)
+            started.set()
+            return render(*args, **kwargs)
+
+        with mock.patch.dict(os.environ, MCTOOL_MCA_RENDER_WORKERS="1"), \
+                mock.patch.object(maprender, "load_region_tile", side_effect=track):
+            with mock.patch.object(maprender, "render_chunk", side_effect=pause_second_region):
+                w.start_scan()
+                try:
+                    self.assertTrue(pump_until(lambda: any(view._tiles.values()), 4))
+                    self.assertTrue(w._terrain_thread)
+                    self.assertIn("pending", view._tile_states.values())
+                finally:
+                    gate.set()
+                self._wait_for_map()
+            self.assertEqual(view.terrain_regions(), set(coords))
+            self.assertTrue(all(view._region_image(*c) is not None for c in coords))
+            self.assertFalse(view._tile_states)
+            loads.clear()
+            with mock.patch.object(maprender, "render_chunk", side_effect=AssertionError) as rerender:
+                w.start_scan()
+                self._wait_for_map()
+                rerender.assert_not_called()
+            self.assertEqual(loads, [False] * len(coords))
+            self.assertTrue(all(view._region_image(*c) is not None for c in coords))
+            self.assertFalse(view._tile_states)
+
+    def test_disjoint_pan_cancels_old_work_and_queues_return_trip(self):
+        w, view = self.win, self.win.preview_map
+        w.set_world_dir(self.world)
+        w._on_scan_done(page.ChunkTerrainPreviewWorker(self.world)._work(), "terrain")
+        worker = page.ChunkTerrainWorker(self.world, [(0, 0)])
+        w._terrain_worker = worker
+        view.go_to(10**6, 10**6)
+        self.assertTrue(worker.cancel.is_set())
+        view.go_to(0, 0)
+        self.assertEqual(w._terrain_queue, {(0, 0)})
+        w._on_terrain_progress(dict(rendered=[(0, 0)], pixels=[[1]], zoom=1))
+        self.assertIsNone(view._region_image(0, 0))
+        w._terrain_worker = None
+        self._wait_for_map()
+        self.assertIsNotNone(view._region_image(0, 0))
+
+    def test_height_failure_shows_successes_and_clears_pending_even_without_attempts(self):
+        w, view = self.win, self.win.preview_map
+        w.set_world_dir(self.world)
+        view.set_dimension(self.world)
+        coords = [(0, 0), (1, 0)]
+        w._terrain_worker = page.ChunkTerrainWorker(self.world, coords, render_height=64,
+                                                    height_cache=w._height_cache)
+        try:
+            view._tile_states.update(dict.fromkeys(coords, "pending"))
+            w._on_terrain_progress(dict(rendered=[coords[0]], pixels=[[0xFF112233]], zoom=1))
+            w._on_terrain_failed("second region")
+            self.assertIsNotNone(view._region_image(0, 0))
+            self.assertEqual(view._tile_states, {(1, 0): "failed"})
+            self.assertFalse(w._terrain_pending_tiles)
+            self.assertFalse(w._terrain_pending_results)
+            view.set_tile_state((1, 0), "pending")
+            w._on_terrain_done(dict(ok=False, error="early error", attempted=[]))
+            self.assertEqual(view._tile_states, {(1, 0): "failed"})
+        finally:
+            w._terrain_worker = None
+
+    def test_height_drag_cancels_surface_and_release_skips_intermediate_slice(self):
+        w = self.win
+        surface = page.ChunkTerrainWorker(self.world, [(0, 0)])
+        w._terrain_worker = surface
+        w.y_slider.setSliderDown(True)
+        try:
+            w.y_slider.setValue(72)
+            self.assertTrue(pump_until(surface.cancel.is_set, 2))
+            layer = page.ChunkTerrainWorker(self.world, [(0, 0)], render_height=72,
+                                           height_cache=w._height_cache)
+            w._terrain_worker = layer
+            w.y_slider.setValue(40)
+            pump(40)
+            self.assertFalse(layer.cancel.is_set())
+            w.y_slider.setSliderDown(False)
+            self.assertTrue(pump_until(layer.cancel.is_set, 2))
+            self.assertEqual(w.preview_map._render_height, 40)
+        finally:
+            w._terrain_worker = None
+            w.y_slider.setSliderDown(False)
+
+    def test_remote_only_world_opens_on_generated_chunk_and_rescan_keeps_view(self):
+        w, view = self.win, self.win.preview_map
+        other = self.tmp / "remote"
+        write_region(other / "region" / "r.-26.9.mca", {
+            3 + 32 * 12: (modern_chunk(-26 * 32 + 3, 9 * 32 + 12), C.ZLIB, 10)})
+        write_region(other / "region" / "r.0.0.mca", {})
+        w.set_world_dir(other)
+        w.start_scan()
+        self._wait_for_map()
+        self.assertEqual(view.chunk_at(view.rect().center()), (-26 * 32 + 3, 9 * 32 + 12))
+        self.assertIsNotNone(view._region_image(-26, 9))
+        self.assertIsNone(w.selection_dump())
+        view.reset_view()
+        view.set_scale(2)
+        offset = QtCore.QPointF(view._offset)
+        w.start_scan()
+        self._wait_for_map()
+        self.assertEqual(view._offset, offset)
+        self.assertEqual(view.scale(), 2)
+
+    def test_palette_phase_and_generated_chunk_placeholder(self):
+        w, view = self.win, self.win.preview_map
+        worker = page.ChunkTerrainPreviewWorker(self.world)
+        worker.progress.connect(w._on_progress)
+        data = worker._work()
+        self.assertEqual(w.progress_bar.maximum(), 0)
+        self.assertIn("正在读取方块颜色", w.status_label.text())
+        image = view._chunk_outline(data["occupancy"][(0, 0)])
+        self.assertGreater(image.pixelColor(2, 0).alpha(), 0)
+        self.assertEqual(image.pixelColor(3, 0).alpha(), 0)
+        self.assertIn("蓝灰色", view._terrain_notice({"pending", "outline"}, False))
+
+    def test_height_batch_commits_tiles_together(self):
+        w = self.win
+        w._terrain_worker = page.ChunkTerrainWorker(self.world, [(0, 0), (1, 0)],
+                                                    render_height=64, height_cache=w._height_cache)
         calls = []
         original = w.preview_map.accept_tile
         w.preview_map.accept_tile = lambda *args: calls.append(args)
@@ -609,6 +853,7 @@ class WindowTests(TmpBase):
             self.assertEqual([item[0] for item in calls], [(0, 0), (1, 0)])
         finally:
             w.preview_map.accept_tile = original
+            w._terrain_worker = None
 
     def test_far_zoom_reuses_preview_headers_without_disk_or_terrain_jobs(self):
         from core.mca import maprender
@@ -736,7 +981,7 @@ class WindowTests(TmpBase):
         self.assertEqual(w._terrain_queue, {(0, 0)})
         self.assertIsNone(view._region_image(0, 0))
         image = view.grab().toImage()
-        self.assertNotEqual(image.pixelColor(center), QtGui.QColor(page.EMPTY_COLOR))
+        self.assertNotEqual(grab_color(image, center.x(), center.y()), QtGui.QColor(page.EMPTY_COLOR))
         w._set_busy(False)
         self._wait_for_map()
         self.assertIsNotNone(view._region_image(0, 0))
@@ -1346,10 +1591,10 @@ class PreviewMapTests(unittest.TestCase):
             widget.set_scale(scale)
             widget.go_to(0, 0)
             img = widget.grab().toImage()
-            self.assertEqual(img.pixelColor(255, 255).rgb(), maprender.HEADER_COLOR)
-            self.assertEqual(img.pixelColor(256, 256).rgb(), maprender.HEADER_COLOR)
-            self.assertEqual(img.pixelColor(257, 257), page.BACKGROUND_COLOR)
-            self.assertEqual(img.pixelColor(254, 258), page.EMPTY_COLOR)
+            self.assertEqual(grab_color(img, 255, 255).rgb(), maprender.HEADER_COLOR)
+            self.assertEqual(grab_color(img, 256, 256).rgb(), maprender.HEADER_COLOR)
+            self.assertEqual(grab_color(img, 257, 257), page.BACKGROUND_COLOR)
+            self.assertEqual(grab_color(img, 254, 258), page.EMPTY_COLOR)
         widget.set_scale(16)
         widget.go_to(0, 0)
         sel = Selection.from_chunks([(0, 0)])
@@ -1357,8 +1602,8 @@ class PreviewMapTests(unittest.TestCase):
         normal = widget.grab().toImage()
         widget.set_selection_obj(sel.inverted_selection())
         inverse = widget.grab().toImage()
-        self.assertGreater(normal.pixelColor(256, 256).red(), inverse.pixelColor(256, 256).red())
-        self.assertLess(normal.pixelColor(255, 255).red(), inverse.pixelColor(255, 255).red())
+        self.assertGreater(grab_color(normal, 256, 256).red(), grab_color(inverse, 256, 256).red())
+        self.assertLess(grab_color(normal, 255, 255).red(), grab_color(inverse, 255, 255).red())
 
     def test_large_selection_uses_cached_pages_and_invalidates_on_edit(self):
         widget = self.make_widget(512)
@@ -1376,11 +1621,11 @@ class PreviewMapTests(unittest.TestCase):
             widget.grab()
             self.assertIs(cached, widget._selection_pages[0, 0])
             mark.assert_not_called()
-        self.assertGreater(first.pixelColor(256, 256).red(), first.pixelColor(257, 256).red())
+        self.assertGreater(grab_color(first, 256, 256).red(), grab_color(first, 257, 256).red())
         widget.set_selection_obj(selection.inverted_selection())
         self.assertFalse(widget._selection_pages)
         inverse = widget.grab().toImage()
-        self.assertLess(inverse.pixelColor(256, 256).red(), inverse.pixelColor(257, 256).red())
+        self.assertLess(grab_color(inverse, 256, 256).red(), grab_color(inverse, 257, 256).red())
 
     def test_dense_overview_keeps_full_view_in_cache(self):
         widget = self.make_widget()

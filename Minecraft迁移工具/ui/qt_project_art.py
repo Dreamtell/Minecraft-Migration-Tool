@@ -5,6 +5,7 @@ from random import Random
 from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 from shiboken6 import isValid
 
+from ui.qt_data_colors import ink
 from ui.qt_frame_anim import FrameAnim, TransitionInput, draw_slide
 from ui.qt_gpu import PaintWidget
 from utils import fx
@@ -143,7 +144,7 @@ class Landscape(W.QWidget):
 
 
 class PageEntrance(PaintWidget):
-    """实底承托一张新页快照，淡入时不会透出旧表格。输入始终交给真实控件。"""
+    """短距侧滑。前景快速落位，窄边光带标记前进/返回方向；只持有目标页快照。"""
 
     def __init__(self, tabs):
         super().__init__(tabs)
@@ -176,7 +177,7 @@ class PageEntrance(PaintWidget):
 
     def play(self, target, direction, background, *, vertical=False, surface=None):
         self.finish()
-        duration = min(260, fx.ms(165 if vertical else (210 if direction > 0 else 180), floor=0))
+        duration = min(215, fx.ms(125 if vertical else (160 if direction > 0 else 135), floor=0))
         if not duration or not target.isVisible() or target.size().isEmpty():
             return
         # Qt Quick 原生子窗不会出现在 QWidget.grab() 中，并且会盖在过渡层之上。
@@ -186,8 +187,8 @@ class PageEntrance(PaintWidget):
             surface.suspend()
         self.target = target
         self.background = G.QColor(background)
-        self.offset = (C.QPointF(0, min(16, target.height() // 20)) if vertical
-                       else C.QPointF(min(40, target.width() // 24), 0)) * direction
+        self.offset = (C.QPointF(0, min(12, target.height() // 24)) if vertical
+                       else C.QPointF(min(28, target.width() // 28), 0)) * direction
         self.refresh()
         self.progress = 0.
         self.raise_()
@@ -199,13 +200,9 @@ class PageEntrance(PaintWidget):
         if self.target is not None:
             origin = self.target.mapTo(self.parentWidget(), C.QPoint())
             self.setGeometry(C.QRect(origin, self.target.size()))
-            # QTabWidget 的空白区域本来透出宿主背景。直接 grab 会混进系统底色，
-            # 在页签上方留下一个随动画结束而消失的深色矩形。
-            scale = self.target.devicePixelRatioF()
-            self.snapshot = G.QPixmap(self.target.size() * scale)
-            self.snapshot.setDevicePixelRatio(scale)
-            self.snapshot.fill(self.background)
-            self.target.render(self.snapshot, C.QPoint(), G.QRegion(), W.QWidget.DrawChildren)
+            # 独立 Qt 宿主从大视图开始导入，qt_main 包会反向加载大视图，需延迟导入。
+            from ui.qt_main.popup_backdrop import page_snapshot
+            self.snapshot = page_snapshot(self.target, self.background)
             # 首次排版若恰好赶在第一拍之前，不让抓图耗时吃掉开头的位移。
             # 已经动起来的页面只换快照，后续资源到达不重启动画。
             if self.anim.state() == C.QAbstractAnimation.Running and self.progress == 0.:
@@ -219,11 +216,22 @@ class PageEntrance(PaintWidget):
         self.update()
 
     def draw_content(self, p):
-        p.fillRect(self.rect().adjusted(0, 0, 1, 1), self.background)
+        from ui.qt_main.popup_backdrop import paint_under
+        paint_under(self, p, self.background)
         if self.snapshot is not None:
-            # 首帧即显示目标页，避免快速连点时整块内容闪空。
-            p.setOpacity(.55 + .45 * self.progress)
-            draw_slide(p, self.snapshot, self.offset * (1. - self.progress))
+            # 表格和文字始终保持 1:1。只在滑动前沿画一条窄渐变，不移动底图。
+            remaining = 1. - self.progress
+            offset = self.offset * remaining
+            if offset.x():
+                offset.setY(4 * remaining)
+                x = offset.x() if offset.x() > 0 else self.width() + offset.x()
+                shadow = max(-6., min(6., offset.x()))
+                shade = G.QLinearGradient(x, 0, x - shadow, 0)
+                shade.setColorAt(0, G.QColor(7, 17, 36, round(45 * remaining)))
+                shade.setColorAt(1, Qt.transparent)
+                p.fillRect(C.QRectF(min(x, x - shadow), 0, abs(shadow), self.height()), shade)
+            p.setOpacity(1. - .28 * remaining)
+            draw_slide(p, self.snapshot, offset)
 
 
 class ReleaseDelegate(W.QStyledItemDelegate):
@@ -284,8 +292,8 @@ class ReleaseDelegate(W.QStyledItemDelegate):
         for label, offset, strong in ((title, -height, True), (meta, 0, False)):
             font.setBold(strong)
             painter.setFont(font)
-            fg = "card_sel_fg" if selected else ("fg" if strong else "muted_fg")
-            painter.setPen(G.QColor(th[fg]))
+            color = th["muted_fg"] if label == "—" else ink(th, "id" if strong else "number")
+            painter.setPen(G.QColor(color))
             box = C.QRect(x + 13, y + offset, rect.width() - 39, height)
             if strong and loader:
                 metrics = option.fontMetrics

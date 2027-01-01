@@ -65,14 +65,14 @@ class QuickLinksTests(unittest.TestCase):
         self.host.deleteLater()
         pump(20)
 
-    def test_same_urls_as_tk(self):
-        """Qt 这边是抄的一份(不能 import 带 tkinter 的 mw_common),两边必须一致。"""
-        from ui import mw_common
+    def test_settings_link_destinations(self):
         from ui.qt_main import settings as s
-        for name in ("LINK_MINECRAFT", "LINK_GITHUB", "LINK_MCMOD", "LINK_PCL"):
-            self.assertEqual(getattr(s, name), getattr(mw_common, name), name)
+        self.assertEqual(s.LINK_MINECRAFT, "https://www.minecraft.net/zh-hans")
+        self.assertEqual(s.LINK_GITHUB, "https://github.com/Dreamtell/Minecraft-Migration-Tool")
+        self.assertEqual(s.LINK_MCMOD, "https://www.mcmod.cn/")
+        self.assertEqual(s.LINK_PCL, "https://pcl.ruanmao.net/")
 
-    def test_four_buttons_in_tk_order(self):
+    def test_four_buttons_in_display_order(self):
         self.assertEqual(list(self.dlg.link_buttons), ["minecraft", "mcmod", "pcl", "github"])
         self.assertEqual(self.dlg.link_buttons["pcl"].text(), "🚀 PCL 启动器")
 
@@ -145,13 +145,13 @@ class PathButtonPrefsTests(unittest.TestCase):
         w.deleteLater()
         pump(30)
 
-    def test_groups_and_keys_match_tk(self):
-        from ui import mw_common
+    def test_path_groups_and_keys(self):
         from ui.qt_main.buttons import DEFAULT_ORDER, GROUPS, LABELS
         gids = [g for g, _ in GROUPS]
         self.assertEqual(gids[:2], ["path", "path_target"])
+        self.assertEqual(DEFAULT_ORDER["path"], ["browse_source", "copy_target"])
+        self.assertEqual(DEFAULT_ORDER["path_target"], ["browse_target"])
         for g in ("path", "path_target"):
-            self.assertEqual(DEFAULT_ORDER[g], mw_common._DEFAULT_BUTTON_ORDER[g])
             for k in DEFAULT_ORDER[g]:
                 self.assertIn(k, LABELS)
 

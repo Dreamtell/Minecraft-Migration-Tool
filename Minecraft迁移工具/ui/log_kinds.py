@@ -83,21 +83,3 @@ def kind_color(theme, kind):
     """子类颜色：先找专用键，没有就退回主题里已有的近似色。"""
     _tag, key, fallback, _bold = LINE_KINDS[kind]
     return theme.get(key) or theme.get(fallback) or theme.get("log_info_fg", "#808080")
-
-
-def configure_tags(widget, theme, font=None):
-    """把子类标签配到一个 Text 上（主题切换时再调一次即可）。"""
-    for kind, (tag, _key, _fb, bold) in LINE_KINDS.items():
-        opts = {"foreground": kind_color(theme, kind)}
-        if bold and font:
-            try:
-                import tkinter.font as _tkfont
-                f = _tkfont.Font(font=font)
-                f.configure(weight="bold")
-                opts["font"] = f
-            except Exception:
-                pass
-        try:
-            widget.tag_configure(tag, **opts)
-        except Exception:
-            pass

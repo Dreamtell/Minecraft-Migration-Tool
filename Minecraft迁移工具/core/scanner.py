@@ -362,11 +362,12 @@ def get_full_mod_metadata(jar_path, *, _archive=None):
     }
     try:
         with (nullcontext(_archive) if _archive is not None else zipfile.ZipFile(jar_path)) as zf:
-            if 'fabric.mod.json' in zf.namelist():
+            if 'fabric.mod.json' in zf.NameToInfo:
                 with zf.open('fabric.mod.json') as f:
                     content = f.read().decode('utf-8', errors='ignore')
                     try:
                         data = json.loads(content)
+                        info["mod_type"] = "Fabric"
                         info["modid"] = _clean_meta(data.get("id", "未知"))
                         info["version"] = _clean_meta(data.get("version", "未知"))
                         info["name"] = _clean_meta(data.get("name", "未知"))
@@ -375,14 +376,25 @@ def get_full_mod_metadata(jar_path, *, _archive=None):
                                                              [])) if data.get("authors") else "无"
                         info["dependencies"] = ", ".join(data.get("depends",
                                                                   {}).keys()) if data.get("depends") else "无"
-                        info["mod_type"] = "Fabric"
                         # 只有 Fabric 有可靠的 client/server 声明；Forge 那边判不准，留空
                         env = str(data.get("environment", "") or "").lower()
                         info["env"] = {"client": "客户端", "server": "服务端"}.get(env, "")
                     except:
                         pass
-            else:
+            if "META-INF/mods.toml" in zf.NameToInfo or "META-INF/neoforge.mods.toml" in zf.NameToInfo:
                 mod, data, loader = _read_forge_metadata(zf)
+                if mod and info["mod_type"] == "Fabric":
+                    # 同一包里可能残留另一加载器的旧版本。仅同 ID 且主清单能佐证时
+                    # 改用另一份声明展示。不同 ID 不能合并，迁移判据不走此函数。
+                    version = _clean_meta(mod.get("version"))
+                    if (info["modid"] != _clean_meta(mod.get("modId"))
+                            or version in ("未知", info["version"])):
+                        return info
+                    info["declared_versions"] = (("Fabric", info["version"]), (loader, version))
+                    if _jar_version(zf) != version:
+                        return info
+                    info.pop("env", None)
+                    info["dependencies"] = "无"
                 if mod:
                     info["modid"] = _clean_meta(mod.get("modId"))
                     info["version"] = _clean_meta(mod.get("version"))

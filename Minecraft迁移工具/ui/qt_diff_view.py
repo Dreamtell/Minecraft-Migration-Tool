@@ -1,15 +1,5 @@
 # ui/qt_diff_view.py
-"""模组差异扫描窗口（PySide6 版）。
-
-为什么另写一个：Tk 版差异窗口的表格是 `VirtualTable`、卡片是早期的 `card_list`
-（那套是"放大查看 Tk 后端"时代的代码，问题多）。现在直接复用 `qt_big_view` 里
-放大查看用的那套控件 —— `SmoothTable` / `SmoothCards` / `TableDelegate` /
-`CardDelegate` / `AnimButton` / `ScrollProgress`，两个窗口的观感、滚动、动效完全一致。
-
-由 Tk 侧的 after 泵驱动（`pump()` / `is_alive()`），和放大窗口同一个机制；
-所有"改 Tk 控件"的动作都要走 `hooks["defer"]`（从 Qt 回调里直接改 Tk 会让两套
-消息循环打架）。
-"""
+"""模组差异扫描窗口，与放大查看共用卡片、平滑滚动和 Qt 定时器。"""
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -17,7 +7,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from shiboken6 import isValid
 
 from ui import qt_big_view as Q
-from ui.qt_win import fit_window
+from ui.qt_win import fit_window, timer_hooks
 from ui.qt_scenery import Scenery
 from ui.qt_big_view import (AnimButton, CardDelegate, CardModel,
                             Entry, OverviewBar, ScrollProgress, SmoothCards,
@@ -26,19 +16,20 @@ from ui.qt_big_view import (AnimButton, CardDelegate, CardModel,
 from core.scanner import detect_instance_env
 # 界面语言：见 utils/i18n.py。中文（默认）时 tr() 原样返回，行为不变。
 from utils.i18n import tr, trf, trp
+from ui.qt_data_colors import DataLabel, ink
 from utils.helpers import trace_exc
 
 ROLE_ITEM = Q.ROLE_ITEM
 
-# 列：(key, 标题, 宽度)
-_COLS = (("check", tr("☑ 选择"), 68),
-         ("name", tr("📄 文件名"), 240),
-         ("status", tr("🔵 状态"), 92),
-         ("type", tr("🧩 类型"), 92),
+# 列：(key, 标题原文, 宽度)，读取表头时再按当前语言翻译。
+_COLS = (("check", "☑ 选择", 68),
+         ("name", "📄 文件名", 240),
+         ("status", "🔵 状态", 92),
+         ("type", "🧩 类型", 92),
          ("modid", "🆔 Mod ID", 150),
-         ("version", tr("🔖 版本"), 112),
-         ("size", tr("💾 大小(KB)"), 92),
-         ("note", tr("📝 备注"), 280))
+         ("version", "🔖 版本", 112),
+         ("size", "💾 大小(KB)", 92),
+         ("note", "📝 备注", 280))
 
 _STATUS_ORDER = {"新增": 0, "更新": 1, "降级": 2, "目标独有": 3}
 # 状态 → 主题色键 / 行底色键。降级用红：那一条复制过去是倒退，得显眼
@@ -220,7 +211,7 @@ class DiffTableModel(QtCore.QAbstractTableModel):
 
     def headerData(self, section, orientation, role=QtCore.Qt.DisplayRole):
         if orientation == QtCore.Qt.Horizontal and role == QtCore.Qt.DisplayRole:
-            return self.cols[section][1]
+            return tr(self.cols[section][1])
         return None
 
     def _dot(self, status):
@@ -280,6 +271,10 @@ class DiffTableModel(QtCore.QAbstractTableModel):
             return c
         if role == QtCore.Qt.ForegroundRole and it.checked:
             return QtGui.QColor(self.theme.get("card_sel_fg", "#0d3d63"))
+        if role == QtCore.Qt.ForegroundRole:
+            kind = Q._file_kind(it, cname)
+            if kind:
+                return QtGui.QColor(ink(self.theme, kind))
         return None
 
     def _make_bg(self, it, hovered):
@@ -295,14 +290,14 @@ class DiffTableModel(QtCore.QAbstractTableModel):
         return None
 
 
-class QtDiffView(QtWidgets.QWidget):
-    """差异扫描窗口（由 Tk 侧 after 泵驱动）。"""
+class QtDiffView(Q.CardWindow):
+    """差异扫描窗口。"""
 
     def __init__(self, data, theme, hooks=None, apply_callback=None, parent=None,
-                 cards=False, source_path=""):
+                 cards=False, source_path="", *, card_matching=True):
         super().__init__(parent)
         self.theme = dict(theme)
-        self.hooks = hooks or {}
+        self.hooks = {**timer_hooks(self), **(hooks or {})}
         self.apply_callback = apply_callback
         self._alive = True
         # 源实例的环境（MC 版本 + 加载器）：详情窗里的联网搜索拿它过滤候选池
@@ -311,11 +306,13 @@ class QtDiffView(QtWidgets.QWidget):
         # 差异窗口统一使用卡片视图。保留 cards 参数以兼容旧调用方，实际不再允许切回表格。
         self._start_cards = True
         self.store = DiffStore(data, theme, parent=self)
+        self._match_enabled = card_matching
         self.setWindowTitle(tr("智能模组差异扫描（元数据级）"))
+        Q._set_window_icon(self)
         fit_window(self, 900, 480, 1040, 580,
                    screen=QtWidgets.QApplication.screenAt(QtGui.QCursor.pos()))
         self._dc_row = None
-        self._sel_anims = {}          # id(Entry) -> Tk after job（卡片选中动画）
+        self._sel_anims = {}          # id(Entry) -> 一次性定时器（卡片选中动画）
         self._build()
         # 最多一个后台解码任务。只传路径，定时器在主线程取结果并按当前视口继续调度。
         self._icon_job = None
@@ -342,7 +339,7 @@ class QtDiffView(QtWidgets.QWidget):
 
         # ---- 标题 ----
         bar = QtWidgets.QHBoxLayout()
-        self.title_label = QtWidgets.QLabel(tr("🧩 模组差异扫描"))
+        self.title_label = DataLabel(tr("🧩 模组差异扫描"), theme=self.theme)
         f = self.title_label.font()
         f.setPointSize(11)
         f.setBold(True)
@@ -393,13 +390,9 @@ class QtDiffView(QtWidgets.QWidget):
         combo_menu.addAction(tr("更新 + 目标独有"),
                              lambda: self._by_status("更新", "目标独有"))
         self._combo_menu = combo_menu
-        # 用 popup 而不是 exec，而且丢回 Tk 的 after 里弹：exec 会开一层**嵌套事件循环**，
-        # 而这段代码跑在 Tk 的 after → processEvents 回调里，嵌套事件循环 + 在 Qt 栈上
-        # 显示窗口是这类"两套循环共存"崩溃的高发区。
         self.btn_combo.clicked.connect(
-            lambda: self._defer(lambda: combo_menu.popup(
-                self.btn_combo.mapToGlobal(
-                    QtCore.QPoint(0, self.btn_combo.height())))))
+            lambda: combo_menu.popup(self.btn_combo.mapToGlobal(
+                QtCore.QPoint(0, self.btn_combo.height()))))
         self._search_timer = QtCore.QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(250)          # 输入即过滤，250ms 防抖
@@ -435,7 +428,7 @@ class QtDiffView(QtWidgets.QWidget):
 
         # ---- 滚动进度条（液态，和放大窗口同一套）----
         self.scroll_progress = ScrollProgress(th, self)
-        self.scroll_pct = QtWidgets.QLabel("0%")
+        self.scroll_pct = DataLabel("0%", theme=self.theme)
         self.scroll_pct.setFixedWidth(44)
         self.scroll_pct.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
         行 = QtWidgets.QHBoxLayout()
@@ -501,7 +494,7 @@ class QtDiffView(QtWidgets.QWidget):
         self.cards.doubleClicked.connect(self._on_card_double)
         self.cards.viewport().setMouseTracking(True)
         self.cards.viewport().installEventFilter(self)
-        self.pages.bind_cards(self.cards, lambda row: self._show_detail(row))
+        self.pages.bind_cards(self.cards, lambda row: self._show_detail(row, project=self._matched_project(row)))
 
         self.stack = QtWidgets.QStackedWidget()
         self.stack.addWidget(self.table)
@@ -526,11 +519,13 @@ class QtDiffView(QtWidgets.QWidget):
         # ---- 底栏 ----
         bottom = QtWidgets.QHBoxLayout()
         self.hint = QtWidgets.QLabel(
-            tr("单击=勾选 · 右键或双击=模组详情 · Ctrl+A=全选 · Ctrl+F=搜索 · Esc=关闭"))
+            tr("单击=勾选 · 右键=匹配详情 · 双击=本地详情 · Ctrl+A=全选 · Ctrl+F=搜索 · Esc=关闭"))
         bottom.addWidget(self.hint)
         bottom.addStretch(1)
         lay.addLayout(bottom)
 
+        from ui.qt_card_surface import register_window
+        register_window(self)
         self._apply_style()
         self._update_summary()
         self.store.reset.connect(self._on_store_reset)
@@ -539,11 +534,13 @@ class QtDiffView(QtWidgets.QWidget):
     # ------------------------------------------------------------------ 主题
     def _apply_style(self):
         th = self.theme
-        self.frame.setStyleSheet("#root{background:%s;}" % th.get("bg", "#ffffff"))
+        self._style_card_frame()
         self.scene.set_theme(th)
         for button in self.frame.findChildren(AnimButton):
             button.theme = th
             button.update()
+        self.title_label.set_theme(th)
+        self.scroll_pct.set_theme(th)
         self.title_label.setStyleSheet("color:%s;" % th.get("fg"))
         self.tag_label.setStyleSheet("color:%s;background:%s;border-radius:7px;"
                                      "padding:1px 8px;"
@@ -564,6 +561,8 @@ class QtDiffView(QtWidgets.QWidget):
             % (th.get("entry_bg"), th.get("fg"), th.get("muted_fg")))
         _style_view_palette(self.table, th)
         _style_view_palette(self.cards, th)
+        if self.cards.wallpaper or self.cards.styleSheet():
+            Q._style_card_surface(self)
         self.table.horizontalHeader().setStyleSheet(_header_qss(th))
         self.scroll_progress.set_theme(th)
         if getattr(self, "overview", None) is not None:
@@ -571,7 +570,7 @@ class QtDiffView(QtWidgets.QWidget):
             self._refresh_overview()
 
     def apply_theme(self, theme):
-        """主界面切主题时调用（Qt 控件不吃 Tk 的 apply_theme_to_widget_tree）。"""
+        """主界面切主题时调用。"""
         self.theme = dict(theme)
         self.pages.set_theme(self.theme)
         self.table_model.theme = self.theme
@@ -581,6 +580,8 @@ class QtDiffView(QtWidgets.QWidget):
         self.card_delegate.theme = self.theme
         self.card_delegate._pix.clear()
         self._apply_style()
+        if self.isVisible() and self.isWindow():
+            Q.style_window_hwnd(int(self.winId()), Q._is_dark(self.theme))
         self._update_summary()
         self.table.viewport().update()
         self.cards.viewport().update()
@@ -620,7 +621,7 @@ class QtDiffView(QtWidgets.QWidget):
         """勾选/取消时让卡片的选中效果"长出来 / 收回去"（和放大窗口同一套）。
 
         CardDelegate 画的是 `sel_t` 这个 0..1 的进度，不是 checked —— 只改 checked 的话
-        卡片上一点变化都看不到（表格那行倒是立刻变色）。动画由 Tk 的 after 驱动。
+        卡片上一点变化都看不到（表格那行倒是立刻变色）。动画由窗口定时器驱动。
         """
         if it is None:
             return
@@ -722,9 +723,13 @@ class QtDiffView(QtWidgets.QWidget):
             # getattr：表格的过滤器装得比卡片早，建窗口期间就可能进来事件
             cards = getattr(self, "cards", None)
             if cards is not None and isValid(cards) and obj is cards.viewport():
-                # 滚动刚停就点击时，不能等延迟的悬停命中，否则会误切换行勾选。
-                if t in (QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonPress,
-                         QtCore.QEvent.MouseButtonDblClick):
+                # 过滤器先于 SmoothCards.mousePressEvent 执行。按下时先停住，
+                # 让图标立即命中，避免惯性期间延后的悬停把点击误判为勾选。
+                if t in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonDblClick):
+                    if cards._sw_busy():
+                        cards._sw_cancel()
+                    self._card_mouse_move(ev)
+                elif t == QtCore.QEvent.MouseMove:
                     self._card_mouse_move(ev)
                 elif t == QtCore.QEvent.Leave:
                     self._card_leave(ev)
@@ -804,22 +809,7 @@ class QtDiffView(QtWidgets.QWidget):
         except Exception:
             pass
 
-    def _defer(self, fn):
-        """把"建窗 / 弹菜单 / 弹框"这类重操作丢回 Tk 的 after，不在 Qt 事件栈上做。
-
-        实测：在 `processEvents` 回调栈里显示新窗口会让 shiboken 重入它的线程状态
-        保存/恢复，出致命的 `PyEval_RestoreThread ... the GIL is released`。
-        """
-        defer = self.hooks.get("defer")
-        if defer is None:
-            fn()
-            return
-        try:
-            defer(fn)
-        except Exception:
-            fn()
-
-    def _show_detail(self, row):
+    def _show_detail(self, row, *, project=None):
         def _reveal(path):
             """在资源管理器里定位文件（Qt 的 QProcess，不碰 Windows 消息层）。"""
             try:
@@ -834,7 +824,7 @@ class QtDiffView(QtWidgets.QWidget):
         item = self.store.at(row)
         display = copy(item)
         display.path = self.store.jar_of(item)
-        return self.pages.open_item(row, _reveal, display_item=display)
+        return self.pages.open_item(row, _reveal, display_item=display, project=project)
 
     # ------------------------------------------------------------------ 应用
     def _apply(self):
@@ -845,13 +835,8 @@ class QtDiffView(QtWidgets.QWidget):
                    if any(it.checked for it in self.store.items) else tr("没有勾选任何模组"))
             QtWidgets.QMessageBox.warning(self, tr("提示"), msg)
             return
-        cb = self.apply_callback
-        defer = self.hooks.get("defer")
-        if cb is not None:
-            if defer is not None:
-                defer(lambda: cb(files))     # 改 Tk 控件必须回 Tk 的 after 里做
-            else:
-                cb(files)
+        if self.apply_callback is not None:
+            self.apply_callback(files)
         self.close()
 
     # ------------------------------------------------------------------ 杂项
@@ -866,7 +851,6 @@ class QtDiffView(QtWidgets.QWidget):
         picked = sum(1 for it in self.store.items if it.checked)
         shown = len(self.store.order)
         th = self.theme
-        fg = th.get("fg", "#eeeeee")
         muted = th.get("muted_fg", "#9a9a9a")
         accent = th.get("card_sel_bar", "#2f7fd1")
         good = th.get("ok_fg") or th.get("log_success_fg", "#2e7d32")
@@ -882,7 +866,7 @@ class QtDiffView(QtWidgets.QWidget):
         def label(text, color=muted):
             return '<span style="color:%s;">%s</span>' % (color, text)
 
-        段 = [num(tr("总计 %d 项差异") % total, fg, True)]
+        段 = [num(tr("总计 %d 项差异") % total, ink(th, "number"), True)]
         if self.store.query.strip():
             段.append(num(tr("已过滤，显示 %d 项") % shown, accent, True))
             hidden = sum(it.checked and it.status != "目标独有" and self.store.row_of(it) < 0
@@ -951,7 +935,7 @@ class QtDiffView(QtWidgets.QWidget):
             trace_exc("qt_diff_view/" + tr("总览条跳转"), e)
 
     def _schedule_icon(self):
-        """排下一张图标的解析（走 Tk 的 after；拿不到就退回 QTimer 单次触发）。"""
+        """排下一张图标的解析。"""
         if not self._alive or (not self._icon_queue and self._icon_pending is None):
             return
         after = self.hooks.get("after")
@@ -1018,20 +1002,6 @@ class QtDiffView(QtWidgets.QWidget):
                 self.search.setFocus()
         super().keyPressEvent(ev)
 
-    # ---- 泵接口（和 QtBigView 一致）----
-    def pump(self):
-        now = time.perf_counter()
-        if getattr(self.table, "_sw_active", False):
-            self.table.tick_scroll(now)
-        if getattr(self.cards, "_sw_active", False):
-            self.cards.tick_scroll(now)
-        app = QtWidgets.QApplication.instance()
-        if app is not None:
-            app.processEvents(QtCore.QEventLoop.AllEvents, 8)
-
-    def is_alive(self):
-        return self._alive
-
     def show_centered(self):
         """在首次显示前完成原生窗口定位，避免先出现在默认位置再居中瞬移。"""
         self.ensurePolished()
@@ -1066,6 +1036,7 @@ class QtDiffView(QtWidgets.QWidget):
 
     def closeEvent(self, ev):
         self._alive = False
+        self.set_card_matching(False)
         self.pages.setCurrentIndex(0)
         self.pages.finish()
         self._t(tr("关闭"))
@@ -1100,7 +1071,7 @@ def available():
 
 
 def show_diff_view(data, theme, hooks=None, apply_callback=None, parent=None):
-    """创建并显示差异窗口，返回 QtDiffView（Tk 侧拿它做 pump）。"""
+    """创建并显示差异窗口，返回 QtDiffView。"""
     app = ensure_app(theme)
     view = QtDiffView(data, theme, hooks=hooks, apply_callback=apply_callback,
                       parent=parent)

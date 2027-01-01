@@ -2,11 +2,10 @@
 """「特效强度」4 档（utils/fx.py）的测试。
 
 覆盖：档位归一化、预设表、派生键、配置读写与老配置兼容、
-毫秒缩放、Qt 与 Tk 设置窗移除强度控件后的偏好兼容、
-吐司/浮标在「关闭」档的行为、闪屏在「关闭」档的 0 粒子。
+毫秒缩放、Qt 设置窗移除强度控件后的偏好兼容、
+吐司/浮标在「关闭」档的行为。
 """
 import os
-import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -165,15 +164,8 @@ class QtSettingsFxTests(unittest.TestCase):
         self.assertEqual(len(host.calls), 1)
 
 
-class TkSettingsFxTests(unittest.TestCase):
-    def test_intensity_removed_but_button_feel_available(self):
-        from ui.mw_settings import SettingsMixin
-        self.assertFalse(hasattr(SettingsMixin, "_set_fx_level"))
-        self.assertTrue(callable(SettingsMixin._set_start_btn_feel))
-
-
 class EffectBehaviourTests(unittest.TestCase):
-    """关闭档：吐司直接出现、浮标光带不画、闪屏 0 粒子。"""
+    """关闭档：吐司直接出现、浮标光带不画。"""
 
     def setUp(self):
         self._old = fx.current()
@@ -227,43 +219,6 @@ class EffectBehaviourTests(unittest.TestCase):
         self.assertGreater(len(glow._parts), 0)
         glow.hide()
         host.close()
-
-    def test_splash_has_no_particles_and_short_pop_when_off(self):
-        cfg = Path(__file__).resolve().parents[1] / "_dctest" / "fx_off_config.json"
-        cfg.parent.mkdir(parents=True, exist_ok=True)
-        cfg.write_text('{"fx_level": "off"}', encoding="utf-8")
-        code = (
-            "import sys; sys.path.insert(0, r'%s');"
-            "import ui.splash as s;"
-            "print(s._PARTICLES, round(s._POP_SEC, 3), round(s._OUT_SEC, 3))"
-            % str(PRODUCT)
-        )
-        env = dict(os.environ, MCTOOL_CONFIG=str(cfg), PYTHONIOENCODING="utf-8")
-        out = subprocess.run([sys.executable, "-c", code], capture_output=True,
-                             text=True, env=env, timeout=60)
-        self.assertEqual(out.returncode, 0, out.stderr)
-        parts, pop, out_sec = out.stdout.split()
-        self.assertEqual(int(parts), 0)
-        self.assertLessEqual(float(pop), 0.1)
-        self.assertLessEqual(float(out_sec), 0.1)
-
-    def test_splash_full_is_slower_than_standard(self):
-        cfg = Path(__file__).resolve().parents[1] / "_dctest" / "fx_full_config.json"
-        cfg.parent.mkdir(parents=True, exist_ok=True)
-        cfg.write_text('{"fx_level": "full"}', encoding="utf-8")
-        code = (
-            "import sys; sys.path.insert(0, r'%s');"
-            "import ui.splash as s;"
-            "print(s._PARTICLES, round(s._POP_SEC, 3))"
-            % str(PRODUCT)
-        )
-        env = dict(os.environ, MCTOOL_CONFIG=str(cfg), PYTHONIOENCODING="utf-8")
-        out = subprocess.run([sys.executable, "-c", code], capture_output=True,
-                             text=True, env=env, timeout=60)
-        self.assertEqual(out.returncode, 0, out.stderr)
-        parts, pop = out.stdout.split()
-        self.assertGreater(int(parts), 22)      # 全开档粒子更多
-        self.assertGreater(float(pop), 0.30)    # 弹出更慢
 
 
 if __name__ == "__main__":

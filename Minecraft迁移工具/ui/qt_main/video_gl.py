@@ -56,6 +56,38 @@ class VideoPlanes:
     def toImage(self):
         return self.frame.toImage()
 
+    def preview_image(self, max_side):
+        """弹窗只需一张模糊小图。先缩小已复制的 YUV 平面，避开首次整帧 toImage 的阻塞。"""
+        from PIL import Image
+
+        w, h = self.planes[0][:2]
+        scale = min(1., max_side / max(w, h))
+        size = max(1, round(w * scale)), max(1, round(h * scale))
+        bands = []
+        for width, height, channels, stride, data in self.planes:
+            # NV12 的 U、V 交错存储，YUV420P 的三个通道各自独立。stride 以像素为单位。
+            for channel in range(channels):
+                plane = Image.frombytes("L", (width, height), data[channel::channels], "raw", "L", stride, 1)
+                factor = max(width, height) // max_side
+                if factor >= 2:
+                    plane = plane.reduce(factor)
+                bands.append(plane.resize(size, Image.Resampling.NEAREST))
+
+        # 用 RGB 三个槽位装入 Y、U、V，按下方着色器相同的色域和量程一次转完。
+        y = 1. if self.full else 255 / 219
+        uv = 1. if self.full else 255 / 224
+        offset = 0. if self.full else -16 * y
+
+        def row(u, v):
+            return y, uv * u, uv * v, offset - 128 * uv * (u + v)
+
+        if self.bt709:
+            matrix = row(0, 1.5748) + row(-.187324, -.468124) + row(1.8556, 0)
+        else:
+            matrix = row(0, 1.402) + row(-.344136, -.714136) + row(1.772, 0)
+        rgb = Image.merge("RGB", bands).convert("RGB", matrix)
+        return QtGui.QImage(rgb.tobytes(), *size, size[0] * 3, QtGui.QImage.Format_RGB888).copy()
+
 
 # 用全屏三角形覆盖整个视口。Qt 图片左上为原点，纹理采样只在这里翻转一次。
 _VERTEX = """#version 330

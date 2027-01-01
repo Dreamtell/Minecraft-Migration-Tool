@@ -83,6 +83,8 @@ def forget(button):
 
 def split(text):
     """识别带空格的前缀和单图标，不把文件名、中文或快捷键当图标。"""
+    if text in ("×", "‹", "›"):
+        return text, ""
     head, _, body = text.partition(" ")
     head = head.removesuffix("\ufe0f")
     if len(head) == 1 and (0x2190 <= ord(head) < 0x2c00
@@ -373,12 +375,48 @@ def _paint(p, glyph, phase, ink):
                             QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
         p.drawPath(trace)
         p.restore()
+    elif glyph == "⚠":
+        turn(9 * wave, 12, 16)
+        p.setBrush(ink)
+        p.setPen(QtGui.QPen(ink, 2.4, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+        p.drawPolygon([QtCore.QPointF(12, 3), QtCore.QPointF(22, 20), QtCore.QPointF(2, 20)])
+        p.setPen(QtCore.Qt.NoPen)
+        mark = dark if ink.lightness() > 135 else paper
+        box(10.8, 9 - pulse, 2.4, 6, mark, 1.2)
+        dot(12, 17.5, 1.35, mark)
+    elif glyph in ("🔁", "↩"):
+        # 最近记录和撤销共用向左的箭头，钟面与折返线区分动作。
+        p.setPen(QtGui.QPen(ink, 2.2, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+        if glyph == "🔁":
+            p.drawArc(QtCore.QRectF(3, 3, 18, 18), 154 * 16, -308 * 16)
+            p.drawPolyline([QtCore.QPointF(2, 4), QtCore.QPointF(3, 9), QtCore.QPointF(8, 8)])
+            turn(-90 * pulse)
+            p.drawPolyline([QtCore.QPointF(12, 7), QtCore.QPointF(12, 12), QtCore.QPointF(16, 14)])
+        else:
+            p.translate(-1.5 * pulse, 0)
+            p.drawPolyline([QtCore.QPointF(9, 4), QtCore.QPointF(4, 9), QtCore.QPointF(9, 14)])
+            arc = QtGui.QPainterPath(QtCore.QPointF(4, 9))
+            arc.lineTo(15, 9)
+            arc.cubicTo(22, 9, 22, 19, 15, 19)
+            arc.lineTo(10, 19)
+            p.drawPath(arc)
     elif glyph == "📌":
         turn(30 + 12 * wave)
         box(11, 12, 2, 10, paper)
         box(8, 4, 8, 10, "#c12b52")
         box(6, 3, 12, 4, "#ff7988")
         box(5, 12, 14, 4, "#ff5671")
+    elif glyph in ("×", "✕"):
+        turn(45 + 18 * wave)
+        box(3, 10.7, 18, 2.6, ink, 1.3)
+        box(10.7, 3, 2.6, 18, ink, 1.3)
+    elif glyph in ("‹", "›"):
+        if glyph == "›":
+            turn(180)
+        p.translate(-2 * pulse, 0)
+        p.setPen(QtGui.QPen(ink, 2.6, QtCore.Qt.SolidLine,
+                            QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+        p.drawPolyline([QtCore.QPointF(15, 5), QtCore.QPointF(8, 12), QtCore.QPointF(15, 19)])
     elif glyph in ("←", "↑", "↓", "⬇"):
         turn({"←": 0, "↑": 90, "↓": -90, "⬇": -90}[glyph])
         p.translate(1.8 * wave, 0)
@@ -395,11 +433,11 @@ def _paint(p, glyph, phase, ink):
         dot(10, 8, 2, paper)
     else:
         # 字形只栅格化一次。直接在旋转的画布上 drawText 会反复触发彩色字体回退。
-        if glyph in ("→", "↩"):
+        if glyph == "→":
             p.translate(2 * wave, 0)
         elif glyph in ("▲", "▼", "▾"):
             p.translate(0, 2 * wave)
-        elif glyph in ("🔄", "⟳", "🔁"):
+        elif glyph in ("🔄", "⟳"):
             turn(360 * phase)
         else:
             turn(10 * wave)

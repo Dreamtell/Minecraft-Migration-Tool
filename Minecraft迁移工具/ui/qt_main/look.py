@@ -17,6 +17,7 @@ import math
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ui.qt_data_colors import ink
 from ui.qt_main import backdrop
 
 # ---- 按钮配色(ui/mw_common.py 的 _BTN_*,以及顶栏两颗图标按钮的色) ----
@@ -157,6 +158,109 @@ def entry_border(theme, focus=False):
     return "#4a4a4a" if dark else (theme or {}).get("border", "#c8c8c8")
 
 
+def aligned_panel_rect(painter, rect):
+    """让底色与描边共用 QWidget 裁剪边界，包括父控件的分数像素偏移。"""
+    xf = painter.deviceTransform()
+    bounds = xf.mapRect(QtCore.QRectF(rect))
+    # Qt 分别取整起点和终点。向内取整会在下沿或右沿留下半透明的余色，
+    # 只舍入宽高也会在原点落在半像素时差一行。
+    start = bounds.topLeft().toPoint()
+    end = bounds.bottomRight().toPoint()
+    device = painter.device()
+    if isinstance(device, (QtGui.QImage, QtGui.QPixmap)):
+        # 离屏画布常按 round(逻辑尺寸 * DPR) 分配，恰好半像素时可能比 Qt 少一列或行。
+        if 0 < bounds.right() - device.width() <= .5:
+            end.setX(device.width())
+        if 0 < bounds.bottom() - device.height() <= .5:
+            end.setY(device.height())
+    inverse, ok = xf.inverted()
+    if not ok:
+        return QtCore.QRectF()
+    return inverse.mapRect(QtCore.QRectF(QtCore.QPointF(start), QtCore.QPointF(end)))
+
+
+def draw_physical_rounded_border(painter, rect, radius, color, width=1, *, fill=None):
+    """在对齐的外沿内画整设备像素的描边，可同时填充卡片底色。"""
+    bounds = aligned_panel_rect(painter, rect)
+    if bounds.isEmpty():
+        return
+    xf = painter.deviceTransform()
+    stroke = max(1, round(width)) / math.hypot(xf.m11(), xf.m12())
+    inner = bounds.adjusted(stroke, stroke, -stroke, -stroke)
+    # 用内外两圈相减，避开细画笔的半像素中心线在分数缩放下产生的混色。
+    ring = QtGui.QPainterPath()
+    ring.addRoundedRect(bounds, radius, radius)
+    painter.save()
+    try:
+        painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        if fill is not None:
+            painter.fillPath(ring, fill)
+        if not inner.isEmpty():
+            r = max(0.0, radius - stroke)
+            ring.addRoundedRect(inner, r, r)
+        painter.fillPath(ring, QtGui.QColor(color))
+    finally:
+        painter.restore()
+
+
+class _EditBorder(QtWidgets.QWidget):
+    """QTextEdit 的描边覆盖层：QAbstractScrollArea 自己的 paintEvent 画不到边框区，
+    所以单独垫一层子控件放在 viewport 下面。"""
+
+    def __init__(self, host):
+        super().__init__(host)
+        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(QtCore.Qt.WA_NoSystemBackground, True)
+        self.setAutoFillBackground(False)
+        host.installEventFilter(self)
+        vp = host.viewport() if hasattr(host, "viewport") else None
+        if vp is not None:
+            vp.installEventFilter(self)
+        self.sync()
+        self.show()
+        self.lower()
+
+    def sync(self):
+        host = self.parentWidget()
+        if host is not None and self.geometry() != host.rect():
+            self.setGeometry(host.rect())
+
+    def eventFilter(self, obj, event):
+        t = event.type()
+        if t in (QtCore.QEvent.Resize, QtCore.QEvent.Show):
+            self.sync()
+            self.update()
+        elif t in (QtCore.QEvent.FocusIn, QtCore.QEvent.FocusOut,
+                   QtCore.QEvent.StyleChange, QtCore.QEvent.PaletteChange,
+                   QtCore.QEvent.DevicePixelRatioChange):
+            self.update()
+        return False
+
+    def paintEvent(self, event):
+        host = self.parentWidget()
+        if host is None:
+            return
+        th = getattr(host.window(), "theme", None)
+        focus = host.hasFocus()
+        p = QtGui.QPainter(self)
+        try:
+            draw_physical_rounded_border(p, QtCore.QRectF(self.rect()), AREA_RADIUS,
+                                         entry_border(th, focus=focus), 2 if focus else 1)
+        finally:
+            p.end()
+
+
+def attach_edit_border(widget):
+    """给 QTextEdit 挂上物理像素描边覆盖层（失焦 1px、聚焦 2px）。幂等。"""
+    layer = getattr(widget, "_bd_border", None)
+    if layer is not None:
+        return layer
+    widget.setProperty("physicalBorder", True)
+    layer = _EditBorder(widget)
+    widget._bd_border = layer
+    return layer
+
+
 # ======================================================================
 # QSS
 # ======================================================================
@@ -201,6 +305,13 @@ def button_rules(theme):
 
 _TIP_BLUR = 10
 _TIP_OFFSET = 2
+_TIP_RADIUS = 9
+
+
+def tooltip_body(tip):
+    """提示正文外框与 QSS 共用圆角及阴影留白。"""
+    return (QtCore.QRectF(tip.rect()).adjusted(
+        _TIP_BLUR, _TIP_BLUR - _TIP_OFFSET, -_TIP_BLUR, -_TIP_BLUR - _TIP_OFFSET), _TIP_RADIUS)
 
 
 def _fade_tooltip(tip):
@@ -261,8 +372,60 @@ def decorate_tooltip(tip, window):
     shadow.setOffset(0, _TIP_OFFSET)
     shadow.setColor(QtGui.QColor(0, 0, 0, 95))
     tip.setGraphicsEffect(shadow)
+    if getattr(window, "_popup_source", None) is not None:
+        from ui.qt_main.popup_backdrop import attach
+        attach(tip, source=window._popup_source)
     if QtWidgets.QApplication.platformName() == "windows":
         _fade_tooltip(tip)
+
+
+def _editor_scrollbars(theme):
+    """只改主清单和日志。滑块用内侧留白变细，鼠标仍可拖动完整的 12px 宽度。"""
+    def bars(*parts):
+        return ",\n        ".join(
+            f"QTextEdit#{name} QScrollBar{part}"
+            for name in ("modListEdit", "configListEdit", "extraListEdit", "logEdit")
+            for part in parts)
+
+    dark = is_dark(theme)
+    start, end = ("#bed8f3", "#87b7eb") if dark else ("#7795ba", "#567aa5")
+    accent = theme.get("card_sel_bar") or entry_border(theme, focus=True)
+    hover = mix_white(accent, .32 if dark else .12)
+    return f"""
+        {bars(":vertical")} {{
+            background: transparent;
+            border: none;
+            width: 12px;
+            /* 补齐 QTextEdit 上下内边距之差，让滑块两端都避开圆角。 */
+            margin: 6px 0 0 0;
+        }}
+        {bars(":horizontal")} {{
+            background: transparent;
+            border: none;
+            height: 12px;
+            margin: 0;
+        }}
+        {bars("::handle:vertical", "::handle:horizontal")} {{
+            background: {_grad(start, end)};
+            border-radius: 3px;
+        }}
+        {bars("::handle:vertical")} {{ margin: 0 3px; min-height: 26px; }}
+        {bars("::handle:horizontal")} {{ margin: 3px 0; min-width: 26px; }}
+        {bars("::handle:vertical:hover", "::handle:vertical:pressed")} {{ margin: 0 2px; }}
+        {bars("::handle:horizontal:hover", "::handle:horizontal:pressed")} {{ margin: 2px 0; }}
+        {bars("::handle:hover", "::handle:pressed")} {{
+            background: {hover};
+            border-radius: 4px;
+        }}
+        {bars("::handle:pressed")} {{ background: {accent}; }}
+        {bars("::add-line", "::sub-line")} {{
+            width: 0;
+            height: 0;
+            border: none;
+            background: transparent;
+        }}
+        {bars("::add-page", "::sub-page")} {{ background: transparent; }}
+    """
 
 
 def build_qss(theme):
@@ -337,10 +500,8 @@ def build_qss(theme):
             selection-background-color: {sel_bg};
             selection-color: {sel_fg};
         }}
-        QTextEdit:focus {{
-            border: 1px solid {bd_focus};
-        }}
         QTextEdit#modListEdit, QTextEdit#configListEdit, QTextEdit#extraListEdit {{
+            color: {ink(t, "path")};
             font-family: "Microsoft YaHei Light";   /* Tk: ("微软雅黑 Light", 10) */
         }}
         QTextEdit#logEdit {{
@@ -348,66 +509,7 @@ def build_qss(theme):
             color: {g("log_fg", g("text_fg", "#000"))};
             font-family: "Microsoft YaHei UI";      /* Tk log_font(): YaHei UI 10 */
         }}
-        QTextEdit#modListEdit QScrollBar:vertical,
-        QTextEdit#configListEdit QScrollBar:vertical,
-        QTextEdit#extraListEdit QScrollBar:vertical,
-        QTextEdit#logEdit QScrollBar:vertical {{
-            background: {g("bg", "#f0f0f0")};
-            width: 12px;
-            margin: 0;
-            border: none;
-        }}
-        QTextEdit#modListEdit QScrollBar:horizontal,
-        QTextEdit#configListEdit QScrollBar:horizontal,
-        QTextEdit#extraListEdit QScrollBar:horizontal,
-        QTextEdit#logEdit QScrollBar:horizontal {{
-            background: {g("bg", "#f0f0f0")};
-            height: 12px;
-            margin: 0;
-            border: none;
-        }}
-        QTextEdit#modListEdit QScrollBar::handle:vertical,
-        QTextEdit#configListEdit QScrollBar::handle:vertical,
-        QTextEdit#extraListEdit QScrollBar::handle:vertical,
-        QTextEdit#logEdit QScrollBar::handle:vertical,
-        QTextEdit#modListEdit QScrollBar::handle:horizontal,
-        QTextEdit#configListEdit QScrollBar::handle:horizontal,
-        QTextEdit#extraListEdit QScrollBar::handle:horizontal,
-        QTextEdit#logEdit QScrollBar::handle:horizontal {{
-            background: {g("button_bg", "#e0e0e0")};
-            border-radius: 5px;
-            min-height: 22px;
-            min-width: 22px;
-        }}
-        QTextEdit#modListEdit QScrollBar::handle:hover,
-        QTextEdit#configListEdit QScrollBar::handle:hover,
-        QTextEdit#extraListEdit QScrollBar::handle:hover,
-        QTextEdit#logEdit QScrollBar::handle:hover {{
-            background: {g("hover_bg", "#e9eef5")};
-        }}
-        QTextEdit#modListEdit QScrollBar::add-line,
-        QTextEdit#modListEdit QScrollBar::sub-line,
-        QTextEdit#configListEdit QScrollBar::add-line,
-        QTextEdit#configListEdit QScrollBar::sub-line,
-        QTextEdit#extraListEdit QScrollBar::add-line,
-        QTextEdit#extraListEdit QScrollBar::sub-line,
-        QTextEdit#logEdit QScrollBar::add-line,
-        QTextEdit#logEdit QScrollBar::sub-line {{
-            width: 0;
-            height: 0;
-            border: none;
-            background: transparent;
-        }}
-        QTextEdit#modListEdit QScrollBar::add-page,
-        QTextEdit#modListEdit QScrollBar::sub-page,
-        QTextEdit#configListEdit QScrollBar::add-page,
-        QTextEdit#configListEdit QScrollBar::sub-page,
-        QTextEdit#extraListEdit QScrollBar::add-page,
-        QTextEdit#extraListEdit QScrollBar::sub-page,
-        QTextEdit#logEdit QScrollBar::add-page,
-        QTextEdit#logEdit QScrollBar::sub-page {{
-            background: transparent;
-        }}
+        {_editor_scrollbars(t)}
         QPushButton {{
             background: {g("button_bg", "#e0e0e0")};
             color: {g("button_fg", "#000")};
@@ -472,28 +574,16 @@ def build_qss(theme):
             /* 宽度与失焦态保持一致（1px），只换颜色 —— 理由同上一条。 */
             border: 1px solid {bd_focus};
         }}
-        /* 清单（三个列表）的描边**常态就按 2px 画**，聚焦只换颜色。
-           为什么不能只在聚焦时 +1px：QSS 的 border 画在控件内部，聚焦时把 1px 改成
-           2px 会让框的内沿往里让 1px。125% 缩放下这 1 逻辑像素取整成 1~2 设备像素，
-           半透明面板内侧那条交界跟着挪 —— 看起来就像「整个框连同里面的图一起向右
-           移动了一点」（Windows 125% 笔记本上肉眼可见，100% 的两公分屏看不出来）。
-           常态 2px + 聚焦只换色：两种状态边框盒完全一致，任何缩放下都不跳。
-           上/左内边距同步 −1px，内容盒（border+padding）与通用 QTextEdit 规则一致。 */
-        QTextEdit#modListEdit, QTextEdit#configListEdit, QTextEdit#extraListEdit {{
-            border: 2px solid {bd};
-            padding: 1px {AREA_RADIUS - 1}px {AREA_RADIUS - 1}px {AREA_RADIUS - 1}px;
-        }}
-        QTextEdit#modListEdit:focus,
-        QTextEdit#configListEdit:focus,
-        QTextEdit#extraListEdit:focus {{
-            border: 2px solid {bd_focus};
+        /* 仅挂了 _EditBorder 的清单和日志使用透明占位，普通文本框保留焦点提示。 */
+        QTextEdit[physicalBorder="true"], QTextEdit[physicalBorder="true"]:focus {{
+            border: 1px solid transparent;
         }}
         /* 顶层窗口外的阴影会被裁掉，在透明外沿给 decorate_tooltip 留出空间。 */
         QToolTip {{
             background: {g("entry_bg", "#fff")};
             color: {g("entry_fg", "#000")};
             border: 1px solid {lighten(bd, 10)};
-            border-radius: 9px;
+            border-radius: {_TIP_RADIUS}px;
             margin: {_TIP_BLUR - _TIP_OFFSET}px {_TIP_BLUR}px {_TIP_BLUR + _TIP_OFFSET}px;
             padding: 5px 9px;
         }}

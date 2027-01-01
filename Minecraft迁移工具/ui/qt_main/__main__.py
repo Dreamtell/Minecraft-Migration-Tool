@@ -1,13 +1,4 @@
-# ui/qt_main/__main__.py
-"""Qt主界面的独立预览入口。
-
-用法(在 Minecraft迁移工具/ 目录下):
-    python -m ui.qt_main
-
-这是第一阶段的独立预览:不碰Tk版启动流程、不开托盘/闪屏/单实例锁,
-纯粹把Qt主窗口画出来验证布局与core调用。完整集成(app.py 的
-main_window_backend 分支)在骨架稳定后再接。
-"""
+"""在产品目录执行 python -m ui.qt_main 预览布局，不接管正式入口的单实例锁和托盘。"""
 import sys
 from pathlib import Path
 

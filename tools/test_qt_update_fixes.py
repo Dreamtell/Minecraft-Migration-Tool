@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -445,8 +446,17 @@ class WindowSizingTests(_WinBase):
     """主窗口尺寸：与 Tk 同一个设计稿（1000×1080）、居中、最小高度不压内容。"""
 
     def content_need(self):
-        c = self.w.centralWidget()
-        return max(c.minimumSizeHint().height(), c.layout().minimumSize().height())
+        c = self.w._main_scroll.widget()
+        return max(c.layout().minimumSize().height(), c.layout().minimumHeightForWidth(c.width()))
+
+    @contextmanager
+    def screen_size(self, width, height):
+        screen = mock.Mock()
+        screen.availableGeometry.return_value = QtCore.QRect(0, 0, width, height)
+        with mock.patch.object(self.w, "screen", return_value=screen):
+            # 替换 screen() 不会发出 screenChanged，先应用新屏幕的约束再测量。
+            self.w._update_window_constraints()
+            yield
 
     def test_design_size_matches_tk(self):
         """与 Tk 同一个设计稿 1000×1080；离屏平台屏幕只有 800×800，会被 90% 夹小。"""
@@ -454,13 +464,13 @@ class WindowSizingTests(_WinBase):
         screen = self.w.screen() or W.QApplication.primaryScreen()
         cap_w = int(screen.availableGeometry().width() * 0.9) if screen else 1000
         cap_h = int(screen.availableGeometry().height() * 0.9) if screen else 1080
-        self.assertEqual(self.w.height(), min(1080, cap_h))
-        self.assertEqual(self.w.width(), min(1000, cap_w))
+        self.assertEqual(self.w.height(), min(max(1080, self.w.minimumHeight()), cap_h))
+        self.assertEqual(self.w.width(), min(max(1000, self.w.minimumWidth()), cap_w))
 
     def screen_cap_h(self):
         from PySide6 import QtWidgets as W
         screen = self.w.screen() or W.QApplication.primaryScreen()
-        return max(360, round(screen.availableGeometry().height() * 0.9)) if screen else 10 ** 6
+        return max(160, int(screen.availableGeometry().height() * 0.9)) if screen else 10 ** 6
 
     def test_log_and_overview_share_the_available_height_on_small_screens(self):
         w = self.w
@@ -510,35 +520,146 @@ class WindowSizingTests(_WinBase):
                          min(max(wide_need, narrow_need, 700), self.screen_cap_h()))
 
     def test_min_width_does_not_grow_with_the_window(self):
-        """窗口拉宽再收窄，最小宽度不能跟着涨（最大化一次就回不去）。
-
-        真平台实测：打开 1000×1080 → 最大化（行宽 2048）→ 还原变成 1400×1080。
-        原因是最小宽度被当前宽度牵着走：_sync_path_widths 按行宽把路径框
-        setFixedWidth(1785)，这一行的 minimumSize 于是跟着窗口变宽，
-        _update_window_constraints 又把它当成「内容需要的最小宽度」。
-
-        离屏虚拟屏只有 800 宽，_update_window_constraints 会把结果夹到 720，
-        正好盖住这个问题，所以这里换一块 2048×1232 的假屏幕。
-        """
-        class _Screen:                     # 只用到 availableGeometry()
-            def __init__(self, w, h):
-                self._r = QtCore.QRect(0, 0, w, h)
-
-            def availableGeometry(self):
-                return self._r
-
+        """清单最宽的一行决定下限，路径框当前宽度不能让最大化后的窗口无法还原。"""
         w = self.w
-        with mock.patch.object(w, "screen", lambda: _Screen(2048, 1232)):
-            w.resize(1000, w.height())
+        with self.screen_size(2048, 1300):
+            w.resize(1000, 1080)
             pump(60)
             base = w.minimumWidth()
-            self.assertLessEqual(base, 1000, "打开时最小宽度就超过设计宽")
-            w.resize(1600, w.height())      # 模拟最大化时的行宽
-            pump(120)
-            w.resize(1000, w.height())
-            pump(120)
-            self.assertLessEqual(w.minimumWidth(), base, "收窄后最小宽度没降回来")
-            self.assertLessEqual(w.width(), 1000, "收窄后窗口留在放大的尺寸")
+            widths = []
+            for i, strip in enumerate(w._list_strips):
+                w.tabs.setCurrentIndex(i, animate=False)
+                pump(15)
+                row = strip.row
+                buttons = [row.itemAt(j).widget() for j in range(row.count()) if row.itemAt(j).widget()]
+                padding = w.width() - strip.viewport().width()
+                widths.append(padding + sum(b.width() for b in buttons) + (len(buttons) - 1) * row.spacing())
+                self.assertEqual(strip.horizontalScrollBar().maximum(), 0)
+            self.assertEqual(base, max(720, *widths))
+            w.resize(1600, 1200)
+            pump(60)
+            self.assertEqual(w.minimumWidth(), base)
+            w.resize(1000, 1080)
+            pump(60)
+            self.assertEqual(w.minimumWidth(), base)
+            self.assertEqual(w.width(), max(base, 1000))
+
+    def test_narrow_screen_scrolls_only_the_single_button_row(self):
+        from PySide6.QtTest import QTest
+
+        w = self.w
+        with self.screen_size(680, 800):
+            w.resize(400, 400)
+            pump(60)
+            self.assertEqual(w.minimumSize(), QtCore.QSize(612, 720))
+            self.assertEqual(w._main_scroll.horizontalScrollBar().maximum(), 0)
+            outer = w._main_scroll.verticalScrollBar()
+            self.assertGreater(outer.maximum(), 0)
+            page_height = w.tabs.pages.height()
+            for i, editor in enumerate((w.mod_text, w.config_text, w.extra_text)):
+                with self.subTest(page=i):
+                    w.tabs.setCurrentIndex(i, animate=False)
+                    pump(20)
+                    self.assertEqual(w.tabs.pages.height(), page_height)
+                    strip = w._list_strips[i]
+                    view = strip.viewport()
+                    bar = strip.horizontalScrollBar()
+                    self.assertTrue(bar.isVisible())
+                    self.assertGreater(bar.maximum(), 0)
+                    buttons = [strip.row.itemAt(j).widget() for j in range(strip.row.count())
+                               if strip.row.itemAt(j).widget()]
+                    for left, right in zip(buttons, buttons[1:]):
+                        self.assertEqual(left.y(), right.y())
+                        self.assertGreater(right.x() - left.geometry().right(), strip.row.spacing())
+                    origin = editor.mapTo(w, QtCore.QPoint())
+                    # QTest 给窗口发滚轮用物理像素，命中真实按钮，覆盖子控件的事件传递。
+                    pos = buttons[0].mapTo(w, buttons[0].rect().center())
+                    self.assertIs(w.childAt(pos), buttons[0])
+                    outer_y = outer.value()
+                    for pixels, angle in ((0, -120), (-12, 0)):
+                        bar.setValue(0)
+                        QTest.wheelEvent(w.windowHandle(), pos * w.devicePixelRatioF(),
+                                         QtCore.QPoint(0, angle), QtCore.QPoint(pixels, 0))
+                        self.assertGreater(bar.value(), 0)
+                        self.assertEqual(outer.value(), outer_y)
+                    for position, button in ((0, buttons[0]), (bar.maximum(), buttons[-1])):
+                        bar.setValue(position)
+                        pos = button.mapTo(view, QtCore.QPoint())
+                        self.assertTrue(view.rect().contains(QtCore.QRect(pos, button.size())))
+                    self.assertEqual(editor.mapTo(w, QtCore.QPoint()), origin)
+            outer.setValue(outer.maximum())
+            self.assertLessEqual(w.bottom_bar.mapTo(w, w.bottom_bar.rect().bottomRight()).y(), w.height() - 1)
+            w.resize(1600, 1200)
+            pump(60)
+            self.assertEqual(outer.maximum(), 0)
+            self.assertEqual(outer.value(), 0)
+            self.assertEqual(w._list_strips[-1].horizontalScrollBar().maximum(), 0)
+
+    def test_single_pixel_overflow_on_a_short_screen(self):
+        """只有竖条也占掉宽度后仍放不下时，才给按钮行加横条。"""
+        from math import ceil
+
+        w = self.w
+        with self.screen_size(2048, 800):
+            w.resize(400, 400)
+            pump(60)
+            widest = max(w._list_strips, key=lambda s: s.row.minimumSize().width())
+            w.tabs.setCurrentIndex(w._list_strips.index(widest), animate=False)
+            pump(20)
+            self.assertGreater(w._main_scroll.verticalScrollBar().maximum(), 0)
+            self.assertEqual(widest.viewport().width(), widest.row.minimumSize().width())
+            self.assertEqual(widest.horizontalScrollBar().maximum(), 0)
+            width, height = w.width(), widest.viewport().height()
+        with self.screen_size(ceil((width - 1) / 0.9), 800):
+            w.resize(400, 400)
+            pump(60)
+            self.assertEqual(w.width(), width - 1)
+            self.assertEqual(widest.horizontalScrollBar().maximum(), 1)
+            self.assertEqual(widest.viewport().height(), height)
+            w.resize(width, w.height())
+            pump(40)
+            self.assertEqual(widest.horizontalScrollBar().maximum(), 0)
+            self.assertEqual(widest.height(), height)
+
+    def test_button_preferences_recalculate_the_minimum_width(self):
+        w = self.w
+        with self.screen_size(2048, 1300):
+            w.resize(1250, 1080)
+            pump(60)
+            base = w.minimumWidth()
+            w.config["buttons_hidden"] = [k for group in ("mods", "config", "extra")
+                                          for k in w._btn_rows[group]["keys"][2:]]
+            w.config["button_order"] = {"mods": ["add_mods", "mod_magnify"]}
+            w._apply_button_prefs()
+            pump(40)
+            reduced = w.minimumWidth()
+            self.assertLess(reduced, base)
+            self.assertIs(w._list_strips[0].row.itemAt(0).widget(), w._btn_widgets["add_mods"])
+            w.resize(400, 1080)
+            pump(40)
+            self.assertEqual(w.minimumWidth(), reduced)
+            w.config["buttons_hidden"] = []
+            w._apply_button_prefs()
+            pump(60)
+            self.assertEqual(w.minimumWidth(), base)
+            self.assertEqual(w.width(), base)
+
+    def test_expanded_warning_takes_only_its_wrapped_height(self):
+        w = self.w
+        with self.screen_size(2048, 1400), mock.patch("ui.qt_main.window.save_raw_config"):
+            w.resize(400, 400)
+            pump(60)
+            initial = w.minimumHeight()
+            self.assertEqual(w.height(), initial)
+            w.pack_warning_bar.set_collapsed(False)
+            pump(60)
+            self.assertGreater(w.minimumHeight(), initial)
+            self.assertEqual(w.height(), w.minimumHeight())
+            self.assertEqual(w.minimumHeight(), self.content_need())
+            self.assertEqual(w._main_scroll.verticalScrollBar().maximum(), 0)
+            w.pack_warning_bar.set_collapsed(True)
+            pump(60)
+            self.assertEqual(w.minimumHeight(), initial)
 
     def test_window_is_centered_like_tk(self):
         from PySide6 import QtWidgets as W

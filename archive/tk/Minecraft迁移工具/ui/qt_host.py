@@ -212,6 +212,8 @@ def run_host(argv):
                               # 差异窗口统一为卡片视图；请求字段保留用于旧协议兼容。
                               cards=True,
                               source_path=str(请求.get("source_path") or ""))
+        from ui.qt_main.popup_backdrop import HostFilter
+        app.installEventFilter(HostFilter(view))
         view.show_centered()
     except Exception as e:
         import traceback

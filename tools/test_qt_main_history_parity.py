@@ -75,21 +75,13 @@ class HistoryViewLogicTests(unittest.TestCase):
         # 顺序:同时出现 ❌ 和 ✅ 时错误优先
         self.assertEqual(infer_level("✅ 然后 ❌"), "ERROR")
 
-    def test_infer_level_matches_tk_on_the_same_lines(self):
-        """抽出 Tk 方法的源码对账(不 import Tk 模块)。Tk 返回的是标签名,这里换成级别名比。"""
-        src = (ROOT / "Minecraft迁移工具" / "ui" / "mw_migration.py").read_text(encoding="utf-8")
-        cls = next(c for c in ast.parse(src).body
-                   if isinstance(c, ast.ClassDef) and c.name == "MigrationMixin")
-        fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_日志级别标签")
-        ns = {}
-        exec(compile(ast.Module(body=[fn], type_ignores=[]), "mw_migration", "exec"), ns)
-        tk = ns["_日志级别标签"]
-        tag_to_level = {"log_error": "ERROR", "log_warning": "WARNING", "log_success": "SUCCESS",
-                        "log_simulate": "SIMULATE", "log_info": "INFO"}
+    def test_legacy_level_precedence(self):
         from core.history_view import infer_level
-        for line in ("❌ x", "ERROR x", "⚠️ x", "⏭️ x", "✅ x", "[模拟] x", "[SIMULATE] x", "plain",
-                     "✅ ❌", "⚠️ ✅", "", "[模拟] ✅"):
-            self.assertEqual(infer_level(line), tag_to_level[tk(line)], line)
+        lines = ("❌ x", "ERROR x", "⚠️ x", "⏭️ x", "✅ x", "[模拟] x", "[SIMULATE] x", "plain",
+                 "✅ ❌", "⚠️ ✅", "", "[模拟] ✅")
+        self.assertEqual([infer_level(line) for line in lines], [
+            "ERROR", "ERROR", "WARNING", "WARNING", "SUCCESS", "SIMULATE", "SIMULATE", "INFO",
+            "ERROR", "WARNING", "INFO", "SUCCESS"])
 
     def test_new_archives_use_stored_levels(self):
         from core.history_view import log_lines
@@ -199,6 +191,16 @@ class _WinBase(unittest.TestCase):
         self.w.show()
         pump(30)
 
+    def _wait_for_log(self, dialog):
+        # FrameAnim 遇到长帧可平移时间轴，日志也会在最后一帧之后分批排版。
+        deadline = time.perf_counter() + 1.0
+        while (dialog.right_host._sliding or dialog._zoom_transition.isVisible()
+               or dialog._log_timer.isActive()):
+            if time.perf_counter() > deadline:
+                self.fail("历史窗口动画或日志分批加载未结束")
+            pump(5)
+        self.assertEqual(dialog._log_offset, len(dialog._log_lines))
+
     def _clean(self):
         root = history_store._root()
         for p in (root.glob("*.json") if root.exists() else []):
@@ -219,6 +221,35 @@ class _WinBase(unittest.TestCase):
 
 
 class HistoryDialogViewTests(_WinBase):
+    def test_apply_preview_highlights_changes_and_updates_each_list(self):
+        from ui.qt_main.history import ApplyPreviewDialog
+        record = rec(lists={
+            "mods": [f"mod-{i}.jar" for i in range(404)],
+            "configs": [f"config-{i}.toml" for i in range(15)],
+            "extras": [],
+            "failed": [],
+        })
+        dialog = ApplyPreviewDialog(self.w, record)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        pump(35)
+        self.assertEqual([dialog.tabs.tabText(i) for i in range(dialog.tabs.count())],
+                         ["模组", "配置", "其它文件"])
+        self.assertEqual(dialog.summary_values["mods"].text(), "404")
+        self.assertEqual(dialog.summary_values["configs"].text(), "15")
+        self.assertEqual(dialog.summary_values["extras"].text(), "将清空")
+        self.assertEqual(dialog.items.toPlainText().splitlines()[0], "mod-0.jar")
+        self.assertEqual(dialog.list_count.text(), "404 项")
+        dialog.tabs.setCurrentIndex(1)
+        self.assertEqual(dialog.items.toPlainText().splitlines()[0], "config-0.toml")
+        self.assertEqual(dialog.list_count.text(), "15 项")
+        dialog.tabs.setCurrentIndex(2)
+        self.assertEqual(dialog.items.toPlainText(), "")
+        self.assertEqual(dialog.items.placeholderText(), "将清空此清单")
+        self.assertEqual(dialog.list_count.text(), "将清空")
+        self.assertTrue(dialog.confirm.isEnabled())
+        self.assertIn("不会启动迁移", dialog.findChild(QtWidgets.QLabel, "previewNoticeText").text())
+
     def test_dialog_margin_click_preserves_main_list_focus_handler(self):
         from PySide6.QtTest import QTest
 
@@ -383,12 +414,12 @@ class HistoryDialogViewTests(_WinBase):
                 return c
         self.fail("概览里找不到文字 %r;实际有:%r" % (text, [t for t, _ in self.span_colors(d)]))
 
-    def test_overview_numbers_use_the_data_color_and_skipped_uses_the_warning_color(self):
+    def test_overview_success_skipped_and_duration_have_distinct_colors(self):
         history_store.save_record(rec())
         d = self.dialog()
         t = d._theme()
-        self.assertEqual(self.color_of(d, "374"), t["data_num_fg"].lower())      # 成功数 → 数据色
-        self.assertEqual(self.color_of(d, "2406"), t["data_num_fg"].lower())
+        self.assertEqual(self.color_of(d, "374"), t["ok_fg"].lower())      # 成功数 → 成功色
+        self.assertEqual(self.color_of(d, "2406"), t["ok_fg"].lower())
         self.assertEqual(self.color_of(d, "3"), t["log_warning_fg"].lower())     # 跳过 3 → 警示色
         self.assertEqual(self.color_of(d, "1.5 秒"), t["data_num_fg"].lower())   # 耗时 → 数据色
 
@@ -773,8 +804,9 @@ class HistoryDialogScrollResetTests(_WinBase):
         d.list_widget.setCurrentRow(1)
         self.assertEqual(d.log_count.text(), "400 行")
         self.assertIn("A-行-0", d.log_view.toPlainText())
-        # 等滑入动画结束
-        pump(260)
+        self.assertTrue(d.right_host._sliding)
+        self.assertNotIn("A-行-399", d.log_view.toPlainText())
+        self._wait_for_log(d)
         self.assertFalse(d.right_host._sliding)
         text = d.log_view.toPlainText()
         self.assertIn("A-行-399", text)
@@ -784,7 +816,7 @@ class HistoryDialogScrollResetTests(_WinBase):
         # 快速连续切 b → a：不能把 b 的剩余日志误插进 a
         d.list_widget.setCurrentRow(0)
         d.list_widget.setCurrentRow(1)
-        pump(260)
+        self._wait_for_log(d)
         final_text = d.log_view.toPlainText()
         self.assertIn("A-行-399", final_text)
         self.assertNotIn("B-行-", final_text)
@@ -859,7 +891,7 @@ class HistoryDialogZoomTests(_WinBase):
         self.assertFalse(d.issues_btn.isEnabled())
         d.list_widget.setCurrentRow(1)
         d.issues_btn.click()
-        pump(260)
+        self._wait_for_log(d)
         self.assertEqual(d.log_view.toPlainText().splitlines(), ["warn", "error"])
         self.assertEqual(d.log_count.text(), "2 行")
         d.issues_btn.click()
@@ -867,7 +899,7 @@ class HistoryDialogZoomTests(_WinBase):
         d.list_widget.setCurrentRow(0)
         d.list_widget.setCurrentRow(1)
         d.zoom_btn.click()
-        pump(260)
+        self._wait_for_log(d)
         self.assertIn("399", d.log_view.toPlainText())
         d.issues_btn.click()
         d.search.setText("no-match")

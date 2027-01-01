@@ -291,8 +291,10 @@ class SmallSettingsTests(unittest.TestCase):
         try:
             f.show()
             pump(30)
-            below = f.width() // 2, f._circle_rect().bottom().__int__() + 1
-            with_shadow = f.grab().toImage().pixelColor(*below).alpha()
+            image = f.grab().toImage()
+            # QImage 按物理像素采样；125% 时直接用逻辑坐标会取到圆内。
+            below = image.width() // 2, round(f._circle_rect().bottom() * image.devicePixelRatio()) + 1
+            with_shadow = image.pixelColor(*below).alpha()
             f.set_shadow(False)
             without = f.grab().toImage().pixelColor(*below).alpha()
             self.assertGreater(with_shadow, 0)         # 圆下沿外 1px 有阴影

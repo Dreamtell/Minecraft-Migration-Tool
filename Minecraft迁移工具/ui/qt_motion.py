@@ -2,6 +2,7 @@
 
 from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 
+from ui.qt_button_icons import IconButton, IconToolButton, split
 from ui.qt_frame_anim import FrameAnim
 from utils import fx
 
@@ -49,6 +50,14 @@ class _Accent(W.QWidget):
         bg = theme.get("bg") if isinstance(theme, dict) else None
         base = G.QColor(bg) if bg else owner.palette().window().color()
         self.color = G.QColor("#60a5fa" if base.lightness() < 135 else "#2563eb")
+        if mode == "edge" and isinstance(owner, (W.QPushButton, W.QToolButton)):
+            # 语义渐变按钮使用白字，调色板可能只给出系统默认色。色板用实际底色。
+            if owner.property("tone"):
+                self.color = G.QColor("#e0f2fe")
+            else:
+                face = owner.palette().button().color()
+                if face.saturation() > 100:
+                    self.color = G.QColor("#172554" if G.qGray(face.rgb()) > 165 else "#e0f2fe")
         self.setGeometry(rect)
         self.raise_()
         self.show()
@@ -100,11 +109,14 @@ def _play(owner, mode, rect, duration=240):
 
 
 def hover_edge(widget, active):
-    """仅由明确需要悬停光带的控件调用，保留完整底边的渐变。"""
-    if active:
-        _play(widget, "edge", widget.rect().adjusted(5, widget.height()-5, -5, -2), 395)
-    elif (layer := getattr(widget, "_interaction_accent", None)) is not None:
-        layer.hide()
+    """鼠标进入时只扫过一次底边，离开即停，不覆盖后续的按压反馈。"""
+    if active and fx.anim_scale() > 0:
+        inset = min(5, widget.width() // 5)
+        _play(widget, "edge", widget.rect().adjusted(inset, widget.height()-5, -inset, -2), 300)
+    else:
+        layer = getattr(widget, "_interaction_accent", None)
+        if layer is not None and layer.mode == "edge":
+            layer.hide()
 
 
 def _underline(widget, mode):
@@ -113,6 +125,19 @@ def _underline(widget, mode):
     if width >= 12 and widget.height() >= 18:
         _play(widget, mode, C.QRect((widget.width()-width)//2, widget.height()-4, width, 2),
               155 if mode == "press" else 210)
+
+
+def _hover_button(widget):
+    """只补普通按钮和主动加入的链接，避开自绘按钮、动画图标和 Qt 内部工具。"""
+    if type(widget) is W.QPushButton or getattr(widget, "_hover_accent", False):
+        return True
+    if type(widget) in (IconButton, IconToolButton):
+        return not split(widget.text())[0]
+    if type(widget) is W.QToolButton:
+        parent = widget.parentWidget()
+        return (not isinstance(parent, (W.QLineEdit, W.QTabBar, W.QComboBox, W.QAbstractSpinBox))
+                and bool(widget.text() or widget.accessibleName() or not widget.icon().isNull()))
+    return False
 
 
 def _plain_button(widget):
@@ -143,8 +168,8 @@ class _Motion(C.QObject):
 
     def _attach(self, widget):
         # 只为标准控件补充反馈。自绘子类、复合控件和列表使用自己的交互状态。
-        if not isinstance(widget, (W.QDialog, W.QTextEdit, W.QPushButton, W.QLineEdit,
-                                   W.QProgressBar)):
+        hover = _hover_button(widget)
+        if not hover and not isinstance(widget, (W.QDialog, W.QTextEdit, W.QLineEdit, W.QProgressBar)):
             return
         if isinstance(W.QWidget.window(widget), W.QFileDialog):
             return
@@ -152,7 +177,7 @@ class _Motion(C.QObject):
             widget.installEventFilter(self.input)
         elif isinstance(widget, W.QTextEdit) and getattr(widget, "_on_files", None):
             widget.viewport().installEventFilter(self.input)
-        elif _plain_button(widget) or _plain_edit(widget):
+        elif hover or _plain_edit(widget):
             widget.installEventFilter(self.input)
         elif type(widget) is W.QProgressBar and not widget.styleSheet():
             widget.valueChanged.connect(self._progress)
@@ -176,6 +201,8 @@ class _Input(C.QObject):
             layer = getattr(obj, "_interaction_accent", None)
             if layer is not None:
                 layer.hide()
+        elif kind in (C.QEvent.Enter, C.QEvent.Leave) and _hover_button(obj):
+            hover_edge(obj, kind == C.QEvent.Enter)
         elif kind in (C.QEvent.DragEnter, C.QEvent.Drop):
             source = obj if isinstance(obj, W.QDialog) else obj.parentWidget()
             if (source and (getattr(source, "_on_files", None)

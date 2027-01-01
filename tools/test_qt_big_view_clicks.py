@@ -43,6 +43,27 @@ class DiffApplyTests(unittest.TestCase):
         for button in win.frame.findChildren(view.AnimButton):
             self.assertEqual(button.theme, DARK_THEME)
 
+    def test_diff_uses_the_same_slide_and_preserves_selection(self):
+        from PySide6.QtTest import QTest
+        win = self.diff
+        win.show()
+        app.processEvents()
+        before = win.store.checked_data()
+        pos = win.cards.visualRect(win.card_model.index(0, 0)).center()
+        QTest.mouseClick(win.cards.viewport(), QtCore.Qt.RightButton, pos=pos)
+        layer = win.pages.reveal
+        for opening in (True, False):
+            if not opening:
+                win.pages.detail.close_btn.click()
+            self.assertTrue(layer.isVisible())
+            self.assertEqual(layer.anim.duration(), 210)
+            layer.anim.setCurrentTime(70)
+            self.assertAlmostEqual(layer.progress, 4 / 27 if opening else 23 / 27)
+            layer.anim.setCurrentTime(210)
+        self.assertIsNone(win.pages.detail)
+        self.assertEqual(win.store.checked_data(), before)
+        self.apply.assert_not_called()
+
     def test_apply_all_includes_hidden_source_rows_only(self):
         self.diff._set_checked(lambda it: True)
         self.assertIn("可应用&nbsp;3", self.diff.summary.text())
@@ -242,40 +263,126 @@ class CardClickTests(unittest.TestCase):
         self.assertEqual(bar.value(), 530)
         self.assertEqual(item.checked, before)
 
-    def test_detail_reveal_uses_one_snapshot_and_live_destination(self):
-        del self.win._open_detail
+    def test_detail_slide_matches_quick_cards_in_both_directions(self):
         pages = self.win.pages
         layer = pages.reveal
         self.win.card_delegate._intro_frame(.15)
-        self.win._open_detail(3)
+        detail = pages.open_item(3, None)
         self.assertEqual(self.win.card_delegate._intro_t, 1.)
-        self.assertIsNotNone(layer.cards)
-        self.assertIsNone(layer.detail)
-        self.assertEqual(layer.anim.duration(), view.fx.ms(230))
-        self.assertEqual(layer._bounds(1.), QtCore.QRectF(pages.rect()))
-        self.assertAlmostEqual(layer._bounds(0.).height(), 0.)
-        banner = pages.detail.banner
-        self.assertEqual(banner.mapTo(pages, banner.rect().center()).y(), layer.origin.center().y())
-        layer.anim.setCurrentTime(layer.anim.duration() // 3)
-        # 模拟首次显示时延迟送达的布局请求，裁剪和真实页面必须仍在同一位置。
-        pages.layout().invalidate()
-        QtCore.QCoreApplication.sendPostedEvents(pages, QtCore.QEvent.LayoutRequest)
-        self.assertEqual(pages.detail.y(), layer._offset(layer.progress))
-        self.assertGreater(pages.detail.y(), 0)
-        self.assertLess(pages.detail.y(), layer._offset(0.))
-        layer.anim.setCurrentTime(layer.anim.duration() * 3 // 4)
-        self.assertEqual(pages.detail.y(), -6)
-        layer.anim.setCurrentTime(layer.anim.duration())
-        self.assertEqual(pages.detail.y(), 0)
-        self.assertTrue(pages.layout().isEnabled())
-        self.assertIsNone(layer.cards)
-        pages.back()
-        self.assertEqual(layer.anim.duration(), view.fx.ms(170))
-        self.assertIsNotNone(layer.detail)
-        self.assertIsNone(layer.cards)
-        layer.anim.setCurrentTime(layer.anim.duration())
-        self.assertIsNone(layer.detail)
+        self.assertEqual(detail.banner._anim.state(), QtCore.QAbstractAnimation.Stopped)
+        self.assertEqual(detail.banner._rise, 0.)
+        # 用两块不重叠的色标测位移和透明度，避免依赖当前字体、主题或实际屏幕的 DPR。
+        def mark(x):
+            pm = QtGui.QPixmap(140, 40)
+            pm.fill(QtCore.Qt.transparent)
+            with QtGui.QPainter(pm) as painter:
+                painter.fillRect(x, 12, 8, 8, QtCore.Qt.black)
+            return pm
+
+        base = QtGui.QColor(self.win.theme["bg"]).red()
+        for opening in (True, False):
+            with self.subTest(opening=opening):
+                if not opening:
+                    pages.back()
+                self.assertEqual(layer.anim.duration(), 210)
+                self.assertEqual(layer.anim.easingCurve().type(), QtCore.QEasingCurve.InOutCubic)
+                for shot in (layer.cards, layer.detail):
+                    self.assertEqual(shot.size(), pages.size() * pages.devicePixelRatioF())
+                    self.assertEqual(shot.devicePixelRatioF(), pages.devicePixelRatioF())
+                layer.cards, layer.detail = mark(10), mark(70)
+                for ms, fade in ((70, 4 / 27), (105, .5), (140, 23 / 27)):
+                    layer.anim.setCurrentTime(ms)
+                    t = fade if opening else 1 - fade
+                    self.assertAlmostEqual(layer.progress, t)
+                    frame = QtGui.QImage(140, 40, QtGui.QImage.Format_RGB32)
+                    with QtGui.QPainter(frame) as painter:
+                        layer.draw_content(painter)
+                    x = 70 + round(40 * (1 - t))
+                    self.assertAlmostEqual(frame.pixelColor(14, 16).red(), base * t, delta=2)
+                    self.assertAlmostEqual(frame.pixelColor(x + 4, 16).red(), base * (1 - t), delta=2)
+                    self.assertEqual(frame.pixelColor(x - 2, 16).red(), base)
+                    self.assertEqual(frame.pixelColor(x + 4, 10).red(), base)
+                    self.assertTrue(detail.mask().isEmpty())
+                    self.assertEqual(detail.geometry(), pages.rect())
+                layer.anim.setCurrentTime(210)
+                self.assertTrue(layer.isHidden())
+                self.assertIsNone(layer.cards)
+                self.assertIsNone(layer.detail)
+                if opening:
+                    self.assertEqual(detail.banner._anim.state(), QtCore.QAbstractAnimation.Running)
+        self.assertIsNone(pages.detail)
         self.assertTrue(self.cards.isVisible())
+
+    def test_detail_return_input_reverses_the_displayed_frame(self):
+        from PySide6.QtTest import QTest
+        pages = self.win.pages
+        layer = pages.reveal
+        handle = self.win.windowHandle()
+        for mouse in (True, False):
+            with self.subTest(mouse=mouse):
+                detail = pages.open_item(0, None)
+                layer.anim.setCurrentTime(105)
+                before = layer.grab().toImage()
+                with patch.object(layer, "snapshot", side_effect=AssertionError("折返不应重新截取画面")):
+                    if mouse:
+                        button = detail.close_btn
+                        pos = button.mapTo(self.win, button.rect().center())
+                        QTest.mouseClick(handle, QtCore.Qt.LeftButton, pos=pos)
+                    else:
+                        QTest.keyClick(handle, QtCore.Qt.Key_Escape)
+                self.assertEqual(pages.currentIndex(), 0)
+                self.assertEqual(layer.progress, .5)
+                self.assertEqual(layer.grab().toImage(), before)
+                self.assertEqual(layer.anim.duration(), 105)
+                layer.anim.setCurrentTime(105)
+                self.assertIsNone(pages.detail)
+                self.assertFalse(pages.back_key.isEnabled())
+
+    def test_slide_back_button_moving_edge_obeys_release(self):
+        from PySide6.QtTest import QTest
+        pages = self.win.pages
+        layer = pages.reveal
+        handle = self.win.windowHandle()
+        left = QtCore.Qt.LeftButton
+        for action in ("click", "hold", "drag"):
+            with self.subTest(action=action):
+                button = pages.open_item(0, None).close_btn
+                layer.anim.setCurrentTime(105)
+                # 画面右移 20px，取实际控件右侧 8px 处。
+                pos = button.mapTo(self.win, QtCore.QPoint(button.width() + 7, button.height() // 2))
+                self.assertTrue(self.win.rect().contains(pos))
+                QTest.mousePress(handle, left, pos=pos)
+                self.assertEqual(pages.currentIndex(), 1)
+                self.assertTrue(layer.isVisible())
+                if action == "hold":
+                    layer.anim.setCurrentTime(210)
+                elif action == "drag":
+                    pos += QtCore.QPoint(0, button.height())
+                QTest.mouseRelease(handle, left, pos=pos)
+                self.assertEqual(pages.currentIndex(), 1 if action == "drag" else 0)
+                if action == "drag":
+                    pages.back()
+                self.assertEqual(layer.anim.duration(), 210 if action == "hold" else 105)
+                layer.anim.setCurrentTime(layer.anim.duration())
+
+    def test_early_search_results_refresh_the_slide_without_restarting(self):
+        pages = self.win.pages
+        layer = pages.reveal
+        with patch.object(view.OnlineSearchDialog, "_auto_searched", True, create=True):
+            panel = pages.open_item(0, None, online=True)._search_panel
+            layer.anim.setCurrentTime(105)
+            first = layer.detail
+            panel._on_results([dict(title="Example")], "", "")
+            self.assertNotEqual(first.toImage(), layer.detail.toImage())
+            self.assertEqual(panel.card_delegate._intro_t, 1.)
+            self.assertEqual(layer.progress, .5)
+            self.assertTrue(panel.entrance.isHidden())
+            self.assertTrue(layer.isVisible())
+            pages.back()
+            returning = layer.detail
+            panel._on_error("offline")
+            self.assertIs(returning, layer.detail)
+            pages.finish()
 
     def test_detail_warmup_is_hidden_and_runs_once(self):
         pages = self.win.pages
@@ -320,13 +427,16 @@ class CardClickTests(unittest.TestCase):
         anim.setCurrentTime(80)
         progress = pages.reveal.progress
         self.assertTrue(0 < progress < 1)
-        bounds = pages.reveal._bounds(progress)
-        offset = pages.detail.y()
+        snapshots = pages.reveal.cards, pages.reveal.detail
+        pages.layout().invalidate()
+        QtCore.QCoreApplication.sendPostedEvents(pages, QtCore.QEvent.LayoutRequest)
         pages.back()
         self.assertTrue(pages.layout().isEnabled())
         self.assertAlmostEqual(anim.startValue(), progress)
-        self.assertEqual(pages.reveal._bounds(pages.reveal.progress), bounds)
-        self.assertEqual(pages.reveal._offset(pages.reveal.progress), offset)
+        self.assertEqual(pages.reveal.progress, progress)
+        self.assertEqual((pages.reveal.cards, pages.reveal.detail), snapshots)
+        self.assertEqual(pages.detail.geometry(), pages.rect())
+        self.assertTrue(pages.detail.mask().isEmpty())
         anim.setCurrentTime(anim.duration())
         self.assertIsNone(pages.detail)
         self.win._card_action(0, "info")
@@ -356,7 +466,8 @@ class CardClickTests(unittest.TestCase):
             schedule.assert_called_once()
             self.assertEqual(diff._icon_queue, [0])
         pos = diff.cards.visualRect(diff.card_model.index(0, 0)).center()
-        with patch.object(view.fx, "anim_scale", return_value=0):
+        with patch.object(view.fx, "anim_scale", return_value=0), patch.object(
+                diff.pages.reveal, "snapshot", side_effect=AssertionError("关闭动画时不应截取画面")):
             QTest.mouseClick(diff.cards.viewport(), QtCore.Qt.RightButton, pos=pos)
             self.assertTrue(diff.pages.reveal.isHidden())
             self.assertEqual(diff.pages.detail.path_field.text(), "D:/sample.jar")
@@ -376,3 +487,4 @@ class CardClickTests(unittest.TestCase):
             win.cards.customContextMenuRequested.emit(QtCore.QPoint(60, 40))
             menu.assert_called_once()
         self.assertIsNone(win.pages.detail)
+        self.assertIsNone(win.pages.reveal)

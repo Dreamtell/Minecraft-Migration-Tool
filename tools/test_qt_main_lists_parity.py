@@ -28,6 +28,7 @@ def setUpModule():                     # 全量跑时各模块各用各的临时
     _use_config(_CFG_PATH)
 
 from PySide6 import QtCore, QtWidgets  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 from utils import config as _cfg  # noqa: E402
 from utils import history_store  # noqa: E402
 
@@ -43,10 +44,8 @@ def pump(ms):
 
 
 class PresetTableTests(unittest.TestCase):
-    def test_shared_by_tk_and_qt_and_not_duplicated(self):
+    def test_preset_keys_and_entries_are_unique(self):
         from core.extra_presets import EXTRA_PRESETS
-        import ui.mw_common as common
-        self.assertIs(common._EXTRA_PRESETS, EXTRA_PRESETS)       # Tk 侧老接口面还在,且是同一份
         self.assertEqual(len(EXTRA_PRESETS), 14)
         self.assertEqual(len({k for k, _r, _d in EXTRA_PRESETS}), 14)     # 配置键不重复
         self.assertEqual(len({r for _k, r, _d in EXTRA_PRESETS}), 14)     # 条目不重复
@@ -472,13 +471,18 @@ class TailPillFitTests(_WinBase):
                 self.assertTrue(txt and txt != "…", tag)           # 文字可读(最多带 …)
                 if w >= fm.horizontalAdvance(self.w.apply_pill.text()) + 12:
                     self.assertEqual(txt, self.w.apply_pill.text(), tag)   # 放得下就一个字不少
-                # 鼠标落在它身上:命中测试认它,按下走的是它的长按流程(满 1 秒才触发)
+                # 命中实际按钮，按下不走长按计时，松开触发预览。
                 self.assertEqual(bar._hit_tail(int(x + w / 2)), idx, tag)
                 pos = QtCore.QPoint(int(x + w / 2), 20)
                 QtTest.mousePress(bar, QtCore.Qt.LeftButton, pos=pos)
                 self.assertEqual(bar._press, idx, tag)
-                QtTest.mouseRelease(bar, QtCore.Qt.LeftButton, pos=pos)
+                self.assertFalse(bar._press_timer.isActive())
+                with mock.patch.object(self.w, "_apply_last_record") as preview:
+                    QtTest.mouseRelease(bar, QtCore.Qt.LeftButton, pos=pos)
+                preview.assert_called_once_with()
                 self.assertEqual(bar._press, -1, tag)
+                if collapsed:
+                    self.assertIn("pack", self._keys())
 
     def test_wide_window_keeps_all_three_uncut(self):
         from PySide6 import QtGui
@@ -510,6 +514,22 @@ class TailPillFitTests(_WinBase):
         pump(30)
         self.assertNotEqual(self._keys(), before)  # 集合重算了
         self._assert_inside("counts")
+
+    def test_compact_notice_and_preview_use_complete_action_names(self):
+        from PySide6 import QtGui
+        bar = self.w.tabs.bar
+        fm = QtGui.QFontMetrics(bar.font_())
+        keys = self._keys()
+        width = max(fm.horizontalAdvance(s) for s in ("提醒", "预览", "撤销")) + 38
+        for key, glyph, caption in (("pack", "⚠", "提醒"), ("apply", "🔁", "预览")):
+            i = keys.index(key)
+            self.assertEqual(bar._tail_text(i, width), glyph + " " + caption)
+            self.assertEqual(bar._tail_text(i, 40), glyph)
+            self.assertNotIn("…", bar._tail_text(i, width))
+        self.assertEqual(self.w.apply_pill.text(), "🔁 应用上次记录")
+        self.w._apply_undo = {"world": "示例"}
+        self.w._refresh_apply_pill()
+        self.assertEqual(bar._tail_text(self._keys().index("apply"), width), "↩ 撤销")
 
     def test_english_apply_pill_fits_at_1000(self):
         """英文文案宽得多:1000 宽下主入口仍要完整显示。"""
@@ -546,15 +566,146 @@ class ApplyLastRecordTests(_WinBase):
                                           lists={"mods": ["old.jar"], "configs": [], "extras": []}))
         history_store.save_record(_record(id="new", epoch=200.0, world="新",
                                           lists={"mods": ["new.jar"], "configs": [], "extras": []}))
+        before = self.w._snapshot_ui()
         self.assertTrue(self.w._apply_last_record())
+        self.assertEqual(self.w._snapshot_ui(), before)
+        self.assertEqual(self.w._apply_preview.items.toPlainText(), "new.jar")
+        self.w._apply_preview.confirm.click()
         self.assertEqual(self.w.world_edit.text(), "新")
         self.assertEqual(self.lines(self.w.mod_text), ["new.jar"])
 
-    def test_pill_click_applies_the_last_record(self):
-        history_store.save_record(_record(id="r1", epoch=1.0))
-        self.w.apply_pill.click()
+    def _position(self, handle):
+        bar = self.w.tabs.bar
+        idx = [t["handle"] for t in self.w.tabs._tails].index(handle)
+        x, width = bar.layout_items()[1][idx]
+        return QtCore.QPoint(int(x + width / 2), 22)
+
+    def test_pill_previews_then_applies_exactly_the_record_shown_and_can_undo(self):
+        self.w.world_edit.setText("当前世界")
+        self.w.extra_text.setPlainText("local/")
+        before = self.w._snapshot_ui()
+        rec = _record(target="", lists={"mods": ["a.jar", "b.jar"], "configs": ["x"], "extras": []})
+        with mock.patch.object(history_store, "list_records", return_value=[rec]) as read:
+            QTest.mouseClick(self.w.tabs.bar, QtCore.Qt.LeftButton, pos=self._position(self.w.apply_pill))
+            d = self.w._apply_preview
+            self.assertTrue(d.isVisible())
+            self.assertTrue(d.isModal())
+            self.assertTrue(d.items.isReadOnly())
+            self.assertEqual(d.items.toPlainText(), "a.jar\nb.jar")
+            d.tabs.setCurrentIndex(1)
+            self.assertEqual(d.items.toPlainText(), "x")
+            d.tabs.setCurrentIndex(2)
+            self.assertEqual(d.tabs.tabText(2), "其它文件")
+            self.assertEqual(d.list_count.text(), "将清空")
+            self.w.apply_pill.click()
+            self.assertIs(self.w._apply_preview, d)
+            read.assert_called_once()
+        self.assertEqual(self.w._snapshot_ui(), before)
+        self.assertIsNone(self.w._apply_undo)
+        rec["lists"]["mods"].append("newer.jar")
+        rec["world"] = "新记录"
+        with mock.patch.object(self.w, "_start_migration") as start:
+            d.confirm.click()
+            start.assert_not_called()
+        self.assertIsNone(self.w._apply_preview)
         self.assertEqual(self.w.world_edit.text(), "世界A")
+        self.assertEqual(self.w.target_edit.text(), before["target"])
+        self.assertEqual(self.lines(self.w.mod_text), ["a.jar", "b.jar"])
+        self.assertEqual(self.lines(self.w.extra_text), [])
         self.assertEqual(self.w.apply_pill.text(), "↩ 还原到应用前")
+        self.w.apply_pill.click()
+        self.assertEqual(self.w._snapshot_ui(), before)
+
+    def test_escape_cancel_and_titlebar_close_do_not_touch_lists(self):
+        history_store.save_record(_record(id="r1", epoch=1.0))
+        self.w.mod_text.setPlainText("unchanged.jar")
+        before = self.w._snapshot_ui()
+        for action in ("escape", "cancel", "close"):
+            self.w.apply_pill.click()
+            d = self.w._apply_preview
+            QTest.keyClick(d, QtCore.Qt.Key_Return)
+            self.assertIs(self.w._apply_preview, d)
+            if action == "escape":
+                QTest.keyClick(d, QtCore.Qt.Key_Escape)
+            elif action == "cancel":
+                d.cancel.click()
+            else:
+                d.close()
+            self.assertIsNone(self.w._apply_preview)
+            self.assertEqual(self.w._snapshot_ui(), before)
+            self.assertIsNone(self.w._apply_undo)
+            self.assertFalse(self.w.restore_pill.isVisible())
+
+    def test_busy_at_confirm_and_invalid_lists_are_refused(self):
+        before = self.w._snapshot_ui()
+        with mock.patch.object(self.w, "toast") as toast:
+            for bad in ([], "a.jar", {"mods": "a.jar"}, {"mods": [None, {}, 1, " "]}):
+                with mock.patch.object(history_store, "list_records", return_value=[_record(lists=bad)]):
+                    self.assertFalse(self.w._apply_last_record())
+                self.assertIsNone(self.w._apply_preview)
+            history_store.save_record(_record(id="r1", epoch=1.0))
+            self.w.apply_pill.click()
+            self.w._scanning = True
+            self.w._apply_preview.confirm.click()
+            self.assertFalse(self.w._apply_last_record())
+            self.w._scanning = False
+        self.assertEqual(toast.call_args.args[1], "warn")
+        self.assertEqual(self.w._snapshot_ui(), before)
+        self.assertIsNone(self.w._apply_undo)
+
+    def test_notice_single_click_reuses_dialog_and_expand_hides_pill(self):
+        bar = self.w.tabs.bar
+        warning = self.w.pack_warning_bar
+        warning.set_collapsed(True)
+        self.addCleanup(warning.set_collapsed, True)
+        pos = self._position(self.w.pack_pill)
+        QTest.mousePress(bar, QtCore.Qt.LeftButton, pos=pos)
+        self.assertFalse(bar._press_timer.isActive())
+        self.assertIsNone(warning._dialog)
+        QTest.mouseRelease(bar, QtCore.Qt.LeftButton, pos=pos)
+        d = warning._dialog
+        self.assertTrue(d.isVisible())
+        self.w.pack_pill.click()
+        self.assertIs(warning._dialog, d)
+        with mock.patch.object(QtWidgets.QApplication, "clipboard") as clipboard:
+            d.copy_btn.click()
+            clipboard.return_value.setText.assert_called_once()
+        self.assertEqual(d.copy_btn.text(), "已复制 ✓")
+        next(b for b in d.findChildren(QtWidgets.QPushButton) if b.text() == "展开成横幅").click()
+        self.assertFalse(self.w.pack_pill.isVisible())
+        self.assertIsNone(warning._dialog)
+
+    def test_cancelled_click_never_opens_a_dialog(self):
+        bar, pill = self.w.tabs.bar, self.w.apply_pill
+        pos = self._position(pill)
+        outside = QtCore.QPoint(pos.x(), 2)
+        with mock.patch.object(self.w, "_apply_last_record") as preview:
+            QTest.mouseClick(bar, QtCore.Qt.LeftButton, pos=outside)
+            QTest.mousePress(bar, QtCore.Qt.LeftButton, pos=pos)
+            QTest.mouseRelease(bar, QtCore.Qt.LeftButton, pos=outside)
+            for action in ("move", "lock", "disable", "hide", "deactivate", "resize"):
+                QTest.mousePress(bar, QtCore.Qt.LeftButton, pos=pos)
+                self.assertGreaterEqual(bar._press, 0)
+                if action == "move":
+                    QTest.mouseMove(bar, outside)
+                    QTest.mouseMove(bar, pos)
+                elif action == "lock":
+                    self.w.tabs.set_locked(True)
+                    pill.click()
+                    self.w.tabs.set_locked(False)
+                elif action == "disable":
+                    pill.setEnabled(False)
+                    pill.setEnabled(True)
+                elif action == "hide":
+                    pill.setVisible(False)
+                    pill.setVisible(True)
+                elif action == "deactivate":
+                    APP.sendEvent(bar, QtCore.QEvent(QtCore.QEvent.WindowDeactivate))
+                else:
+                    self.w.resize(self.w.width() + 8, self.w.height())
+                QTest.mouseRelease(bar, QtCore.Qt.LeftButton, pos=pos)
+                self.assertEqual(bar._press, -1)
+                preview.assert_not_called()
 
     def test_records_are_written_under_the_temp_dir_not_the_real_one(self):
         self.assertTrue(str(history_store._root()).startswith(str(Path(_tmp.name))))

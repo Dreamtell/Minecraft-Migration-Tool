@@ -1,0 +1,8 @@
+{
+  "mctcolors.start": "Sampling %s blocks. Stay in this world until the export finishes.",
+  "mctcolors.busy": "A color export is already running.",
+  "mctcolors.progress": "Sampled %s of %s blocks",
+  "mctcolors.cancelled": "World or resources changed. Color export cancelled. Run /mctcolors again.",
+  "mctcolors.done": "Exported %s blocks to mct-colors.json in the instance folder. Skipped %s.",
+  "mctcolors.failed": "Color export failed. The previous file was kept. Check latest.log."
+}

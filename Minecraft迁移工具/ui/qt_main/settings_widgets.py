@@ -1,17 +1,11 @@
 # ui/qt_main/settings_widgets.py
-"""设置窗用的自绘控件(对齐 Tk 版 utils/helpers.py 里那一套)。
-
-Tk 设置窗里没有一个是系统原生控件:分段条、开关、滑杆、选择卡、分区描边卡全是自绘的。
-Qt 版原来用的是 QComboBox / QCheckBox / QSpinBox,观感和 Tk 差得很远,所以这里按 Tk 的
-尺寸和配色重画一套。SwitchRow / 渐变按钮已经存在(ui/qt_main/switch_row.py、look.py),
-这里只补缺的四个:SegmentedControl / SliderRow / StepperRow / OptionCards,外加分区卡。
-
-数值来源:ui/mw_settings.py 与 utils/helpers.py(SegmentedControl / SliderRow / OptionCards)
-以及 ui/mw_common.py 的 _SECTION_STYLE 配色表。
-"""
+"""设置窗的分段选项、主题预览、滑杆、步进、开关和分区。"""
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ui.qt_frame_anim import FrameAnim
+from ui.qt_data_colors import DataLabel, ink
+from ui.qt_main import look
+from ui.qt_main.switch_row import SwitchRow
 from ui.qt_button_icons import IconButton
 from utils import fx
 
@@ -42,19 +36,28 @@ def _fg_on(color):
     return "#202020" if lum > 170 else "#ffffff"
 
 
-class SegmentedControl(QtWidgets.QWidget):
-    """分段选择（对齐 Tk 的 utils/helpers.SegmentedControl）。
+def _card_rect(widget, count, position):
+    """首尾贴边，卡间留 8 个逻辑像素。滑动时 position 可以是小数。"""
+    gap = 8
+    step = (widget.width() + gap) / max(1, count)
+    return QtCore.QRectF(position * step, 0, max(0., step - gap), widget.height())
 
-    Tk 那套尺寸：**高 28**，轨道与高亮块的圆角都等于高的一半；每段宽 = 最长文字宽
-    + 30（带国旗图标再加 20），整条宽度按内容算、**不随父容器拉伸**；切换时高亮块
-    130ms OutCubic 滑过去；悬停底只在「悬停的不是当前段」时画。
-    """
+
+def _card_at(widget, count, x):
+    for i in range(count):
+        rect = _card_rect(widget, count, i)
+        if rect.left() <= x < rect.right():
+            return i
+    return -1
+
+
+class SegmentedControl(QtWidgets.QWidget):
+    """按内容定宽的分段选择。高亮、悬停和文字使用同一段边界。"""
 
     valueChanged = QtCore.Signal(object)
 
     _DURATION = 130          # 滑动时长（毫秒），同 Tk 的 _DURATION = 0.13 秒
     PAD_X = 15               # 每段左右内边距（Tk 同值 => 段宽 = 文字宽 + 30）
-    INSET = 2                # 高亮块离轨道边的距离
 
     def __init__(self, items, value=None, theme=None, parent=None, height=28, min_seg_w=0):
         """items: [(label, value)] 或 [(label, value, icon_kind)]。icon_kind 目前只用于语言行的国旗。"""
@@ -65,10 +68,10 @@ class SegmentedControl(QtWidgets.QWidget):
         self._hover = -1
         self._h = int(height)
         self._min_seg_w = int(min_seg_w)
-        self._seg_px = 0
         self._t = float(self._index())        # 高亮块的段位置（滑动时是小数，同 Tk 的 _t）
         self.setMouseTracking(True)
         self.setCursor(QtCore.Qt.PointingHandCursor)
+        self.setFocusPolicy(QtCore.Qt.StrongFocus)
         self._fit_width()
         self._anim = FrameAnim(self)
         self._anim.setDuration(self._DURATION)
@@ -83,7 +86,7 @@ class SegmentedControl(QtWidgets.QWidget):
         if value == self._value:
             return
         self._value = value
-        if self._anim is not None and self.isVisible():
+        if self._anim is not None and self.isVisible() and fx.anim_scale():
             self._slide()            # 只有真的露在屏幕上才动（同 Tk 的 winfo_ismapped）
         else:
             self._anim.stop()
@@ -94,6 +97,13 @@ class SegmentedControl(QtWidgets.QWidget):
 
     def items(self):
         return list(self._items)
+
+    def setLabels(self, labels):
+        """只更新显示文案，保留值、图标和正在滑动的高亮。"""
+        self._items = [(text, value, icon)
+                       for text, (_, value, icon) in zip(labels, self._items, strict=True)]
+        self._fit_width()
+        self.update()
 
     def set_theme(self, theme):
         self._theme = dict(theme or {})
@@ -120,27 +130,21 @@ class SegmentedControl(QtWidgets.QWidget):
         fm = QtGui.QFontMetrics(self._font())
         widest = max(fm.horizontalAdvance(str(it[0])) for it in self._items)
         icon_w = 20 if any(it[2] for it in self._items) else 0
-        padding = 5 if len(self._items) > 5 else self.PAD_X
+        # 九段前缀选择还要为左侧标签留位，包括未安装中文字体的环境。
+        padding = 3 if len(self._items) > 5 else self.PAD_X
         return max(self._min_seg_w, int(widest + icon_w + padding * 2))
 
     def _fit_width(self):
         """整条宽度按内容钉死：Tk 是 configure(width=...)，**不随父容器拉伸**。"""
-        self._seg_px = self._measure()
-        self.setFixedSize(self._seg_px * max(1, len(self._items)) + self.INSET * 2, self._h)
+        # 保留原控件总宽，原来两端的 4px 余量也分给各段。
+        self.setFixedSize(self._measure() * max(1, len(self._items)) + 4, self._h)
 
     def _seg_w(self):
-        """每段的像素宽（旧名字，测试 test_fx_level 还按这个方法点算坐标）。"""
-        return self._seg_px
+        return self.width() / max(1, len(self._items))
 
     def _cell(self, i):
-        """第 i 段的格子（轨道内等宽的一格，起点 = INSET + i * 段宽）。"""
-        return QtCore.QRectF(self.INSET + i * self._seg_px, 0, self._seg_px, self._h)
-
-    def _pill(self, 位置):
-        """段位置（可以是小数，滑动中是浮点）的高亮块矩形：格子里四周各让 INSET。"""
-        return QtCore.QRectF(self.INSET + 位置 * self._seg_px + self.INSET, self.INSET,
-                             max(8, self._seg_px - self.INSET * 2),
-                             max(8, self._h - self.INSET * 2))
+        width = self._seg_w()
+        return QtCore.QRectF(i * width, 0, width, self.height())
 
     def _on_anim(self, v):
         try:
@@ -155,20 +159,30 @@ class SegmentedControl(QtWidgets.QWidget):
         self._anim.setEndValue(float(self._index()))
         self._anim.start()
 
+    def keyPressEvent(self, event):
+        step = {QtCore.Qt.Key_Left: -1, QtCore.Qt.Key_Right: 1}.get(event.key())
+        if step is None:
+            return super().keyPressEvent(event)
+        i = self._index() + step
+        if 0 <= i < len(self._items):
+            self.setValue(self._items[i][1], emit=True)
+        event.accept()
+
     def _index_at(self, x):
-        i = int((x - self.INSET) // max(1, self._seg_px))
-        return i if 0 <= i < len(self._items) else -1
+        if self._items and 0 <= x < self.width():
+            return int(x * len(self._items) / self.width())
+        return -1
 
     # ---- 事件 ----
     def mousePressEvent(self, e):
         if e.button() != QtCore.Qt.LeftButton:
             return
-        i = self._index_at(int(e.position().x()))
+        i = self._index_at(e.position().x())
         if i >= 0:
             self.setValue(self._items[i][1], emit=True)
 
     def mouseMoveEvent(self, e):
-        i = self._index_at(int(e.position().x()))
+        i = self._index_at(e.position().x())
         if i != self._hover:
             self._hover = i
             self.update()
@@ -188,24 +202,21 @@ class SegmentedControl(QtWidgets.QWidget):
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
         th = self._theme
         h = self.height()
-        # 轨道：实心胶囊，但底色只比窗口背景亮一点点（bg 往 entry_bg 混 0.60），
-        # 起「把这一组圈出来」的作用，不再是一颗扎眼的灰色药丸（用户要求去掉灰底）。
-        # Tk 那边同色同算法（utils/helpers.SegmentedControl._geoms）。
+        radius = min(10., h / 2.)
+        track = look.aligned_panel_rect(p, self.rect())
         p.setPen(QtCore.Qt.NoPen)
-        p.setBrush(_mix(_c(th, "bg", "#f0f0f0"), _c(th, "entry_bg", "#ffffff"), 0.60))
-        p.drawRoundedRect(QtCore.QRectF(0, 0, self.width(), h), h / 2.0, h / 2.0)
+        p.setBrush(_mix(section_color(th), _c(th, "fg", "#23354a"), .075))
+        p.drawRoundedRect(track, radius, radius)
 
         cur = self._index() if self._items else -1
-        radius = max(1.0, (h - self.INSET * 2) / 2.0)
-        p.setPen(QtCore.Qt.NoPen)
-        # 悬停底：只在「悬停的不是当前段」时露出来 —— 原来写在 elif 里，
-        # 只要有一段被选中就永远走不到，鼠标划过毫无反馈（Tk 的 _redraw 是独立的 if）
         if 0 <= self._hover < len(self._items) and self._hover != cur:
             p.setBrush(_mix(_c(th, "entry_bg", "#ffffff"), self._accent(), 0.16))
-            p.drawRoundedRect(self._pill(self._hover), radius, radius)
+            p.drawRoundedRect(look.aligned_panel_rect(p, self._cell(self._hover)), radius, radius)
         if cur >= 0:
             p.setBrush(_c(th, "accent_fill", self._accent()))
-            p.drawRoundedRect(self._pill(self._t), radius, radius)
+            p.drawRoundedRect(look.aligned_panel_rect(p, self._cell(self._t)), radius, radius)
+        if self.hasFocus():
+            look.draw_physical_rounded_border(p, track, radius, self._accent())
 
         p.setFont(self._font())
         on_fg = QtGui.QColor(th["accent_ink"]) if th.get("accent_ink") else _fg_on(self._accent())
@@ -214,10 +225,8 @@ class SegmentedControl(QtWidgets.QWidget):
             on = i == cur
             p.setPen(QtGui.QColor(on_fg if on else _c(th, "fg", "#222222")))
             if icon:
-                # 国旗靠左、文字紧跟其后（Tk：图标距高亮块左边 12px，文字从 33px 起）
-                pill_x = self.INSET * 2 + i * self._seg_px
-                self._paint_flag(p, QtCore.QRectF(pill_x + 10, (h - 13) / 2.0, 20, 13), icon)
-                p.drawText(QtCore.QRectF(pill_x + 33, 0, max(8, self._seg_px - 37), h),
+                self._paint_flag(p, QtCore.QRectF(cell.x() + 10, (h - 13) / 2.0, 20, 13), icon)
+                p.drawText(cell.adjusted(39, 0, -4, 0),
                            QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, label)
             else:
                 p.drawText(cell, QtCore.Qt.AlignCenter, label)
@@ -252,6 +261,56 @@ class SegmentedControl(QtWidgets.QWidget):
             p.setBrush(QtGui.QColor("#ffffff"))
             p.drawRect(flag)
         p.restore()
+
+
+class ThemeChoices(SegmentedControl):
+    """只画两张小窗口示意，不抓取主界面、背景图或视频帧。"""
+
+    def __init__(self, value, theme):
+        super().__init__([(tr("浅色").capitalize(), "light"), (tr("深色").capitalize(), "dark")],
+                         value, theme, height=62, min_seg_w=162)
+
+    def _index_at(self, x):
+        return _card_at(self, len(self._items), x)
+
+    def paintEvent(self, event):
+        th = self._theme
+        accent = self._accent()
+        fg = _c(th, "fg", "#243346")
+        bg = section_color(th)
+        stroke = 3 if self.hasFocus() else 2
+        with QtGui.QPainter(self) as p:
+            p.setRenderHint(QtGui.QPainter.Antialiasing)
+            for i, (label, value, _) in enumerate(self._items):
+                active = self._value == value
+                r = _card_rect(self, len(self._items), i)
+                amount = max(0., 1. - abs(i - self._t))
+                base = _mix(bg, fg, .075 if self._hover == i else .035)
+                outline = _mix(base, fg, .16)
+                look.draw_physical_rounded_border(p, r, 10, _mix(outline, accent, amount),
+                                                  stroke if active else 1, fill=_mix(base, accent, amount * .13))
+                # 左边是主题色、侧栏与两行内容的缩略预览。右边用文字和勾选标明状态。
+                face = QtGui.QColor("#1a2330" if value == "dark" else "#f8fbff")
+                lines = QtGui.QColor("#788ca6" if value == "dark" else "#a5b5c8")
+                x, y = r.x() + 11, r.center().y() - 17
+                look.draw_physical_rounded_border(p, QtCore.QRectF(x, y, 51, 34),
+                                                  5, _mix(face, lines, .55), fill=face)
+                p.setPen(QtCore.Qt.NoPen)
+                p.setBrush(_mix(lines, face, .60))
+                p.drawRoundedRect(QtCore.QRectF(x + 4, y + 4, 12, 26), 2, 2)
+                for dx, dy, width, ink in ((5, 8, 10, accent), (20, 8, 24, lines),
+                                           (20, 15, 17, lines), (20, 22, 12, accent)):
+                    p.setBrush(ink)
+                    p.drawRoundedRect(QtCore.QRectF(x + dx, y + dy, width, 3), 1.5, 1.5)
+                font = self._font()
+                font.setBold(active)
+                p.setFont(font)
+                p.setPen(fg)
+                p.drawText(r.adjusted(73, 0, -26, 0), QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft, label)
+                if active:
+                    p.setPen(QtGui.QPen(accent, 2, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+                    p.drawPolyline([QtCore.QPointF(r.right() + dx, r.center().y() + dy)
+                                    for dx, dy in ((-23, 0), (-19, 4), (-12, -4))])
 
 
 class SliderRow(QtWidgets.QWidget):
@@ -398,7 +457,7 @@ class SliderRow(QtWidgets.QWidget):
         t = self._track()
         圆角 = self._TRACK_H / 2.0                 # 胶囊:半径 = 轨道高的一半(Tk 同值)
         p.setPen(QtCore.Qt.NoPen)
-        p.setBrush(_c(th, "ttk_trough_bg", "#d0d0d0"))
+        p.setBrush(_mix(section_color(th), _c(th, "fg", "#23354a"), .16))
         p.drawRoundedRect(t, 圆角, 圆角)
         k = 0.0 if self._max == self._min else (self._value - self._min) / float(self._max - self._min)
         cx = t.x() + t.width() * k
@@ -424,14 +483,14 @@ class SliderRow(QtWidgets.QWidget):
         p.drawEllipse(QtCore.QPointF(cx, t.center().y()), radius, radius)
 
         p.setFont(self._value_font())
-        p.setPen(_c(th, "fg", "#23354a"))
+        p.setPen(QtGui.QColor(ink(th, "number")))
         # 数值右端贴控件右边 1px(Tk 的 value 文本 anchor="e", x = w - 1)
         p.drawText(QtCore.QRectF(self.width() - 61, 0, 60, self.height()),
                    QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter, str(self._value))
 
 
 class StepperRow(QtWidgets.QWidget):
-    """「— 大号数值 ＋」三件套(平滑滚动速度)。Tk 版是两颗渐变小按钮 + 中间大号数字。"""
+    """平滑滚动速度的减速、当前档位与加速。"""
 
     valueChanged = QtCore.Signal(int)
 
@@ -445,8 +504,9 @@ class StepperRow(QtWidgets.QWidget):
         lay.setSpacing(8)
         self.minus_btn = IconButton("－")
         self.plus_btn = IconButton("＋")
+        self.retranslate()
         for b in (self.minus_btn, self.plus_btn):
-            b.setFixedSize(28, 26)
+            b.setFixedSize(32, 30)
             b.setCursor(QtCore.Qt.PointingHandCursor)
         self.value_label = QtWidgets.QLabel(str(self._value))
         self.value_label.setFixedWidth(26)
@@ -461,7 +521,12 @@ class StepperRow(QtWidgets.QWidget):
         lay.addWidget(self.plus_btn)
         self.minus_btn.clicked.connect(lambda: self.setValue(self._value - 1, emit=True))
         self.plus_btn.clicked.connect(lambda: self.setValue(self._value + 1, emit=True))
-        self._sync()
+        self.set_theme(theme)
+
+    def retranslate(self):
+        for button, text in ((self.minus_btn, tr("减慢滚动")), (self.plus_btn, tr("加快滚动"))):
+            button.setAccessibleName(text)
+            button.setToolTip(text)
 
     def value(self):
         return self._value
@@ -475,13 +540,21 @@ class StepperRow(QtWidgets.QWidget):
             self.valueChanged.emit(v)
 
     def set_theme(self, theme):
-        self._theme = dict(theme or {})
+        self._theme = th = dict(theme or {})
+        fg = _c(th, "fg", "#23354a")
+        base = section_color(th)
+        accent = _c(th, "card_sel_bar", "#347cc6")
+        self.value_label.setStyleSheet(f"color: {ink(th, 'number')};")
+        self.setStyleSheet(
+            "QPushButton {color:%s;background:%s;border:none;border-radius:8px;padding:0;}"
+            "QPushButton:hover,QPushButton:focus {background:%s;}"
+            "QPushButton:disabled {color:%s;background:%s;}" % (
+                fg.name(), _mix(base, fg, .09).name(), _mix(base, accent, .28).name(),
+                _mix(base, fg, .40).name(), _mix(base, fg, .04).name()))
         self._sync()
 
     def _sync(self):
         self.value_label.setText(str(self._value))
-        self.value_label.setStyleSheet(
-            f"color: {self._theme.get('data_num_fg') or '#6a1b9a'};")
         self.minus_btn.setEnabled(self._value > self._min)
         self.plus_btn.setEnabled(self._value < self._max)
 
@@ -494,8 +567,8 @@ class OptionCards(QtWidgets.QWidget):
     def __init__(self, cards, value=None, theme=None, parent=None):
         """cards: [(value, title, subtitle)]"""
         super().__init__(parent)
-        self._cards = [(str(v), str(t), str(s)) for v, t, s in cards]
-        self.setAccessibleName(" ".join(f"{t} {s}" for _, t, s in self._cards))
+        self._card_keys = [(str(v), str(t), str(s)) for v, t, s in cards]
+        self.retranslate()
         self._slide = FrameAnim(self)
         self._slide.setEasingCurve(QtCore.QEasingCurve.OutCubic)
         self._slide.valueChanged.connect(self._repaint_card)
@@ -504,10 +577,16 @@ class OptionCards(QtWidgets.QWidget):
         self._hover = -1
         self.setMouseTracking(True)
         self.setCursor(QtCore.Qt.PointingHandCursor)
-        self.setFixedHeight(58)
+        self.setFixedHeight(64)
+        self.setFocusPolicy(QtCore.Qt.StrongFocus)
 
     def value(self):
         return self._value
+
+    def retranslate(self):
+        self._cards = [(v, tr(t), tr(s)) for v, t, s in self._card_keys]
+        self.setAccessibleName(" ".join(f"{t} {s}" for _, t, s in self._cards))
+        self.update()
 
     def setValue(self, v, emit=False):
         if v == self._value:
@@ -537,25 +616,27 @@ class OptionCards(QtWidgets.QWidget):
         self._theme = dict(theme or {})
         self.update()
 
-    def _card_w(self):
-        n = max(1, len(self._cards))
-        return max(120, (self.width() - 8 * (n - 1)) // n)
+    def keyPressEvent(self, event):
+        step = {QtCore.Qt.Key_Left: -1, QtCore.Qt.Key_Right: 1}.get(event.key())
+        if step is None:
+            return super().keyPressEvent(event)
+        keys = [k for k, _, _ in self._cards]
+        i = keys.index(self._value) + step if self._value in keys else 0
+        if 0 <= i < len(keys):
+            self.setValue(keys[i], emit=True)
+        event.accept()
 
     def _index_at(self, x):
-        w = self._card_w()
-        for i in range(len(self._cards)):
-            if i * (w + 8) <= x <= i * (w + 8) + w:
-                return i
-        return -1
+        return _card_at(self, len(self._cards), x)
 
     def mousePressEvent(self, e):
         if e.button() == QtCore.Qt.LeftButton:
-            i = self._index_at(int(e.position().x()))
+            i = self._index_at(e.position().x())
             if i >= 0:
                 self.setValue(self._cards[i][0], emit=True)
 
     def mouseMoveEvent(self, e):
-        i = self._index_at(int(e.position().x()))
+        i = self._index_at(e.position().x())
         if i != self._hover:
             self._hover = i
             self.update()
@@ -569,14 +650,15 @@ class OptionCards(QtWidgets.QWidget):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
         th = self._theme
-        w = self._card_w()
+        stroke = 3 if self.hasFocus() else 2
         accent = _c(th, "card_sel_bar", th.get("switch_on") or "#2f7fd1")
         moving = self._slide.state() == QtCore.QAbstractAnimation.Running and fx.anim_scale()
         pos = self._slide.currentValue() if moving else None
         for i, (v, title, sub) in enumerate(self._cards):
-            r = QtCore.QRectF(i * (w + 8), 1, w, self.height() - 2)
+            r = _card_rect(self, len(self._cards), i)
+            text_width = max(0, int(r.width()) - 20)
             on = v == self._value
-            base = _c(th, "entry_bg", "#ffffff")
+            base = _mix(section_color(th), _c(th, "fg", "#23354a"), .04)
             if moving:
                 face = _mix(base, accent, .14 * max(0., 1 - abs(i - pos)))
             elif on:
@@ -586,79 +668,147 @@ class OptionCards(QtWidgets.QWidget):
             else:
                 face = base
             edge = accent if on and not moving else _mix(base, _c(th, "bg", "#f0f0f0"), 0.6)
-            p.setPen(QtGui.QPen(edge, 2 if on else 1))
-            p.setBrush(face)
-            p.drawRoundedRect(r, 8, 8)
+            look.draw_physical_rounded_border(p, r, 10, edge, stroke if on and not moving else 1, fill=face)
             f = self.font()
             f.setPointSizeF(9.5)
             f.setBold(on)
             p.setFont(f)
-            p.setPen(accent if on else _c(th, "fg", "#000000"))
-            p.drawText(QtCore.QRectF(r.x() + 12, r.y() + 8, r.width() - 20, 20),
-                       QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, title)
+            p.setPen(_c(th, "fg", "#000000"))
+            p.drawText(QtCore.QRectF(r.x() + 12, r.y() + 10, r.width() - 20, 20),
+                       QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter,
+                       p.fontMetrics().elidedText(title, QtCore.Qt.ElideRight, text_width))
             f2 = self.font()
-            f2.setPointSizeF(8.0)
-            f.setBold(False)
+            f2.setPointSizeF(9.0)
+            f2.setBold(False)
             p.setFont(f2)
             p.setPen(_c(th, "muted_fg", "#888888"))
-            p.drawText(QtCore.QRectF(r.x() + 12, r.y() + 28, r.width() - 20, 20),
-                       QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, sub)
+            p.drawText(QtCore.QRectF(r.x() + 12, r.y() + 31, r.width() - 20, 20),
+                       QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter,
+                       p.fontMetrics().elidedText(sub, QtCore.Qt.ElideRight, text_width))
         if moving:
-            p.setBrush(QtCore.Qt.NoBrush)
-            p.setPen(QtGui.QPen(accent, 2))
-            p.drawRoundedRect(QtCore.QRectF(pos * (w + 8), 1, w, self.height() - 2), 8, 8)
+            select = _card_rect(self, len(self._cards), pos)
+            look.draw_physical_rounded_border(p, select, 10, accent, stroke)
+
+
+def section_color(theme):
+    """设置表单与按钮树共用同色实底，壁纸只在卡片间露出。"""
+    base = _c(theme, "bg", "#f0f3f8")
+    return _mix(base, "#1b2739", .68) if base.lightness() < 128 else _mix(base, "#ffffff", .92)
+
+
+class SettingsSwitch(SwitchRow):
+    """设置页专用的整行开关。文字左对齐，右端给开关和可选的操作按钮留位。"""
+
+    def __init__(self, theme, title, desc="", action=None):
+        super().__init__(theme, title, desc, compact=True, accent="switch_on")
+        self._pressed = False
+        self._action = action
+        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        self.setFocusPolicy(QtCore.Qt.StrongFocus)
+        self.setAttribute(QtCore.Qt.WA_Hover)
+        if action is not None:
+            row = QtWidgets.QHBoxLayout(self)
+            row.setContentsMargins(0, 0, 60, 0)
+            row.addStretch()
+            row.addWidget(action)
+
+    def _fit(self):
+        self._h = 52 if self._desc else 36
+        self.setFixedHeight(self._h)
+        self.setAccessibleName(self._title)
+        self.setAccessibleDescription(self._desc)
+        self.setToolTip("\n".join(filter(None, (self._title, self._desc))))
+        self.updateGeometry()
+        self.update()
+
+    def mousePressEvent(self, event):
+        self._pressed = event.button() == QtCore.Qt.LeftButton
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        pressed, self._pressed = self._pressed, False
+        if pressed:
+            super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == QtCore.Qt.Key_Space:
+            if not event.isAutoRepeat():
+                self.toggle()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+    def paintEvent(self, event):
+        th = self._theme
+        fg = _c(th, "fg", "#23354a")
+        face = section_color(th)
+        accent = self._accent()
+        dim = _mix(face, fg, .68)
+        with QtGui.QPainter(self) as p:
+            p.setRenderHint(QtGui.QPainter.Antialiasing)
+            if self.hasFocus() or self.underMouse() and self.isEnabled():
+                look.draw_physical_rounded_border(p, self.rect(), 8,
+                                                  accent if self.hasFocus() else QtCore.Qt.transparent,
+                                                  fill=_mix(face, accent, .08))
+            right = self.width() - (72 + self._action.width() if self._action else 56)
+            for text, font, y, ink in ((self._title, self._title_font(), 4 if self._desc else 6, fg),
+                                       (self._desc, self._desc_font(), 25, dim)):
+                if not text:
+                    continue
+                p.setFont(font)
+                p.setPen(ink if self.isEnabled() else dim)
+                area = QtCore.QRect(6, y, max(0, right - 6), 21)
+                p.drawText(area, QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter,
+                           p.fontMetrics().elidedText(text, QtCore.Qt.ElideRight, area.width()))
+            x, y = self.width() - 44, self.height() / 2 - 10
+            p.setPen(QtCore.Qt.NoPen)
+            p.setBrush(_mix(_mix(face, fg, .36), accent if self.isEnabled() else dim, self._t))
+            p.drawRoundedRect(QtCore.QRectF(x, y, 38, 20), 10, 10)
+            p.setBrush(QtCore.Qt.white)
+            p.drawEllipse(QtCore.QRectF(x + 3 + 18 * self._t, y + 3, 14, 14))
 
 
 class SettingsSection(QtWidgets.QWidget):
-    """半透明圆角卡片。仅绘制卡片底层，让动态背景从卡片之间透出。"""
+    """在同一张实底卡上组织相关设置。标题右侧只放简短的生效条件。"""
 
-    def __init__(self, icon, title, color, theme=None, parent=None):
+    def __init__(self, title, theme, note="", parent=None):
         super().__init__(parent)
-        self._color = color
         outer = QtWidgets.QVBoxLayout(self)
-        outer.setContentsMargins(18, 15, 18, 16)
-        outer.setSpacing(12)
-        head = QtWidgets.QHBoxLayout()
-        head.setSpacing(9)
-        self.tint = QtWidgets.QFrame()
-        self.tint.setFixedSize(4, 16)
-        head.addWidget(self.tint)
+        outer.setContentsMargins(17, 15, 17, 16)
+        outer.setSpacing(10)
+        self.header = header = QtWidgets.QHBoxLayout()
+        header.setContentsMargins(6, 0, 6, 0)
         self.head = QtWidgets.QLabel(title)
-        self.head.setWordWrap(True)
         f = self.head.font()
         f.setPointSizeF(11.0)
         f.setBold(True)
         self.head.setFont(f)
-        head.addWidget(self.head, 1)
-        outer.addLayout(head)
+        header.addWidget(self.head, 1)
+        self.note = DataLabel(note, theme=theme) if note else None
+        if self.note is not None:
+            header.addWidget(self.note)
+        outer.addLayout(header)
         self.body = QtWidgets.QVBoxLayout()
-        self.body.setSpacing(9)
+        self.body.setSpacing(8)
         outer.addLayout(self.body)
         self.set_theme(theme)
 
     def set_theme(self, theme):
-        th = theme or {}
-        bg = _c(th, "bg", "#f0f3f8")
-        fg = _c(th, "fg", "#23354a")
-        accent = th.get("accent_fill") or th.get("card_sel_bar") or self._color
-        self.tint.setStyleSheet("background: %s; border: none; border-radius: 2px;" % accent)
-        self.head.setStyleSheet("color: %s; background: transparent;" % fg.name())
-        self._surface = _mix(bg, "#ffffff", .08 if bg.lightness() < 128 else .90)
-        self._surface.setAlpha(220)
-        self._edge = _mix(bg, fg, .14)
+        fg = _c(theme, "fg", "#23354a")
+        self._surface = section_color(theme)
+        self._edge = _mix(self._surface, fg, .12)
+        self.head.setStyleSheet("color:%s; background:transparent;" % fg.name())
+        if self.note is not None:
+            accent = _c(theme, "card_sel_bar", "#347cc6")
+            self.note.set_theme(theme)
+            self.note.setStyleSheet(
+                "color:%s; background:%s; font-size:8.5pt; border-radius:6px; padding:3px 8px;" %
+                (_mix(fg, accent, .32).name(), _mix(self._surface, accent, .13).name()))
         self.update()
 
     def paintEvent(self, event):
-        p = QtGui.QPainter(self)
-        p.setRenderHint(QtGui.QPainter.Antialiasing)
-        rect = QtCore.QRectF(self.rect()).adjusted(.5, .5, -.5, -2.5)
-        p.setPen(QtCore.Qt.NoPen)
-        p.setBrush(QtGui.QColor(18, 36, 59, 18))
-        p.drawRoundedRect(rect.translated(0, 2), 14, 14)
-        p.setPen(self._edge)
-        p.setBrush(self._surface)
-        p.drawRoundedRect(rect, 14, 14)
-        p.end()
+        with QtGui.QPainter(self) as p:
+            look.draw_physical_rounded_border(p, self.rect(), 14, self._edge, fill=self._surface)
 
     def add(self, widget, spacing=0):
         if spacing:
@@ -674,13 +824,15 @@ class SettingsSection(QtWidgets.QWidget):
 
 
 class MutedLabel(QtWidgets.QLabel):
-    """说明 / 提示文字(8 号 muted,可折行)。"""
+    """说明文字跟随主题，较长时折行。"""
 
     def __init__(self, text="", theme=None, parent=None):
         super().__init__(text, parent)
         self.setWordWrap(True)
+        self.setTextFormat(QtCore.Qt.PlainText)
+        self.setContentsMargins(6, 0, 6, 0)
         f = self.font()
-        f.setPointSizeF(8.0)
+        f.setPointSizeF(9.0)
         self.setFont(f)
         self.set_theme(theme)
 
@@ -693,11 +845,15 @@ def make_row(label_text, widget, theme=None, *, stretch=False):
     """表单标签在同一列，滑杆和背景文件名使用剩余宽度。"""
     box = QtWidgets.QWidget()
     lay = QtWidgets.QHBoxLayout(box)
-    lay.setContentsMargins(0, 0, 0, 0)
-    lay.setSpacing(8)
+    lay.setContentsMargins(6, 2, 6, 2)
+    lay.setSpacing(12)
     lab = QtWidgets.QLabel(label_text.rstrip("：:"))
-    lab.setFixedWidth(124)
+    if stretch:
+        lab.setFixedWidth(118)
     lab.setWordWrap(True)
+    lab.setBuddy(widget)
+    if not widget.accessibleName():
+        widget.setAccessibleName(lab.text())
     f = lab.font()
     f.setPointSizeF(9.0)
     lab.setFont(f)
@@ -706,10 +862,6 @@ def make_row(label_text, widget, theme=None, *, stretch=False):
     # settings.SettingsDialog.set_theme）。不加的话颜色是构造时写死的。
     lab.setProperty("rowLabel", True)
     lab.setStyleSheet("color: %s;" % (th.get("fg") or "#000000"))
-    lay.addWidget(lab)
-    if stretch:
-        lay.addWidget(widget, 1)
-    else:
-        lay.addWidget(widget)
-        lay.addStretch(1)
+    lay.addWidget(lab, 0 if stretch else 1)
+    lay.addWidget(widget, 1 if stretch else 0)
     return box, lab

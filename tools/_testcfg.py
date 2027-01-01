@@ -126,23 +126,3 @@ def install_qt_autorelease():
 
     unittest.TestCase.run = run
     unittest.TestCase._mctool_autorelease = True
-
-
-def reset_tk_default_root():
-    """把 tkinter 的 default root 清掉。
-
-    有些测试用例自己 destroy 了 Tk()，但 tkinter._default_root 还指着那个死掉的
-    解释器；后面再 new Font()/用默认 root 就会报
-    `TclError: can't invoke "font" command: application has been destroyed`。
-    """
-    try:
-        import tkinter
-        root = getattr(tkinter, "_default_root", None)
-        if root is not None:
-            try:
-                root.destroy()
-            except Exception:
-                pass
-        tkinter._default_root = None
-    except Exception:
-        pass

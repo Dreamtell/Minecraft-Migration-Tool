@@ -1,34 +1,9 @@
-# utils/i18n.py
-"""界面语言（中文 / English）—— 一层"查得到就翻、查不到原样返回"的兜底翻译。
+"""中文默认原样显示；Qt 启动时调用 install_qt() 启用英文控件翻译。
 
-## 为什么这么做，而不是把两千多处中文逐个改成 `tr("...")`
-
-1. 这个程序的文案**最终都会流经几个固定入口**：Tk 控件构造器（`tk.Label(text=...)` 之类）、
-   `tkinter.messagebox`、以及 `utils/helpers.py` 里那几个自绘控件工厂。在这些入口上包一层、
-   查同一张表就够了 —— 不用改两千多处调用点，以后新写的文案也会自动被翻到。
-2. `_dctest` 里一百多个验证脚本是**断言中文文案**的（按钮文字、页签名、段选标签…）。
-   默认语言是中文时这层包装**根本不安装**，行为与以前逐字节一致，脚本一条都不用改。
-3. 词条可以一条条补：查不到就返回原文（中文），永远不会出现"翻了一半、界面炸了"。
-   找缺口的回路：`_dctest/收集未翻译文案.py`（把界面控件树走一遍，列出还没翻的中文）。
-
-## 语言从哪来、什么时候生效
-
-优先环境变量 `MCTOOL_LANG`（`zh` / `en`，给验证脚本和临时试用用），其次配置文件里的
-`language` 键（设置 →「🎨 外观与启动」→ 界面语言）。**语言在启动时定下来**：界面是一次性
-建好的，运行中切换要重启程序才看得到效果（设置里会提示）。
-
-## 已知覆盖不到的地方（README 里也写了）
-
-- **f-string 等运行时拼出来的文案**：字典对不上模板。这类要显式写
-  `tr("共 {n} 项").format(n=n)`，目前只处理了主界面上最显眼的几处；
-- **执行日志正文**：诊断用，量大且几乎都带动态值；
-- **Qt 子进程窗口**（放大查看 / 模组差异）：那边是 C++ 控件，没法在构造器上包装，
-  要翻得逐个调用点改，属于下一批。
+动态文本用 trf / trp 填充占位符。配置和诊断子进程可直接导入此模块，
+只有 install_qt() 才会加载 PySide6。切换后重新调用它，再刷新已创建的控件。
 """
-import weakref
 import os
-import tkinter as tk
-from tkinter import messagebox, ttk
 
 ZH, EN = "zh", "en"
 ENV_LANG = "MCTOOL_LANG"
@@ -38,13 +13,118 @@ CHOICES = ((ZH, "中文"), (EN, "English"))
 
 _语言 = None            # 缓存：读一次环境变量/配置就定下来
 _激活 = False           # 翻译是否生效（没激活时 tr() 原样返回）
-_已装 = False           # Tk 那层包装装没装
 _已装Qt = False         # Qt 那层包装装没装
 _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
 
 # 中文原文 -> English。**只放"会进控件"的静态文案**；
 # 动态拼接的（f-string）在这里对不上，要改调用点，见模块顶部说明。
 表 = {
+    "主界面启动失败。": "Could not start the main window.",
+    "请确认程序已完整解压，并保留全部运行组件。": "Please extract the entire application, including its runtime files.",
+    "请用当前 Python 安装完整依赖：python -m pip install -r requirements.txt":
+        "Install the dependencies with this Python interpreter: python -m pip install -r requirements.txt",
+    "请查看配置目录中的 .minecraft_migrate_clicks.log 了解详情。":
+        "See .minecraft_migrate_clicks.log in the configuration directory for details.",
+    # 主窗口：工具、目录和迁移结果
+    "🩺 崩溃诊断": "🩺 Crash diagnostics",
+    "分析这个实例的崩溃日志": "Analyze crash logs for this instance",
+    "⛏ 区块管理": "⛏ Chunk manager",
+    "按过滤表达式删除 / 导出 / 导入存档区块": "Delete, export or import world chunks using a filter expression",
+    "浏览…（选择旧版整合包目录）": "Browse… (select the old modpack folder)",
+    "浏览…（选择新版整合包目录）": "Browse… (select the new modpack folder)",
+    "无法打开崩溃诊断：{0}": "Could not open crash diagnostics: {0}",
+    "无法打开区块管理：{0}": "Could not open the chunk manager: {0}",
+    "⚠️ 常用目录卡片打不开({0})，已退回系统菜单": "⚠️ Could not open frequent folders ({0}). Using the system menu.",
+    "{0} 个": "{0}",
+    # 设置：导航、分区和操作说明
+    "外观与显示": "Appearance",
+    "主题、背景、语言": "Theme, language, GPU",
+    "操作与音效": "Controls & sound",
+    "滚动、编辑、手感": "Scroll, edit, feedback",
+    "按钮布局": "Button layout",
+    "显示、隐藏、排序": "Show, hide, reorder",
+    "迁移与回滚": "Migration",
+    "确认、标记、历史": "Confirm, mark, restore",
+    "模组平台": "Mod platforms",
+    "匹配、联网、浮标": "Match, connect, badge",
+    "消息与后台": "Notifications",
+    "通知、托盘、退出": "Alerts, tray, exit",
+    "配置与链接": "Files & links",
+    "本地文件、常用站点": "Config and resources",
+    "外观": "Style",
+    "操作": "Input",
+    "消息": "Alerts",
+    "链接": "Links",
+    "匹配 {0} 个分区": "Matching sections: {0}",
+    "常规设置自动保存，连接凭据需手动保存": "Preferences save automatically. Save credentials manually.",
+    "图片或视频": "Image or video",
+    "渲染性能": "Rendering",
+    "重启后生效": "Restart required",
+    "自动加速地图、视频和卡片。优先 GPU 还会加速日志和切换动画。":
+        "Auto accelerates maps, video and cards. Prefer GPU also accelerates logs and transitions.",
+    "清单操作": "List controls",
+    "只移开输入焦点，编辑开关保持不变。": "This leaves edit mode on.",
+    "按钮反馈": "Button feedback",
+    "按钮音效": "Button sounds",
+    "鼠标悬停或按下按钮时播放。": "Play sounds on hover and press.",
+    "减慢滚动": "Decrease scroll speed",
+    "加快滚动": "Increase scroll speed",
+    "倒计时（秒）": "Countdown (s)",
+    "倒计时期间再次点击「开始迁移」可取消。": "Click Start migration again during the countdown to cancel.",
+    "模组文件名": "Mod filenames",
+    "为迁移后的模组添加前缀": "Add a prefix to migrated mods",
+    "只改目标目录中的文件名。": "Only filenames at the destination change.",
+    "保留记录（份）": "Records to keep",
+    "分类缓存": "Category cache",
+    "分类缓存 {0} 条": "Cached: {0}",
+    "壁纸 动态背景 取景": "Wallpaper video framing",
+    "默认还原": "Restore by default",
+    "默认还原 {0} / {1} 项": "Restore {0} of {1} by default",
+    "至少保留一项。回滚时勾选「记住我的选择」可更新默认范围。":
+        "Keep at least one item. “Remember my selection” updates the default when you roll back.",
+    "当前清单是空的。可在主窗口的「其它文件」中添加。": "Empty. Add items under Other files in the main window.",
+    "超出后删除最旧记录": "Oldest removed first",
+    "联网获取模组分类": "Get mod categories online",
+    "从 Modrinth 获取分类并缓存，离线时按关键词推测。":
+        "Cache categories from Modrinth. Use keyword guesses offline.",
+    "CurseForge 连接": "CurseForge connection",
+    "可选": "Optional",
+    "连接顺序：自定义中转、个人 Key、内置中转。": "Priority: custom proxy, personal key, then built-in proxy.",
+    "密钥和中转配置单独保存在 {0}。": "The key and proxy settings are stored separately in {0}.",
+    "📝 打开密钥文件": "📝 Open credentials file",
+    "用系统默认应用打开。文件可能包含明文密钥，请勿分享。":
+        "Open with the default app. This file may contain plain-text credentials. Do not share it.",
+    "尚无密钥文件，请先保存个人 Key 或自定义中转。":
+        "No credentials file yet. Save a personal key or custom proxy first.",
+    "无法打开密钥文件，请检查文件权限和 JSON 的默认打开方式。":
+        "Could not open the credentials file. Check file permissions and the default app for JSON files.",
+    "显示桌面浮标": "Show the desktop badge",
+    "单击查看延迟曲线，拖动调整位置。": "Click for the latency graph. Drag to reposition.",
+    "贴边收起": "Collapse at the screen edge",
+    "只露出一条边，鼠标移入时展开。": "Leave a small tab visible. Hover to expand.",
+    "消息通知": "Message alerts",
+    "右下角显示通知": "Show notifications in the bottom-right corner",
+    "关闭后仍可在消息中心查看。": "Messages remain available in the message center.",
+    "点击外部收起消息中心": "Close the message center on outside clicks",
+    "也可以按 Esc 或再次点击铃铛。": "You can also press Esc or click the bell again.",
+    "后台任务": "Background tasks",
+    "隐藏进度和结果窗口，完成后发送系统通知。": "Hide progress and results. Send a system notification when done.",
+    "每次选择关闭方式": "Choose when closing",
+    "本地配置": "Local configuration",
+    "手动编辑配置文件后，请重启程序。": "Restart the app after editing the configuration file.",
+    "常用链接": "Useful links",
+    "模组资料可查阅 MC 百科，问题和建议可在 GitHub 上反馈。":
+        "Browse MCmod for mod information or share issues and suggestions on GitHub.",
+    "请关闭程序后重新打开，新设置才会生效。": "Restart the app to apply the new settings.",
+    "正在测试…": "Testing…",
+    "模组卡片": "Mod cards",
+    "在后台匹配联网模组详情": "Match mod files online in the background",
+    "匹配成功后，右键打开联网详情，双击查看本地信息。":
+        "Right-click a match for online details. Double-click for local information.",
+    "打开卡片视图时向 Modrinth 发送文件摘要。未匹配时，如已配置 CurseForge，再查询文件指纹。"
+    "不上传文件内容或路径。关闭后仍可手动联网搜索。":
+        "Card view sends file hashes to Modrinth. Unmatched files are checked by fingerprint on CurseForge "
+        "if configured. No file contents or paths are sent. Manual search is always available.",
     "↓ 回到底部": "↓ Jump to bottom",
     "↓ 新日志 {0} 行": "↓ {0} new log lines",
     "界面最多显示 {0} 行；完整日志单独保存": "Showing up to {0} lines; full log saved separately",
@@ -122,13 +202,8 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "从变更日志导入（含 Updated）": "Import from changelog (Updated)",
     "每行一个 .jar 文件名（可从更新日志导入，点「添加模组」，或直接拖进来）":
         "One .jar per line (import from a changelog, pick with 'Add mods', or drag jars / a whole mods folder in)",
-    # Tk 主界面用的是这句（没有"可从变更日志导入"），和上面 Qt 版的键不是同一个串
-    "每行一个 .jar 文件名（点「添加模组」选，"
-    "或直接把 jar / mods 文件夹拖进来）。同名匹配不区分大小写，改过名的也能对上。":
-        "One .jar per line (pick with \"Add mods\", or drag jars / a whole mods folder in). "
-        "Name matching ignores case, so renamed files still match.",
-    "每行一个相对路径，格式: config/<路径>（可从整合包复制，或点「添加配置」）":
-        "One relative path per line (config/<path>): copy from a pack, or pick with 'Add configs'",
+    "每行一个相对路径，例如 jei/jei.toml。省略最外层的 config 目录。":
+        "One relative path per line, e.g. jei/jei.toml. Leave out the top-level config folder.",
     "每行一个相对路径，如 options.txt（可从整合包复制，或点「添加文件」）":
         "One relative path per line, e.g. options.txt (copy from a pack, or pick with 'Add files')",
     "放大查看": "Big view",
@@ -142,12 +217,6 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "覆盖已存在的模组": "Overwrite existing mods",
     "查看历史": "History",
     "回滚": "Roll back",
-    "🧩 拖放已就绪（tkinterdnd2{0}）：可以把 jar / mods 文件夹直接拖进清单":
-        "🧩 Drag & drop ready (tkinterdnd2{0}): you can drop jars or a mods folder into the list",
-    "⚠ 拖放不可用：缺少 tkinterdnd2 或 tkdnd 未加载（请用「添加模组」按钮）":
-        "⚠ Drag & drop unavailable: tkinterdnd2 or tkdnd is not loaded (use the Add mods button)",
-    "🧩 拖放已就绪（tkinterdnd2%s）：可以把 jar / mods 文件夹直接拖进清单":
-        "🧩 Drag & drop ready (tkinterdnd2%s): you can drop jars or a mods folder into the list",
     "⚠ 拖放不可用：%s（请用「添加模组」按钮）":
         "⚠ Drag & drop unavailable: %s (use the \"Add mods\" button)",
     "🔒 迁移期间主界面按钮全部禁用（锁屏遮罩已移除）": "🔒 Buttons are disabled during migration (the lock overlay was removed)",
@@ -210,12 +279,18 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "GPU 加速": "GPU acceleration",
     "自动": "Auto",
     "优先 GPU": "Prefer GPU",
-    "重启后生效。自动加速地图、视频背景和卡片，优先 GPU 还会加速日志、切换动画和设置窗背景。":
-        "After restart, Auto accelerates maps, videos and cards. Prefer GPU adds logs, transitions and the settings background.",
+    "重启后生效。自动加速地图、视频背景和卡片，优先 GPU 还会加速日志、切换动画。设置窗背景使用静态缓存，不占用背景动画帧。":
+        "After restart, Auto accelerates maps, video backgrounds and cards. Prefer GPU also accelerates logs and transitions. The settings background is cached and static.",
     # 设置 → 外观与启动 → 主窗口背景图
     "主窗口背景图：": "Window background:",
+    "支持 PNG、JPG、GIF、WebP 图片和 MP4、WebM、MOV 等视频。弹窗沿用主窗口取景，图片模糊显示，视频和动图取一帧模糊显示。":
+        "Supports PNG, JPG, GIF, and WebP images and MP4, WebM, and MOV videos. Pop-ups use the same framing with a blurred image or a single blurred frame from a video or animation.",
     "选择图片…": "Choose image…",
     "选择文件…": "Choose file…",
+    "内置示例": "Sample",
+    "示例视频": "Sample video",
+    "使用随程序提供的示例视频作为背景": "Use the included sample video as your background",
+    "内置示例视频无法读取，请检查程序文件。": "Cannot read the sample video. Check the application files.",
     "支持 PNG / JPG / GIF / WebP 与 MP4 / WebM / MOV 等动态视频":
         "Supports PNG / JPG / GIF / WebP images and MP4 / WebM / MOV animated videos",
     "未设置（用纯色底）": "Not set (plain colour)",
@@ -243,7 +318,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "主题色：": "Accent color:",
     "选择主题色": "Choose accent color",
     "自定义…": "Custom…",
-    # 「开始迁移」按钮翻转手感（设置 →「🎨 外观与启动」）
+    # 「开始迁移」按钮翻转手感（设置 →「操作与音效」）
     "开始迁移按钮手感：": "Start button feel:",
     "干脆": "Crisp",
     "标准": "Standard",
@@ -297,7 +372,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "📂 放大查看": "📂 Big view",
     "➕ 添加模组": "➕ Add mods",
     "🔍 扫描模组差异": "🔍 Scan mod diff",
-    "🗑️ 清空清单": "🗑️ Clear list",
+    "🗑️ 清空清单": "🗑️ Clear",
     "🗑️ 清空 config 清单": "🗑️ Clear config list",
     "🗑️ 清空其它文件清单": "🗑️ Clear \"Other files\"",
     "🗑️ 清空日志": "🗑️ Clear log",
@@ -310,8 +385,8 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "📂 浏览...": "📂 Browse…",
     "📄 浏览添加文件": "📄 Add file…",
     "📁 浏览添加文件夹": "📁 Add folder…",
-    "＋ 常用目录 ▾": "＋ Common folders ▾",
-    "＋ 常用目录": "＋ Common folders",
+    "＋ 常用目录 ▾": "＋ Folder presets ▾",
+    "＋ 常用目录": "＋ Folder presets",
     "🗂 卡片视图": "🗂 Card view",
     "📋 列表视图": "📋 List view",
     "📋 表格视图": "📋 Table view",
@@ -335,9 +410,6 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "Dock the float at the window edge (leaves a sliver; hover to expand)",
     "🖼️ 浮标阴影已{0}": "🖼️ Float shadow {0}",
     "📌 贴边收纳已{0}": "📌 Edge docking {0}",
-    "启用 PySide6 窗口": "Enable PySide6 windows",
-    "关掉 = 纯 Tk 模式：主进程不再加载 Qt（重启后生效）":
-        "Off = pure Tk mode: the main process stops loading Qt (after a restart)",
     "点空白处退出主界面编辑": "Leave edit mode when clicking empty space",
     "关闭后只能用编辑开关自己关": "When off, only the edit switch leaves edit mode",
     "迁移完成后按任意键关闭": "Close on any key when the migration finishes",
@@ -346,8 +418,6 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "⚠ 已开启": "⚠ Enabled",
     "覆盖（先备份）": "Overwrite (back up first)",
     "跳过（目标保持不变）": "Skip (keep target)",
-    "🪟 经典 Tk 窗口": "🪟 Classic Tk window",
-    "🗂 PySide6 试点窗口": "🗂 PySide6 windows",
 
     # ---------- 设置页：分组标题与小标签 ----------
     "🏷️ 迁移行为": "🏷️ Migration behaviour",
@@ -370,8 +440,6 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "（未选择）": "(none selected)",
     "一行一条差异，信息密度高": "One row per difference — denser information",
     "打开就是列表，能改勾选/编辑": "Opens as a list; you can tick and edit",
-    "圆角卡片 + 原生动画，需已安装 PySide6":
-        "Rounded cards + native animations; requires PySide6",
     "✅ 存在": "✅ Present",
     "❌ 缺失": "❌ Missing",
     "⚠️ 重复": "⚠️ Duplicate",
@@ -382,10 +450,14 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     # 窄窗口时换成这条（见 mw_pages 里日志工具栏的 <Configure>）：英文完整句 41 字符
     # 约 280px，加上 4 个按钮会超出窗口，left/right 两组就会互相压掉（用户报过）
     "💡 双击日志行可定位": "💡 Double-click to locate",
+    "双击警告或错误可定位清单项": "Double-click a warning or error to locate the item",
+    "双击定位问题项": "Double-click to locate",
+    "准备就绪，等待开始迁移": "Ready to migrate",
+    "迁移进度和结果会显示在这里": "Migration progress and results will appear here",
     # 主界面按钮的**短文案**：按钮上写短句，被省掉的限定语交给 tooltip
     # （`🔎 检查存在` 在模组 / config / 其它文件三处都出现，各自 tooltip 说明检查的是源目录）
     "🔍 扫描差异": "🔍 Scan diff",
-    "🔎 检查存在": "🔎 Check existence",
+    "🔎 检查存在": "🔎 Check",
     "📁 添加文件夹": "📁 Add folder",
     "📄 添加文件": "📄 Add file",
     # 设置里的「打开配置文件」
@@ -408,6 +480,22 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "网络已连接": "Network connected",
     "网络部分不通": "Network partially reachable",
     "网络未连接": "Network offline",
+    "点击查看连接延迟曲线": "Click to view network latency",
+    # Qt 底栏和曲线窗只反映到模组平台的连接探测结果
+    "正在检测模组平台…": "Checking mod platforms…",
+    "模组平台已连通": "Mod platforms reachable",
+    "部分模组平台未连通": "Some mod platforms unreachable",
+    "模组平台未连通": "Mod platforms unreachable",
+    "模组平台检测失败": "Mod platform check failed",
+    "点击查看模组平台连接延迟": "Click to view mod platform latency",
+    "模组平台连接延迟（双击查看曲线）": "Mod platform latency (double-click for the chart)",
+    "单击查看曲线，按住拖动": "Click for the chart, drag to move",
+    "模组平台连接延迟": "Mod platform latency",
+    "模组平台延迟浮标": "Mod platform latency badge",
+    "左环 · {0}：{1}": "Left arc · {0}: {1}",
+    "右环 · {0}：{1}": "Right arc · {0}: {1}",
+    "{0} · 显示较高延迟": "{0} · Showing the higher latency",
+    "显示或隐藏模组平台延迟浮标": "Show or hide the mod platform latency badge",
     # 左下角的流量显示
     "↑ {0}  ↓ {1}  ∑ {2}": "↑ {0}  ↓ {1}  ∑ {2}",
     "%d 个请求 / %s": "%d requests / %s",
@@ -479,7 +567,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "✅ 有效的 Minecraft 整合包实例": "✅ Valid Minecraft modpack instance",
     "· 有 saves/ 存档目录": "· has a saves/ folder",
     "· 无 saves/ 存档目录": "· no saves/ folder",
-    "· 模组 {0} 个": "· {0} mods",
+    "· 模组 {0} 个": "· Mods: {0}",
     "· 版本：{0}": "· Versions: {0}",
     "· 加载器：": "· Loader: ",
     "· 启动器：": "· Launcher: ",
@@ -504,10 +592,6 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "是下次打开那个窗口时生效。":
         "Buttons in the main window apply immediately; in windows such as Big view / the log "
         "big view they apply the next time that window is opened.",
-    "两个窗口默认都用 PySide6；如果遇到窗口相关的异常，可以把它们切回经典 Tk 实现"
-    "（功能和数据完全一样，只是观感旧一些）。":
-        "Both windows use PySide6 by default; if you run into window-related problems you can "
-        "switch them back to the classic Tk implementation (same features and data, older look).",
     "三个选项都只是「盖不盖遮罩」的区别：迁移期间所有操作按钮一律禁用，"
     "执行日志始终留着，方便看进度。":
         "The three options only differ in whether the overlay is drawn: during a migration "
@@ -541,7 +625,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "加完能看见、能改、能删。":
         "Migration only carries what the \"Other files\" list names (plus the mods / config / "
         "saves lists).\nThe list is the single source of truth: anything not on it is left alone. "
-        "Add common folders from the \"Other files\" tab with \"＋ Common folders\" — once added "
+        "Add common folders from the \"Other files\" tab with \"＋ Folder presets\" — once added "
         "they are visible, editable and removable.",
     "每行一个路径，「相对整合包根目录」（文件或文件夹；文件夹会递归复制）。\n"
     "不会自动带任何东西 —— 想要的自己加。\n"
@@ -553,16 +637,8 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     # ---------- 动态文案的模板（f-string 拼出来的串在词典里对不上，得写成模板） ----------
     "效果（{state}）：{marker} create-1.20.1-6.0.9.jar":
         "Preview ({state}): {marker} create-1.20.1-6.0.9.jar",
-    "PySide6 当前{state}。{why}": "PySide6 is currently {state}. {why}",
     "可用": "available",
     "不可用": "not available",
-    "Qt 窗口由独立子进程渲染；它崩了也不会带走主程序。":
-        "Qt windows are rendered by a separate process, so a crash there cannot take the app down.",
-    "装好 PySide6 后可切到 Qt 版窗口：pip install PySide6":
-        "Install PySide6 to switch to the Qt windows: pip install PySide6",
-    "已在设置里关掉 PySide6（纯 Tk 模式）：主进程不再加载 Qt。":
-        "PySide6 is switched off in Settings (pure Tk mode): the main process no longer loads Qt.",
-    "PySide6 探测失败（{kind}: {err}）": "PySide6 detection failed ({kind}: {err})",
     "当前清单是空的：迁移时只带模组 / config / 存档，别的一律不动。":
         "The list is empty: a migration only carries mods / config / saves — nothing else.",
     "清单里 {n} 条；选了源整合包目录后才能显示哪些实际存在。":
@@ -571,8 +647,9 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "（找不到：{names}{more}）": "(missing: {names}{more})",
     " 等": " and more",
     "，这次都会带上 ✅": " — all of them will be carried ✅",
-    "{prefix}：{masked}（指纹 {fp}）": "{prefix}: {masked} (fingerprint {fp})",
-    "你自己填的": "set by you",
+    "{prefix}：{value}": "{prefix}: {value}",
+    "{masked}（指纹 {fp}）": "{masked} (fingerprint {fp})",
+    "你自己填的：": "set by you: ",
     "来自环境变量": "from an environment variable",
     "程序内置的（想用自己的配额就在上面填一个）":
         "the built-in one (paste your own above to use your own quota)",
@@ -588,7 +665,6 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "save and only the last 4 characters are shown.",
 
     # ---------- 第 2 批：Qt 窗口（放大查看 / 模组差异）----------
-    # 这些是在 Qt 子进程里用的（ui/qt_big_view.py、ui/qt_diff_view.py）。Qt 侧没法包 Tk 那套，
     # 靠"包住会显示文字的 Qt API" + 调用点显式 tr()，词条仍然集中在这一张表里。
     "不限": "Any",
     "卡片": "Cards",
@@ -610,6 +686,38 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "文件名": "File name",
     "文件夹": "Folder",
     "最相似": "Best match",
+    "精确匹配": "Exact match",
+    "核对 JAR 并标出精确匹配，由你选择平台。修改搜索词后只按关键词搜索。":
+        "Exact JAR matches are marked. Choose your platform, or edit the query to search by keyword.",
+    "选择平台和项目，双击卡片查看详情。": "Choose a platform and double-click a project to view details.",
+    "📋 本地详情": "📋 Local details",
+    "{0} 详情": "{0} details",
+    "项目 ID": "Project ID",
+    "匹配文件": "Matched file",
+    "文件 ID": "File ID",
+    "适用版本": "Game versions",
+    "本地 JAR 的发布信息": "Published file matching this JAR",
+    "元数据匹配": "Metadata match",
+    "疑似匹配": "Possible match",
+    "默认按 JAR 文件识别。修改搜索词后只按关键词搜索。":
+        "The original query identifies the JAR. Edit it to search by keyword only.",
+    "正在核对 JAR 文件指纹…": "Checking JAR fingerprints…",
+    "最新 {0}": "Latest {0}",
+    "本地文件对应的发布版本 {0}": "Installed release {0}",
+    "文件或版本 ID  {0}": "File or version ID  {0}",
+    "本地 JAR 在 {0} 个平台精确匹配。": "Exact JAR match on {0} platform(s).",
+    "{0} 已匹配 {1}，正在查询另一平台…": "{0} matched {1}. Checking the other platform…",
+    "本地 JAR 已变更，请重新搜索。": "The local JAR changed. Search again.",
+    "包内版本 {0}": "JAR version {0}",
+    "发布版本": "Release",
+    "发布版本 {0}": "Release {0}",
+    "包内声明  {0}": "Versions in this JAR  {0}",
+    "包内版本声明不同，悬停查看。": "Version declarations differ. Hover over a result for details.",
+    "改词后只查关键词": "Edit for keyword search",
+    "筛选可用版本和候选项目，不影响本地 JAR 的精确识别。":
+        "Filters apply to available versions and candidates. Exact matches use the local JAR.",
+    "仅按模组信息或名称匹配，请核对项目。": "Matched by metadata or name only. Check the project.",
+    "共 {0} 个结果": "{0} result(s)",
     "检测中": "Checking",
     "ℹ 详情": "ℹ Details",
     "⇄ 反选": "⇄ Invert",
@@ -681,6 +789,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "项目详情": "Project details",
     "← 返回搜索": "← Back to search",
     "查看外部图片 ↗": "View external image ↗",
+    "在 YouTube 观看视频 ↗": "Watch on YouTube ↗",
     "项目主页 ↗": "Project page ↗",
     "正在加载项目…": "Loading project…",
     "描述": "Description",
@@ -778,7 +887,6 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "联网搜索 - %s": "Online search - %s",
     "这次没有出错的条目": "No failing entries this time",
     "（当前只看 %s）": " (currently showing only %s)",
-    "PySide6 试点": "PySide6 preview",
     "只搜这个加载器的项目": "Only search projects for this loader",
     "已复制下载链接：%s": "Download link copied: %s",
     "所有文件 (*.*)": "All files (*.*)",
@@ -874,12 +982,12 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "状态：%s": "Status: %s",
     "路径：%s": "Path: %s",
     "← 返回列表": "← Back to list",
-    "单击=选中 · 右键或双击=详情 · Ctrl+V=粘贴文件 · Esc=关闭":
-        "Click = select · Right-click or double-click = details · Ctrl+V = paste files · Esc = close",
+    "单击=选中 · 右键=匹配详情 · 双击=本地详情 · Ctrl+V=粘贴文件 · Esc=关闭":
+        "Click = select · Right-click = match · Double-click = local · Ctrl+V = paste files · Esc = close",
     "单击=选中 · 右键=菜单 · Ctrl+V=粘贴文件 · Esc=关闭":
         "Click = select · Right-click = menu · Ctrl+V = paste files · Esc = close",
-    "单击=勾选 · 右键或双击=模组详情 · Ctrl+A=全选 · Ctrl+F=搜索 · Esc=关闭":
-        "Click = tick · Right-click or double-click = mod details · Ctrl+A = select all · Ctrl+F = "
+    "单击=勾选 · 右键=匹配详情 · 双击=本地详情 · Ctrl+A=全选 · Ctrl+F=搜索 · Esc=关闭":
+        "Click = tick · Right-click = match · Double-click = local · Ctrl+A = select all · Ctrl+F = "
         "search · Esc = close",
 
     # ---------- 第 3 批：执行日志正文 ----------
@@ -1062,11 +1170,6 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "⚠️ 源存档不存在: {0}，跳过": "⚠️ Source save does not exist: {0}, skipping",
     "⚠️ 源 config 目录不存在: {0}，跳过":
         "⚠️ The source config folder does not exist: {0}, skipping",
-    "⚠ Qt 子进程起不来，改用进程内 Tk 差异窗口":
-        "⚠ The Qt child process would not start; falling back to the in-process Tk "
-        "diff window",
-    "⚠ 无法启动 Qt 子进程：{0}": "⚠ Could not start the Qt child process: {0}",
-    "⚠ PySide6 窗口事件循环异常：{0}": "⚠ PySide6 window event loop error: {0}",
     "　出错条目（最多列 5 条）：": " Failing entries (up to 5):",
     "　可点主界面“查看失败条目”定位":
         " Click \"View failing entries\" in the main window to locate it",
@@ -1148,7 +1251,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "反选": "invert",
     "模拟": "dry-run ",
 
-    # ---------- 第 4 批：Tk 回退窗口（进度窗 / 放大查看 / 差异窗口）----------
+    # ---------- 第 4 批：旧版窗口（进度窗 / 放大查看 / 差异窗口）----------
     # 控件文案靠入口包装层自动翻（词条就是下面这些）；拼出来才显示的已经改成 trp 模板。
     "迁移进度": "Migration progress",
     "扫描模组差异进度": "Mod diff scan progress",
@@ -1261,8 +1364,8 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "{0} mods · {1} config · {2} other ｜ {3} files / {4:.1f} MB in total",
 
     # ---------- 第 5 批：剩下的界面文案（迁移/回滚确认、清单选择窗、托盘、锁屏…）----------
-    "Minecraft 整合包迁移工具 - 增强版 v5":
-        "Minecraft Modpack Migration Tool - Enhanced v5",
+    "Minecraft 整合包迁移工具 - 增强版 v6":
+        "Minecraft Modpack Migration Tool - Enhanced v6",
     "请先选择目标实例根目录": "Pick the target instance root folder first",
     "请先选择源和目标路径": "Pick the source and target paths first",
     "请选择源和目标实例根目录": "Pick the source and target instance root folders",
@@ -1387,7 +1490,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "迁移只带「其它文件」清单里列出的东西（还有模组 / config / 存档这三个清单）。"
     "清单是唯一依据：不在这里的一律不动。常用目录在「其它文件」页用「＋ 常用目录」加。":
         "Only items listed under Mods, Config, Saves and Other files are migrated. "
-        "Use + Common folders on the Other files page to add directories.",
+        "Use + Folder presets on the Other files page to add directories.",
     "没有匹配的设置": "No matching settings",
     "主题与语言": "Theme and language",
     "背景与取景": "Background and framing",
@@ -1397,7 +1500,6 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "回滚范围": "Rollback scope",
     "迁移确认与历史": "Confirmation and history",
     "列表滚动": "List scrolling",
-    "主界面引擎": "Main window backend",
     "配置文件与链接": "Configuration and links",
     "更改自动保存，部分选项重启后生效": "Changes are saved immediately. Some options require a restart.",
     "按钮": "Buttons",
@@ -1588,13 +1690,12 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "执行日志区（左）": "Log area (left)",
     "执行日志区（右）": "Log area (right)",
     "主界面右上角": "Main window top-right",
-    "放大查看窗口": "Big view window",
     "日志放大查看": "Log big view",
     "☑ 显示": "☑ Shown",
     "☐ 隐藏": "☐ Hidden",
     "📂 浏览…（来源路径）": "📂 Browse… (source path)",
     "📂 浏览…（目标路径）": "📂 Browse… (target path)",
-    "📥 从变更日志导入": "📥 Import from changelog",
+    "📥 从变更日志导入": "📥 Import changelog",
     "📂 放大查看（模组清单）": "📂 Big view (mods)",
     "🗑️ 清空清单（模组）": "🗑️ Clear list (mods)",
     "🔎 检查模组是否存在": "🔎 Check mods exist",
@@ -1606,14 +1707,11 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "📂 放大查看（日志）": "📂 Big view (log)",
     "🎨 主题": "🎨 Theme",
     "🗑️ 移出清单 / 删除选中": "🗑️ Remove / delete selected",
-    "☑ 多选（Tk）": "☑ Multi-select (Tk)",
     "☑ 全选（Qt）": "☑ Select all (Qt)",
     "⇄ 反选（Qt）": "⇄ Invert (Qt)",
     "⬜ 清空勾选（Qt）": "⬜ Clear ticks (Qt)",
     "🌐 联网搜索（Qt）": "🌐 Online search (Qt)",
     "🗂 卡片 / 表格视图": "🗂 Cards / table view",
-    "⇅ 排序（Tk）": "⇅ Sort (Tk)",
-    "✖ 关闭（Tk）": "✖ Close (Tk)",
     # 扫描/差异的"备注"（显示在差异窗口的备注列、详情里的来源说明）
     "mods 里的模组元数据（抽查 {0} 个）": "mod metadata in mods ({0} sampled)",
     "模组文件名（{0} 个文件里出现 {1} 次）":
@@ -1632,7 +1730,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "Minecraft 整合包迁移工具": "Minecraft Modpack Migration Tool",
     "Minecraft 整合包迁移工具（后台运行中，点这里打开）":
         "Minecraft Modpack Migration Tool (running in the background — click to open)",
-    "增强版 v5": "Enhanced v5",
+    "增强版 v6": "Enhanced v6",
     "选择文件夹（可多选）": "Choose folders (multi-select)",
     # 锁屏方式 / 关闭方式那几个卡片（画布上自绘的标题与说明）
     "迁移时锁定界面": "Lock the interface while migrating",
@@ -1647,8 +1745,6 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "程序继续在后台跑": "the app keeps running in the background",
     "直接退出程序": "Quit the app",
     "每次问我": "Ask me every time",
-    "PySide6 窗口": "PySide6 window",
-    "PySide6 试点窗口": "PySide6 preview window",
     "2 秒后自动关闭": "Closes itself after 2 seconds",
     "<无法显示的文本>": "<text that cannot be displayed>",
     "读取错误: ": "Read error: ",
@@ -1990,18 +2086,6 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "📦 The previously checked “Default carried folders” are now merged into the “Other files” list ({0} item(s): {1}). From now on **the list is the only source** — remove an entry from the list and it will no longer be carried.",
     "都在清单里了":
         "all already in the list",
-    "🅆 PySide6 已启用":
-        "🅆 PySide6 enabled",
-    "🅆 PySide6 已关闭（纯 Tk 模式，重启后生效）":
-        "🅆 PySide6 disabled (pure Tk mode, takes effect after a restart)",
-    "🗂 放大查看窗口已切换为：PySide6 试点窗口":
-        "🗂 Big view window switched to: PySide6 preview window",
-    "🗂 放大查看窗口已切换为：经典 Tk 窗口":
-        "🗂 Big view window switched to: Classic Tk window",
-    "🧩 差异窗口已切换为：PySide6 窗口":
-        "🧩 Diff window switched to: PySide6 window",
-    "🧩 差异窗口已切换为：经典 Tk 窗口":
-        "🧩 Diff window switched to: Classic Tk window",
     "🗂 放大查看窗口默认视图：卡片视图":
         "🗂 Big view default view: Card view",
     "🗂 放大查看窗口默认视图：表格视图":
@@ -2134,10 +2218,6 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "🗑 Other files list cleared",
     "⏳ 打开中…":
         "⏳ Opening…",
-    "⚠ {0}，本次用经典窗口打开":
-        "⚠ {0}; opening in the classic window this time",
-    "⚠️ Qt 不可用，已用经典窗口打开":
-        "⚠️ Qt isn't available; opened in the classic window",
     "模组清单":
         "Mod list",
     "Config清单":
@@ -2190,7 +2270,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "📌 Desktop overlay closed",
     "📌 桌面浮标已显示（单击看曲线，按住拖动换位置）":
         "📌 Desktop overlay shown (click for the chart, hold and drag to move)",
-    # Qt 侧（ui/qt_main/window.py）还是旧文案，这条留着别删，否则它的英文模式会退回中文
+    # 兼容历史消息存档里的双击提示。
     "📌 桌面浮标已显示（可拖动，双击看曲线）":
         "📌 Desktop overlay shown (click for the chart, hold and drag to move)",
     "❌ 切换浮标失败：{0}":
@@ -2225,10 +2305,6 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "Closing & background",
     "快捷链接":
         "Quick links",
-    "🗂 PySide6 试点窗口（圆角卡片 + 原生动画，需已安装 PySide6）":
-        "🗂 PySide6 trial window（Rounded cards + native animation; requires PySide6）",
-    "🪟 经典 Tk 窗口（无需额外依赖）":
-        "🪟 Classic Tk window（No extra dependencies）",
     "📋 表格视图（打开就是列表，能改勾选/编辑）":
         "📋 Table view（Opens as a list; you can check/edit）",
     "🗂 卡片视图（打开就是卡片，只读预览）":
@@ -2265,6 +2341,39 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "This project does not exist on CurseForge (HTTP 404)",
     "CurseForge 请求失败（HTTP {0}）":
         "CurseForge request failed (HTTP {0})",
+    "用户设置": "User settings",
+    "环境变量": "Environment",
+    "内置": "Built-in",
+    "Cloudflare 中转 · {source}（指纹 {fp}）": "Cloudflare proxy · {source} (fingerprint {fp})",
+    "个人 Key 优先于内置中转。自定义中转优先于个人 Key。密钥和中转配置单独保存在 {0}。": "A personal key overrides the built-in proxy. A custom proxy takes priority over a personal key. Keys and proxy settings are stored separately in {0}.",
+    "🌐 正在测试 CurseForge 中转…": "🌐 Testing the CurseForge proxy…",
+    "✅ CurseForge 中转可用": "✅ CurseForge proxy works",
+    "❌ CurseForge 中转不可用，详见日志": "❌ CurseForge proxy failed. See the log for details.",
+    "中转可用（指纹 {0}）": "Proxy works (fingerprint {0})",
+    "还没填 Key，也没配中转": "No key or proxy configured",
+    "🗑 已清除本机保存的 CurseForge API Key。": "🗑 Cleared the locally saved CurseForge API key.",
+    "无法修改密钥文件。请检查 JSON 格式和写入权限，原文件已保留。": "Could not update the credentials file. Check the JSON and write permissions. The original file is intact.",
+    "中转拒绝了 APP_TOKEN（HTTP {0}），请核对当前中转的地址和令牌。": "The proxy rejected APP_TOKEN (HTTP {0}). Check the active proxy URL and token.",
+    "没有可用的项目链接。": "No project link is available.",
+    "中转地址必须是有效的 https:// 地址，不能包含凭据、查询串或片段。": "Use a valid https:// proxy URL with no credentials, query or fragment.",
+    "中转令牌格式无效，请检查 APP_TOKEN。": "Invalid proxy token format. Check APP_TOKEN.",
+    "请同时填写中转地址和 APP_TOKEN。": "Enter both the proxy URL and APP_TOKEN.",
+    "中转请求过于频繁（HTTP 429），请稍后再试。": "The proxy rate limit was reached (HTTP 429). Try again later.",
+    "自定义中转": "Custom proxy",
+    "中转地址（HTTPS）": "Proxy URL (HTTPS)",
+    "中转令牌（APP_TOKEN）": "Proxy token (APP_TOKEN)",
+    "保存中转": "Save proxy",
+    "清除中转": "Clear proxy",
+    "请先保存中转设置，再测试当前连接。": "Save the proxy settings before testing the current connection.",
+    "仅使用可信中转。中转可看到搜索词、项目编号和单个文件指纹。保存后留空个人 Key 输入框，点上方「测试」验证当前连接。":
+        "Use a trusted proxy. It can see your searches, project IDs and individual file fingerprints. After saving, leave the personal key field empty and click Test above to check the active connection.",
+    "已清除本机保存的中转。": "Cleared the locally saved proxy.",
+    "已保存自定义中转。": "Saved the custom proxy.",
+    "当前仍使用环境变量中的中转。": "The environment proxy still takes priority.",
+    "中转连接 CurseForge 时鉴权失败，请由中转维护者检查 API Key。": "CurseForge rejected the proxy's API key. Contact the proxy maintainer.",
+    "CurseForge 响应格式不正确。": "Invalid CurseForge response format.",
+    "CurseForge 响应过大。": "The CurseForge response is too large.",
+    "CurseForge 项目编号无效。": "Invalid CurseForge project ID.",
     "Key 可用（指纹 {0}）":
         "Key works (fingerprint {0})",
     "正在构建界面…":
@@ -2309,26 +2418,12 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "Open Qt big view (subprocess) {0} rows={1}",
     "打开 Qt 差异窗口（子进程）rows={0}":
         "Open Qt diff window (subprocess) rows={0}",
-    "⚠ Qt 子进程起不来，已改用进程内 Tk 差异窗口":
-        "⚠ Qt subprocess failed to start; switched to the in-process Tk diff window",
-    "⚠ 无法启动 Qt 子进程，详见日志":
-        "⚠ Cannot start the Qt subprocess; see the log",
-    "⚠ Qt 窗口进程异常退出（{0}）{1}":
-        "⚠ Qt window process exited unexpectedly ({0}) {1}",
-    "⚠ Qt 窗口更新清单失败：{0}":
-        "⚠ Failed to update lists in the Qt window: {0}",
-    "Qt 窗口主题已切换 kind={0} bg={1}":
-        "Qt window theme switched kind={0} bg={1}",
-    "⚠ Qt 窗口换主题失败：{0}":
-        "⚠ Failed to switch the theme of the Qt window: {0}",
     "打开曲线图":
         "Open chart",
     "复位位置":
         "Reset position",
     "隐藏浮标":
         "Hide widget",
-    "加载 PySide6 失败：{0}":
-        "Failed to load PySide6: {0}",
     "清单":
         "List",
     "建窗失败：\n":
@@ -2355,6 +2450,8 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "Other files",
     "🌐 界面语言已切换为「{0}」，立即生效":
         "🌐 UI language switched to \"{0}\" — applied immediately",
+    "语言已切换，但设置未能保存。下次启动可能恢复原语言。":
+        "Language changed, but the setting could not be saved. The previous language may return on restart.",
     "⚠️ 只认 .jar 文件（收到 {0} 个其它文件）":
         "⚠️ Only .jar files are accepted ({0} other files dropped)",
     "⚠️ 这几个模组已经在清单里了（{0} 个）":
@@ -2363,8 +2460,6 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "⚠️ No .jar found in the folder(s) ({0} folders)",
     "📂 从文件夹里加了 {0} 个模组":
         "📂 Added {0} mods from the folder",
-    "　⚠ 拖放不可用（缺少 tkinterdnd2），请用「添加模组」按钮。":
-        "　⚠ Drag-and-drop unavailable (tkinterdnd2 missing) — use the \"Add mods\" button.",
     "⚠️ 模拟中...":
         "⚠️ Dry run…",
     "⚠️ 迁移中...":
@@ -2378,6 +2473,19 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "Switching to \"{0}\" takes effect after a restart. Restart now?",
     "现在重启": "Restart now",
     "稍后再说": "Later",
+    "提醒": "Notice",
+    "查看整合包更新提醒": "View the modpack update notice",
+    "按住 1 秒，按档案还原清单，保留当前路径": "Hold for 1 second to restore the lists and keep the current paths",
+    "撤销应用，恢复之前的路径、存档名和清单": "Undo and restore the previous paths, world and lists",
+    "预览上次记录，确认后回填": "Preview the last record before applying it",
+    "预览上次记录": "Preview last record",
+    "确认应用": "Apply record",
+    "保留当前值": "Keep current value",
+    "将清空此清单": "This list will be cleared",
+    "将清空": "To clear",
+    "{0}   {1}": "{0}   {1}",
+    "迁移前，请对照整合包更新日志检查移除和替换的模组。": "Check the modpack changelog for removed or replaced mods before migrating.",
+    "仅更新主界面，应用后可撤销。不会启动迁移。": "Only the main window will change. You can undo this. Migration will not start.",
     "🔁 应用上次记录":
         "🔁 Apply last record",
     "🔁 已回填上次的迁移记录":
@@ -2403,7 +2511,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "历史里选中的那份档案":
         "the record selected in history",
     "↩ 还原到应用前":
-        "↩ Undo restore",
+        "↩ Undo apply",
     "↩ 还原清单":
         "↩ Restore lists",
     "还没有应用过任何档案":
@@ -2416,13 +2524,85 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "No log folder yet — opened the instance folder instead: {0}",
     "⚠ 目录不存在：{0}":
         "⚠ Folder not found: {0}",
+    "诊断这个实例的崩溃 ›": "Diagnose crashes for this instance ›",
     "先选择旧版整合包路径":
         "Choose the old modpack path first",
     "先选择新版整合包路径":
         "Choose the new modpack path first",
     "实例目录、crash-reports 或 logs 文件夹": "Instance, crash-reports or logs folder",
+    "本次日志": "Logs used",
+    "手动指定": "Selected file",
+    "日志明确引用的报告": "Report referenced in the log",
+    "最近的故障报告": "Latest failure report",
+    "最近运行日志": "Latest game log",
+    "同次运行的日志": "Companion game log",
+    "补充异常线索": "Additional error evidence",
+    "启动器日志": "Launcher log",
+    "相关脚本日志": "Related script log",
+    "最近可读的归档日志": "Latest readable archived log",
+    "补充线索，结合首条结论查看": "Supporting evidence for the first finding",
+    "仅读取首尾": "Head and tail only",
+    "仅最后一次启动": "Last launch only",
+    "已定位末次致命异常": "Focused on the last fatal exception",
+    "已跳过 {n} 份": "Skipped {n}",
+    "{n} 份无法读取": "{n} unreadable",
+    "仅检查当前实例，不一定与本次崩溃有关": "Instance check only; may be unrelated to this crash",
+    "只分析自选的 {n} 项。文件夹按最近一次运行筛选，双击可移除。": "Using {n} selected items only. Folders use the last run. Double-click to remove.",
+    "目录只分析最近一次运行。要查看旧故障，直接拖入对应的日志文件。": "Folders use the latest run. Drop specific files to inspect an earlier failure.",
+    "正在筛选日志并诊断…": "Selecting logs and diagnosing…",
+    "正在核对故障报告、相关日志和实例模组。": "Checking the failure report, related logs and installed mods.",
+    "📭 这个实例里没有日志": "📭 No logs in this instance",
+    "没有找到可读的游戏日志。请检查实例路径，或直接添加日志、崩溃报告和 .log.gz 文件。": "No readable game logs found. Check the instance path or add logs, crash reports or .log.gz files.",
+    "🤔 没有命中任何已知原因": "🤔 No known cause found",
+    "所选日志没有足够的崩溃线索。若游戏之后又启动过，请直接添加出错时的崩溃报告或历史日志。": "The selected logs have insufficient crash evidence. If the game was started again, add the report or archived log from the failed run.",
+    "检测到正常停止标记": "Normal stop marker found",
+    "最近一次运行已正常退出": "The latest run ended normally",
+    "检测到正常停止标记，没有把之前的故障当作本次崩溃。要排查之前的问题，请直接添加当时的报告或日志。": "A normal stop marker was found. Earlier failures were not attributed to this run. Add the earlier report or log to inspect it.",
     "崩溃诊断": "Crash diagnostics",
     "诊断结果": "Findings",
+    "查看日志片段": "View log excerpt",
+    "日志与堆栈": "Log & stack trace",
+    "← 返回结果": "← Back to results",
+    "上一条结论": "Previous finding",
+    "下一条结论": "Next finding",
+    "查找片段": "Find in excerpt",
+    "上一个匹配项": "Previous match",
+    "下一个匹配项": "Next match",
+    "换行": "Wrap",
+    "分析结果": "Analysis",
+    "总览": "Overview",
+    "当前结论": "Current finding",
+    "清单预览": "List preview",
+    "历史记录": "History record",
+    "{n} 项": "{n} items",
+    "片段中没有匹配项": "No match in excerpt",
+    "第 {n} 行": "Line {n}",
+    "日志片段": "Log excerpt",
+    "定位到第 {n} 行": "Jump to line {n}",
+    "定位样本第 {n} 行": "Jump to sample line {n}",
+    "样本第 {n} 行": "Sample line {n}",
+    "排查建议": "What to check",
+    "匹配表达式": "Matched pattern",
+    "1 行": "1 line",
+    "{n} 行": "{n} lines",
+    "已从异常链和报告结构中提取线索，这条摘要没有单独的规则。": "This summary comes from the exception chain and report sections. No individual rule applies.",
+    "命中规则": "Matched rule",
+    "命中行超出了本次片段的容量。请单独选择这份文件再分析。": "The matched line is outside the excerpt budget. Analyse this file on its own to see it.",
+    "样本行号": "Sample line numbers",
+    "样本": "Sample",
+    "已遮蔽": "Masked",
+    "已截取": "Excerpt",
+    "已遮蔽敏感参数": "Sensitive arguments hidden",
+    "补充线索": "Supporting clue",
+    "报告摘要": "Report summary",
+    "实例检查": "Instance check",
+    "日志规则": "Log rule",
+    "优先级 {n}": "Priority {n}",
+    "依据来自实例检查，没有对应的日志行。": "This finding comes from the instance check and has no associated log line.",
+    "正则规则": "Regular expression",
+    "组合规则": "Combined checks",
+    "扩展规则": "Extended check",
+    "这条规则综合多项信息判断，未定位到单独的日志行。": "This finding combines several clues. There is no single matching log line.",
     "开始分析": "Analyse",
     "正在分析…": "Analysing…",
     "尚未分析 · {k} 条规则未启用": "Ready · {k} rules disabled",
@@ -2450,12 +2630,23 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "Select log or crash report files to analyse",
     "日志与崩溃报告 (*.log *.txt *.gz);;所有文件 (*.*)":
         "Logs & crash reports (*.log *.txt *.gz);;All files (*.*)",
-    "📋 复制诊断报告":
-        "📋 Copy report",
-    "把当前环境摘要与全部诊断结论复制为纯文本，方便求助或存档":
-        "Copy the detected environment summary and all findings as plain text",
-    "✅ 已将诊断报告复制到剪贴板":
-        "✅ Diagnostic report copied to clipboard",
+    "📋 一键复制": "📋 Copy report",
+    "复制完整诊断报告": "Copy full diagnostic report",
+    "复制环境摘要、日志来源和全部结论（含大白话与专业详情），不附原始日志。":
+        "Copy the environment, log sources and all findings (plain and technical), without raw logs.",
+    "📋 复制本条": "📋 Copy finding",
+    "📋 复制总览": "📋 Copy summary",
+    "仅复制这张卡片当前显示的内容": "Copy only the content currently shown on this card",
+    "已复制完整报告": "Full report copied",
+    "已复制卡片内容": "Card copied",
+    "复制失败，请稍后重试": "Copy failed. Please try again.",
+    "Minecraft 崩溃诊断报告": "Minecraft Crash Report",
+    "环境: {0}": "Environment: {0}",
+    "统计: 已分析 {n} 个日志 · 命中 {m} 条结论": "Analysed {n} logs · {m} findings",
+    "【大白话速览】": "Plain summary",
+    "相关日志: {0}": "Related logs: {0}",
+    "[大白话]": "[Plain explanation]",
+    "[专业详情]": "[Technical details]",
     "💬 大白话：{0}":
         "💬 Plain summary: {0}",
     "专业详情":
@@ -2566,7 +2757,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "✕ Close",
     "⚠️ 清单里有 {0} 项在源 mods 里找不到，已标成「不存在」并跳过比较":
         "⚠️ {0} list entries are not in the source mods folder; marked as missing and skipped",
-    # ---- Qt 主界面（ui/qt_main/）与本轮新增的 Tk 侧文案 ----
+    # ---- Qt 主界面（ui/qt_main/） ----
     "把这份档案里的路径、存档名和三个清单回填到主界面（不会开始迁移）":
         "Fill the main window with this record's paths, world name and the three lists (does not start a migration)",
     "上一次的迁移记录": "the last migration record",
@@ -2672,7 +2863,6 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "{0}任务还在执行,现在退出会中断它,可能导致数据损坏。\n\n确定要退出吗?": "The {0} task is still running. Exiting now interrupts it and may corrupt data.\n\nExit anyway?",
     "{0}任务正在执行,窗口不能直接关闭。\n\n「是」→ 收进系统托盘继续跑\n「否」→ 返回程序": "The {0} task is running, so the window cannot be closed.\n\n\"Yes\" → keep running in the system tray\n\"No\" → go back",
     "无法打开设置: {0}": "Could not open settings: {0}",
-    "主界面实现已更改,重启后生效": "Main window implementation changed; takes effect after a restart",
     "🗑️ 清空": "🗑️ Clear",
     "🔎 检查是否存在": "🔎 Check existence",
     "模组清单 ({0})": "Mods ({0})",
@@ -2765,10 +2955,6 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "浮标大小": "Badge size",
     "每次询问": "Ask every time",
     "关闭窗口时": "When closing the window",
-    "PySide6 主界面(当前)": "PySide6 main window (current)",
-    "经典 Tk 主界面": "Classic Tk main window",
-    "主界面实现": "Main window implementation",
-    "※ 切换主界面实现在下次启动后生效": "※ Switching the main window takes effect after a restart",
     "源:{0}": "Source: {0}",
     "目标:{0}": "Target: {0}",
     "存档:{0}": "Save: {0}",
@@ -2809,6 +2995,18 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "网络延迟浮标:单击看曲线,按住拖动换位置": "Network latency badge: click for the chart, drag to move",
     "{0} 秒前": "{0} s ago",
     "网络延迟": "Network latency",
+    "延迟趋势": "Latency trend",
+    "30 秒": "30 s",
+    "1 分钟": "1 min",
+    "2 分钟": "2 min",
+    "1 次探测": "1 probe",
+    "{0} 次探测": "{0} probes",
+    "平均": "Avg",
+    "峰值": "Peak",
+    "等待探测": "Waiting",
+    "未连通": "Offline",
+    "所选时段内未连通": "No successful connections in this period",
+    "按当前线路测连接耗时，不调用 API，不消耗配额": "Connection time on the active route. No API calls or quota used.",
     "只测 TCP 443 连通耗时,不调用任何 API、不消耗配额": "Measures TCP 443 connect time only; no API calls, no quota used",
     "无数据": "No data",
     "单击看延迟曲线,按住拖动换位置": "Click for the latency chart, drag to move",
@@ -2820,18 +3018,10 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "🧩 差异窗口固定使用 Qt 卡片窗口": "🧩 The difference window always uses the Qt card window",
     "🗂 放大查看窗口固定使用卡片视图": "🗂 Big view always uses the card view",
     "🧩 模组差异窗口固定使用卡片视图": "🧩 The mod difference window always uses the card view",
-    "放大查看：固定使用 Qt 卡片视图": "Big view: always the Qt card view",
-    "主界面用哪个实现（重启后生效）：": "Main window implementation (after restart):",
-    "差异扫描：固定使用 Qt 卡片视图": "Difference scan: always the Qt card view",
-    "两个列表窗口优先使用 Qt 卡片视图，不提供表格 / 卡片切换；PySide6 不可用时才退回经典窗口。": "Both list windows use the Qt card view (no table/card switch); the classic window is used only when PySide6 is unavailable.",
     "⚠ 音效文件不存在": "⚠ Sound file not found",
-    "🧪 下次启动使用 PySide6 主界面": "🧪 The PySide6 main window will be used next launch",
-    "🪟 下次启动使用经典 Tk 主界面": "🪟 The classic Tk main window will be used next launch",
     "🌐 界面语言已改成「{0}」，正在重启…": "🌐 Language changed to \"{0}\"; restarting…",
     "⚠ 音效文件不存在，换个路径或先关掉": "⚠ Sound file not found; choose another path or turn it off",
     "新版目录（目标）写不进去：{0}\n（这个目录需要管理员权限，可以点下面的「以管理员身份重启」，或把整合包放到用户目录下再迁移。）": "Cannot write to the new (target) folder: {0}\n(It needs administrator rights. Click \"Restart as administrator\" below, or move the pack into your user folder and migrate again.)",
-    "🪟 经典 Tk 主界面（当前）": "🪟 Classic Tk main window (current)",
-    "🧪 PySide6 主界面（试验中，需已安装 PySide6）": "🧪 PySide6 main window (experimental; requires PySide6)",
     "正在搜索…": "Searching…",
     "以管理员身份重启被取消，继续用普通权限运行。": "Restart as administrator was cancelled; continuing with normal rights.",
     "(无异常对象)": "(no exception object)",
@@ -2862,6 +3052,9 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "⚠ 目标目录不存在:{0}": "⚠ Target folder does not exist: {0}",
     "⚠ 打不开目标文件夹:{0}": "⚠ Could not open the target folder: {0}",
     # Qt 区块管理
+    "基于 MCA Selector · 原作者 Querz": "Based on MCA Selector by Querz",
+    "在 GitHub 上查看 MCA Selector 原项目（MIT 许可）":
+        "View the original MCA Selector project on GitHub (MIT license)",
     "定位首块": "Find first",
     "将地图移到选区中的第一个区块。": "Center the map on the first selected chunk.",
     "首个区块超出地图定位范围。": "The first chunk is outside the map range.",
@@ -2880,10 +3073,12 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "Skip the surface and draw the blocks below the first air pocket.",
     "地表": "Surface",
     "恢复普通模式和 Y=319，保留视角与选区": "Reset to normal mode at Y=319 and keep the view and selection",
+    "正在绘制地形 · 蓝灰色为已生成区块": "Drawing terrain · Blue-gray shows generated chunks",
     "正在渲染 Y={0} · 淡色为上次地图": "Rendering Y={0} · Faded tiles show the previous map",
     "Y={0} 部分区域加载失败 · 请重新预览": "Y={0} · Some regions failed to load. Preview again.",
     "当前视野无可见方块": "No visible blocks in this view",
     "Y={0} 无可见方块 · 淡色为上次地图 · 点「地表」恢复": "Y={0} · Empty view. Faded map is previous terrain. Click Surface.",
+    "未知错误": "Unknown error",
     "地图局部渲染失败 {0} 次": "Failed to render {0} map tiles.",
     "地图局部渲染失败：{0}": "Map rendering failed. {0}",
     "撤销": "Undo",
@@ -2895,6 +3090,33 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "回到原点": "Origin",
     "工具": "Tools",
     "选区": "Selection",
+    "反转": "Invert selection",
+    "反转选定的区域": "Invert within selected regions",
+    "复制区块": "Copy chunks",
+    "粘贴区块": "Paste chunks",
+    "导出选定的区块": "Export selected chunks",
+    "删除选定的区块": "Delete selected chunks",
+    "从 .csv 导入选区": "Import selection from CSV",
+    "将选定的区块导出为 .csv": "Export selection to CSV",
+    "导出为图片": "Export as image",
+    "清除缓存": "Clear cache",
+    "正在清除当前维度的地图缓存…": "Clearing the map cache for this dimension…",
+    "已清除当前地图缓存，正在重新加载可见区域。": "Map cache cleared. Reloading visible regions.",
+    "筛选条件已改变，地图仍保留原选区。请重新预览。": "The filter changed. Preview again to replace the current selection.",
+    "当前筛选条件未应用，本次只处理地图上的选区。": "The filter has not been applied. Only the selection shown on the map will be used.",
+    "本次只处理地图上的选区。": "Only the selection shown on the map will be used.",
+    "预览中有 {0} 个错误，未写入任何文件。请检查日志后重新预览。":
+        "Preview encountered {0} errors. No files were written. Check the log and preview again.",
+    "当前版本尚未接入区块剪贴板": "The chunk clipboard is not available in this version.",
+    "当前版本尚未接入图片导出": "Image export is not available in this version.",
+    "条件组不能为空": "A filter group cannot be empty.",
+    "只能修改 NBT 数值或字符串": "Only NBT numbers and strings can be edited.",
+    "文件或操作参数已变化，请重新预览。": "Files or options changed. Preview again before writing.",
+    "正在写入存档，请等写入完成后再退出。": "Please wait for the world to finish saving before exiting.",
+    "请重新扫描来源以更新导入选区。": "Scan the source again to update the import selection.",
+    "来源维度路径：{0}": "Source dimension path: {0}",
+    "目标维度路径：{0}": "Target dimension path: {0}",
+    "来源筛选：{0}": "Source filter: {0}",
     "查看": "View",
     "导入区块": "Import chunks",
     "筛选区块": "Filter chunks",
@@ -2974,7 +3196,26 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "等待预览": "No map",
     "左键加选 · 右键取消 · Shift 涂刷 · 中键平移 · 滚轮缩放":
         "Left to add · Right to remove · Shift to paint · Middle to pan · Scroll to zoom",
-    "白色 = 颜色表里没有的模组方块（与 MCA Selector 一致）": "White marks blocks missing from the color table.",
+    "缺少贴图时按同类方块估色。仍无法识别的方块显示为白色。可在「地图配色」导入采色表。":
+        "Missing textures use colors from similar blocks. Unknown blocks appear white. Import a palette under Map colors.",
+    "地图配色": "Map colors",
+    "正在读取方块颜色…": "Reading block colors…",
+    "预览后显示颜色来源": "Preview to see the color source",
+    "导入采色表…": "Import palette…",
+    "关联整合包…": "Link modpack…",
+    "刷新方块颜色": "Refresh block colors",
+    "模组或资源包已变化，请刷新方块颜色或重新预览。": "Mods or resource packs changed. Refresh block colors or preview again.",
+    "恢复自动识别": "Restore automatic detection",
+    "选择客户端导出的采色表": "Select a palette exported by the client",
+    "方块采色表 (*.json)": "Block palette (*.json)",
+    "选择含 mods 或 resourcepacks 的实例目录": "Choose an instance folder with mods or resourcepacks",
+    "采色表无效或无法读取，已保留原配色。": "Invalid or unreadable palette. Current colors kept.",
+    "所选目录没有模组、资源包或采色表，已保留原配色。": "No mods, resource packs or palette found. Current colors kept.",
+    "客户端采色 · {0} 种方块": "Client palette · Blocks ({0})",
+    "已读取采色表 {0}": "Loaded palette {0}",
+    "本地贴图 · {0} 个资源来源": "Local texture sources ({0})",
+    "内置颜色与同类方块估色": "Built-in and estimated colors",
+    "已跳过无法读取的采色表 {0}": "Skipped unreadable palette {0}",
     "当前选区": "Selection",
     "还没有选区": "No chunks selected",
     "把该维度所有已登记区块都选上（忽略表达式）": "Select every recorded chunk in this dimension, ignoring the filter.",
@@ -3036,7 +3277,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "No region/, entities/ or poi/ folder found. Choose a world or dimension.",
     "这个目录就是当前维度，不能作为导入来源；请选择另一个存档或导出的维度目录":
         "The current dimension cannot be its own source. Choose another world or an exported dimension.",
-    "地形已加载 · 共 {0} 个区块（未选中）": "Terrain loaded · {0} chunks, none selected",
+    "共 {0} 个区块（未选中）": "{0} chunks, none selected",
     "加载地图：{0} 个区块 · 不可读 {1} 个 · 坏区域 {2} 个": "Loaded {0} chunks · {1} unreadable · {2} damaged regions",
     "命中 {0} 个区块 · 不可读 {1} 个 · 坏区域 {2} 个": "{0} chunks matched · {1} unreadable · {2} damaged regions",
     "已全选": "Selected all",
@@ -3136,111 +3377,6 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
 }
 
 
-_原键 = "_i18n_原文"          # 挂在控件上的：{属性名: 中文原文}
-_重翻中 = False                # 翻树正在自己改文字：这时包装层别再把英文当原文记
-_自绘刷新 = []                 # [(弱引用, 刷新函数)]：Canvas 自绘控件自己登记
-
-
-def 记原文(控件, 键, 原文):
-    """把"这个控件的这个属性原本是什么中文"记下来，好在切语言时重翻。
-
-    只记中文原文（已经翻过一次的值不要传进来），否则来回切会越翻越歪。
-    """
-    if _重翻中 or not isinstance(原文, str) or not 原文:
-        return
-    try:
-        原们 = getattr(控件, _原键, None)
-        if 原们 is None:
-            原们 = {}
-            setattr(控件, _原键, 原们)
-        原们[键] = 原文
-    except Exception:
-        pass
-
-
-def 注册自绘(控件, 刷新):
-    """Canvas 自绘控件登记一个"重按当前语言画一遍"的回调。"""
-    if 控件 is None or 刷新 is None:
-        return
-    try:
-        _自绘刷新.append((weakref.ref(控件), 刷新))
-    except Exception:
-        pass
-
-
-def 翻树(根):
-    """把整棵控件树的文案按当前语言重刷一遍。返回改了多少处。
-
-    `tr()` 收中文原文，所以这里存/取的都是**原文**，来回切不会累积。
-
-    ⚠ 关键一步：中文模式**不装包装层**（零成本路径），所以那时候造的控件身上没有
-      原文。第一次切到英文时，控件上显示的那串**就是**中文原文 —— 就地记下来，
-      再照着翻。否则整棵树都是"查不到原文、无从翻起"（第一版就是这样，改了 0 处）。
-    """
-    global _重翻中
-    改 = 0
-
-    def 走(w):
-        nonlocal 改
-        原们 = getattr(w, _原键, None)
-        if 原们 is None:
-            原们 = {}
-            for 键 in ("text", "title"):
-                try:
-                    现 = w.title() if 键 == "title" else w.cget(键)
-                except Exception:
-                    continue
-                if isinstance(现, str) and 现.strip():
-                    原们[键] = 现
-            if 原们:
-                try:
-                    setattr(w, _原键, 原们)
-                except Exception:
-                    原们 = {}
-        for 键, 原 in list(原们.items()):
-            try:
-                if 键 == "title":
-                    if w.title() != tr(原):
-                        w.title(tr(原))
-                        改 += 1
-                else:
-                    if w.cget(键) != tr(原):
-                        w.configure(**{键: tr(原)})
-                        改 += 1
-            except Exception:
-                pass
-        try:
-            子们 = w.winfo_children()
-        except Exception:
-            子们 = []
-        for c in 子们:
-            走(c)
-
-    _重翻中 = True
-    try:
-        走(根)
-    except Exception:
-        pass
-    finally:
-        _重翻中 = False
-    return 改
-
-
-def 翻自绘():
-    """重画所有登记过的自绘控件（页签、渐变按钮、开关、分段…）。"""
-    活 = []
-    for 弱, 刷新 in _自绘刷新:
-        控件 = 弱()
-        if 控件 is None:
-            continue
-        活.append((弱, 刷新))
-        try:
-            刷新()
-        except Exception:
-            pass
-    _自绘刷新[:] = 活
-
-
 def language():
     """当前语言（`zh` / `en`）。启动时读一次就缓存下来。"""
     global _语言
@@ -3258,44 +3394,32 @@ def language():
 
 
 def 单实例错误(error):
-    """单实例检查发生在选定 GUI 后端和安装翻译钩子之前。"""
+    """单实例检查发生在加载 Qt 和安装翻译钩子之前。"""
     模板 = "无法检查迁移工具是否已打开。为避免重复运行，本次启动已停止。\n\n{0}"
     return (表[模板] if language() == EN else 模板).format(error)
 
 
-def active():
-    """翻译层在**本进程**里生效了吗（= install()/install_qt() 装过）。
+def 主界面启动错误(error, *, frozen=False):
+    """加载 Qt 之前就可能失败，不能依赖窗口或已安装的翻译钩子。"""
+    title = "主界面启动失败。"
+    if frozen:
+        hint = "请确认程序已完整解压，并保留全部运行组件。"
+    elif isinstance(error, ImportError):
+        hint = "请用当前 Python 安装完整依赖：python -m pip install -r requirements.txt"
+    else:
+        hint = "请查看配置目录中的 .minecraft_migrate_clicks.log 了解详情。"
+    if language() == EN:
+        title, hint = 表[title], 表[hint]
+    return f"{title}\n{hint}\n\n{error}"
 
-    ⚠ 需要按语言分支的代码（比如下载量单位：中文 万/亿、英文 k/M）必须看这个，
-    **不能只看 language()** —— 否则用户把界面切成英文之后，那些本来断言中文格式的
-    验证脚本会被带着走（真踩过：验证联网搜索卡片.py 挂在 ⬇231.7M 上）。
-    跟着 install() 走就等于：真实程序里按用户语言来，测试/工具进程里一律中文。
-    """
+
+def active():
+    """英文翻译层是否已由本进程显式激活。"""
     return _激活
 
 
-def set_language(值):
-    """改语言（内存 + 立刻重装包装层）。**界面已经建好的部分不会变**，要重启才看得到。"""
-    global _语言
-    值 = str(值 or "").strip().lower()
-    _语言 = 值 if 值 in (ZH, EN) else ZH
-    uninstall()
-    install()
-    重翻全部()
-    return _语言
-
-
 def tr(文本):
-    """查表翻译；查不到就原样返回（中文）。
-
-    ⚠ **只有 install() 过的进程才翻译**。这条不只是省一次查表：
-    `_dctest` 里一百多个验证脚本是**直接 import ui.main_window** 建界面的（不走 app.py，
-    也就不调 install()），它们断言的是中文文案。如果这里改成"看配置里的语言"，那么
-    用户一旦把语言设成英文，整个测试套件就会莫名其妙地挂 —— 所以语言状态由
-    `install()` 明确决定，没装就是中文。
-
-    非字符串（None、数字、控件…）原样返回 —— 这些入口什么都可能接到。
-    """
+    """激活翻译后查表；否则或未命中时原样返回。"""
     if not isinstance(文本, str) or not 文本:
         return 文本
     if not _激活:
@@ -3341,101 +3465,6 @@ def trp(模板, *值):
 
 
 # ------------------------------------------------------------------ 包装层
-def _包构造器(cls, 属性们=("text",), 位置们=(), 变换=None):
-    """把某个控件的构造器包一层：指定参数先过 tr()。
-
-    · `属性们`：按**关键字**传的那些（`tk.Label(text=...)`）；
-    · `位置们`：按**位置**传的那些 —— 自家控件的 `SwitchRow(parent, theme, title, ...)`、
-      `SegmentedControl(parent, theme, options, ...)` 都是位置传的，只包关键字会漏掉它们
-      （第一版就漏了：开关标题、分段选项全是位置参数）；
-    · `变换`：{参数名/下标: 处理函数}，给"参数是列表"的那种用（options=[...]）；
-    · 另外兜住 tkinter 的 `Label(master, {"text": "..."})` 写法。
-
-    ⚠ 只能包**类**。函数式工厂（`create_gradient_button`）包模块属性没用 —— 别处早就
-    `from ... import` 拿走了原函数，那种得直接改函数本体（见 utils/helpers.py）。
-    """
-    原 = cls.__init__
-    if getattr(原, "_i18n_已包", False):
-        return
-    变换 = 变换 or {}
-
-    def 新(self, *a, **kw):
-        a = list(a)
-        for i in 位置们:                              # 位置传的：记不了键名，只翻
-            if len(a) > i:
-                a[i] = 变换.get(i, tr)(a[i])
-        for i, x in enumerate(a):                 # tkinter 允许把选项打包成一个 dict
-            if isinstance(x, dict) and any(k in x for k in 属性们):
-                for k in 属性们:
-                    if k in x:
-                        记原文(self, k, x[k])
-                a[i] = {k: (变换.get(k, tr)(v) if k in 属性们 else v)
-                        for k, v in x.items()}
-        for k in 属性们:
-            if k in kw:
-                记原文(self, k, kw[k])
-                kw[k] = 变换.get(k, tr)(kw[k])
-        原(self, *a, **kw)
-
-    新._i18n_已包 = True
-    _原件.append((cls, "__init__", 原))
-    cls.__init__ = 新
-
-
-def _包方法(cls, 名字, 参数们=(), 变换=None):
-    """把某个方法的指定（位置索引或关键字名）参数过一遍 tr()。"""
-    原 = getattr(cls, 名字, None)
-    if 原 is None or getattr(原, "_i18n_已包", False):
-        return
-    变换 = 变换 or {}
-
-    位置键 = {i: k for i, k in ((0, "title"),)} if cls is tk.Wm else {}
-
-    def 新(self, *a, **kw):
-        a = list(a)
-        for i in 参数们:
-            if isinstance(i, int) and len(a) > i:
-                处理 = 变换.get(i, tr)
-                记原文(self, 位置键.get(i, "text"), a[i])
-                a[i] = 处理(a[i])
-        for k in [x for x in 参数们 if isinstance(x, str)]:
-            if k in kw:
-                记原文(self, k, kw[k])
-                kw[k] = 变换.get(k, tr)(kw[k])
-        # ⚠ 必须把原方法的返回值传出去：page() / heading() 之类是有返回值的，
-        # 少了这个 return，调用方拿到 None 会当场炸（踩过一次）
-        return 原(self, *a, **kw)
-
-    新._i18n_已包 = True
-    _原件.append((cls, 名字, 原))
-    setattr(cls, 名字, 新)
-
-
-def _包消息框():
-    for 名 in ("showinfo", "showwarning", "showerror", "askyesno", "askokcancel",
-               "askquestion", "askretrycancel", "askyesnocancel"):
-        原 = getattr(messagebox, 名, None)
-        if 原 is None or getattr(原, "_i18n_已包", False):
-            continue
-
-        def 造(原函数):
-            def 新(*a, **kw):
-                a = list(a)
-                for i in (0, 1):                      # (title, message)
-                    if len(a) > i:
-                        a[i] = tr(a[i])
-                for k in ("title", "message"):
-                    if k in kw:
-                        kw[k] = tr(kw[k])
-                return 原函数(*a, **kw)
-            新._i18n_已包 = True
-            return 新
-
-        包过 = 造(原)
-        _原件.append((messagebox, 名, 原))
-        setattr(messagebox, 名, 包过)
-
-
 def _翻选项(选项):
     """把 [标签] / [(值, 文案)] / [(值, 标题, 说明)] / [(文本, 色键)] 几种形状都翻一遍。"""
     if not isinstance(选项, (list, tuple)):
@@ -3451,81 +3480,8 @@ def _翻选项(选项):
     return 出
 
 
-def _包自家控件():
-    """自家那几个自绘控件：文案在构造器里落下，同样在入口处翻。
-
-    ⚠ 这里只包**类**。函数式的 `create_gradient_button` 包不了 —— 别的模块早就
-    `from utils.helpers import create_gradient_button` 拿走了原函数，改模块属性对它无效；
-    那个是在函数本体里调 tr() 的（见 utils/helpers.py）。
-    """
-    try:
-        from utils import helpers as H
-    except Exception:
-        return
-    _包构造器(H.SwitchRow, ("title", "desc", "warn_desc"), (2, 3))
-    _包构造器(H.OptionCards, ("options",), (2,), {"options": _翻选项, 2: _翻选项})
-    _包构造器(H.DataText, ("parts",), (2,), {"parts": _翻选项, 2: _翻选项})
-    _包构造器(H.SegmentedControl, ("options",), (2,), {"options": _翻选项, 2: _翻选项})
-    # ⚠ "后改文案"的入口也要包：SwitchRow 的文字是**自绘**的（存在 _title/_desc 里，
-    # 不走 tk 的 text=），只包构造器的话，set_text() 一改就又是中文原文。
-    # （用户抓到的就是这条：主界面编辑开关的说明文字）
-    _包方法(H.SwitchRow, "set_text", ("title", "desc"))
-    _包方法(H.DataText, "set", (1,))                       # set(index, text)
-    _包方法(H.DataText, "set_all", (0,), {0: _翻选项})      # set_all([(文本, 色键), …])
-
-
-def 重翻全部():
-    """按当前语言把已建的界面重刷一遍（切语言时调）。"""
-    装 = install()
-    if not 装:
-        uninstall()
-    return 翻自绘()
-
-
-def install():
-    """按当前语言决定要不要装包装层。**中文（默认）时什么都不做。**"""
-    global _已装, _激活
-    if language() == ZH:
-        return False
-    _激活 = True                     # tr() 从这里开始生效
-    if _已装:
-        return True
-    # Tk 原生控件
-    for cls in (tk.Label, tk.Button, tk.LabelFrame, tk.Checkbutton, tk.Radiobutton,
-                tk.Message, tk.Menubutton):
-        _包构造器(cls, ("text",))
-    for cls in (ttk.Label, ttk.Button, ttk.Checkbutton, ttk.Radiobutton, ttk.LabelFrame):
-        _包构造器(cls, ("text",))
-    _包方法(tk.Wm, "title", (0,))                 # 窗口标题
-    _包方法(tk.Wm, "wm_title", (0,))
-    for 名 in ("add_command", "add_cascade", "add_checkbutton", "add_radiobutton"):
-        _包方法(tk.Menu, 名, ("label",))
-    # `lbl.configure(text=...)` / `lbl.config(text=...)`：文案**后改**的那些走这条路
-    # （比如设置页的状态行），不包就只能翻到构造时那一次。
-    _包方法(tk.Misc, "configure", ("text",))
-    _包方法(tk.Misc, "config", ("text",))
-    _包方法(ttk.Notebook, "add", ("text",))
-    _包方法(ttk.Treeview, "heading", ("text",))
-    # 树的行文字也走语言层：`insert(..., text=…, values=(…,))` / `item(iid, text=…)`。
-    # 树里装的多半是数据（文件名/数字），但设置页那棵"按钮列表"整棵是界面文案，
-    # values 还是 ("☑ 显示",) 这种状态词 —— 只包 heading 不够（用户报过这页）。
-    _包方法(ttk.Treeview, "insert", ("text", "values"), {"values": _翻选项})
-    _包方法(ttk.Treeview, "item", ("text", "values"), {"values": _翻选项})
-    _包消息框()
-    _包自家控件()
-    # 自绘页签栏：page() 既用来建页也用来查页，两侧都过 tr()，键仍然一致
-    try:
-        from ui.rounded_tabs import RoundedTabs
-        _包方法(RoundedTabs, "page", (0,))
-        _包方法(RoundedTabs, "set_label", (1,))
-    except Exception:
-        pass
-    _已装 = True
-    return True
-
-
 def _包Qt方法(cls, 名字, 位置们=(), 属性们=(), 变换=None, 静态=False):
-    """给 PySide6 的类方法 / 静态方法包一层（和 Tk 那套同一个思路）。
+    """给 PySide6 的类方法 / 静态方法包一层。
 
     实测 shiboken 生成的 Qt 类**可以**这么改（不像 CPython 内建类型那样只读），
     所以 Qt 侧也不用去改几百个调用点，照样在入口查表。
@@ -3560,11 +3516,7 @@ def _包Qt方法(cls, 名字, 位置们=(), 属性们=(), 变换=None, 静态=Fa
 
 
 def _包Qt控件():
-    """Qt 控件：文案同样在入口翻。
-
-    ⚠ 只在 **Qt 子进程**里调（ui/qt_host.py）—— 主进程一行 Qt 都不许跑（那套 GIL 致命
-    错误见 ui/qt_host.py 顶部说明）。所以 import PySide6 写在函数里、由子进程触发。
-    """
+    """安装 Qt 控件入口的翻译包装。"""
     try:
         from PySide6 import QtGui, QtWidgets
     except Exception:
@@ -3605,12 +3557,7 @@ def _包Qt控件():
 
 
 def set_language_qt(值):
-    """Qt 进程用的改语言：只改内存里的语言值，**不走 install()**。
-
-    `set_language()` 会顺手 uninstall()+install()+重翻全部() —— 那一套包的是 Tk 控件
-    构造器，在纯 Qt 进程（Qt 主界面）里跑就等于往 Qt 进程里塞 Tk 钩子。Qt 进程改完
-    语言后自己调 install_qt()。已建好的 Qt 界面不会当场变，重启后生效。
-    """
+    """仅修改内存中的语言。Qt 入口和运行时切换都需随后调用 install_qt。"""
     global _语言
     值 = str(值 or "").strip().lower()
     _语言 = 值 if 值 in (ZH, EN) else ZH
@@ -3618,9 +3565,11 @@ def set_language_qt(值):
 
 
 def install_qt():
-    """Qt 子进程用：只**激活翻译** + 包 Qt 控件，不碰 Tk（子进程里没有 Tk，也不许有）。"""
+    """按当前语言激活翻译，重复调用不重复包装。"""
     global _激活, _已装Qt
     if language() == ZH:
+        if _激活 or _已装Qt:
+            uninstall()
         return False
     _激活 = True
     if _已装Qt:
@@ -3630,15 +3579,14 @@ def install_qt():
 
 
 def uninstall():
-    """还原（验证脚本要来回切语言时用）。"""
-    global _已装, _已装Qt, _激活
+    """切回中文，恢复 Qt 原始方法，避免重复包装。"""
+    global _已装Qt, _激活
     for 对象, 名字, 原 in reversed(_原件):
         try:
             setattr(对象, 名字, 原)
         except Exception:
             pass
     _原件.clear()
-    _已装 = False
     _已装Qt = False
     _激活 = False
 

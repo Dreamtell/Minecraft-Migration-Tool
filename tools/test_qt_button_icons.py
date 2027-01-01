@@ -170,6 +170,80 @@ class ButtonIconTests(unittest.TestCase):
         self.assertEqual(calls, ["🔔 12"])
         self.assertEqual(btn.text(), "↑ 上移")
 
+    def test_settings_arrow_only_updates_its_hit_box_and_stops_on_scroll(self):
+        from ui.qt_main.settings import _BtnTree
+        from utils.theme import LIGHT_THEME
+        tree = _BtnTree()
+        tree.set_theme(LIGHT_THEME)
+        tree.setFixedSize(460, 180)
+        group = QtWidgets.QTreeWidgetItem(tree, ["group"])
+        for i in range(20):
+            QtWidgets.QTreeWidgetItem(group, [str(i)])
+        group.setExpanded(True)
+        self.show(tree)
+        viewport = tree.viewport()
+        area = tree._actions(group.child(0))[1]
+        pos = QtCore.QPointF(area.center())
+        app.sendEvent(viewport, QtGui.QMouseEvent(QtCore.QEvent.MouseMove, pos, pos,
+                      QtCore.Qt.NoButton, QtCore.Qt.NoButton, QtCore.Qt.NoModifier))
+        viewport.grab()
+        clock = self.win._button_icon_clock
+        self.assertEqual(clock.targets[viewport], area)
+        tree.hide()
+        tree.show()
+        viewport.grab()
+        self.assertIsNone(tree._hover)
+        self.assertFalse(clock.isActive())
+        app.sendEvent(viewport, QtGui.QMouseEvent(QtCore.QEvent.MouseMove, pos, pos,
+                      QtCore.Qt.NoButton, QtCore.Qt.NoButton, QtCore.Qt.NoModifier))
+        viewport.grab()
+        self.assertTrue(clock.isActive())
+        tree.verticalScrollBar().setValue(20)
+        self.assertNotIn(viewport, clock.targets)
+        self.assertFalse(clock.isActive())
+
+    def test_toast_close_only_moves_under_the_pointer(self):
+        from ui.qt_main.toast import ToastHost
+        from utils.theme import LIGHT_THEME
+        self.show()
+        host = ToastHost(self.win, LIGHT_THEME)
+        card = host.show("消息", sticky=True)
+        for pos, active in ((card._close_rect().center(), True), (QtCore.QPointF(35, 10), False),
+                            (card._close_rect().center(), True)):
+            app.sendEvent(card, QtGui.QMouseEvent(QtCore.QEvent.MouseMove, pos, pos,
+                          QtCore.Qt.NoButton, QtCore.Qt.NoButton, QtCore.Qt.NoModifier))
+            card.grab()
+            self.assertEqual(card in self.win._button_icon_clock.targets, active)
+            self.assertEqual(self.win._button_icon_clock.isActive(), active)
+        card.hide()
+        card.show()
+        card.grab()
+        self.assertFalse(self.win._button_icon_clock.isActive())
+        host.clear()
+
+    def test_precheck_close_preserves_confirmation_keys(self):
+        from PySide6.QtTest import QTest
+        from ui.qt_main import precheck
+        from utils.theme import LIGHT_THEME
+        for key, expected in ((None, False), (QtCore.Qt.Key_Return, True), (QtCore.Qt.Key_Escape, False)):
+            dlg = precheck._Card(self.win, precheck.配色(LIGHT_THEME), "检查",
+                                 按钮=[("确定", True, True), ("取消", False, False)])
+            dlg._last_value = lambda: False
+            dlg.setAttribute(QtCore.Qt.WA_DontShowOnScreen)
+            dlg.show()
+            close = dlg.findChild(icons.IconToolButton)
+            self.assertEqual(close.focusPolicy(), QtCore.Qt.NoFocus)
+            if key is None:
+                close.setAttribute(QtCore.Qt.WA_UnderMouse)
+                close.grab()
+                self.assertTrue(dlg._button_icon_clock.isActive())
+                QTest.mouseClick(close, QtCore.Qt.LeftButton)
+            else:
+                QTest.keyClick(dlg, key)
+            self.assertIs(dlg.value(), expected)
+            dlg.hide()
+            dlg.deleteLater()
+
     def test_card_buttons_only_schedule_the_hovered_action_area(self):
         from ui.qt_big_view import QtBigView
         from utils.theme import DARK_THEME
@@ -254,8 +328,12 @@ class ButtonIconTests(unittest.TestCase):
     def test_icons_are_not_static_and_fallback_survives_fractional_scaling(self):
         self.assertEqual(icons.split("🗑️ Clear list"), ("🗑", "Clear list"))
         self.assertEqual(icons.split("options.txt"), ("", "options.txt"))
+        self.assertEqual(icons.split("× 12"), ("", "× 12"))
+        for text in ("×", "‹", "›"):
+            self.assertEqual(icons.split(text), (text, ""))
         for glyph in ("📂", "📋", "🗑", "➕", "🔎", "🩺", "⚙", "moon", "sun",
-                      "📥", "📄", "📍", "🚀", "🔔", "📌", "←", "🌐", "⏳", "⤡", "－"):
+                      "📥", "📄", "📍", "🚀", "🔔", "📌", "←", "🌐", "⏳", "⤡", "－",
+                      "×", "✕", "‹", "›", "↩"):
             with self.subTest(glyph=glyph):
                 frames = set()
                 for frame in (0, 18, 36, 54):

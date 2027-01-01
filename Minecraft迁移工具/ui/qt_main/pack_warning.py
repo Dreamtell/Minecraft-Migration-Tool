@@ -22,6 +22,8 @@ if _QT_DIR.is_dir() and str(_QT_DIR) not in sys.path:
 from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
 from ui.qt_win import fit_window
+from ui.qt_main.dialog_style import apply_button_styles, set_button_kind, theme_for
+from ui.qt_main.smooth import SmoothLogText
 from utils.i18n import tr, trp  # noqa: E402
 
 # 文案原文与 Tk 版 ui/pack_warning.py 逐字一致（i18n 表里已有这些词条）
@@ -70,6 +72,8 @@ def palette(dark):
 class _LinkLabel(QtWidgets.QLabel):
     """下划线小链接（点击发 clicked 信号，悬停换底色）。"""
 
+    _hover_accent = True
+
     clicked = QtCore.Signal()
 
     def __init__(self, text, color, hover_bg, bg, parent=None):
@@ -108,6 +112,9 @@ class PackWarningBar(QtWidgets.QFrame):
         self._collapsed = bool(collapsed)
         self._dialog = None
         self._copied = False
+        self._copy_timer = QtCore.QTimer(self)
+        self._copy_timer.setSingleShot(True)
+        self._copy_timer.timeout.connect(lambda: self._set_copied(False))
         self.setObjectName("packWarningBar")
         self._build()
         self._apply_colors()
@@ -169,80 +176,95 @@ class PackWarningBar(QtWidgets.QFrame):
         except Exception:
             source = target = ""
         QtWidgets.QApplication.clipboard().setText(build_prompt(source, target))
-        self._flash_copied()
+        self._set_copied(True)
+        self._copy_timer.start(1600)
 
-    def _flash_copied(self):
-        lbl = self._copy_label
-        if lbl is None:
-            return
+    def _set_copied(self, copied):
+        self._copied = copied
+        text = tr("已复制 ✓") if copied else tr("复制 AI 提示词")
+        self._copy_label.setText(text)
         c = palette(self._dark)
-        lbl.setText(tr("已复制 ✓"))
-        self._copied = True
-        lbl.set_colors(c["edge"], c["hover"], c["bg"])
+        self._copy_label.set_colors(c["edge" if copied else "main"], c["hover"], c["bg"])
+        if self._dialog is not None:
+            self._dialog.copy_btn.setText(text)
 
-        def restore():
-            try:
-                lbl.setText(tr("复制 AI 提示词"))
-                self._copied = False
-                colors = palette(self._dark)
-                lbl.set_colors(colors["main"], colors["hover"], colors["bg"])
-            except RuntimeError:        # 窗口已经关闭
-                pass
-        QtCore.QTimer.singleShot(1600, restore)
-
-    # ---------- 完整说明弹窗 ----------
     def open_dialog(self):
         if self._dialog is not None:
-            try:
-                self._dialog.raise_()
-                self._dialog.activateWindow()
-                return
-            except RuntimeError:
-                self._dialog = None
-        c = palette(self._dark)
-        dlg = QtWidgets.QDialog(self.window())
-        dlg.setWindowTitle(tr("整合包更新提醒"))
-        fit_window(dlg, 520, 280, 640, 380)
-        v = QtWidgets.QVBoxLayout(dlg)
+            self._dialog.show()
+            self._dialog.raise_()
+            self._dialog.activateWindow()
+            return
+        self._dialog = _PackDialog(self)
+        self._dialog.finished.connect(self._dialog_finished)
+        self._dialog.show()
+
+    def _dialog_finished(self):
+        self._dialog = None
+
+
+class _PackDialog(QtWidgets.QDialog):
+    """固定操作区，正文在小窗口中可以独立滚动。"""
+
+    def __init__(self, bar):
+        super().__init__(bar.window())
+        self.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        self.setWindowTitle(tr("整合包更新提醒"))
+        fit_window(self, 500, 280, 610, 360, bar.screen())
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(12)
         head = QtWidgets.QFrame()
-        hrow = QtWidgets.QHBoxLayout(head)
+        head.setObjectName("noticeHeader")
+        row = QtWidgets.QHBoxLayout(head)
+        row.setContentsMargins(16, 12, 16, 12)
+        row.setSpacing(14)
         icon = QtWidgets.QLabel("⚠")
-        hrow.addWidget(icon)
-        col = QtWidgets.QVBoxLayout()
-        title = QtWidgets.QLabel(tr("整合包更新提醒"))
-        sub = QtWidgets.QLabel(tr("这条提醒不能关闭，只能收起成一个 ⚠ 图标"))
+        icon.setObjectName("noticeIcon")
+        row.addWidget(icon)
+        caption = QtWidgets.QVBoxLayout()
+        caption.setSpacing(3)
+        title = QtWidgets.QLabel(self.windowTitle())
+        title.setStyleSheet("font-size: 17px; font-weight: bold;")
+        caption.addWidget(title)
+        subtitle = QtWidgets.QLabel(tr("迁移前，请对照整合包更新日志检查移除和替换的模组。"))
+        subtitle.setWordWrap(True)
+        caption.addWidget(subtitle)
+        row.addLayout(caption, 1)
+        root.addWidget(head)
 
-        def apply_colors(colors):
-            head.setStyleSheet("QFrame { background: %s; border: 1px solid %s; }"
-                               % (colors["bg"], colors["edge"]))
-            icon.setStyleSheet("color: %s; font-size: 18pt; border: none;" % colors["icon"])
-            title.setStyleSheet("color: %s; font-weight: bold; font-size: 11pt; border: none;"
-                                % colors["text"])
-            sub.setStyleSheet("color: %s; font-size: 8pt; border: none;" % colors["weak"])
+        body = SmoothLogText()
+        body.setReadOnly(True)
+        body.setUndoRedoEnabled(False)
+        body.setPlainText(tr(FULL_TEXT))
+        root.addWidget(body, 1)
 
-        dlg.apply_colors = apply_colors
-        apply_colors(c)
-        col.addWidget(title)
-        col.addWidget(sub)
-        hrow.addLayout(col, 1)
-        v.addWidget(head)
-        body = QtWidgets.QLabel(tr(FULL_TEXT))
-        body.setWordWrap(True)
-        v.addWidget(body)
-        btns = QtWidgets.QHBoxLayout()
-        copy_btn = QtWidgets.QPushButton(tr("复制 AI 提示词"))
-        copy_btn.clicked.connect(self.copy_prompt)
-        btns.addWidget(copy_btn)
-        if self._collapsed:
+        actions = QtWidgets.QHBoxLayout()
+        actions.setSpacing(10)
+        self.copy_btn = QtWidgets.QPushButton(bar._copy_label.text())
+        self.copy_btn.setMinimumWidth(self.copy_btn.fontMetrics().horizontalAdvance(tr("复制 AI 提示词")) + 28)
+        self.copy_btn.clicked.connect(bar.copy_prompt)
+        actions.addWidget(self.copy_btn)
+        if bar.is_collapsed():
             expand = QtWidgets.QPushButton(tr("展开成横幅"))
-            expand.clicked.connect(lambda: (dlg.close(), self.set_collapsed(False)))
-            btns.addWidget(expand)
-        btns.addStretch()
-        close = QtWidgets.QPushButton(tr("关闭"))
-        close.clicked.connect(dlg.close)
-        btns.addWidget(close)
-        v.addLayout(btns)
-        dlg.finished.connect(lambda *_: setattr(self, "_dialog", None))
-        self._dialog = dlg
-        dlg.setAttribute(QtCore.Qt.WA_DeleteOnClose, True)
-        dlg.show()
+            expand.clicked.connect(self.close)
+            expand.clicked.connect(lambda: bar.set_collapsed(False))
+            actions.addWidget(expand)
+        actions.addStretch()
+        close = QtWidgets.QPushButton(tr("关闭窗口"))
+        close.clicked.connect(self.close)
+        actions.addWidget(close)
+        root.addLayout(actions)
+        for btn in self.findChildren(QtWidgets.QPushButton):
+            btn.setAutoDefault(False)
+            set_button_kind(btn, "neutral" if btn is self.copy_btn else "tool")
+        self.apply_colors(palette(bar._dark))
+
+    def apply_colors(self, colors):
+        theme = theme_for(self)
+        apply_button_styles(self, theme)
+        self.setStyleSheet(self.styleSheet() + """
+            QFrame#noticeHeader { background: %(bg)s; border-radius: 12px; }
+            QFrame#noticeHeader QLabel { background: transparent; color: %(text)s; }
+            QLabel#noticeIcon { font-size: 24px; color: %(icon)s; }
+            QTextEdit { border: none; background: transparent; color: %(ink)s; }
+        """ % dict(colors, ink=theme["fg"]))

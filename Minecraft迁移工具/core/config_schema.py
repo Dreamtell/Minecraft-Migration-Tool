@@ -1,89 +1,8 @@
-# core/config_schema.py
-"""配置键的唯一真理源。
+"""Qt 配置键的写入边界，配合 tools/test_config_schema.py 逐项检查。
 
-背景
-----
-``~/.minecraft_migrate_config.json`` 被两套主界面同时读写：
-
-- Tk（``ui/main_window.py::MigrationGUI.save_config``）把 55 个键**整份重建**
-  后覆盖写盘 —— 没写进那份字典的键会被从磁盘上删掉。
-- Qt（``ui/qt_main/window.py::QtMainWindow.save_config``）原先以启动时的
-  ``self.config`` 快照为底整份回写 —— 启动之后用户在外部手改过配置（比如
-  手删一个键），下一次保存就把旧快照盖回去，删掉的键「复活」。
-
-两边的键表各自手写，谁也不知道另一侧加了什么。这个模块把它们集中一处，
-并由 ``tools/test_config_schema.py`` 用 ``ast`` 直接解析两份 ``save_config``
-的字典字面量来核对：漏登记、多登记都会让测试变红。
-
-新增设置项
-----------
-1. 在对应的键表里登记；
-2. 两侧都要能改的键，除了登记在这里，**必须**同时出现在 Tk 的
-   ``save_config`` 字面量里 —— 否则用户在 Tk 里改任意设置都会把它从磁盘抹掉；
-3. 跑 ``python tools/test_config_schema.py``。
+主窗口仅回写自己管理的键；独立保存的值、已退役开关和未知字段保留磁盘原值。
+新增设置需在对应键组登记，并在窗口保存或应用设置的路径上更新。
 """
-
-# Tk 的 `save_config` 写入的全部键，顺序与源码字面量一致。
-# 这份是「不丢键」的基准：Tk 保存时整份重建，不在这张表里的键会从磁盘消失。
-TK_SAVE_KEYS = frozenset({
-    "source",
-    "target",
-    "world",
-    "dry_run",
-    "overwrite",
-    "start_btn_feel",
-    "fx_level",
-    "ui_gpu",
-    "confirm_migrate",
-    "theme",
-    "theme_accent",
-    "language",
-    "mod_list",
-    "config_list",
-    "extra_list",
-    "extra_conflict",
-    "edit_enabled",
-    "blank_exit_edit",
-    "msg_click_outside_close",
-    "close_action",
-    "splash",
-    "sfx_on",
-    "sfx_hover",
-    "sfx_press",
-    "silent_background",
-    "buttons_hidden",
-    "button_order",
-    "rename_migrated_mods",
-    "rename_marker",
-    "online_tags",
-    "lock_mode",
-    "lock_wait_key",
-    "rollback_parts",
-    "rollback_parts_remember",
-    "big_view_backend",
-    "diff_backend",
-    "main_window_backend",
-    "main_bg_image",
-    "main_bg_offset",
-    "qt_enabled",
-    "big_view_view",
-    "diff_view",
-    "double_click_sec",
-    "double_click_auto",
-    "net_float_on",
-    "net_float_x",
-    "net_float_y",
-    "net_float_size",
-    "history_limit",
-    "start_countdown",
-    "list_tab",
-    "pack_warning_collapsed",
-    "toast_on",
-    "scroll_speed",
-    "float_edge_fx",
-    "net_float_shadow",
-    "net_float_dock",
-})
 
 # Qt 的 `save_config` 里 `config.update({...})` 直接写下的键（从控件现读的那批）。
 QT_RENDERED_KEYS = frozenset({
@@ -128,7 +47,7 @@ QT_MEMORY_KEYS = frozenset({
     # 回滚对话框的「记住我的选择」：ui/qt_main/history.py:149 直接写
     # window.config，在 Qt 侧的唯一落盘时机就是 save_config。
     "rollback_parts_remember",
-    "main_window_backend",
+    "card_matching",
     "history_limit",
     "net_float_on",
     "net_float_size",
@@ -143,13 +62,17 @@ QT_MEMORY_KEYS = frozenset({
 # Qt 这一侧允许写的键 = 控件现读 + 内存改动。
 QT_WRITE_KEYS = QT_RENDERED_KEYS | QT_MEMORY_KEYS
 
-# 一次性迁移标记：合并进清单后就该消失，两侧谁都不再写它。
-# 它既不属于 Tk 的常规键表，也不属于 Qt 的写盘范围 —— 各自的迁移代码用
-# ``save_raw_config({"extra_defaults": []})`` 直接收尾。
-DROPPABLE = frozenset({"extra_defaults"})
+# 浮标位置和主窗口背景在操作时独立落盘，不能被启动快照回写。
+DIRECT_WRITE_KEYS = frozenset({"net_float_x", "net_float_y", "main_bg_image", "main_bg_offset"})
 
-# 配置文件的完整键空间。
-ALL_KEYS = TK_SAVE_KEYS | QT_WRITE_KEYS | DROPPABLE
+# 兼容历史配置。引擎选择等旧字段不再影响启动，也不主动删除。
+LEGACY_KEYS = frozenset({
+    "main_window_backend", "big_view_backend", "diff_backend", "qt_enabled",
+    "big_view_view", "diff_view", "lock_mode", "lock_wait_key",
+    "double_click_auto", "double_click_sec",
+})
+DROPPABLE = frozenset({"extra_defaults"})
+ALL_KEYS = QT_WRITE_KEYS | DIRECT_WRITE_KEYS | LEGACY_KEYS | DROPPABLE
 
 
 def normalize_ui_gpu(value):
@@ -185,25 +108,13 @@ def qt_write_plan(snapshot, rendered):
     return plan
 
 
-def check_invariants(tk=None, qt=None, droppable=None):
-    """检查键表契约，返回问题列表（空列表 = 契约成立）。
-
-    三个参数只为测试注入假键表；正常调用不传。
-    """
-    tk = TK_SAVE_KEYS if tk is None else frozenset(tk)
-    qt = QT_WRITE_KEYS if qt is None else frozenset(qt)
-    droppable = DROPPABLE if droppable is None else frozenset(droppable)
-
+def check_invariants():
+    """每个键只允许一种写入策略。"""
+    seen = set()
     problems = []
-    if not (tk | qt | droppable):
-        problems.append("键表全空")
-    overlap = droppable & (tk | qt)
-    if overlap:
-        problems.append(
-            f"一次性迁移标记不该同时是常规键：{sorted(overlap)}")
-    lost = qt - tk - droppable
-    if lost:
-        problems.append(
-            f"Qt 会写、但 Tk 的 save_config 不写也不是遗留键：{sorted(lost)}"
-            f" —— 用户回 Tk 改任意一项设置就会把它们抹掉")
+    for keys in (QT_RENDERED_KEYS, QT_MEMORY_KEYS, DIRECT_WRITE_KEYS, LEGACY_KEYS, DROPPABLE):
+        overlap = seen.intersection(keys)
+        if overlap:
+            problems.append(f"配置键有多个写入策略：{sorted(overlap)}")
+        seen.update(keys)
     return problems

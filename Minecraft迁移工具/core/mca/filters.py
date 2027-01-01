@@ -1,8 +1,8 @@
 # core/mca/filters.py
 """区块过滤表达式：解析、求值、按表达式挑区块。
 
-语法照 MCA Selector 的 FilterParser，不引入优先级（没有 and 高于 or 的说法），
-按从左到右求值，加括号才改变顺序：
+语法参照 MCA Selector 的 FilterParser。AND 优先于 OR，括号可改变求值顺序。
+每组至少包含一个条件。
 
     DataVersion = 3465 AND xPos > 0
     (Status = full OR Status = features) AND !(Biome contains minecraft:plains)
@@ -31,8 +31,8 @@
     Biome           contains / !contains / intersects（1.18+ 才按名字查，见 versions.py）
     Entities        contains / !contains / intersects
 
-查不到的字段（版本不支持、区块缺这个标签）一律让条件为假；取反的写法（!=、
-!contains、intersects 不成立）自然为真，与 Java 版一致。
+数值或状态读取结果为 None 时，所有比较都为假（包括 !=）。集合字段读不到时，
+正向比较为假，否定比较为真。计数字段在没有相应列表时按 0 比较。
 """
 
 import re
@@ -217,7 +217,7 @@ class EntityAmountField(NumberField):
     name = "#Entities"
 
     def read(self, data):
-        return versions.access_for_chunk(data.region).entity_count(data.entities)
+        return versions.access_for_chunk(data.region).entity_count(data.entities, data.region)
 
 
 class TileEntityAmountField(NumberField):
@@ -272,7 +272,9 @@ class StatusField(Field):
         return raw if ":" in raw else "minecraft:" + raw
 
     def read(self, data):
-        return versions.access_for_chunk(data.region).status(data.region)
+        # 旧存档中的 Status 可能只有 full 等短名。只在比较时补齐命名空间。
+        status = versions.access_for_chunk(data.region).status(data.region)
+        return None if status is None else self.parse_value(status)
 
     def match(self, comparator, value, data):
         actual = self.read(data)
@@ -335,7 +337,7 @@ class EntitiesField(_NameSetField):
     name = "Entities"
 
     def read(self, data):
-        return versions.access_for_chunk(data.region).entity_ids(data.entities)
+        return versions.access_for_chunk(data.region).entity_ids(data.entities, data.region)
 
 
 _FIELDS = {f.name: f for f in (
@@ -526,6 +528,8 @@ def _parse_group(scanner):
 
         group.add(_parse_filter(scanner, operator))
         scanner.skip_ws()
+    if not group.children:
+        raise scanner.error("条件组不能为空")
     return group
 
 

@@ -17,8 +17,10 @@
 会报 EOF，但这里的目标是尽量读出损坏存档里还能用的数据；写出时一定带结束块。
 """
 
+import io
 import struct
 
+from .compression import check_output_size
 from .errors import DecompressionError
 
 try:
@@ -106,7 +108,7 @@ def decompress(data):
     data = bytes(data)
     n = len(data)
     pos = 0
-    parts = []
+    out = io.BytesIO()
     while pos < n:
         if n - pos < HEADER_LENGTH:
             raise DecompressionError("LZ4 块头被截断")
@@ -136,6 +138,8 @@ def decompress(data):
             break
         if pos + comp_len > n:
             raise DecompressionError("LZ4 块数据被截断")
+        # 在原生解码器分配下一块前检查整个流的累计字节数。
+        check_output_size(out.tell() + orig_len)
         payload = data[pos:pos + comp_len]
         pos += comp_len
 
@@ -150,8 +154,8 @@ def decompress(data):
                 raise DecompressionError("LZ4 解压后长度 %d，块头声明 %d" % (len(raw), orig_len))
         if _block_check(raw) != check:
             raise DecompressionError("LZ4 块校验和对不上")
-        parts.append(raw)
-    return b"".join(parts)
+        out.write(raw)
+    return out.getvalue()
 
 
 def compress(data):

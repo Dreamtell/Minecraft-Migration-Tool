@@ -1,2 +1,4 @@
-py -3.12 -m auto_py_to_exe
+@echo off
+chcp 65001 >nul
+"%~dp0打包_命令行.bat" gui %*
 

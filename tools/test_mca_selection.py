@@ -344,13 +344,20 @@ class SelectionAlgebraTests(unittest.TestCase):
         a = self.make(False, [(1, 0)])
         b = self.make(True, [(0, 0)])
         everything = {(x, z) for x in range(-40, 41) for z in range(-40, 41)}
-        self.check(a, b, everything - {(0, 0)}, {(1, 0)})
+        self.check(a, b, everything - {(0, 0)}, set())
 
     def test_both_inverted(self):
         a = self.make(True, [(0, 0)])
         b = self.make(True, [(1, 0)])
         everything = {(x, z) for x in range(-40, 41) for z in range(-40, 41)}
-        self.check(a, b, everything, everything - {(1, 0)})
+        self.check(a, b, everything, {(1, 0)})
+
+    def test_subtract_inverted_keeps_only_common_holes_in_finite_input(self):
+        a = self.make(False, [(-1, 0), (2, 1), (32, 1)])
+        b = self.make(True, [(-1, 0), (2, 1), (33, 1)])
+        a.subtract(b)
+        self.assertFalse(a.inverted)
+        self.assertEqual(set(a), {(-1, 0), (2, 1)})
 
     def test_merge_and_subtract_mutate_in_place(self):
         a = Selection()

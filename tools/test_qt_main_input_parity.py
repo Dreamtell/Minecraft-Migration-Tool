@@ -159,16 +159,7 @@ class InstanceCheckTests(unittest.TestCase):
         self.assertIn("The mods folder is empty", tip)
         self.assertNotIn("没有模组文件", tip)
 
-    def test_matches_tk_rules_on_the_same_directories(self):
-        """两份规则不许分叉:同一批目录,Tk 的判定和这里逐项相等(Tk 模块只在测试里读源码比对,
-        不 import——它顶层 import tkinter)。这里抽出 Tk 方法的源码,在隔离命名空间里执行。"""
-        src = (ROOT / "Minecraft迁移工具" / "ui" / "mw_paths.py").read_text(encoding="utf-8")
-        tree = ast.parse(src)
-        fn = next(n for c in tree.body if isinstance(c, ast.ClassDef)
-                  for n in c.body if isinstance(n, ast.FunctionDef) and n.name == "_is_valid_instance")
-        ns = {"Path": Path, "check_writable": __import__("utils.file_io", fromlist=["x"]).check_writable}
-        exec(compile(ast.Module(body=[fn], type_ignores=[]), "mw_paths", "exec"), ns)
-        tk_rule = lambda p: ns["_is_valid_instance"](None, str(p))   # noqa: E731
+    def test_instance_validity_and_detection_flags(self):
         cases = [
             make_pack(self.root / "t1"), make_pack(self.root / "t2", saves=True, pcl=True),
             make_pack(self.root / "t3", mods_dir=False), make_pack(self.root / "t4", config=False),
@@ -177,12 +168,16 @@ class InstanceCheckTests(unittest.TestCase):
             make_pack(self.root / "t8", mods=("a-fabric.jar", "b-forge.jar"), launcher=True),
             make_pack(self.root / "中文t9"), self.root / "missing",
         ]
-        for p in cases:
-            ours = self.check(p)
-            theirs = tk_rule(p)
-            self.assertEqual(ours[0], theirs[0], p)
-            self.assertEqual(ours[1], theirs[1], p)
-            self.assertEqual(ours[2], theirs[2], p)
+        checks = [self.check(p) for p in cases]
+        self.assertEqual([v[0] for v in checks],
+                         [True, True, False, False, False, False, True, True, True, False])
+        for index, flags in ((1, ("has_saves", "has_pcl_ini")), (6, ("has_options",)),
+                             (7, ("has_launcher_profiles", "fabric_mods", "forge_mods")),
+                             (8, ("has_chinese",))):
+            for flag in flags:
+                self.assertTrue(checks[index][2][flag], (index, flag))
+        self.assertEqual(checks[7][2]["mod_count"], 2)
+        self.assertEqual(checks[-1], (False, "路径不存在", {}))
 
     def test_module_does_not_import_tkinter(self):
         for name in ("instance_check", "list_ops"):
@@ -209,31 +204,19 @@ class ListOpsTests(unittest.TestCase):
         text = "A.jar\nC:/x/mods/A.jar\n# 注释 c:/a/b\n\nB.jar\nb.JAR\n"
         out, changed = normalize_mod_lines(text)
         self.assertEqual(out.split("\n"), ["A.jar", "# 注释 c:/a/b", "", "B.jar", ""])
-        # 计数口径与 Tk 版相同(见下一条对账):`C:/x/mods/A.jar` 先因「带路径」算 1 次,
+        # 计数口径：`C:/x/mods/A.jar` 先因「带路径」算 1 次,
         # 收成 A.jar 后又因与第一行重名被删,再算 1 次;`b.JAR` 与 B.jar 重名算 1 次 → 3
         self.assertEqual(changed, 3)
 
-    def test_normalize_matches_tk_except_that_comment_lines_are_preserved(self):
-        """和 Tk 的 `_normalize_mod_lines` 对账。唯一有意的不同:`# 注释` 行原样保留。
-        Tk 把含 `/` 的注释当成路径取文件名(`# 注释 c:/a/b` 会被改写成 `b`),这是 Tk 的 bug,
-        本批不碰 Tk,只在 Qt 侧做对。"""
-        src = (ROOT / "Minecraft迁移工具" / "ui" / "mw_lists.py").read_text(encoding="utf-8")
-        cls = next(c for c in ast.parse(src).body if isinstance(c, ast.ClassDef))
-        fns = [n for n in cls.body if isinstance(n, ast.FunctionDef)
-               and n.name in {"_模组条目名", "_normalize_mod_lines"}]
-        ns = {"Path": Path}
-        exec(compile(ast.Module(body=fns, type_ignores=[]), "mw_lists", "exec"), ns)
-
-        class Fake:
-            _模组条目名 = staticmethod(ns["_模组条目名"])
-        tk = lambda t: ns["_normalize_mod_lines"](Fake(), t)   # noqa: E731
+    def test_normalize_counts_paths_and_duplicates_but_preserves_comments(self):
         from core.list_ops import normalize_mod_lines
-        for text in ("A.jar\nC:/x/mods/A.jar\nB.jar\nb.JAR", "C:/old/mods/A.jar\nB.jar",
-                     "A.jar\nA.jar", "x.jar", "A.jar\nB.jar\nC.jar"):
-            self.assertEqual(normalize_mod_lines(text), tk(text), text)
-        self.assertEqual(tk("A.jar\n# 注释 c:/a/b\nB.jar")[0], "A.jar\nb\nB.jar")           # Tk 的毛病
-        self.assertEqual(normalize_mod_lines("A.jar\n# 注释 c:/a/b\nB.jar")[0],
-                         "A.jar\n# 注释 c:/a/b\nB.jar")                                   # Qt 保留
+        for text, expected in (
+                ("A.jar\nC:/x/mods/A.jar\nB.jar\nb.JAR", ("A.jar\nB.jar", 3)),
+                ("C:/old/mods/A.jar\nB.jar", ("A.jar\nB.jar", 1)),
+                ("A.jar\nA.jar", ("A.jar", 1)), ("x.jar", ("x.jar", 0)),
+                ("A.jar\nB.jar\nC.jar", ("A.jar\nB.jar\nC.jar", 0)),
+                ("A.jar\n# 注释 c:/a/b\nB.jar", ("A.jar\n# 注释 c:/a/b\nB.jar", 0))):
+            self.assertEqual(normalize_mod_lines(text), expected, text)
 
     def test_merge_adds_only_new_jars_case_insensitively(self):
         from core.list_ops import merge_mods
@@ -738,38 +721,14 @@ class MissingBeforeScanLogicTests(unittest.TestCase):
         """和 Tk 一致:按整行匹配,不先取文件名。老式整条路径行会被标出来,让用户去整理。"""
         self.assertEqual(self.rows("C:/x/mods/A.jar")[1], ["C:/x/mods/A.jar"])
 
-    def test_matches_tk_on_the_same_inputs(self):
-        """抽出 Tk 方法的源码,在假控件上跑,逐项对账(不 import Tk 模块)。"""
-        src = (ROOT / "Minecraft迁移工具" / "ui" / "mw_migration.py").read_text(encoding="utf-8")
-        cls = next(c for c in ast.parse(src).body
-                   if isinstance(c, ast.ClassDef) and c.name == "MigrationMixin")
-        fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef)
-                  and n.name == "_mark_missing_before_scan")
-        ns = {"Path": Path, "tk": mock.MagicMock(END="end"), "trace_exc": lambda *a, **k: None}
-        exec(compile(ast.Module(body=[fn], type_ignores=[]), "mw_migration", "exec"), ns)
+    def test_missing_names_remain_aligned_with_original_row_numbers(self):
+        for text, result in (
+                ("A.jar\nZ.jar\n# x\n\nc-1.0.jar", ([1], ["Z.jar"])),
+                ("B.jar\n[X] A.jar", ([], [])),
+                ("C:/x/A.jar\nA.jar", ([0], ["C:/x/A.jar"])),
+                ("", ([], []))):
+            self.assertEqual(self.rows(text), result, text)
 
-        class FakeText:
-            def __init__(self, text):
-                self.text, self.marked = text, []
-
-            def get(self, *_a):
-                return self.text
-
-            def tag_remove(self, *_a):
-                self.marked = []
-
-            def tag_add(self, _tag, start, _end):
-                self.marked.append(int(start.split(".")[0]) - 1)
-
-        class FakeSelf:
-            pass
-        for text in ("A.jar\nZ.jar\n# x\n\nc-1.0.jar", "B.jar\n[X] A.jar", "C:/x/A.jar\nA.jar", ""):
-            fs = FakeSelf()
-            fs.mod_text = FakeText(text)
-            tk_names = ns["_mark_missing_before_scan"](fs, str(self.src))
-            ours_rows, ours_names = self.rows(text)
-            self.assertEqual(ours_names, tk_names, text)
-            self.assertEqual(ours_rows, fs.mod_text.marked, text)
 
 class ScanFlowTests(_WinBase):
     def setUp(self):
@@ -777,6 +736,83 @@ class ScanFlowTests(_WinBase):
         self.tgt = make_pack(self.root / "tgt", mods=("A.jar",))
         self.w.source_edit.setText(str(self.src))
         self.w.target_edit.setText(str(self.tgt))
+
+    def _open_result(self):
+        self.w.config["card_matching"] = False
+        self.w._show_diff_result([("B.jar", "新增", "B.jar", 1.0, "", "?", "?", "?", "")])
+        view = self.w._diff_view
+        self.assertIsNotNone(view)
+        return view
+
+    def tearDown(self):
+        view = self.w._diff_view
+        if view is not None:
+            if view._alive:
+                view.close()
+            QtCore.QCoreApplication.sendPostedEvents(view, QtCore.QEvent.DeferredDelete)
+        super().tearDown()
+
+    def test_diff_view_has_main_icon_without_global_application_icon(self):
+        self.addCleanup(APP.setWindowIcon, APP.windowIcon())
+        APP.setWindowIcon(QtGui.QIcon())
+        view = self._open_result()
+        for size in (16, 32, 48):
+            expected = self.w.windowIcon().pixmap(size).toImage()
+            self.assertFalse(expected.isNull())
+            self.assertEqual(view.windowIcon().pixmap(size).toImage(), expected)
+
+    def test_scan_button_focuses_existing_result_without_rescanning(self):
+        view = self._open_result()
+        view.search.setText("B.jar")
+        view.store.toggle(0)
+        with mock.patch.object(self.w, "_mark_missing_before_scan") as check, \
+                mock.patch("threading.Thread") as thread, \
+                mock.patch.object(view, "raise_") as lift, \
+                mock.patch.object(view, "activateWindow") as activate:
+            self.w._scan_button().click()
+            check.assert_not_called()
+            thread.assert_not_called()
+            lift.assert_called_once()
+            activate.assert_called_once()
+        self.assertFalse(self.w._scanning)
+        self.assertIs(self.w._diff_view, view)
+        self.assertEqual(view.search.text(), "B.jar")
+        self.assertEqual(view.store.checked_data(), [])
+        self.assertIn("diff", self.w._edit_locks)
+
+    def test_scan_button_restores_minimized_result_and_keeps_maximized_state(self):
+        view = self._open_result()
+        view.showMaximized()
+        view.showMinimized()
+        self.assertTrue(view.isMinimized())
+        with mock.patch("threading.Thread") as thread:
+            self.w._scan_button().click()
+        thread.assert_not_called()
+        self.assertFalse(view.isMinimized())
+        self.assertTrue(view.isMaximized())
+
+    def test_scan_after_close_before_deferred_delete_starts_new_scan(self):
+        view = self._open_result()
+        view.close()
+        with mock.patch("threading.Thread") as thread:
+            self.w._scan_button().click()
+        thread.assert_called_once()
+        self.w._scan_ended()
+
+    def _check_instance_change(self, edit):
+        view = self._open_result()
+        edit.setText(str(make_pack(self.root / "other")))
+        with mock.patch("threading.Thread") as thread:
+            self.w._scan_button().click()
+        thread.assert_called_once()
+        self.assertFalse(view._alive)
+        self.w._scan_ended()
+
+    def test_changed_source_starts_new_scan(self):
+        self._check_instance_change(self.w.source_edit)
+
+    def test_changed_target_starts_new_scan(self):
+        self._check_instance_change(self.w.target_edit)
 
     def run_scan(self, opened=None):
         """真跑一次后台扫描,等它结束;差异窗口换成记录器,免得在测试里真弹窗。"""
@@ -1128,6 +1164,36 @@ class PageHintTests(_WinBase):
         self.assertEqual(len(warns), 1)
         self.assertIn("覆盖目标 config 中的同名文件", warns[0])
 
+    def test_config_empty_hint_shows_a_relative_path(self):
+        hint = next(h for h in self.w._empty_hints if h.editor is self.w.config_text)
+        self.assertIn("jei/jei.toml", hint.text())
+        self.assertNotIn("config/", hint.text())
+
+    def test_all_empty_hints_fit_after_shrinking_and_restoring_the_window(self):
+        w = self.w
+        for width, height in ((1000, 1002), (720, 720), (1000, 1080)):
+            w.resize(width, height)
+            pump(30)
+            for i, editor in enumerate((w.mod_text, w.config_text, w.extra_text)):
+                with self.subTest(size=w.size(), page=i):
+                    w.tabs.setCurrentIndex(i, animate=False)
+                    editor.clear()
+                    pump(15)
+                    hint = next(h for h in w._empty_hints if h.editor is editor)
+                    self.assertTrue(hint.isVisible())
+                    self.assertGreater(hint.width(), 0)
+                    needed = hint.heightForWidth(hint.width())
+                    self.assertGreater(needed, 0)
+                    self.assertGreaterEqual(hint.height(), needed)
+                    self.assertTrue(editor.viewport().rect().contains(hint.geometry()))
+                    text_rect = QtCore.QRect(hint.mapTo(w, QtCore.QPoint()),
+                                             QtCore.QSize(hint.width(), needed))
+                    self.assertTrue(w.rect().contains(text_rect))
+                    editor.setPlainText("example")
+                    self.assertTrue(hint.isHidden())
+                    editor.clear()
+                    self.assertTrue(hint.isVisible())
+
     def test_labels_are_recolored_when_the_theme_switches(self):
         warn = self.labels("list_warning")[0]
         hint = self.labels("list_hint")[0]
@@ -1142,6 +1208,25 @@ class PageHintTests(_WinBase):
         self.assertTrue(extra_page.isAncestorOf(self.w._conflict_seg))
         mod_page = self.w.tabs.widget(self.w._mod_tab_index)
         self.assertFalse(mod_page.isAncestorOf(self.w._conflict_seg))
+
+
+class EnglishListTests(_WinBase):
+    def setUp(self):
+        from utils import i18n
+
+        self.addCleanup(i18n.set_language_qt, i18n.language())
+        self.addCleanup(i18n.uninstall)
+        cfg = {"language": "en", "theme": "dark", "net_float_on": False}
+        with mock.patch("ui.qt_main.window.load_raw_config", return_value=cfg):
+            super().setUp()
+
+    def test_config_hint_and_both_instance_diagnostic_links(self):
+        hint = next(h for h in self.w._empty_hints if h.editor is self.w.config_text)
+        self.assertIn("One relative path per line", hint.text())
+        self.assertIn("jei/jei.toml", hint.text())
+        self.assertNotIn("config/", hint.text())
+        for link in (self.w.crash_link, self.w.target_crash_link):
+            self.assertEqual(link.text(), "Diagnose crashes for this instance ›")
 
 
 class TrayNoticeTests(_WinBase):

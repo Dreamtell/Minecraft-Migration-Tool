@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -416,12 +417,32 @@ def gpu_video_for(win) -> bool:
     return any(w is win and bd._video_layer is not None for w, bd, _ in _INSTALLED)
 
 
+def video_playing_for(win) -> bool:
+    """只有实际播放的视频才需要其他动画让路，包括硬件不可用时的普通绘制。"""
+    return any(w is win and bd.is_video() and bd.is_playing() for w, bd, _ in _INSTALLED)
+
+
+def update_idle_decoration(widget):
+    """失焦主窗的待机动画随本窗视频重绘，避免另起一次整窗交换。"""
+    win = widget.window()
+    for window, bd, _ in _INSTALLED:
+        if window is win and bd.is_video() and bd.is_playing():
+            bd._decorations.add(widget)
+            if not bd._decoration_timer.isActive():
+                bd._decoration_timer.start()
+            return
+    widget.update()
+
+
 def is_active_for(win) -> bool:
     """这个窗口自己有没有背景图。
 
     自绘/快照类逻辑不要读全局 `is_active()`：它表示「任意窗口有图」，
     同进程里还有别的窗口(设置窗、大视图、测试里的替身)时会误判。
     """
+    popup = getattr(win, "_popup_bg", None)
+    if popup is not None:
+        return popup.has_image()
     _prune()
     try:
         return any(bd.has_image() for w, bd, _f in _INSTALLED if w is win)
@@ -462,7 +483,23 @@ def config_key() -> str:
     return "main_bg_image"
 
 
+# 免安装版按版本更换缓存目录，配置只保存选择，播放时再定位本次运行的资源。
+BUILTIN_VIDEO = "builtin:main.mp4"
+
+
+def resolve_path(selection) -> str:
+    if selection == BUILTIN_VIDEO:
+        root = getattr(sys, "_MEIPASS", None)
+        base = Path(root) if root else Path(__file__).resolve().parents[2]
+        return str(base / "assets" / "backgrounds" / "main.mp4")
+    return str(selection or "")
+
+
 def current_path() -> str:
+    return resolve_path(current_selection())
+
+
+def current_selection() -> str:
     try:
         return str(load_raw_config().get(config_key()) or "")
     except Exception:
@@ -514,6 +551,39 @@ def _cover_crop(pm, tw, th):
     return pm
 
 
+# 只在 GUI 线程上由正在播放的壁纸持有。Windows 的定时器策略是进程级的。
+_precise_videos = 0
+_owns_timer_policy = False
+
+
+def _respect_timer_resolution(enable: bool) -> bool:
+    """让 Windows 11 在窗口失去前台时仍遵守已有的 timeBeginPeriod 请求。"""
+    if os.name != "nt":
+        return False
+    import ctypes
+    try:
+        kernel = ctypes.WinDLL("kernel32")
+        process = ctypes.c_void_p(-1)  # GetCurrentProcess() 伪句柄
+        power_throttling = 4  # ProcessPowerThrottling
+        ignore_timers = 0x4  # PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+        # PROCESS_POWER_THROTTLING_STATE: Version, ControlMask, StateMask。
+        state = (ctypes.c_uint32 * 3)(1, 0, 0)
+        args = (process, power_throttling, ctypes.byref(state), ctypes.sizeof(state))
+        if not kernel.GetProcessInformation(*args):
+            return False
+        # IGNORE 位在 ControlMask 中置位、StateMask 中清零才是“遵守精度请求”。
+        # 不接管已有的显式策略，也不改执行速度等其他电源设置。
+        if state[2] & ignore_timers or bool(state[1] & ignore_timers) == enable:
+            return False
+        if enable:
+            state[1] |= ignore_timers
+        else:
+            state[1] &= ~ignore_timers
+        return bool(kernel.SetProcessInformation(*args))
+    except (AttributeError, OSError):
+        return False  # 旧版 Windows 仍使用普通的 1ms 定时器请求。
+
+
 class _VideoWorker(QtCore.QObject):
     """独立后台 QThread 里的双播放器无缝循环视频解码器。
 
@@ -531,6 +601,7 @@ class _VideoWorker(QtCore.QObject):
 
     frameReady = QtCore.Signal()
     failed = QtCore.Signal()
+    _frameAvailable = QtCore.Signal(int)
 
     def __init__(self, mm):
         super().__init__()
@@ -547,6 +618,8 @@ class _VideoWorker(QtCore.QObject):
         self._blend_img = QtGui.QImage()
         self._blend_alpha = 0.0
         self._pending_notify = False
+        self._frame_pending = [False, False]
+        self._frameAvailable.connect(self._take_frame, QtCore.Qt.QueuedConnection)
         self._playing = False
         self._stopped = False
         self._primed = [False, False]
@@ -577,6 +650,24 @@ class _VideoWorker(QtCore.QObject):
             self._pending_notify = False
         return img, b_img, b_alpha
 
+    def _queue_frame(self, idx):
+        # 解码线程只发一次无帧数据的通知。若将 videoFrameChanged 逐帧排队，
+        # 转换稍慢就会让每个待处理事件都持有一个硬件解码缓冲。
+        with self._lock:
+            if self._stopped or self._frame_pending[idx]:
+                return
+            self._frame_pending[idx] = True
+        self._frameAvailable.emit(idx)
+
+    @QtCore.Slot(int)
+    def _take_frame(self, idx):
+        # 先放行下一次通知。转换期间到达的帧由 sink 保存最新的一张。
+        with self._lock:
+            self._frame_pending[idx] = False
+        if self._stopped or idx >= len(self._sinks):
+            return
+        self._on_frame(idx, self._sinks[idx].videoFrame())
+
     def _make_pair(self, idx, url):
         mm = self._mm
         sink = mm.QVideoSink(self)
@@ -590,7 +681,7 @@ class _VideoWorker(QtCore.QObject):
                 player.setLoops(-1)
             except Exception:
                 pass
-        sink.videoFrameChanged.connect(lambda fr, i=idx: self._on_frame(i, fr))
+        sink.videoFrameChanged.connect(lambda: self._queue_frame(idx), QtCore.Qt.DirectConnection)
         if hasattr(player, "errorOccurred"):
             player.errorOccurred.connect(lambda *a, i=idx: self._on_error(i, *a))
         if hasattr(player, "mediaStatusChanged"):
@@ -640,7 +731,9 @@ class _VideoWorker(QtCore.QObject):
 
     @QtCore.Slot()
     def shutdown(self):
-        self._stopped = True
+        with self._lock:
+            self._stopped = True
+            self._frame_pending = [False, False]
         self._playing = False
         self._preheating = False
         sinks = self._sinks
@@ -677,6 +770,11 @@ class _VideoWorker(QtCore.QObject):
                 sink.deleteLater()
             except Exception:
                 pass
+        with self._lock:
+            self._latest = self._blend_img = QtGui.QImage()
+            self._last_base = self._last_blend = QtGui.QImage()
+            self._blend_alpha = 0.0
+            self._pending_notify = False
         try:
             self._conv.close()
         except Exception:
@@ -824,9 +922,18 @@ class _VideoWorker(QtCore.QObject):
 class Backdrop(QtWidgets.QWidget):
     """铺满父控件的背景（静态图 / 动图 / 视频）+ 纱。不接收鼠标事件,永远压在兄弟控件最下面。"""
 
+    # GUI 线程准备提交一帧，允许同窗口的小控件把待绘内容并入这次合成。
+    videoFrameReady = QtCore.Signal()
+
     def __init__(self, parent=None, theme=None):
         super().__init__(parent)
         self._theme = dict(theme or {})
+        self._decorations = set()
+        self._decoration_timer = QtCore.QTimer(self)
+        self._decoration_timer.setSingleShot(True)
+        self._decoration_timer.setInterval(24)  # 暂停或低帧率视频仍要刷新装饰
+        self._decoration_timer.timeout.connect(self._flush_decorations)
+        self.videoFrameReady.connect(self._flush_decorations)
         self._path = ""
         self._off = [0, 0]
         # 静态图缓存（保留 _src / _cache / _scaled 供现有逻辑与测试使用）
@@ -855,6 +962,16 @@ class Backdrop(QtWidgets.QWidget):
         self.setAttribute(QtCore.Qt.WA_NoSystemBackground, True)
         self.setAutoFillBackground(False)
         self.setFocusPolicy(QtCore.Qt.NoFocus)
+
+    def _flush_decorations(self):
+        if not self._decorations:
+            return
+        from shiboken6 import isValid
+        self._decoration_timer.stop()
+        for widget in self._decorations:
+            if isValid(widget):
+                widget.update()
+        self._decorations.clear()
 
     # -- 对外 --
     def path(self) -> str:
@@ -887,18 +1004,22 @@ class Backdrop(QtWidgets.QWidget):
 
     def _hold_timer_prec(self, on: bool):
         """动态壁纸正在播放时抬高系统定时器精度到 1ms，避免 Windows 15.6ms 调度抖动。"""
-        on = bool(on)
+        global _precise_videos, _owns_timer_policy
         if on == self._prec_held:
             return
+        from utils import anim
+        if on:
+            if not _precise_videos:
+                _owns_timer_policy = _respect_timer_resolution(True)
+            _precise_videos += 1
+            anim.hold()
+        else:
+            anim.release()
+            _precise_videos -= 1
+            if not _precise_videos and _owns_timer_policy:
+                _respect_timer_resolution(False)
+                _owns_timer_policy = False
         self._prec_held = on
-        try:
-            from utils import anim as _anim
-            if on:
-                _anim.hold()
-            else:
-                _anim.release()
-        except Exception:
-            self._prec_held = False
 
     def _start_video_layer(self, worker):
         if not qt_gpu.enabled("VIDEO"):
@@ -985,12 +1106,9 @@ class Backdrop(QtWidgets.QWidget):
             else:
                 try:
                     worker.shutdown()
+                    worker.deleteLater()
                 except Exception:
                     pass
-            try:
-                worker.deleteLater()
-            except Exception:
-                pass
         if thread is not None:
             try:
                 thread.deleteLater()
@@ -1098,6 +1216,7 @@ class Backdrop(QtWidgets.QWidget):
                 worker = _VideoWorker(mm)
                 self._start_video_layer(worker)
                 worker.moveToThread(thread)
+                thread.finished.connect(worker.deleteLater)
                 worker.frameReady.connect(self._on_worker_frame, QtCore.Qt.QueuedConnection)
                 worker.failed.connect(self._on_video_error, QtCore.Qt.QueuedConnection)
                 thread.start()
@@ -1165,6 +1284,7 @@ class Backdrop(QtWidgets.QWidget):
                 self._drop_video_layer()
             else:
                 self._video_layer.request_frame()
+        self.videoFrameReady.emit()
         if self._want_first_frame:
             self._want_first_frame = False
             if not self._should_play():
@@ -1193,6 +1313,7 @@ class Backdrop(QtWidgets.QWidget):
             if img.isNull():
                 return
             self._video_img = img
+            self.videoFrameReady.emit()
             if self._want_first_frame:
                 self._want_first_frame = False
                 # 如果窗口此刻正处于暂停/fx=off 状态，拿到首帧后立刻定格暂停
@@ -1228,6 +1349,8 @@ class Backdrop(QtWidgets.QWidget):
         self.stop_media()
         self._video_failed = True
         self.update()
+        if hasattr(self, "_popup_source"):
+            self._popup_source.reset()
         _refresh_active()
 
     def _should_play(self) -> bool:
@@ -1275,7 +1398,7 @@ class Backdrop(QtWidgets.QWidget):
                 pass
 
     def sync_playback(self):
-        """按窗口可见/激活状态与特效档位同步播放/暂停。"""
+        """按窗口可见性与特效档位同步播放/暂停，失焦不降视频帧率。"""
         if not self.is_animated():
             return
         want = self._should_play()
@@ -1310,6 +1433,7 @@ class Backdrop(QtWidgets.QWidget):
             try:
                 if want:
                     self._player.play()
+                    self._hold_timer_prec(True)
                     self._playing = True
                 elif self._want_first_frame and self._video_img.isNull():
                     # 刚切视频时窗口可能未激活或 fx=off：先解码出一帧静态首帧再立刻暂停
@@ -1338,6 +1462,8 @@ class Backdrop(QtWidgets.QWidget):
                 if not pm.isNull() and pm.width() > _MAX_SRC_W:
                     pm = pm.scaledToWidth(_MAX_SRC_W, QtCore.Qt.SmoothTransformation)
                 self._src = pm
+        if hasattr(self, "_popup_source"):
+            self._popup_source.reset()
         self.update()
         return self.has_image()
 
@@ -1356,6 +1482,8 @@ class Backdrop(QtWidgets.QWidget):
         off = [_clamp_off(x), _clamp_off(y)]
         if off != self._off:
             self._off = off
+            if hasattr(self, "_popup_source"):
+                self._popup_source.set_offset(*off)
             if self._video_layer is not None:
                 self._video_layer.request_frame()
             self.update()
@@ -1413,9 +1541,11 @@ class Backdrop(QtWidgets.QWidget):
         fy_ratio = 0.5 + 0.5 * (self._off[1] / 100.0)
         return QtCore.QPointF(-over_w * fx_ratio, -over_h * fy_ratio)
 
-    def _current_anim_image(self):
-        """返回当前动态帧 QImage（视频优先，其次动图）；尚无帧时返回 None。"""
+    def _current_anim_image(self, *, preview_side=None):
+        """取当前帧。弹窗可指定预览尺寸，普通绘制和换肤仍取原图。"""
         if self.is_video() and not self._video_img.isNull():
+            if preview_side and hasattr(self._video_img, "preview_image"):
+                return self._video_img.preview_image(preview_side)
             return _as_image(self._video_img)
         if self._movie is not None and not self._movie_img.isNull():
             return self._movie_img
@@ -1610,6 +1740,8 @@ def install(win, path=None) -> "Backdrop | None":
     fit = _Fitter(win, bd)
     host.installEventFilter(fit)
     win.installEventFilter(fit)
+    from ui.qt_main.popup_backdrop import Source
+    win._popup_source = bd._popup_source = Source(bd, bd)
     _INSTALLED.append((win, bd, fit))
     _refresh_active()
     _set_panels(win, _ACTIVE)
@@ -1701,8 +1833,8 @@ class _GlassLayer(QtWidgets.QWidget):
     def sync(self):
         host = self.parentWidget()
         if host is not None:
-            # 让开 1px 边框,自己再按内圆角画
-            self.setGeometry(host.rect().adjusted(1, 1, -1, -1))
+            # 与 _EditBorder 共用完整边框盒，绘制时再对齐设备像素。
+            self.setGeometry(host.rect())
 
     def paintEvent(self, event):
         if not _ACTIVE:
@@ -1711,19 +1843,23 @@ class _GlassLayer(QtWidgets.QWidget):
         # 画之前对一次几何比事后修便宜得多。
         host = self.parentWidget()
         if host is not None:
-            want = host.rect().adjusted(1, 1, -1, -1)
+            want = host.rect()
             if want != self.rect():
                 self.setGeometry(want)
-        p = QtGui.QPainter(self)
-        try:
+        from ui.qt_main import look
+        is_log = host is not None and host.objectName() == "logEdit"
+        fill = panel_color(self.window(), log=is_log)
+        with QtGui.QPainter(self) as p:
+            if host is not None and getattr(host, "_bd_border", None) is None:
+                th = getattr(self.window(), "theme", None)
+                focus = isinstance(host, (QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit)) and host.hasFocus()
+                look.draw_physical_rounded_border(p, self.rect(), self._radius,
+                                                  look.entry_border(th, focus), 2 if focus else 1, fill=fill)
+                return
             p.setRenderHint(QtGui.QPainter.Antialiasing, True)
             p.setPen(QtCore.Qt.NoPen)
-            is_log = host is not None and host.objectName() == "logEdit"
-            p.setBrush(panel_color(self.window(), log=is_log))
-            r = QtCore.QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-            p.drawRoundedRect(r, self._radius, self._radius)
-        finally:
-            p.end()
+            p.setBrush(fill)
+            p.drawRoundedRect(look.aligned_panel_rect(p, self.rect()), self._radius, self._radius)
 
 
 class _GlassFitter(QtCore.QObject):
@@ -1731,12 +1867,17 @@ class _GlassFitter(QtCore.QObject):
 
     def __init__(self, host, layer):
         super().__init__(host)
-        self._host = host
         self._layer = layer
 
     def eventFilter(self, obj, ev):
-        if obj is self._host and ev.type() in (QtCore.QEvent.Resize, QtCore.QEvent.Show):
+        # 过滤器只装在宿主和它的 viewport 上。析构时不能再查询宿主的 viewport。
+        t = ev.type()
+        if t in (QtCore.QEvent.Resize, QtCore.QEvent.Show):
             self._layer.sync()
+            self._layer.update()
+        elif t in (QtCore.QEvent.FocusIn, QtCore.QEvent.FocusOut, QtCore.QEvent.StyleChange,
+                   QtCore.QEvent.PaletteChange, QtCore.QEvent.DevicePixelRatioChange):
+            self._layer.update()
         return False
 
 
@@ -1749,6 +1890,9 @@ def _ensure_glass(wdg, radius):
         # 用普通属性而不是 setProperty:QVariant 存 Qt 对象时 Python 包装可能被回收
         wdg._bd_glass = layer
         wdg._bd_glass_fit = _GlassFitter(wdg, layer)
+        vp = wdg.viewport() if hasattr(wdg, "viewport") else None
+        if vp is not None:
+            vp.installEventFilter(wdg._bd_glass_fit)
         # 必须真的装上：只建不装的话面板底只在创建那一刻 sync 一次，
         # 之后窗口/列表变宽变高就露着半条没压暗的图（用户看到的就是
         # 「灰色背景没覆盖全」——2026-12-06 报的清单+执行日志都这样）。
@@ -1765,6 +1909,9 @@ def _drop_glass(wdg):
     if fit is not None:
         try:
             wdg.removeEventFilter(fit)
+            vp = wdg.viewport() if hasattr(wdg, "viewport") else None
+            if vp is not None:
+                vp.removeEventFilter(fit)
         except Exception:
             pass
         # fit 的父对象就是这个控件,不删就永远挂在原地:设置里每来一轮
@@ -1833,7 +1980,7 @@ def _set_panels(win, on):
                     wdg.setStyleSheet("%s { background: transparent; }" % cls)
                     vp.setAutoFillBackground(False)
                     vp.setStyleSheet("background: transparent;")
-                    _ensure_glass(wdg, max(1, _radius_of(wdg) - 1))
+                    _ensure_glass(wdg, max(1, _radius_of(wdg)))
                 else:
                     wdg.setStyleSheet("%s { background: %s; border-radius: %dpx; }"
                                       % (cls, fill, _ENTRY_RADIUS))
@@ -1883,25 +2030,28 @@ def _refresh_active():
 
 def apply_to_all(path):
     """改图:写进配置 + 已装上的背景图立刻换图(不用重启)。"""
-    path = str(path or "")
+    selection = str(path or "")
+    path = resolve_path(selection)
     _prune()
     try:
-        save_raw_config({config_key(): path})
+        save_raw_config({config_key(): selection})
     except Exception:
         pass
     for win, bd, _f in _INSTALLED:
         try:
             cfg = getattr(win, "config", None)
             if isinstance(cfg, dict):
-                # 主窗口的 self.config 是启动快照,任何一次 save_config 都会把它整份写回,
-                # 所以这里必须同步更新,否则下一次保存会把新路径改回旧值。
-                cfg[config_key()] = path
+                # 再次打开设置时用原选择，避免把示例误显示为自选文件。
+                cfg[config_key()] = selection
         except Exception:
             pass
         bd.set_path(path)
         bd.sync_from_window()
         bd.update()
     _refresh_active()
+    # 放大查看有独立的卡片合成层，不在主窗的 _INSTALLED 里。
+    from ui.qt_card_surface import set_background_for_all
+    set_background_for_all(path)
 
 
 def set_offset_all(x, y):
@@ -1918,6 +2068,8 @@ def set_offset_all(x, y):
             pass
         bd.set_offset(x, y)
         bd.update()
+    from ui.qt_card_surface import set_offset_for_all
+    set_offset_for_all(x, y)
 
 
 def apply_offset(x, y):
@@ -1952,6 +2104,8 @@ def uninstall(win):
                 bd.stop_media()
             except Exception:
                 pass
+            bd.set_path("")
+            win._popup_source = None
             bd.setParent(None)
             bd.deleteLater()
             _INSTALLED.pop(i)

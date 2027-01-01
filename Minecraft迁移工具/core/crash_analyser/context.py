@@ -140,7 +140,7 @@ def infer_instance_dir(paths):
     return None
 
 
-def from_logs(logs, instance_dir=None, mods=None):
+def from_logs(logs, instance_dir=None, mods=None, *, evidence_order=False):
     """基于任意日志列表构建运行上下文（支持单独分析 crash-reports 或散装日志文件）。"""
     log_list = _merge_logs(logs, ())
     if instance_dir is None:
@@ -156,7 +156,8 @@ def from_logs(logs, instance_dir=None, mods=None):
 
     ctx = RuntimeContext(instance_dir=instance_dir, logs=log_list, mods=list(mods or ()))
     # 按优先级依次遍历所有可读日志补齐环境字段（避免 latest.log 缺少 Java/GPU 时漏掉 crash-report/hs_err 里的信息）
-    ordered_logs = (
+    # 已按故障关联度筛选时优先信任报告，辅助日志只能补齐缺失信息。
+    ordered_logs = ctx.logs if evidence_order else (
         ctx.logs_of(LogType.LOG)
         + ctx.logs_of(LogType.DEBUG_LOG)
         + ctx.logs_of(LogType.CRASH_REPORT)
@@ -175,7 +176,12 @@ def from_logs(logs, instance_dir=None, mods=None):
         if not primary_text:
             primary_text = body
         if not ctx.loader or not ctx.minecraft_version:
+            game, loader, version = ctx.minecraft_version, ctx.loader, ctx.loader_version
             _apply_header(ctx, body)
+            if evidence_order:
+                ctx.minecraft_version = game or ctx.minecraft_version
+                if loader:
+                    ctx.loader, ctx.loader_version = loader, version
         # 让正则先按固定前缀定位候选，只在命中处检查参数左边界。
         for match in _MEMORY_ARGS_RE.finditer(body):
             if match.start() and not body[match.start() - 1].isspace():

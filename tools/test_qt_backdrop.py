@@ -79,6 +79,8 @@ class BackdropTest(unittest.TestCase):
         cls.win = cls._make_window()
 
     def setUp(self):
+        # 单个用例单独跑时 test_01 不会先执行；先幂等装上一次，后面的用例才找得到面板层。
+        self.bd.install(self.win, "")
         self.bd.apply_to_all("")      # 每个用例从「没有图」开始
         pump(60)
         self.plain = self.win.grab().toImage()
@@ -188,10 +190,8 @@ class BackdropTest(unittest.TestCase):
             self.assertFalse(ed.viewport().autoFillBackground(), name)
             layer = ed.findChild(QtWidgets.QWidget, "_bdGlassLayer")
             self.assertIsNotNone(layer, "%s 没有面板底子控件" % name)
-            # 从边框内侧开始铺 —— 从 viewport 起点(9,3)铺的话 padding 那圈会露底图
-            g = layer.geometry()
-            self.assertEqual((g.left(), g.top()), (1, 1), name)
-            self.assertGreaterEqual(g.width(), max(0, ed.rect().width() - 2), name)
+            # 同一层画底色和描边，覆盖整个边框盒，包括 viewport 外的 padding。
+            self.assertEqual(layer.geometry(), ed.rect(), name)
         on = _reddish(_grid(self.win.grab().toImage()))
         self.bd._set_panels(self.win, False)      # 临时还原成不透明
         pump(80)
@@ -203,12 +203,19 @@ class BackdropTest(unittest.TestCase):
             self.assertEqual(ed.styleSheet(), "", name)
 
     def _prepare_log_viewport(self):
-        # 高缩放下离屏虚拟屏幕可能只剩 400×400，零高度视口会采到面板之外。
+        # 高缩放下主窗口可纵向滚动，取色前把日志面板完整移入截图范围。
         w = self.win
         self.addCleanup(w.resize, w.size())
         w.resize(w.size().expandedTo(QtCore.QSize(1024, 820)))
         pump(60)
-        self.assertGreater(w.log_text.viewport().height(), 20)
+        bar = w._main_scroll.verticalScrollBar()
+        self.addCleanup(bar.setValue, bar.value())
+        # ensureWidgetVisible 对文本框只保证光标可见，采样需要完整的日志区域。
+        bar.setValue(bar.maximum())
+        pump(40)
+        vp = w.log_text.viewport()
+        self.assertGreater(vp.height(), 20)
+        self.assertTrue(w.rect().contains(QtCore.QRect(vp.mapTo(w, QtCore.QPoint()), vp.size())))
 
     def test_log_contrast_survives_switching_over_bright_and_dark_images(self):
         from ui.qt_main.accent import _contrast
@@ -235,6 +242,41 @@ class BackdropTest(unittest.TestCase):
                 if key.startswith("log_") and key.endswith("_fg"):
                     base = theme["danger_bg"] if key == "log_error_fg" else bg
                     self.assertGreaterEqual(_contrast(color, base), 4.5, (key, base))
+
+    def test_idle_updates_share_only_their_own_video_frame(self):
+        from unittest.mock import patch
+        bd = self.bd.install(self.win, "")
+        button = QtWidgets.QWidget(self.win)
+        other = QtWidgets.QWidget()
+        self.addCleanup(button.deleteLater)
+        self.addCleanup(other.deleteLater)
+        idle = self.bd.update_idle_decoration
+        with (patch.object(bd, "is_video", return_value=True),
+              patch.object(bd, "is_playing", return_value=True) as playing,
+              patch.object(button, "update") as redraw,
+              patch.object(other, "update") as separate):
+            idle(button)
+            idle(button)
+            idle(other)
+            separate.assert_called_once_with()
+            redraw.assert_not_called()
+            bd.videoFrameReady.emit()
+            bd.videoFrameReady.emit()
+            redraw.assert_called_once_with()
+            self.assertFalse(bd._decoration_timer.isActive())
+
+            # 末帧后暂停也要补画，已经销毁的控件不能再访问。
+            removed = QtWidgets.QWidget(self.win)
+            idle(removed)
+            idle(button)
+            removed.deleteLater()
+            QtCore.QCoreApplication.sendPostedEvents(removed, QtCore.QEvent.DeferredDelete)
+            playing.return_value = False
+            pump(70)
+            self.assertEqual(redraw.call_count, 2)
+            self.assertFalse(bd._decorations)
+            idle(button)
+            self.assertEqual(redraw.call_count, 3)
 
     def test_log_video_shows_motion_and_keeps_text_legible(self):
         from unittest.mock import patch
@@ -370,6 +412,22 @@ class BackdropTest(unittest.TestCase):
         self.assertLess(gaps[0][0], gaps[0][1])
         self.bd.apply_to_all("")
         pump(60)
+
+    def test_sample_uses_current_bundle_after_moving_or_updating(self):
+        from unittest import mock
+        sample = self.bd.BUILTIN_VIDEO
+        layer = self.bd.install(self.win)
+        with (mock.patch.object(layer, "set_path") as load,
+              mock.patch.object(sys, "_MEIPASS", str(Path(_tmp.name) / "v1"), create=True)):
+            self.bd.apply_to_all(sample)
+            load.assert_called_once_with(str(Path(sys._MEIPASS) / "assets" / "backgrounds" / "main.mp4"))
+            self.assertEqual(self.win.config["main_bg_image"], sample)
+            self.assertEqual(_cfg.load_raw_config()["main_bg_image"], sample)
+            sys._MEIPASS = str(Path(_tmp.name) / "v2")
+            self.bd.install(self.win)
+            load.assert_called_with(str(Path(sys._MEIPASS) / "assets" / "backgrounds" / "main.mp4"))
+            self.assertEqual(self.bd.resolve_path("D:/other/main.mp4"), "D:/other/main.mp4")
+        self.bd.apply_to_all("")
 
     def test_04_writes_config_and_keeps_snapshot_in_sync(self):
         pw = Path(_tmp.name) / "red2.png"

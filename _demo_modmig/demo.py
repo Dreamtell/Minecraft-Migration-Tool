@@ -687,8 +687,7 @@ def run_gui(pre_scan="", pre_target="1.20.1", pre_loader="fabric", theme="auto")
             canvas.create_polygon(
                 _round_points(1, 1, w - 1, h - 1, radius), smooth=True,
                 fill=base, outline=pal["border"] if not primary else base)
-            canvas.create_text(w / 2 + 0.5, h / 2 + 0.5, text=state["text"],
-                               fill=ink, font=font_use)
+            canvas.create_text(w / 2 + 0.5, h / 2 + 0.5, text=state["text"],fill=ink, font=font_use)
 
         def hover_to(target):
             if not command or not state["enabled"]:

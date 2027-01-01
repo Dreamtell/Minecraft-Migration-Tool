@@ -12,12 +12,14 @@ Tk 版为了真透明要 PIL 画图 + UpdateLayeredWindow；Qt 控件本身就�
   - 文案开头和等级图标重复的符号（⚠️ ✅ ❌ …）剥掉
   - 鼠标停在卡片上时暂停倒计时，左键点卡片任意位置收起，不删除消息记录
 
-⚠ 本模块只 import PySide6 与 utils（无 tkinter），可以放心在 Qt 主进程里用。
+关闭图标与其他 Qt 按钮共用窗口时钟，只有鼠标悬停在叉号上才播放。
 """
 import time
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ui import qt_button_icons as icons
+from ui.qt_data_colors import ink, qt_ranges
 from utils import fx
 
 LEVELS = {
@@ -82,11 +84,27 @@ def 去级别符号(文本):
 def palette(theme):
     """(卡片底, 描边, 文字色)。深色下必须和窗口底拉开，否则圆角读不出来。"""
     th = theme or {}
-    dark = str(th.get("bg", "#ffffff")).lower() in (
-        "#1e1e1e", "#202020", "#252525", "#2e2e2e", "#1b1b1b")
+    dark = QtGui.QColor(th.get("bg", "#ffffff")).lightness() < 128
     if dark:
         return ("#2e2e2e", "#4d4d4d", th.get("fg", "#e8e8e8"))
     return ("#ffffff", "#d8d8d8", th.get("fg", "#222222"))
+
+
+def message_formats(text, theme, visible=None):
+    """消息中心和单行吐司共用。先识别完整路径，再截到省略号之前。"""
+    limit = len(visible.encode("utf-16-le", "surrogatepass")) // 2 if visible is not None else None
+    formats = []
+    for start, size, kind in qt_ranges(text):
+        if limit is not None and start >= limit:
+            break
+        span = QtGui.QTextLayout.FormatRange()
+        span.start = start
+        span.length = min(size, limit - start) if limit is not None else size
+        fmt = QtGui.QTextCharFormat()
+        fmt.setForeground(QtGui.QColor(ink(theme, kind)))
+        span.format = fmt
+        formats.append(span)
+    return formats
 
 
 def _ease(a, dt_ms, base_ms=16.0, k=0.28):
@@ -126,9 +144,23 @@ class _Card(QtWidgets.QWidget):
         f = self.font()
         f.setPixelSize(max(10, _u(9)))
         self.setFont(f)
-        fm = QtGui.QFontMetrics(f)
-        w = min(_u(_MAX_W), max(_u(_MIN_W), fm.horizontalAdvance(self.text) + _u(78)))
+        self._layout_text()
+
+    def _layout_text(self):
+        # 刷新计时条或移动卡片时，复用已省略、着色的单行排版。
+        text = " ".join(self.text.splitlines())
+        fm = self.fontMetrics()
+        w = min(_u(_MAX_W), max(_u(_MIN_W), fm.horizontalAdvance(text) + _u(78)))
         self.resize(int(w), _u(_CARD_H))
+        avail = self.width() - _u(42) - _u(26)
+        line = fm.elidedText(text, QtCore.Qt.ElideRight, avail)
+        layout = QtGui.QTextLayout(line, self.font(), self)
+        layout.setFormats(message_formats(text, self.host.theme, line.removesuffix("…")))
+        layout.setCacheEnabled(True)
+        layout.beginLayout()
+        layout.createLine()
+        layout.endLayout()
+        self._text_layout = layout
         self.update()
 
     def progress(self):
@@ -155,10 +187,16 @@ class _Card(QtWidgets.QWidget):
         self.update()
         super().leaveEvent(e)
 
+    def hideEvent(self, e):
+        self.hover = self.hover_x = False
+        super().hideEvent(e)
+
     def mouseMoveEvent(self, e):
         hx = self._close_rect().adjusted(-4, -4, 4, 4).contains(e.position())
         if hx != self.hover_x:
             self.hover_x = hx
+            if not hx:
+                icons.forget(self)
             self.update()
         super().mouseMoveEvent(e)
 
@@ -200,24 +238,13 @@ class _Card(QtWidgets.QWidget):
 
         # 文案（超宽省略）
         p.setPen(QtGui.QColor(fg))
-        fm = QtGui.QFontMetrics(self.font())
-        x0 = _u(42)
-        avail = max(_u(16), int(w) - x0 - _u(26))
-        p.drawText(QtCore.QRectF(x0, 0, avail, h), QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft,
-                   fm.elidedText(self.text, QtCore.Qt.ElideRight, avail))
+        y = (h - self._text_layout.boundingRect().height()) / 2
+        self._text_layout.draw(p, QtCore.QPointF(_u(42), y))
 
         # 右侧 ×（悬停时加深）
         c = QtGui.QColor(fg)
         c.setAlphaF(0.95 if self.hover_x else (0.65 if self.hover else 0.45))
-        xp = QtGui.QPen(c)
-        xp.setWidthF(max(1.2, _u(1.7) * 0.8))
-        xp.setCapStyle(QtCore.Qt.RoundCap)
-        p.setPen(xp)
-        cr = self._close_rect()
-        q = _u(3.4)
-        cx, cy = cr.center().x(), cr.center().y()
-        p.drawLine(QtCore.QPointF(cx - q, cy - q), QtCore.QPointF(cx + q, cy + q))
-        p.drawLine(QtCore.QPointF(cx - q, cy + q), QtCore.QPointF(cx + q, cy - q))
+        icons.draw(self, p, "×", self._close_rect(), c, hovered=self.hover_x)
         p.end()
 
 
@@ -338,7 +365,7 @@ class ToastHost(QtCore.QObject):
     def set_theme(self, theme):
         self.theme = dict(theme or {})
         for c in self._items:
-            c.update()
+            c._layout_text()
 
     def count(self):
         return sum(1 for c in self._items if not c.leaving)

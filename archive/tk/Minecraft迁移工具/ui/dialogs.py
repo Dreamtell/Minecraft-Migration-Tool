@@ -2,9 +2,7 @@
 import tkinter as tk
 from tkinter import ttk, messagebox
 import os
-import re
 import subprocess
-import difflib
 import threading
 import time
 import queue
@@ -12,11 +10,9 @@ import webbrowser
 from utils.helpers import (set_window_icon, create_gradient_button, focus_window,
                            center_window, lighten_color, SmoothScroller, RoundedEntry,
                            LiquidProgress, SwitchRow)
-from core.scanner import (get_full_mod_metadata, split_cn_name, guess_tags,
-                          compare_versions, get_mod_icon)
-from core.mod_search import (search_modrinth, fetch_project_latest,
-                             fetch_project_latest_curseforge, format_downloads,
-                             normalize_online_version)
+from core.scanner import get_full_mod_metadata, split_cn_name, guess_tags, get_mod_icon
+from core import mod_identify
+from core.mod_search import fetch_project_latest, fetch_project_latest_curseforge, format_downloads
 from utils.theme import LIGHT_THEME, apply_theme_to_widget_tree  # 新增导入
 # 文案模板：trp 按位置填值（中文模式下与原拼接结果逐字一致）
 from utils.i18n import tr, trp
@@ -831,7 +827,9 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
     top = tk.Frame(search_frame)
     top.pack(fill="x", pady=(2, 4))
     tk.Label(top, text="搜索词:").pack(side="left")
-    search_var = tk.StringVar(value=info["name"] or info["modid"] or "")
+    initial_query = (mod_identify.meta_text(info["name"]) or mod_identify.meta_text(info["modid"])
+                     or mod_identify.filename_query(jar_path))
+    search_var = tk.StringVar(value=initial_query)
     search_entry = RoundedEntry(top, theme, textvariable=search_var, chars=44,
                                 height=28)
     search_entry.pack(side="left", padx=5)
@@ -840,7 +838,7 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
                                         width=104, height=28,
                                         font=("微软雅黑", 9, "bold"))
     search_btn.pack(side="left", padx=5)
-    muted_hint = tk.Label(top, text="（自动置顶最匹配项）",
+    muted_hint = tk.Label(top, text=tr("改词后只查关键词"),
                           fg=theme.get("muted_fg", "gray"))
     muted_hint.pack(side="left", padx=8)
     win._search_muted_hint = muted_hint
@@ -876,7 +874,7 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
         mc = mc_var.get().strip()
         return ("" if mc in ("", "不限") else mc), loader_var.get().strip()
 
-    columns = ("name", "source", "author", "downloads", "version", "slug")
+    columns = ("name", "source", "author", "downloads", "release", "version", "slug")
     # 结果表格放进独立子框并撑满，避免下方"操作行"被横向挤掉
     tree_frame = tk.Frame(search_frame)
     tree_frame.pack(fill="both", expand=True, pady=2)
@@ -887,7 +885,8 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
                               ("source", "🏷️ 来源", 95, "w"),
                               ("author", "👤 作者", 100, "w"),
                               ("downloads", "⬇️ 下载量", 80, "e"),
-                              ("version", "🔖 最新版本", 145, "w"),
+                              ("release", tr("发布版本"), 90, "w"),
+                              ("version", "🔖 最新版本", 120, "w"),
                               ("slug", "🆔 项目ID", 105, "w")):
         tree.heading(col, text=txt)
         tree.column(col, width=wd, anchor=anc)
@@ -940,7 +939,7 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
     act.pack(fill="x", pady=3)
     # 本地版本用徽章样式（和顶部那排一致），比一行灰字好认
     _vbg, _vfg = _chip_colors("version", info["version"], theme)
-    local_lbl = tk.Label(act, text=trp("本地版本 {0}", info['version']), bg=_vbg, fg=_vfg,
+    local_lbl = tk.Label(act, text=trp("包内版本 {0}", info['version']), bg=_vbg, fg=_vfg,
                          padx=8, pady=1, font=("微软雅黑", 9, "bold"), bd=0)
     local_lbl._keep_colors = True
     local_lbl.pack(side="left", padx=5)
@@ -968,8 +967,7 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
 
     # ---- 状态与线程安全更新（队列 + 轮询） ----
     msg_queue = queue.Queue()
-    search_state = {"running": False}
-    widen_state = {"tried": False, "note": ""}   # 自动放宽过滤：一次搜索只放宽一次
+    search_state = {"running": False, "generation": 0, "pending": False}
     result_items = {}
     base_tag = {}  # iid -> 基础标签（match/update/odd/''），供取消选中时恢复
 
@@ -1051,96 +1049,41 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
         if old and tree.exists(old):
             _restore_row(old)
 
-    def _norm(s):
-        """归一化：小写、去括号内容、非字母数字合并为空格，便于相似度比较。"""
-        s = (str(s) or "").lower().strip()
-        s = re.sub(r"[\(\[].*?[\)\]]", " ", s)
-        s = re.sub(r"[^a-z0-9]+", " ", s)
-        return s.strip()
-
-    def match_score(r):
-        """给候选打分：精确 slug==本地 modid/名称 最高；否则用文本相似度衡量"最相似"。"""
-        modid = _norm(info.get("modid"))
-        name = _norm(info.get("name"))
-        slug = _norm(r.get("slug"))
-        title = _norm(r.get("title"))
-        if modid and slug == modid:
-            return 100
-        if name and slug == name:
-            return 90
-
-        def ratio(a, b):
-            if not a or not b:
-                return 0.0
-            return difflib.SequenceMatcher(None, a, b).ratio()
-
-        best = 0.0
-        if modid:
-            best = max(best, ratio(slug, modid), ratio(title, modid))
-        if name:
-            best = max(best, ratio(slug, name), ratio(title, name))
-        # 相似度(0~1)映射为 0~70 分；分数最高者即"最相似"
-        return int(best * 70)
-
-    def show_results(results):
-        search_state["running"] = False
-        _set_search_btn(False)
-        mc_now, _loader_now = _filters()
-        # 带着版本过滤一条都没搜到：自动放宽版本再搜一次（和 Qt 版同一套行为）。
-        # 探测出来的版本偶尔会错 —— 整合包自己的版本号就可能长得像 MC 版本。
-        if not results and mc_now and not widen_state["tried"]:
-            widen_state["tried"] = True
-            widen_state["note"] = trp("按 {0} 没搜到东西 —— 可能是版本认错了，"
-                                      "已自动放宽版本再搜一次。", mc_now)
-            mc_var.set("")
-            do_search()
-            return
-        备注 = widen_state["note"]
-        widen_state["note"] = ""
+    def clear_results():
         for iid in tree.get_children():
             tree.delete(iid)
         result_items.clear()
-        if not results:
-            set_status(("%s " % 备注 if 备注 else "")
-                       + trp("没有找到相关模组，换个关键词试试。"), fail)
+        current_sel[0] = hover_iid[0] = None
+        base_tag.clear()
+
+    def show_results(results, errors):
+        search_state["running"] = False
+        _set_search_btn(False)
+        if search_state["pending"]:
+            do_search()
             return
-        # 按相似度打分排序，分数最高者置顶并标绿（"最相似"）
-        scored = [(match_score(r), i, r) for i, r in enumerate(results)]
-        scored.sort(key=lambda t: (-t[0], t[1]))
-        best = scored[0][0] if scored else 0
-        MIN = 20  # 相似度阈值：达到才标记为"最相似"
-        # 每个来源各标一条：Modrinth 命中的同时，CurseForge 里同名那个也能拿到 ★。
-        # 只标全局第一名的话，另一平台的同款项目永远是普通行。
-        各源最优 = {}
-        for pos, (score, _i, r) in enumerate(scored):
-            if score >= MIN:
-                各源最优.setdefault(str(r.get("source") or "modrinth"), pos)
-        标记位 = set(各源最优.values())
-        for pos, (score, orig_i, r) in enumerate(scored):
+        clear_results()
+        warning = ("  ⚠ " + "；".join(errors)) if errors else ""
+        if not results:
+            set_status(trp("没有找到相关模组，换个关键词试试。") + warning, fail)
+            return
+        for pos, r in enumerate(results):
             iid = str(pos)
-            is_match = pos in 标记位
-            tag = "match" if is_match else ("odd" if pos % 2 else "")
-            title = ("★ " + r["title"]) if is_match else r["title"]
+            tag = "match" if r.get("is_match") else ("odd" if pos % 2 else "")
+            label = tr(mod_identify.match_label(r))
+            title = f"【{label}】{r['title']}" if label else r["title"]
             # 来源列：Tk 的 Treeview **没法给单格上色**（tag 是整行生效），
             # 所以用品牌色方块 emoji 打头，一眼能分辨，又不干扰"最相似/可更新"的行底色。
             来源 = "🟧 CurseForge" if r.get("source") == "curseforge" else "🟩 Modrinth"
             tree.insert("", "end", iid=iid, values=(
                 title, 来源, r["author"], format_downloads(r["downloads"]),
-                "获取中…", r.get("slug", "")), tags=(tag,) if tag else ())
+                r.get("matched_version") or "—", "获取中…", r.get("slug", "")), tags=(tag,) if tag else ())
             base_tag[iid] = tag
             result_items[iid] = r
-        # 过滤条件**在主线程读好**再传进线程：mc_var/loader_var 是 Tk 变量，
-        # 子线程里 .get() 会抛 "main thread is not in main loop"（迁移那边早就踩过，
-        # 见 main_window._run_migration_thread 的注释）。
-        过滤 = _filters()
-        # 后台并发拉取各候选最新版本（使用排序后位置，与 iid 一致）
-        for pos, (score, orig_i, r) in enumerate(scored):
-            pid = r.get("project_id")
-            threading.Thread(target=lambda pid=pid, i=pos, f=过滤,
-                             src=r.get("source"), sl=r.get("slug", ""), wu=r.get("project_url", ""):
-                             _fetch_version_for(pid, i, f, src, sl, wu), daemon=True).start()
-        extra = (trp("★为各平台各自最相似的那条。") if best >= MIN
-                 else trp("未找到相似度足够的候选。"))
+        extra = mod_identify.match_summary(results)
+        if results[0].get("declared_versions"):
+            extra += trp("包内声明  {0}", " · ".join(
+                f"{name} {version}" for name, version in results[0]["declared_versions"]))
         # 按来源计数：这样"看不到 CurseForge"时能立刻分清是**没查**还是**查了 0 条**
         # （前者会伴随"部分来源没查成"的提示，后者这里就是 0 条）。
         _计数 = {"curseforge": 0, "modrinth": 0}
@@ -1150,19 +1093,18 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
                 _计数[_k] += 1
         _分源 = trp("🟧 CurseForge {0} 条 · 🟩 Modrinth {1} 条 ｜ ",
                     _计数["curseforge"], _计数["modrinth"])
-        set_status(("%s " % 备注 if 备注 else "")
-                   + _分源
-                   + trp("找到 {0} 个结果。{1} 版本/下载链接加载中…（🔵蓝=最相似, 🟡黄=可更新）",
-                         len(results), extra), ok)
-        # 后台并发拉取各候选的最新版本，逐行填充
+        set_status(_分源 + extra + warning, ok)
+        # 按排序后的同一行号各请求一次。旧搜索的版本信息不能覆盖下一次结果。
+        filters = _filters()
         for i, r in enumerate(results):
-            pid = r.get("project_id")
-            threading.Thread(target=lambda pid=pid, i=i, f=过滤,
-                             src=r.get("source"), sl=r.get("slug", ""), wu=r.get("project_url", ""):
-                             _fetch_version_for(pid, i, f, src, sl, wu), daemon=True).start()
+            if r.get("project_id"):
+                threading.Thread(target=_fetch_version_for,
+                                 args=(r, i, filters, search_state["generation"]), daemon=True).start()
 
-    def _fetch_version_for(pid, i, 过滤=None, 来源=None, slug="", website=""):
-        mc, loader = 过滤 if 过滤 is not None else ("", "")
+    def _fetch_version_for(hit, i, filters, generation):
+        mc, loader = filters
+        pid, 来源 = hit["project_id"], hit.get("source")
+        slug, website = hit.get("slug", ""), hit.get("project_url", "")
         # **按来源分发**：CurseForge 的 project_id 只能用它自己的 /mods/{id}/files 取，
         # 拿 Modrinth 的接口去查必然 404 → 结果就是"最新版本全部获取失败"（真踩过）。
         try:
@@ -1173,8 +1115,8 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
                 d = fetch_project_latest(pid, mc_version=mc, loader=loader)
         except Exception:
             d = {"latest_version": "", "download_url": "", "status": "error"}
-        msg_queue.put(("version", (i, d["latest_version"], d["download_url"],
-                                   d.get("status", "ok"))))
+        msg_queue.put(("version", (generation, i, d["latest_version"], d["download_url"],
+                                   d.get("status", "ok"), d.get("error", ""))))
 
     def _apply_version(i, vnum, url, status="ok"):
         iid = str(i)
@@ -1182,10 +1124,8 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
             return
         result_items[iid]["latest_version"] = vnum
         result_items[iid]["download_url"] = url
-        # 从 base_tag 反推是不是"最相似"，**不能看当前标签**：鼠标正停在这一行时
-        # 它的标签是 "hover"，照当前标签判断会把 ★ 最相似那行的蓝底判丢。
+        # 悬停或选中时，当前标签会变化，恢复底色需要读取基础标签。
         is_match = base_tag.get(iid, "") == "match"
-        local_ver = str(info.get("version") or "")
         if status == "no_match":
             mc, loader = _filters()
             只看 = " · ".join(x for x in (mc, loader) if x)
@@ -1194,13 +1134,7 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
         elif status == "error":
             disp, updatable = "获取失败", False
         else:
-            # 线上版本号带 MC 前缀/加载器后缀，先归一化再比大小
-            # （直接比字符串的话永远不相等，每行都会标"可更新"）
-            a = normalize_online_version(vnum)
-            b = normalize_online_version(local_ver)
-            cmp = compare_versions(a, b) if (a and b) else None
-            updatable = (cmp == 1) if cmp is not None else (
-                bool(vnum) and bool(local_ver) and a != b)
+            updatable = mod_identify.has_update(result_items[iid], vnum, info.get("version"))
             disp = (vnum + " ⬆") if updatable else (vnum or "未知")
         tree.set(iid, "version", disp)
         # 若该行正被选中，保持绿色选中标签；否则按 最相似/可更新/斑马纹 恢复
@@ -1220,35 +1154,35 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
     def show_error(msg):
         search_state["running"] = False
         _set_search_btn(False)
+        if search_state["pending"]:
+            do_search()
+            return
         set_status(f"❌ {msg}", fail)
 
-    def show_warn(msg):
-        """某个源没查到（没 Key / 限流）：只在状态行提示一句，结果照常展示。"""
-        try:
-            set_status(tr("⚠ 部分来源没查成：") + str(msg), fail)
-        except Exception:
-            pass
+    poll_id = None
 
     def poll_queue():
+        nonlocal poll_id
         try:
             while True:
                 kind, payload = msg_queue.get_nowait()
                 if kind == "results":
-                    show_results(payload)
-                elif kind == "warn":
-                    # 某个源失败了（没 Key / 限流 / 网络），但另一个源有结果 —— 只提示，
-                    # 不打断结果展示（否则用户会以为整个搜索都失败了）
-                    show_warn(payload)
+                    show_results(*payload)
+                elif kind == "progress":
+                    set_status(payload)
                 elif kind == "error":
                     show_error(payload)
                 elif kind == "version":
-                    i, vnum, url, status = payload
-                    _apply_version(i, vnum, url, status)
+                    generation, i, vnum, url, status, error = payload
+                    if generation == search_state["generation"]:
+                        _apply_version(i, vnum, url, status)
+                        if error:
+                            set_status(error, fail)
         except queue.Empty:
             pass
         except Exception:
             pass
-        win.after(120, poll_queue)
+        poll_id = win.after(120, poll_queue)
 
     def do_search():
         q = search_var.get().strip()
@@ -1258,11 +1192,13 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
         if search_state["running"]:
             return
         search_state["running"] = True
-        widen_state["tried"] = False        # 这次搜索允许自动放宽一次
+        search_state["pending"] = False
+        search_state["generation"] += 1
         _set_search_btn(True)
-        # **立刻**给反馈：两个源是串行查的（Modrinth → CurseForge），慢的时候要几秒，
-        # 而"搜索中"这句话原来只在结果回来时才出现 —— 用户会以为程序卡了。
-        set_status("🔍 正在搜索…（Modrinth + CurseForge）", ok)
+        path = jar_path if q == initial_query else ""
+        if path:
+            clear_results()
+        set_status(tr("正在核对 JAR 文件指纹…") if path else tr("🔍 正在搜索…（Modrinth + CurseForge）"), ok)
         try:
             win.update_idletasks()          # 把状态刷到屏幕上再开线程
         except Exception:
@@ -1274,31 +1210,14 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
 
         def worker():
             mc, loader = 搜索过滤
-            results = []
-            错误 = []
-            # 先搜 Modrinth（不需要 Key，永远可用）
             try:
-                results.extend(search_modrinth(q, limit=8, mc_version=mc, loader=loader))
-            except Exception as e:
-                错误.append(trp("Modrinth：{0}", e))
-            # 再搜 CurseForge（只有配了 Key 才搜；没 Key 就静默跳过，不打扰用户）
-            try:
-                from utils import secrets
-                if secrets.get_key():
-                    from core.mod_search import search_curseforge
-                    results.extend(search_curseforge(q, limit=8, mc_version=mc,
-                                                     loader=loader))
-                else:
-                    错误.append(trp("CurseForge：没配置 API Key（可在设置里填）"))
-            except Exception as e:
-                错误.append(trp("CurseForge：{0}", e))
-            if not results:
-                msg_queue.put(("error", "；".join(错误) or trp("没搜到结果")))
+                results, errors = mod_identify.search_projects(
+                    q, jar_path=path, mc_version=mc, loader=loader,
+                    progress=lambda text: msg_queue.put(("progress", text)))
+            except Exception as exc:
+                msg_queue.put(("error", str(exc)))
                 return
-            # 两个源都有结果时，把两边的提示一起给出去（比如 CurseForge 因限流失败）
-            if 错误:
-                msg_queue.put(("warn", "；".join(错误)))
-            msg_queue.put(("results", results))
+            msg_queue.put(("results", (results, errors)))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1306,7 +1225,9 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
 
     def _on_filter_changed(_event=None):
         """改了只看条件就重搜（候选池不一样了）。"""
-        if search_var.get().strip():
+        if search_state["running"]:
+            search_state["pending"] = True
+        elif search_var.get().strip():
             do_search()
 
     mc_box.bind("<<ComboboxSelected>>", _on_filter_changed)
@@ -1331,10 +1252,12 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
 
     def copy_project():
         r = selected()
-        if r:
+        if r and r.get("project_url"):
             win.clipboard_clear()
             win.clipboard_append(r["project_url"])
             set_status(trp("已复制项目链接到剪贴板。"), ok)
+        elif r:
+            set_status(trp("没有可用的项目链接。"), fail)
         else:
             set_status(trp("请先选中一条结果。"), fail)
 
@@ -1362,6 +1285,10 @@ def show_mod_detail(parent, jar_path, theme, tags_hint=None, tags_online=False, 
         parent._mod_detail_windows.append(win)
 
     def _unregister(event):
+        if event.widget is not win:
+            return
+        if poll_id is not None:
+            win.after_cancel(poll_id)
         try:
             if win in parent._mod_detail_windows:
                 parent._mod_detail_windows.remove(win)

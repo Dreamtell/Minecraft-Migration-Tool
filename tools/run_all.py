@@ -60,9 +60,6 @@ from pathlib import Path
 # 所以这些文件即使总并发开到 8，也只允许**同时 2 个**在跑（更小的门控更稳，
 # 但 2 是"串行太慢、再高就不稳"的经验折中）。
 动画敏感 = frozenset({
-    "test_animation_regressions",
-    "test_log_minimap",
-    "test_log_overview",
     "test_qt_frames_and_scroll",
     "test_qt_list_progress",
     "test_qt_main_widgets",
@@ -71,15 +68,8 @@ from pathlib import Path
     "test_qt_star_slider",
     "test_qt_update_fixes",
     "test_qt_visual_parity",
-    "test_tk_polish",
 })
 动画门控 = threading.Semaphore(2)
-
-# 除了「动画敏感」，还有一条**绝对耗时**断言：test_log_minimap 要求单次
-# `_place_slider` 平均 < 1ms（实测约 0.014ms）。它看的是本进程拿到的时间片，
-# 旁边多跑一个测试进程就可能把均值顶过线，所以这个文件单独串行。
-串行敏感 = frozenset({"test_log_minimap"})
-串行门控 = threading.Semaphore(1)
 
 _停止 = threading.Event()        # Ctrl-C 后置位，拦住还在排队/刚起来的子进程
 
@@ -174,30 +164,24 @@ def 建环境(模块):
     配置.write_text('{"language": "zh"}', encoding="utf-8")
     环境["MCTOOL_CONFIG"] = str(配置)
     环境["MCTOOL_SECRET_FILE"] = str(目录 / "secret.json")   # 不创建，读不到即空
-    环境.pop("MCTOOL_MAIN", None)              # 别把开发者的 Qt/Tk 选择带进去
     环境.pop("MCTOOL_CURSEFORGE_KEY", None)    # 密钥绝不外泄给子进程
     环境.pop("MCTOOL_CF_KEY", None)            # 打包脚本用的同性质 key，一并清掉
+    环境.pop("MCTOOL_CF_PROXY_URL", None)      # 中转默认值也别带进测试子进程
+    环境.pop("MCTOOL_CF_PROXY_TOKEN", None)
     return 环境
 
 
 def 跑一个(路径):
     模块 = 路径.stem
-    # 老式冒烟脚本（比如 test_toast.py）没有 unittest.TestCase，直接当脚本跑
+    # 老式冒烟脚本没有 unittest.TestCase，直接当脚本跑
     是脚本 = "TestCase" not in 路径.read_text(encoding="utf-8", errors="replace")
     命令 = [sys.executable, str(路径)] if 是脚本 else [sys.executable, "-m", "unittest", 模块]
     环境 = 建环境(模块)
     需要动画 = 模块 in 动画敏感
-    需要串行 = 模块 in 串行敏感
     # 门控用带超时的方式等：Ctrl-C 后 _停止 置位，排队的 worker 要能立刻放手，
     # 而不是等持有者跑完再起一个新子进程（那会让 shutdown 继续等满 300s）。
     while True:
         if 需要动画 and not 动画门控.acquire(timeout=0.1):
-            if _停止.is_set():
-                return _中断结果(模块)
-            continue
-        if 需要串行 and not 串行门控.acquire(timeout=0.1):
-            if 需要动画:
-                动画门控.release()
             if _停止.is_set():
                 return _中断结果(模块)
             continue
@@ -243,8 +227,6 @@ def 跑一个(路径):
                 _在跑.discard(proc)
         耗时 = time.time() - t0
     finally:
-        if 需要串行:
-            串行门控.release()
         if 需要动画:
             动画门控.release()
     # 摘出用例数：只认 `Ran 126 tests in ...`，别把 "in 126.123s" 粘进来

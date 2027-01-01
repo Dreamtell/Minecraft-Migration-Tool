@@ -137,11 +137,72 @@ class BigScanTests(unittest.TestCase):
             self.wait_for(lambda: not store.scanning)
         self.assertTrue(all(it.tags == ["Fabric", "API"] for it in store.items))
 
+    def test_open_silently_matches_real_jar_without_consuming_search_or_selection(self):
+        import hashlib
+        from PySide6.QtTest import QTest
+        from core import mod_search
+        from utils.theme import LIGHT_THEME
+
+        name = self.make_jar("renamed.jar")
+        raw = (self.mods / name).read_bytes()
+        digest = hashlib.sha512(raw).hexdigest()
+        entered = threading.Event()
+        release = threading.Event()
+        workers = []
+
+        def match(hashes):
+            workers.append(threading.get_ident())
+            entered.set()
+            release.wait(5)
+            return {digest: dict(id="version", project_id="exact",
+                                 files=[dict(size=len(raw), hashes={"sha512": digest})])}
+
+        with mock.patch.object(mod_search, "fetch_modrinth_files", side_effect=match) as send, \
+                mock.patch.object(mod_search, "fetch_modrinth_project",
+                                  return_value={"id": "exact", "title": "Real title", "body": "Verified"}) as detail, \
+                mock.patch.object(view.mod_identify, "search_projects") as search, \
+                mock.patch.object(view.fx, "anim_scale", return_value=0):
+            win = view.QtBigView([name, "missing.jar"], True, str(self.root), "mods", LIGHT_THEME, False)
+            try:
+                self.wait_for(lambda: not win.store.scanning)
+                send.assert_not_called()
+                win.show()
+                self.wait_for(entered.is_set)
+                self.assertNotEqual(workers, [threading.get_ident()])
+                self.assertIsNone(win.pages.detail)
+                local = win._right_click_detail(0)
+                self.assertIsNone(local.matched_page)
+                release.set()
+                self.wait_for(lambda: win._matched_project(0))
+                self.assertIsNone(local.matched_page)
+                win.pages.back()
+                win.store.set_sort("name", False)
+                self.assertIsNone(win._matched_project(0))
+                self.assertEqual(win._matched_project(1)["project_id"], "exact")
+                detail.assert_not_called()
+                app.processEvents()
+                pos = win.cards.visualRect(win.card_model.index(1, 0)).center()
+                QTest.mouseClick(win.cards.viewport(), view.QtCore.Qt.RightButton, pos=pos)
+                project = win.pages.detail.matched_page
+                self.wait_for(lambda: not project.pending)
+                self.assertEqual(project.body.toPlainText(), "Verified")
+                self.assertEqual(project.title.text(), "Real title")
+                self.assertFalse(win.store.at(1).checked)
+                send.assert_called_once_with([digest])
+                search.assert_not_called()
+                detail.assert_called_once_with("exact")
+                QTest.keyClick(project, view.QtCore.Qt.Key_Escape)
+                self.assertIsNone(win.pages.detail)
+                (self.mods / name).unlink()
+                self.assertIsNone(win._matched_project(1))
+            finally:
+                release.set()
+                win.close()
+
     def test_cards_only_notify_visible_rows_and_close_cancels(self):
         from utils.theme import LIGHT_THEME
-        from ui.qt_host import _make_hooks
         win = view.QtBigView([f"{i}.jar" for i in range(300)], True, str(self.root),
-                             "mods", LIGHT_THEME, False, _make_hooks(view.QtCore), cards=True)
+                             "mods", LIGHT_THEME, False, cards=True)
         self.addCleanup(win.close)
         win.show()
         self.wait_for(lambda: not win.store.scanning)

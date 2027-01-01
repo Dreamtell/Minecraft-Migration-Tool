@@ -121,18 +121,19 @@ class SceneryTests(unittest.TestCase):
         self.assertTrue(child.night)
         self.assertTrue(win._main_scene.night)
 
-    def test_map_scenery_ends_when_a_dimension_is_open(self):
-        from ui.qt_main import chunk_page
-        view = chunk_page.ChunkPreview(DARK_THEME)
-        self.addCleanup(view.deleteLater)
-        view.resize(600, 440)
-        with patch.object(chunk_page, "draw_scenery", wraps=chunk_page.draw_scenery) as draw:
-            view.grab()
-            self.assertEqual(draw.call_args.args[2:], ("falls", True))
-            draw.reset_mock()
-            view.set_dimension(cfg.parent, occupancy={})
-            view.grab()
-            draw.assert_not_called()
+    def test_map_placeholder_never_paints_landscape(self):
+        from ui import qt_scenery
+        from ui.qt_main.chunk_page import ChunkPreview
+        for theme in (DARK_THEME, LIGHT_THEME):
+            view = ChunkPreview(theme)
+            self.addCleanup(view.deleteLater)
+            view.resize(840, 600)
+            with patch.object(qt_scenery, "_image", wraps=qt_scenery._image) as render:
+                empty = view.grab().toImage()
+                self.assertFalse(empty.isNull())
+                view.set_dimension(cfg.parent, occupancy={})
+                self.assertNotEqual(empty, view.grab().toImage())
+                render.assert_not_called()
 
     def test_compact_crash_window_keeps_instructions_in_view(self):
         from ui.qt_main.crash_page import CrashWindow

@@ -1,10 +1,9 @@
 # 交接单：把「线段吸引」背景特效接进 Qt 设置窗
 
-> 这份文档是给下一个接手的人（或 agent）看的，自包含：路径、参数、坑、验收标准都在里面。
-> 状态（2026-12 更新）：**已完成并上线**。`ui/qt_main/settings_bg.py`（609 行）由
-> `ui/qt_main/settings.py` 持有（`self._bg`，`showEvent` / `hideEvent` / `closeEvent` 起停表），
-> 回归 `tools/test_qt_settings_bg.py`。§4「要做的改动」**不要再执行**——
-> 现状以 `docs/HANDOFF.md` §「设置窗动态背景（2026-12）」为准；本文件保留为设计记录。
+> 这份文档记录了旧版「线段吸引」动态背景的设计过程。2026-12-21 起，该实现已由静态玻璃极光背景取代。
+> 现行实现位于 `ui/qt_main/settings_bg.py`，不运行粒子物理、鼠标引线、背景定时器或 OpenGL 画布。
+> 下方 §1–§7 中的动态效果参数、每帧缓存规则和验收项均为历史记录，**不要按旧步骤复原**。
+> 当前行为以 `docs/HANDOFF.md` §「设置窗静态背景（2026-12-21）」为准。
 
 ---
 
@@ -178,17 +177,13 @@ fx.particle_scale() # particle 倍率：0 / 0.5 / 1.0 / 1.8
 
 ## 7. 交付物（已完成）
 
-- `Minecraft迁移工具/ui/qt_main/settings_bg.py`（609 行）：`SettingsBg` 不持有 QWidget，
-  接口 `set_theme` / `set_level` / `set_scale` / `invalidate` / `step` / `paint`
-  （`settings_bg.py:65` / `:73` / `:82` / `:91` / `:174` / `:354`）。
-- `Minecraft迁移工具/ui/qt_main/settings.py`：`self._bg`（`:407`）＋ 起停表
-  `_bg_start` / `_bg_stop` / `_bg_tick` / `_bg_mouse` / `_bg_refresh_interval`（`:444-536`）；
-  `showEvent` 起表、`hideEvent` / `closeEvent` 停表并作废缓存。
-- `docs/HANDOFF.md` §「设置窗动态背景（2026-12）」已补，**现状以它为准**。
-- 回归：`tools/test_qt_settings_bg.py`，覆盖点包括
-  起停表（`show` 起 / `hide` 停 / `close` 停）、`off` 档既不起表也不画、
-  档位改变线段与星星数量、`fx_level` 跟随设置项、鼠标靠近牵线 / 离开松开、
-  换主题作废缓存、`paint` 在 `standard` 下确实画了东西。
+- 现行实现：`Minecraft迁移工具/ui/qt_main/settings_bg.py` 的 `SettingsBg` 仅有
+  `set_theme` / `set_level` / `set_scale` / `invalidate` / `paint`；整层绘制结果缓存。
+- `Minecraft迁移工具/ui/qt_main/settings.py` 持有 `self._bg` 和按 DPR 建立的对话框背景快照；
+  没有背景计时器或 GPU 子画布。前景控件动画重复绘制时直接复用背景缓存。
+- `docs/HANDOFF.md` §「设置窗静态背景（2026-12-21）」记录现状。
+- 回归：`tools/test_qt_settings_bg.py` 20 项覆盖静态缓存复用、控件动画、DPI、档位、主题、翻页及生命周期；
+  `tools/test_qt_gpu.py` 12 项覆盖设置背景退出 GPU 子画布后的行为。
 
 ## 8. 参考
 

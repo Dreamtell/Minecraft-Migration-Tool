@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#132d55"/>
+      <stop offset="1" stop-color="#07152e"/>
+    </linearGradient>
+    <linearGradient id="top" x1="0.12" y1="0" x2="0.9" y2="1">
+      <stop offset="0" stop-color="#d9f4ff"/>
+      <stop offset="0.5" stop-color="#8bd4ff"/>
+      <stop offset="1" stop-color="#4e9cff"/>
+    </linearGradient>
+    <linearGradient id="left" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#55b7ff"/>
+      <stop offset="1" stop-color="#1766cf"/>
+    </linearGradient>
+    <linearGradient id="right" x1="1" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#287be0"/>
+      <stop offset="1" stop-color="#123f91"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="48%" r="54%">
+      <stop offset="0" stop-color="#42a7ff" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#42a7ff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="28" y="28" width="968" height="968" rx="224" fill="url(#tile)"/>
+  <rect x="39" y="39" width="946" height="946" rx="214" fill="none"
+        stroke="#9ad8ff" stroke-opacity="0.2" stroke-width="6"/>
+  <ellipse cx="512" cy="500" rx="410" ry="392" fill="url(#glow)"/>
+
+  <path d="M512 164 800 332 512 500 224 332Z" fill="url(#top)"/>
+  <path d="M224 332 512 500V838L224 670Z" fill="url(#left)"/>
+  <path d="M800 332 512 500V838L800 670Z" fill="url(#right)"/>
+
+  <g fill="none" stroke="#d9f3ff" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M512 164 800 332V670L512 838 224 670V332Z" stroke-width="22"/>
+    <path d="M224 332 512 500 800 332M512 164V500M512 500V838"
+          stroke-width="18" stroke-opacity="0.92"/>
+  </g>
+
+  <path d="M326 590H638M600 544 650 590 600 636"
+        fill="none" stroke="#0d3675" stroke-width="58"
+        stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M326 590H638M600 544 650 590 600 636"
+        fill="none" stroke="#eaf8ff" stroke-width="30"
+        stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

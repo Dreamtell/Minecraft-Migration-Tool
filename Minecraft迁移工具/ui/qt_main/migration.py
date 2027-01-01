@@ -14,6 +14,7 @@ from collections import deque
 from pathlib import Path
 
 from PySide6 import QtWidgets, QtCore, QtGui
+from ui.qt_data_colors import DataLabel
 from ui.qt_win import fit_window
 from ui.qt_scenery import Scenery
 from utils.i18n import tr, trp
@@ -262,13 +263,13 @@ class ProgressDialog(QtWidgets.QDialog):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(10)
 
-        self.step_label = QtWidgets.QLabel(tr("准备中..."))
+        self.step_label = DataLabel(tr("准备中..."), self)
         f = self.step_label.font()
         f.setBold(True)
         self.step_label.setFont(f)
         layout.addWidget(self.step_label)
 
-        self.file_label = QtWidgets.QLabel("")
+        self.file_label = DataLabel(self, data_kind="path")
         self.file_label.setWordWrap(True)
         layout.addWidget(self.file_label)
 
@@ -277,8 +278,7 @@ class ProgressDialog(QtWidgets.QDialog):
         self.bar.setValue(0)
         layout.addWidget(self.bar)
 
-        self.stats_label = QtWidgets.QLabel(
-            trp("0 / {0} 个文件", total_files))
+        self.stats_label = DataLabel(trp("0 / {0} 个文件", total_files), self)
         layout.addWidget(self.stats_label)
 
         # 点 ✕ 时的就地提示(默认不占位)。文案复用 i18n 里已有的那条 ——
@@ -288,17 +288,25 @@ class ProgressDialog(QtWidgets.QDialog):
         hint_font.setBold(True)
         self.hint_label.setFont(hint_font)
         self.hint_label.setWordWrap(True)
-        self.hint_label.setStyleSheet(
-            f"color: {self.theme.get('fail_fg', '#c62828')};")
         self.hint_label.setVisible(False)
         layout.addWidget(self.hint_label)
 
         btn_row = QtWidgets.QHBoxLayout()
-        btn_row.addWidget(Scenery("railway", self.theme, 60), 1)
+        self.scene = Scenery("railway", self.theme, 60)
+        btn_row.addWidget(self.scene, 1)
         self.cancel_btn = QtWidgets.QPushButton(tr("取消迁移"))
         self.cancel_btn.clicked.connect(self._on_cancel)
         btn_row.addWidget(self.cancel_btn)
         layout.addLayout(btn_row)
+        self.set_theme(self.theme)
+
+    def set_theme(self, theme):
+        """迁移期间允许切换主题，当前与后续进度使用同一套颜色。"""
+        self.theme = theme or {}
+        for label in (self.step_label, self.file_label, self.stats_label):
+            label.set_theme(self.theme)
+        self.hint_label.setStyleSheet(f"color: {self.theme.get('fail_fg', '#c62828')};")
+        self.scene.set_theme(self.theme)
 
     def set_cancel_callback(self, cb):
         self._cancel_cb = cb

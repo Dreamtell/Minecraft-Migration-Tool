@@ -6,7 +6,7 @@
 协议（父↔子都用文本行，简单到不会出错）：
     子 → 父：READY / FPS xx.x / CLOSED
     父 → 子：close
-拿不到 PySide6、或者子进程 1.2 秒内没 READY，就由调用方回落到进程内的 Tk 闪屏。
+子进程未能及时就绪时跳过动画，不阻塞主窗口启动。
 
 冻结成 exe 之后 `sys.executable` 就是 exe 自己，所以子进程用 `--splash-child` 参数
 重新拉起同一个程序（app.py 里最开头就拦这个参数）。
@@ -219,7 +219,7 @@ def _make_window(QtCore, QtGui, QtWidgets):
             lettering.setDevicePixelRatio(ratio)
             lettering.fill(QtCore.Qt.transparent)
             title = tr("Minecraft 整合包迁移工具")
-            subtitle = tr("增强版 v5")
+            subtitle = tr("增强版 v6")
             heading = QtGui.QFont("Microsoft YaHei UI")
             heading.setPixelSize(26)
             heading.setBold(True)
@@ -510,7 +510,7 @@ def launch():
 
 
 def wait_ready(handle, timeout=READY_TIMEOUT_SEC):
-    """等子进程 READY；超时或它自己退了就 kill 掉并返回 None（调用方回落 Tk 闪屏）。
+    """等子进程 READY；超时或它自己退了就 kill 掉并返回 None（调用方跳过闪屏）。
 
     只有拿到 READY 才算成功：PySide6 没装、导入失败、或者启动太慢，都会走回落，
     不会让程序卡在"没有闪屏也没主界面"的中间态。

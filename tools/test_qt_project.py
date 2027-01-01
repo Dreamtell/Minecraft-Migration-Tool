@@ -48,6 +48,91 @@ def versions(n=4):
 URL = "https://cdn.modrinth.com/data/demo/"
 
 
+class ProjectImageTests(unittest.TestCase):
+    def test_only_public_https_urls_are_candidates_without_dns_in_ui(self):
+        api = project.api
+        with patch.object(api.socket, "getaddrinfo") as resolve:
+            for url in ("https://media.example.org/file?id=56&size=320#photo",
+                        "https://images.example.org:443/图标.webp", "https://[2606:4700:4700::1111]/a.png"):
+                self.assertTrue(api.project_image_url(url), url)
+            for host in ("localhost", "store.local", "10.1.2.3", "192.168.0.1", "127.1", "2130706433",
+                         "169.254.169.254", "224.0.0.1", "[::1]", "[fc00::1]", "[::ffff:127.0.0.1]",
+                         "user@images.example.org", "images.example.org:8443", "[bad", "a%2eb.org"):
+                url = f"https://{host}/photo.png"
+                self.assertFalse(api.project_image_url(url), url)
+                with self.assertRaises(ValueError):
+                    api.fetch_project_image(url)
+            resolve.assert_not_called()
+
+    def test_image_connection_checks_every_address_and_keeps_tls_host(self):
+        api = project.api
+        host, ip = "images.example.org", "1.1.1.1"
+
+        def record(addr):
+            return (api.socket.AF_INET, api.socket.SOCK_STREAM, 6, "", (addr, 443))
+
+        with patch.object(api.socket, "getaddrinfo") as resolve, \
+                patch.object(api.http.client.HTTPConnection, "connect", autospec=True) as connect:
+            resolve.return_value = [record(ip), record("192.168.0.1")]
+            with self.assertRaises(ValueError):
+                api._ImageConnection(host, timeout=8).connect()
+            connect.assert_not_called()
+            resolve.return_value = [record(ip)]
+            for proxy in (False, True):
+                resolve.reset_mock()
+                conn = api._ImageConnection("proxy.example.org" if proxy else host, timeout=8)
+                if proxy:
+                    conn.set_tunnel(host)
+                with patch.object(conn._context, "wrap_socket") as wrap:
+                    conn.connect()
+                    wrap.assert_called_once_with(None, server_hostname=host)
+                resolve.assert_called_once_with(host, 443, type=api.socket.SOCK_STREAM)
+                self.assertEqual(conn._tunnel_host if proxy else conn.host, ip)
+                conn.close()
+
+    def test_external_image_response_limits_and_metadata(self):
+        from email.message import Message
+        api = project.api
+        url = "https://images.example.org/file?id=1&size=64#section"
+        with patch.object(api.urllib.request, "build_opener") as build:
+            opener = build.return_value
+            response = opener.open.return_value.__enter__.return_value
+            response.headers = Message()
+            response.headers["Content-Type"] = "image/png"
+            response.status = 200
+            buf = io.BytesIO()
+            Image.new("RGB", (12, 8)).save(buf, "PNG")
+            response.read.return_value = buf.getvalue()
+            self.assertEqual(project._image(url).size(), C.QSize(12, 8))
+            self.assertTrue(any(isinstance(h, api._NoRedirect) for h in build.call_args.args))
+            self.assertTrue(any(isinstance(h, api._ImageHTTPS) for h in build.call_args.args))
+            request = opener.open.call_args.args[0]
+            self.assertEqual(request.full_url, url.split("#")[0])
+            self.assertEqual(set(request.headers), {"User-agent"})
+            response.read.reset_mock()
+            response.status = 302
+            with self.assertRaises(ValueError):
+                api.fetch_project_image(url)
+            response.status = 200
+            response.headers.replace_header("Content-Type", "text/html")
+            with self.assertRaises(ValueError):
+                api.fetch_project_image(url)
+            response.headers.replace_header("Content-Type", "image/png")
+            limit = 6 * 1024 * 1024
+            response.headers["Content-Length"] = str(limit + 1)
+            with self.assertRaises(ValueError):
+                api.fetch_project_image(url)
+            response.read.assert_not_called()
+            del response.headers["Content-Length"]
+            response.read.return_value = bytes(limit + 1)
+            with self.assertRaises(ValueError):
+                api.fetch_project_image(url)
+            response.read.assert_called_once_with(limit + 1)
+            response.read.return_value = b"<svg/>"
+            with self.assertRaises(ValueError):
+                api.fetch_project_image(url)
+
+
 class ProjectTests(unittest.TestCase):
     def setUp(self):
         self.addCleanup(fx.set_level, fx.current())
@@ -66,6 +151,197 @@ class ProjectTests(unittest.TestCase):
         self.d._received("project", dict(id="test", gallery=[dict(url=f"{URL}{i}.webp")
                                                             for i in range(count)]))
         self.d.tabs.setCurrentIndex(3)
+
+    def test_project_faq_underlines_questions_but_not_answers_or_config(self):
+        body = self.d.body
+        path = ".minecraft/config/bbm/AI_Improvements.cfg"
+        self.d._received("project", dict(body="### FAQ\n\n<ins>Server only?</ins>\n\nYes.\n\n"
+                                              f"<ins>Where is the config?</ins>\n\n`{path}`"))
+        self.assertEqual(body.toPlainText().splitlines(),
+                         ["FAQ", "Server only?", "Yes.", "Where is the config?", path])
+        self.d.set_theme(LIGHT_THEME)
+        doc = body.document()
+        for question in ("Server only?", "Where is the config?"):
+            self.assertTrue(doc.find(question).charFormat().fontUnderline())
+        self.assertFalse(doc.find("Yes.").charFormat().fontUnderline())
+        self.assertTrue(doc.find(path).charFormat().fontFixedPitch())
+        self.assertFalse(doc.find(path).charFormat().fontUnderline())
+
+    def test_mixed_underlines_keep_styles_and_close_across_code_spans(self):
+        body = self.d.body
+        body.markdown('位置<INS datetime="2025-01-01">**目录** `config`</INS>在这里，'
+                      '<u>查看 [Wiki](https://example.org/wiki)</u>。')
+        self.assertEqual(body.toPlainText(), "位置目录 config在这里，查看 Wiki。")
+        doc = body.document()
+        for word in ("目录", "config", "查看"):
+            self.assertTrue(doc.find(word).charFormat().fontUnderline(), word)
+        self.assertEqual(doc.find("目录").charFormat().fontWeight(), G.QFont.Bold)
+        self.assertTrue(doc.find("config").charFormat().fontFixedPitch())
+        self.assertFalse(doc.find("在这里").charFormat().fontUnderline())
+        self.assertEqual(doc.find("Wiki").charFormat().anchorHref(), "https://example.org/wiki")
+
+    def test_changelog_html_underlines_drop_attributes_and_scripts(self):
+        d = self.d
+        rows = versions(1)
+        rows[0]["changelog"] = ('<p><ins style="color:red">Added</ins> / <u>Changed</u></p>'
+                                '<script>hidden</script><p>After</p>')
+        d.tabs.setCurrentIndex(2)
+        d._received(("versions", 0, d.filters), rows)
+        self.assertEqual(d.log.toPlainText().splitlines(), ["Added / Changed", "After"])
+        doc = d.log.document()
+        for word in ("Added", "Changed"):
+            self.assertTrue(doc.find(word).charFormat().fontUnderline())
+        self.assertNotEqual(doc.find("Added").charFormat().foreground().color(), G.QColor("red"))
+        self.assertFalse(doc.find("After").charFormat().fontUnderline())
+
+    def test_underline_tags_in_examples_are_literal_and_unpaired_tags_do_not_spill(self):
+        body = self.d.body
+        sample = '<ins>demo</ins><u>text</u><img src="' + URL + 'example.png">'
+        body.markdown(f'<ins>Example</ins>\n\n`{sample}`\n\n```html\n{sample}\n```\n\n'
+                      f'    {sample}\n\n</ins>After<ins/>\n\n<u>Unclosed\n\nEnd')
+        self.assertEqual(body.toPlainText().splitlines(),
+                         ["Example", sample, sample, sample, "After", "Unclosed", "End"])
+        self.assertFalse(body.urls)
+        self.assertFalse(body.document().find("End").charFormat().fontUnderline())
+
+    def test_html_heading_does_not_override_markdown_code_or_escapes(self):
+        body = self.d.body
+        body.markdown("<h3>FAQ</h3>\n\n<ins>Question</ins>\n\n"
+                      "`<ins>literal</ins>`\n\n\\<u>escaped\\</u>\n\n"
+                      "~~~html\n<ins>source</ins>\n~~~")
+        self.assertEqual(body.toPlainText().splitlines(),
+                         ["FAQ", "Question", "<ins>literal</ins>", "<u>escaped</u>", "<ins>source</ins>"])
+        doc = body.document()
+        self.assertTrue(doc.find("Question").charFormat().fontUnderline())
+        self.assertTrue(doc.find("literal").charFormat().fontFixedPitch())
+        self.assertFalse(doc.find("escaped").charFormat().fontUnderline())
+
+    def test_mixed_inline_formatting_is_safe_around_headings_links_and_images(self):
+        body = self.d.body
+        url = URL + "badge.png"
+        body.markdown(f'## FAQ\n\n<mark><ins>Press <kbd>Ctrl</kbd></ins></mark>\n\n'
+                      '<strike>Old</strike> <small>New</small>\n\n'
+                      f'<ins>[<img src="{url}">](https://example.org/faq)</ins>\n\n'
+                      '<script><ins>hidden</ins></script>After')
+        self.assertEqual(body.toPlainText().splitlines(), ["FAQ", "Press Ctrl", "Old New", "\ufffc", "After"])
+        doc = body.document()
+        self.assertTrue(doc.find("Ctrl").charFormat().fontFixedPitch())
+        self.assertTrue(doc.find("Ctrl").charFormat().fontUnderline())
+        self.assertTrue(doc.find("Old").charFormat().fontStrikeOut())
+        self.assertFalse(doc.find("After").charFormat().fontUnderline())
+        self.assertEqual(body.urls, (url,))
+        self.assertEqual(next(body.pictures())[1].anchorHref(), "https://example.org/faq")
+
+    def test_mixed_questions_preserve_punctuation_and_link_parameters(self):
+        body = self.d.body
+        url = "https://example.org/wiki?game=1&version=2"
+        body.markdown(f"<h3>FAQ</h3>\r\n\r\n<ins>**Where?**</ins>\r\n\r\n[See here]({url})")
+        self.assertEqual(body.toPlainText().splitlines(), ["FAQ", "Where?", "See here"])
+        question = body.document().find("Where?").charFormat()
+        self.assertTrue(question.fontUnderline())
+        self.assertEqual(question.fontWeight(), G.QFont.Bold)
+        self.assertEqual(body.document().find("See here").charFormat().anchorHref(), url)
+        body.markdown("<h3>FAQ</h3>\n\n<ins>Question?</ins>\n\nAnswer.\n\n    <ins>example</ins>")
+        self.assertEqual(body.toPlainText().splitlines(), ["FAQ", "Question?", "Answer.", "<ins>example</ins>"])
+
+    def test_code_examples_with_nested_backticks_or_missing_fence_keep_source(self):
+        body = self.d.body
+        image = f"![example]({URL}sample.png)"
+        body.markdown("## Details\n\n<ins>Example</ins>\n\n``a ` <ins>raw</ins> ` b``\n\n"
+                      f"<code>{image}</code>\n\n```html\n<ins>literal</ins>\n{image}")
+        self.assertEqual(body.toPlainText().splitlines(),
+                         ["Details", "Example", "a ` <ins>raw</ins> ` b", image, "<ins>literal</ins>", image])
+        self.assertFalse(body.urls)
+        self.assertEqual([f.text() for f in body._fragments() if f.charFormat().fontUnderline()], ["Example"])
+
+    def test_mixed_faq_strips_picture_wrappers_and_comments_but_keeps_code(self):
+        body = self.d.body
+        logo = URL + "logo.png"
+        body.markdown("## FAQ\n\n<!-- draft `notes` ![hidden](" + URL + "draft.png) -->\n\n"
+                      "<ins>What is supported?</ins>\n\n"
+                      "<dl><dt>Client</dt><dd>Required</dd></dl>\n\n"
+                      f'<picture><source srcset="{URL}alternate.png"><img src="{logo}"></picture>\n\n'
+                      "`<!-- example -->`")
+        self.assertEqual(body.toPlainText().splitlines(),
+                         ["FAQ", "What is supported?", "Client", "Required", "\ufffc", "<!-- example -->"])
+        self.assertEqual(body.urls, (logo,))
+        self.assertTrue(body.document().find("What is supported?").charFormat().fontUnderline())
+        body.markdown("## FAQ\n\n<!-- hidden -->\n\nAnswer")
+        self.assertEqual(body.toPlainText().splitlines(), ["FAQ", "Answer"])
+
+    def test_mixed_indented_table_keeps_rows_and_links_without_source(self):
+        body = self.d.body
+        url = "https://example.org/forge?game=mc&region=en&copy=yes"
+        body.markdown("## Versions\n\n<table>\n  <thead>\n    <tr>\n"
+                      "      <th>Game</th>\n      <th>Loader</th>\n    </tr>\n  </thead>\n"
+                      "  <tbody>\n    <tr>\n      <td><ins>1.20.1</ins></td>\n"
+                      f'      <td><a href="{url}">Forge</a></td>\n    </tr>\n  </tbody>\n</table>\nEnd')
+        self.assertEqual(body.toPlainText().splitlines(), ["Versions", "Game · Loader", "1.20.1 · Forge", "End"])
+        self.assertEqual(body.document().find("Forge").charFormat().anchorHref(), url)
+        self.assertTrue(body.document().find("1.20.1").charFormat().fontUnderline())
+        self.assertFalse(body.document().find("End").charFormat().fontUnderline())
+
+    def test_query_names_are_not_html_entities_and_entities_are_not_markdown_syntax(self):
+        body = self.d.body
+        url = "https://example.org/wiki?game=mc&region=zh&copy=1&notebook=2"
+        body.markdown(f"<ins>[Wiki]({url})</ins>\n\n&gt; 1.20 &amp; &lt; 1.21\n\n<code>&lt;key&gt;</code>")
+        self.assertEqual(body.toPlainText().splitlines(), ["Wiki", "> 1.20 & < 1.21", "<key>"])
+        self.assertEqual(body.document().find("Wiki").charFormat().anchorHref(), url)
+        body.markdown(f'<p><a href="{url}&amp;loader=forge">Wiki</a> &amp; &#x4E2D;&#25991;</p>')
+        self.assertEqual(body.toPlainText(), "Wiki & 中文")
+        self.assertEqual(body.document().find("Wiki").charFormat().anchorHref(), url + "&loader=forge")
+
+    def test_external_images_auto_load_in_article_changelog_and_gallery(self):
+        d = self.d
+        banner = "https://media.example.org/banner.png?size=large&region=tw"
+        link = "https://example.org/help"
+        gif = "https://static.example.org/animation.gif"
+        raw = "https://images.example.org/get?id=42"
+        d._received("project", dict(
+            body=f'[![demo]({banner})]({link})\n\n<img src="{banner}" width="40">\n\n'
+                 f'`![]({gif})`\n\n<!-- ![]({raw}) -->',
+            gallery=[dict(raw_url=raw), dict(url=gif), dict(url="file:///ignored.png")]))
+        self.assertEqual(d.pending, {("body", banner)})
+        self.assertEqual(len(d.gallery), 2)
+        d._received(("body", banner), None)
+        self.assertTrue(d.retry.isVisible())
+        self.assertIn(link, [f.charFormat().anchorHref() for f in d.body._fragments()])
+        d.retry.click()
+        self.assertEqual(d.pending, {("body", banner)})
+        d._received(("body", banner), picture("red"))
+        pics = list(d.body.pictures())
+        self.assertEqual(pics[0][1].anchorHref(), link)
+        self.assertEqual(pics[1][1].width(), 40)
+        d.tabs.setCurrentIndex(2)
+        d._received(("versions", 0, d.filters), [dict(id="a", changelog=f"![update]({gif})")])
+        self.assertEqual(d.pending, {("body", gif)})
+        d._received(("body", gif), animation())
+        self.assertIn(gif, d.log.movies)
+        d.tabs.setCurrentIndex(3)
+        self.assertEqual(d.pending, {("photo", 0), ("photo", 1)})
+        with patch.object(project, "_image", return_value=picture("blue")) as fetch:
+            self.assertIsNotNone(project._gallery_image(d.gallery[0]))
+            fetch.assert_called_once_with(raw)
+
+    def test_large_article_keeps_links_instead_of_unbounded_downloads_and_retries(self):
+        d = self.d
+        first, second, third = (f"https://media.example.org/{n}.jpg" for n in range(3))
+        with patch.object(d.body, "_MAX_INLINE_URLS", 2):
+            d._received("project", dict(body=f"![one]({first})\n\n![two]({second})\n\n"
+                                             f"![three]({third})\n\n![one]({first})"))
+        self.assertEqual(d.pending, {("body", first), ("body", second)})
+        img = picture("green")
+        with patch.object(media.ImageCache, "MAX_BYTES", img.sizeInBytes()):
+            d._received(("body", first), img)
+            d._received(("body", second), img)
+        self.assertFalse(d.pending)
+        self.assertFalse(d.body.failed)
+        self.assertEqual([fmt.name() for _, fmt in d.body.pictures()], [first, first])
+        for label, target in (("two", second), ("three", third)):
+            self.assertEqual(d.body.document().find(label).charFormat().anchorHref(), target)
+        d.body.markdown(f"![two]({second})")
+        d.body.put_image(second, img)
+        self.assertEqual(list(d.body.images), [second])
 
     def test_animated_article_scroll_pause_and_cleanup(self):
         d = self.d
@@ -134,6 +410,10 @@ class ProjectTests(unittest.TestCase):
         d.previous.click()
         self.assertIs(d.photo.image, first)
         self.assertIs(d.photo._previous, second)
+        # 回到第一张，只补尚未预取的末图。
+        self.pool.start.assert_called_once()
+        self.assertEqual(self.pool.start.call_args.args[0].key, ("photo", 3))
+        self.pool.start.reset_mock()
         d.photo.slide.setCurrentTime(d.photo.slide.duration())
         self.assertIsNone(d.photo._previous)
         d.next.click()
@@ -149,6 +429,60 @@ class ProjectTests(unittest.TestCase):
         d.close()
         d._received(("photo", 2), picture("blue"))
         self.assertFalse(d.photos)
+
+    def test_gallery_wraps_both_ways_without_reversing_animation(self):
+        d = self.d
+        self.gallery(3)
+        self.assertTrue(d.previous.isEnabled())
+        d._received(("photo", 0), picture("red"))
+        self.assertEqual(d.pending, {("photo", 1), ("photo", 2)})
+        d.previous.click()
+        self.assertEqual(d.counter.text(), "3 / 3")
+        self.assertTrue(d.next.isEnabled())
+        d._received(("photo", 1), picture("blue"))
+        self.assertIs(d.photo.image, d.photos[0])
+        d._received(("photo", 2), picture("green"))
+        self.assertIs(d.photo.image, d.photos[2])
+        self.assertEqual(d.photo.direction, -1)
+        self.pool.start.reset_mock()
+        for _ in range(3):
+            d.next.click()
+            self.assertEqual(d.counter.text(), "1 / 3")
+            self.assertIs(d.photo.image, d.photos[0])
+            self.assertEqual(d.photo.direction, 1)
+            d.previous.click()
+            self.assertEqual(d.photo.direction, -1)
+        self.pool.start.assert_not_called()
+
+    def test_gallery_empty_or_single_does_not_navigate(self):
+        d = self.d
+        for n in (0, 1):
+            self.gallery(n)
+            self.pool.start.reset_mock()
+            for button in (d.previous, d.next):
+                self.assertTrue(button.isHidden() or not button.isEnabled())
+                button.click()
+            d._move(-1)
+            d._move(1)
+            self.assertEqual(d.photo_index, 0)
+            self.assertEqual(d.pending, {("photo", 0)} if n else set())
+            self.pool.start.assert_not_called()
+
+    def test_gallery_pauses_wraparound_prefetch_when_parked(self):
+        d = self.d
+        self.gallery(4)
+        d.set_parked(True)
+        d._received(("photo", 0), picture("red"))
+        d._received(("photo", 1), picture("blue"))
+        self.assertFalse(d.pending)
+        d.set_parked(False)
+        self.assertEqual(d.pending, {("photo", 3)})
+        d.previous.click()
+        d._received(("photo", 3), None)
+        self.assertTrue(d.retry.isVisible())
+        d.next.click()
+        self.assertFalse(d.retry.isVisible())
+        self.assertIs(d.photo.image, d.photos[0])
 
     def test_gallery_true_crossfade_and_interrupt(self):
         d = self.d

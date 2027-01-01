@@ -29,10 +29,24 @@ def _value(cls, text):
         return cls(text)
     if issubclass(cls, float):
         value = float(text)
-        if not math.isfinite(value) or (cls is nbt.Float and abs(value) > 3.40282346e38):
+        if not math.isfinite(value) or (cls is nbt.Float and abs(value) > 3.4028234663852886e38):
             raise ValueError("浮点数超出范围")
         return cls(value)
     return cls(int(text))
+
+
+def _field_value(key, old, text):
+    """Apply the same chunk field constraints in the batch and scalar editors."""
+    if key not in FIELDS or not isinstance(old, FIELDS[key]):
+        raise ValueError(f"{key} 类型与预期不符")
+    if key == "Status" and not text.strip():
+        raise ValueError("Status 不能为空")
+    if FIELDS[key] is nbt.Byte and text not in ("0", "1"):
+        raise ValueError(f"{key} 只能为 0 或 1")
+    new = _value(type(old), text)
+    if key in ("LastUpdate", "InhabitedTime") and new < 0:
+        raise ValueError(f"{key} 不能为负数")
+    return new
 
 
 def _scalars(node, prefix=()):
@@ -49,7 +63,8 @@ def _scalars(node, prefix=()):
             continue
         path = prefix + (key,)
         if isinstance(tag, (int, float, str)):
-            yield path, type(tag).__name__, str(tag)
+            # nbtlib formats numbers as Long(123) etc. Show parseable values instead.
+            yield path, type(tag).__name__, str(tag.unpack())
         elif isinstance(tag, (dict, nbt.List)):
             yield from _scalars(tag, path)
 
@@ -101,29 +116,28 @@ def _edit(data, request):
         if key not in level:
             return False
         old = level[key]
-        if not isinstance(old, FIELDS[key]):
-            raise ValueError(f"{key} 类型与预期不符")
-        text = request["value"]
-        if key == "Status" and not text.strip():
-            raise ValueError("Status 不能为空")
-        if FIELDS[key] is nbt.Byte and text not in ("0", "1"):
-            raise ValueError(f"{key} 只能为 0 或 1")
-        new = _value(type(old), text)
-        if key in ("LastUpdate", "InhabitedTime") and new < 0:
-            raise ValueError(f"{key} 不能为负数")
+        new = _field_value(key, old, request["value"])
         level[key] = new
         return old != new
     changed = False
     for path, text in request["changes"].items():
         if not path or _PROTECTED.intersection(path):
             raise ValueError("不能直接修改坐标或标识")
-        parent = data
-        for key in path[:-1]:
-            parent = parent[key]
-        old = parent[path[-1]]
-        new = _value(type(old), text)
+        old = data
+        for key in path:
+            if not isinstance(old, (dict, nbt.List)):
+                raise ValueError("只能修改 NBT 数值或字符串")
+            parent = old
+            old = parent[key]
+        if not isinstance(old, (int, float, str)):
+            raise ValueError("只能修改 NBT 数值或字符串")
+        # A nested mod tag can share a name with a chunk field but use another type.
+        if key in FIELDS and (parent is data or parent is data.get("Level")):
+            new = _field_value(key, old, text)
+        else:
+            new = _value(type(old), text)
         if new != old:
-            parent[path[-1]] = new
+            parent[key] = new
             changed = True
     return changed
 

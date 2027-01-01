@@ -65,8 +65,12 @@ class GpuTests(unittest.TestCase):
                 self.assertEqual(config_schema.normalize_ui_gpu(invalid), "auto")
             CFG.write_text("{}", encoding="utf-8")
             self.assertEqual({k for k in FEATURES if gpu.enabled(k)}, set(FEATURES[:4]))
+            self.assertTrue(gpu.enabled("ANIMATION", allow_auto=True))
+            with patch.dict(os.environ, MCTOOL_ANIMATION_GPU="0"):
+                self.assertFalse(gpu.enabled("ANIMATION", allow_auto=True))
             os.environ["MCTOOL_UI_GPU"] = "0"
             self.assertFalse(any(map(gpu.enabled, FEATURES)))
+            self.assertFalse(gpu.enabled("ANIMATION", allow_auto=True))
             os.environ["MCTOOL_UI_GPU"] = "1"
             self.assertTrue(all(map(gpu.enabled, FEATURES)))
             for key in FEATURES:
@@ -86,11 +90,19 @@ class GpuTests(unittest.TestCase):
         self.assertEqual(gpu._startup_mode(), "on")
         win = self.own(window.QtMainWindow())
         dialog = self.own(settings.SettingsDialog(win, win.config))
-        self.assertEqual(dialog._pyside_state_text(), "PySide6 当前可用。")
+        self.assertFalse(hasattr(dialog, "pyside_switch"))
+        self.assertFalse(hasattr(dialog, "backend_seg"))
+        self.assertTrue(dialog.match_switch.isChecked())
+        dialog.match_switch.toggle()
+        self.assertFalse(win.config["card_matching"])
         self.assertEqual(dialog.gpu_seg.value(), "on")
         dialog.gpu_seg.setValue("off", emit=True)
         self.assertEqual(dialog.values()["ui_gpu"], "off")
-        self.assertEqual(json.loads(CFG.read_text(encoding="utf-8"))["ui_gpu"], "off")
+        saved = json.loads(CFG.read_text(encoding="utf-8"))
+        self.assertEqual(saved["ui_gpu"], "off")
+        self.assertFalse(saved["card_matching"])
+        self.assertNotIn("main_window_backend", saved)
+        self.assertNotIn("qt_enabled", saved)
         self.assertEqual(gpu._startup_mode(), "on")
         gpu._startup_mode.cache_clear()
         self.assertEqual(gpu._startup_mode(), "off")
@@ -141,45 +153,89 @@ class GpuTests(unittest.TestCase):
         delegate.set_records([])
         self.assertFalse(delegate._tiles)
 
-    @unittest.skipUnless(DESKTOP, "需要 Windows 桌面 OpenGL")
-    def test_settings_uses_one_canvas_and_can_fall_back_during_slide(self):
+    def test_card_window_survives_warmup_and_first_detail(self):
+        from PySide6.QtTest import QSignalSpy
+        from ui import qt_big_view as big
+        from ui.qt_diff_view import QtDiffView
+
+        self.enterContext(patch.object(big.fx, "anim_scale", return_value=1.))
+        self.enterContext(patch.object(big.DetailStack, "_detail_warmed", False))
+        self.enterContext(patch.object(big.OnlineSearchDialog, "_auto_searched", True, create=True))
+        entries = [("one.jar", "新增", "one.jar", "1", "", "", "", "", "")]
+        for cls in (big.QtBigView, QtDiffView):
+            with self.subTest(window=cls.__name__):
+                if cls is big.QtBigView:
+                    win = self.own(cls(["one.jar"], True, "", "mods", DARK_THEME, online_tags=False))
+                else:
+                    win = self.own(cls(entries, DARK_THEME))
+                win.show()
+                handle = win.winId()
+                visibility = QSignalSpy(win.windowHandle().visibleChanged)
+                pages = win.pages
+                original = win.findChild(big.PageEntrance)
+                self.assertIsNotNone(original)
+                # 首个窗口预热，之后的窗口不预热，直接创建第一个真实详情。
+                if cls is big.QtBigView:
+                    pages._warm_detail()
+                    self.assertTrue(pages._detail_warmed)
+                    self.assertEqual(win.winId(), handle)
+                self.assertIsNone(pages.detail)
+                for _ in range(2):
+                    page = pages.open_item(0, None)
+                    pages.finish()
+                    self.assertEqual(win.winId(), handle)
+                    self.assertIs(page.entrance, original)
+                    page.tabs.setCurrentIndex(1)
+                    self.assertIs(original.target, page._search_tab)
+                    if DESKTOP:
+                        self.assertTrue(gpu.active(original.canvas))
+                        self.assertTrue(original.canvas.isValid())
+                    pages.back()
+                    pages.finish()
+                    C.QCoreApplication.sendPostedEvents(None, C.QEvent.DeferredDelete)
+                    self.assertTrue(original.isHidden())
+                    self.assertIsNone(original.target)
+                    self.assertIsNone(original.snapshot)
+                    self.assertTrue(win.cards.isVisible())
+                    self.assertEqual(win.winId(), handle)
+                    self.assertEqual(visibility.count(), 0)
+                # 正在切页时直接关闭窗口，同样要释放快照和对页内控件的引用。
+                pages.open_item(0, None)
+                pages.finish()
+                pages.detail.tabs.setCurrentIndex(1)
+                self.assertIsNotNone(original.snapshot)
+                win.close()
+                self.assertIsNone(original.target)
+                self.assertIsNone(original.snapshot)
+
+        config = self.own(big.QtBigView(["a.cfg"], False, "", "config", DARK_THEME, online_tags=False))
+        self.assertIsNone(config.findChild(big.PageEntrance))
+
+    def test_settings_background_is_static_and_does_not_need_canvas(self):
         win = self.own(window.QtMainWindow())
         dialog = self.own(settings.SettingsDialog(win, win.config))
         dialog.show()
-        pump(100)
-        canvas, slide = dialog._bg_canvas, dialog._page_slide
-        self.assertTrue(gpu.active(canvas))
-        self.assertTrue(canvas.isVisible())
-        self.assertIsNone(dialog._bg_frame_pm)
-        dialog.resize(760, 600)
-        pump()
-        self.assertEqual(canvas.geometry(), dialog.rect())
+        pump(60)
+        self.assertFalse(hasattr(dialog, "_bg_canvas"))
+        self.assertFalse(hasattr(dialog, "_bg_timer"))
+        self.assertFalse(dialog._raster_background().isNull())
         dialog._live({"fx_level": "off"})
-        self.assertTrue(canvas.isHidden())
-        self.assertFalse(dialog._bg_timer.isActive())
+        self.assertFalse(hasattr(dialog, "_bg_timer"))
         dialog._live({"fx_level": "standard"})
-        pump()
-        self.assertTrue(canvas.isVisible())
-        with patch.object(settings.fx, "anim_scale", return_value=1), \
-                patch.object(canvas, "grabFramebuffer", wraps=canvas.grabFramebuffer) as readback:
+        self.assertFalse(hasattr(dialog, "_bg_timer"))
+
+    def test_settings_page_slide_remains_widget_backed(self):
+        win = self.own(window.QtMainWindow())
+        dialog = self.own(settings.SettingsDialog(win, win.config))
+        dialog.show()
+        pump(60)
+        with patch.object(settings.fx, "anim_scale", return_value=1):
             dialog._tabs.setCurrentIndex(1)
+            slide = dialog._page_slide
             self.assertTrue(slide.isVisible())
-            self.assertIs(slide._surface(), canvas)
+            self.assertIs(slide.parentWidget(), dialog)
             self.assertIsNotNone(slide.pix)
-            before = dialog._bg._t
-            dialog._bg_tick()
-            self.assertEqual(before, dialog._bg._t)
-            readback.assert_not_called()
-            canvas.fail()
-            pump(100)
-            self.assertIs(slide._surface(), slide)
-            self.assertFalse(dialog._bg_frame_pm.isNull())
-            pump(250)
-            self.assertIsNone(slide.pix)
-            self.assertFalse(slide.isVisible())
-        dialog.hide()
-        self.assertFalse(dialog._bg_timer.isActive())
-        self.assertIsNone(dialog._bg_frame_pm)
+            self.assertFalse(hasattr(dialog, "_bg_timer"))
 
     @unittest.skipUnless(DESKTOP, "需要 Windows 桌面 OpenGL")
     def test_map_hardware_resize_and_failure(self):

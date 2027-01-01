@@ -14,8 +14,8 @@
 import html
 import re
 
-from . import MESSAGES
-from .extended import EXTENDED_OVERRIDES
+from . import MESSAGES, current_language
+from .extended import EXTENDED_OVERRIDES, non_heap_oom
 from .mixin_apply import match as mixin_apply
 from .. import module_finder
 from ..hs_err_parser import (
@@ -70,7 +70,7 @@ def _esc(text):
 
 def _super(rule, log):
     pattern = rule.compiled_pattern()
-    return bool(pattern and pattern.search(_text(log)))
+    return bool(pattern and rule.mark_match(pattern.search(_text(log))))
 
 
 def _suppressed(ctx):
@@ -80,7 +80,7 @@ def _suppressed(ctx):
 
 def _ends(rule, log, token, pattern):
     match = pattern.search(_text(log))
-    if not match:
+    if not rule.mark_match(match):
         return False
     _fill(rule, token, _esc(match.group(1)))
     return True
@@ -88,8 +88,15 @@ def _ends(rule, log, token, pattern):
 
 # --------------------------------------------------------------------------- log/
 
+def disk_space_ended(rule, log, ctx):
+    return _super(rule, log) or rule.mark_match(re.search(
+        r"java\.(?:io\.IOException|nio\.file\.FileSystemException): [^\r\n]{0,512}"
+        r"(?:No space left on device|磁盘空间不足|磁盘已满|There is not enough space on the disk)",
+        _text(log), re.I))
+
+
 def out_of_memory(rule, log, ctx):
-    if not _super(rule, log):
+    if not _super(rule, log) or non_heap_oom(_text(log)):
         return False
     memory = " ".join(ctx.jvm_args) if ctx.jvm_args else "UNDEFINED"
     _fill(rule, "$CURRENT_MEMORY_ARGS$", "<strong>%s</strong>" % _esc(memory))
@@ -106,6 +113,7 @@ def duplicated_mods(rule, log, ctx):
             mods_line = lines[i + 1]
         if mods_line is not None and ("EarlyLoadingException: Duplicate mods found" in line
                                       or "ModLoadingException" in line):
+            rule.mark_line(i)
             _fill(rule, "$LINE_FROM_LOG$", _esc(mods_line))
             return True
     return False
@@ -125,12 +133,23 @@ def legacy_too_many_ids(rule, log, ctx):
 def unsupported_class_version(rule, log, ctx):
     if not rule.patterns:
         return False
-    match = compile_java(rule.patterns[0]).search(_text(log))
-    if not match:
+    # 不同启动器会把全限定类名渲染成点号或斜杠，JAR 内部还可带 $。
+    pattern = rule.patterns[0].replace(r"[\w/]+", r"[\w/.$]+")
+    match = compile_java(pattern).search(_text(log))
+    if not rule.mark_match(match):
         return False
-    module_name, compiled, runtime = match.group(1), match.group(2), match.group(3)
+    module_name, compiled, runtime = match[1].replace(".", "/"), match[2], match[3]
+    # 游戏主类也可能由更高版本的 Java 编译；这时无需在 mods/ 中寻找原版类。
     if module_name.startswith("net/minecraft/"):
-        return False   # MixinApply.isInternalClass
+        template = (
+            "游戏主类 <code>%s</code> 需要 Java <strong>%d</strong>，启动器实际使用 Java <strong>%d</strong>。"
+            "请切换这个实例的 Java 运行时，无需移除模组。"
+            if current_language() == "zh" else
+            "Game class <code>%s</code> requires Java <strong>%d</strong>. "
+            "The launcher uses Java <strong>%d</strong>. Switch this instance's Java runtime, not its mods."
+        )
+        rule.message = template % (_esc(module_name), int(compiled) - 44, int(runtime) - 44)
+        return True
     jars = module_finder.find_jars_in_folder(
         [module_name], ctx.mods, ctx.mods_folder, module_finder.CLASS_OR_PACKAGE)
     jars_html = ("<strong style='color: red;'>%s</strong>" % "\n".join(_esc(j) for j in jars)) if jars else ""
@@ -153,6 +172,7 @@ def resource_location_exception(rule, log, ctx):
     for i, line in enumerate(lines):
         marker = "net.minecraft.ResourceLocationException: Non [a-z0-9/._-] character in path of location: "
         if ("Caused by: " + marker) in line or (prev_bad and marker in line):
+            rule.mark_line(i)
             if not prev_bad:
                 error_line = line.split("ResourceLocationException: ")[1]
             else:
@@ -174,6 +194,7 @@ def server_config_corrupted(rule, log, ctx):
                 " of type SERVER for modid ")[0]
             for later in lines[i + 1:]:
                 if "Caused by: com.electronwill.nightconfig.core.io.ParsingException: " in later:
+                    rule.mark_line(i)
                     _fill(rule, "$MOD_ID$", _esc(mod_id))
                     _fill(rule, "$CONFIG_FILE$", _esc(config))
                     return True
@@ -219,6 +240,7 @@ def missing_unsupported_dependencies(rule, log, ctx):
             continue
         if "]: " not in line or i + 1 >= len(lines) or not _is_message_line(lines[i + 1]):
             continue
+        rule.mark_line(i)
         problem_lines.append(_esc(line.split("]: ")[1]))
         for later in lines[i + 1:]:
             if not _is_message_line(later):
@@ -240,11 +262,12 @@ def groovy_mod_loader_ipv6(rule, log, ctx):
         "at com.matyrobbrt.gml.mappings.MappingMetaClassCreationHandle.applyCreationHandle("
         "MappingMetaClassCreationHandle.groovy:",
     )
-    for line in _lines(log):
+    for i, line in enumerate(_lines(log)):
         line = line.strip()
         if not line.startswith("at ") or ".gml.mappings.Mapping" not in line:
             continue
         if line.startswith(prefixes):
+            rule.mark_line(i)
             return True
     return False
 
@@ -252,8 +275,9 @@ def groovy_mod_loader_ipv6(rule, log, ctx):
 def modernfix_watchdog(rule, log, ctx):
     if ctx.launched_successfully is not True or not ctx.has_mod("modernfix"):
         return False
-    for line in _lines(log):
+    for i, line in enumerate(_lines(log)):
         if "IntegratedWatchdog" in line and "A single server tick has taken" in line:
+            rule.mark_line(i)
             if "[ModernFix integrated server watchdog/ERROR] " in line:
                 line = line.split("[org.embeddedt.modernfix.world.IntegratedWatchdog/]: ")[-1]
             _fill(rule, "$LINE_FROM_LOG$", _esc(line))
@@ -266,8 +290,10 @@ def ferrite_core_neighbor_table(rule, log, ctx):
         return False
     marker = ("Caused by: java.lang.UnsupportedOperationException: A mod tried to access the "
               "state neighbor table directly.")
-    for line in _lines(log)[-300:]:
+    lines = log.reader.get_last_n_lines(300)
+    for i, line in enumerate(lines, log.reader.line_count - len(lines)):
         if marker in line and "FerriteCore" in line:
+            rule.mark_line(i)
             error_line = line.split("Caused by: java.lang.UnsupportedOperationException: ")[1]
             error_line = error_line.replace(". As a temporary", ".\nAs a temporary")
             _fill(rule, "$ERROR_LINE$", _esc(error_line))
@@ -278,9 +304,10 @@ def ferrite_core_neighbor_table(rule, log, ctx):
 def kubejs_datapack(rule, log, ctx):
     if not ctx.has_mod("kubejs"):
         return False
-    for line in _lines(log):
+    for i, line in enumerate(_lines(log)):
         if ("IllegalStateException: Failed to parse " in line
                 and " from pack KubeJS Resource Pack [data]" in line):
+            rule.mark_line(i)
             _fill(rule, "$LINE_FROM_LOG$", _esc(line[line.index(": ") + 2:]))
             return True
     return False
@@ -292,6 +319,7 @@ def language_provider_mismatch(rule, log, ctx):
     lines = _lines(log)
     for i, line in enumerate(lines):
         if "Mod File " in line and " needs language provider" in line:
+            rule.mark_line(i)
             error_line = line
             if i + 1 < len(lines) and "We have found" in lines[i + 1]:
                 error_line += "\n" + lines[i + 1]
@@ -315,6 +343,7 @@ def corrupted_mod_jar(rule, log, ctx):
         found = any(marker in candidate for candidate in window for marker in markers)
         found = found or any("File " in c and " is not a jar file" in c for c in window)
         if found:
+            rule.mark_line(i)
             if ctx.is_curseforge:
                 rule.message = MESSAGES.get("warnings.curseforge_corrupted", rule.message)
             return True
@@ -326,20 +355,21 @@ def mcda_mcdw_vs_clumps(rule, log, ctx):
         return False
     text = _text(log)
     return ("Could not execute entrypoint stage 'main' due to errors, provided by 'mcd" in text
-            and "Caused by: java.lang.ClassNotFoundException: com.blamejared.clumps.api." in text)
+            and rule.mark_text(text, "Caused by: java.lang.ClassNotFoundException: com.blamejared.clumps.api."))
 
 
 def simple_clouds_shaders(rule, log, ctx):
     if not ctx.is_forge_based or not ctx.has_mod("simpleclouds"):
         return False
-    return "Simple Clouds does not currently support shaders with Distant Horizons." in _text(log)
+    return rule.mark_text(_text(log), "Simple Clouds does not currently support shaders with Distant Horizons.")
 
 
 def watermedia_vlc_missing(rule, log, ctx):
     if not ctx.has_mod("watermedia"):
         return False
-    return ("doesn't contains VLC binaries for your OS and ARCH, you had to download it manually "
-            "from 'https://www.videolan.org/vlc/'") in _text(log)
+    return rule.mark_text(_text(log),
+                          "doesn't contains VLC binaries for your OS and ARCH, you had to download it manually "
+                          "from 'https://www.videolan.org/vlc/'")
 
 
 def ctov_without_lithostitched(rule, log, ctx):
@@ -589,9 +619,10 @@ def connector_incompatible_fabric_mods(rule, log, ctx):
 def module_find(rule, log, ctx):
     if _suppressed(ctx):
         return False
-    for line in reversed(_lines(log)[-1000:]):
+    for offset, line in enumerate(reversed(log.reader.get_last_n_lines(1000)), 1):
         if ("java.lang.module.FindException: Module " in line
                 and " not found, required by " in line):
+            rule.mark_line(log.reader.line_count - offset)
             error_line = line.split("java.lang.module.FindException: ")[1].strip()
             module = line.split("java.lang.module.FindException: Module ")[1].split(
                 " not found, required by ")[0].strip()
@@ -606,11 +637,12 @@ def module_find(rule, log, ctx):
 def module_resolution(rule, log, ctx):
     if _suppressed(ctx):
         return False
-    for line in reversed(_lines(log)[-1000:]):
+    for offset, line in enumerate(reversed(log.reader.get_last_n_lines(1000)), 1):
         if "java.lang.module.ResolutionException" not in line:
             continue
         if " exports package " not in line and " export package " not in line:
             continue
+        rule.mark_line(log.reader.line_count - offset)
         error_line = line.split("java.lang.module.ResolutionException: ")[1]
         marker = " exports package " if " exports package " in line else " export package "
         package = line.split(marker)[1].split(" ")[0]
@@ -632,7 +664,7 @@ def module_resolution(rule, log, ctx):
 
 
 def physx(rule, log, ctx):
-    return "ModuleName: PhysX_64.dll" in _text(log)
+    return rule.mark_text(_text(log), "ModuleName: PhysX_64.dll")
 
 
 _WINDOWS_CLOSED_NORMALIZED = [
@@ -705,6 +737,7 @@ OVERRIDES = {
     "AzureLibAddons": azure_lib_addons,
     "EpicFightAddons": epic_fight_addons,
     "Create6Addons": create6_addons,
+    "DiskSpaceEnded": disk_space_ended,
     "OutOfMemoryError": out_of_memory,
     "DuplicatedMods": duplicated_mods,
     "LegacyTooManyIds": legacy_too_many_ids,

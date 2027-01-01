@@ -53,6 +53,86 @@ class QtScrollTests(unittest.TestCase):
                                angleDelta=lambda:QtCore.QPoint(0,angle),
                                accept=lambda:None,ignore=lambda:None)
 
+    def test_video_compositor_yields_only_to_local_widget_scroll(self):
+        from ui.qt_main.video_gl import VideoLayer
+
+        def request(win, delay=None):
+            flush = mock.Mock()
+            flush.isActive.return_value = False
+            compose = mock.Mock()
+            layer = SimpleNamespace(isVisible=lambda: True, isValid=lambda: True,
+                                    pending=False, window=lambda: win,
+                                    _flush=flush, _request_composition=compose)
+            VideoLayer.request_frame(layer)
+            self.assertTrue(layer.pending)
+            if delay is None:
+                flush.start.assert_not_called()
+                compose.assert_called_once_with()
+            else:
+                flush.start.assert_called_once_with(delay)
+                compose.assert_not_called()
+
+        # 原生子窗自己合成卡片，两个窗口都不应等候下一次 QWidget 绘制。
+        widget = SimpleNamespace(isHidden=lambda: False)
+        cards = SimpleNamespace(_sw_active=True, surface=SimpleNamespace(widget=widget))
+        request(SimpleNamespace(cards=cards))
+        request(SimpleNamespace())
+        widget.isHidden = lambda: True
+        request(SimpleNamespace(cards=cards), 6)
+        for name in ("cards", "table", "mod_text", "config_text", "extra_text", "log_text"):
+            with self.subTest(name=name):
+                view = SimpleNamespace(_sw_active=True)
+                win = SimpleNamespace(**{name: view})
+                request(win, 6)
+                view._sw_active = False
+                request(win)
+
+    def test_video_scroll_batches_only_indicator_paint_and_flushes_on_cancel(self):
+        from ui.qt_big_view import SmoothCards, _CardScrollBar
+        cards = SmoothCards()
+        self.addCleanup(cards.deleteLater)
+        bar = _CardScrollBar(cards)
+        cards.setVerticalScrollBar(bar)
+        bar.setRange(0, 1000)
+        positions, drawn = [], []
+        bar.valueChanged.connect(positions.append)
+        bar.progressChanged.connect(lambda: drawn.append(bar.value()))
+        bar.video = bar.quick_glide = True
+        for n in (3, 8, 17):
+            bar.setValue(n)
+        self.assertEqual(positions, [3, 8, 17])
+        self.assertEqual(drawn, [])
+        bar.flush()
+        bar.flush()
+        self.assertEqual(drawn, [17])
+        bar.setValue(25)
+        cards._sw_cancel()
+        self.assertEqual(drawn, [17, 25])
+        self.assertFalse(bar.quick_glide)
+        bar.setValue(30)
+        self.assertEqual(drawn[-1], 30)
+
+    def test_video_scroll_flushes_without_new_frames_and_drag_is_immediate(self):
+        from ui.qt_big_view import _CardScrollBar
+        bar = _CardScrollBar(self.view)
+        drawn = []
+        bar.progressChanged.connect(lambda: drawn.append(bar.value()))
+        bar.video = bar.quick_glide = True
+        bar.setValue(10)
+        self.assertFalse(drawn)
+        loop = QtCore.QEventLoop()
+        bar.progressChanged.connect(loop.quit)
+        QtCore.QTimer.singleShot(250, loop, loop.quit)
+        loop.exec()
+        self.assertEqual(drawn, [10])
+        bar.setSliderDown(True)
+        bar.setValue(15)
+        self.assertEqual(drawn, [10, 15])
+        bar.setSliderDown(False)
+        bar.video = False
+        bar.setValue(30)
+        self.assertEqual(drawn, [10, 15, 30])
+
     def test_touchpad_direction_matches_wheel(self):
         self.view.wheelEvent(self.event(pixels=20))
         self.assertEqual(self.view.verticalScrollBar().value(),480)

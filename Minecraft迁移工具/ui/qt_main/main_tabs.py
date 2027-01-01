@@ -5,8 +5,7 @@
   · 药丸高 34、半径 12、左右内边距 22、间隙 4、条高 44、第一块左边距 6、选中块 170ms OutCubic 滑动
   · 标签「名字 + 条数」两段画:数字用数据色(tab_num_fg;选中块上换亮一档 tab_num_sel_fg)
   · 选中块的字色:块底亮用深字 #202020,暗用白字
-  · 条右端挂尾部药丸(⚠ 更新提醒 / 🔁 应用上次记录):**按住 1 秒才触发**(防误点),
-    按住期间药丸从左往右填满,松手/移出作废
+  · 条右端的更新提醒和记录预览单击打开。直接覆盖清单的还原按钮仍需长按。
   · 锁定:迁移 / 扫描期间不让切页(set_locked)
   · 页面切入:新页从下方 10px 滑到位,150ms OutCubic。滑的是一张快照,页本身在动画期间
     不动也不重排(见 _SnapSlide),动画结束才显示 —— 否则每帧重画整页,144Hz 下药丸会掉帧
@@ -22,8 +21,10 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from ui.qt_frame_anim import FrameAnim, FrameTimer, TransitionInput, draw_slide
 from ui import qt_button_icons as icons
-from ui.qt_main import backdrop
+from ui.qt_main import backdrop, look
+from ui.qt_main.grad_button import _mix
 from ui import qt_gpu
+from utils import fx
 
 BAR_H = 44
 PILL_H = 34
@@ -48,11 +49,6 @@ def _lighten(h, amount=40):
     c = QtGui.QColor(h)
     return QtGui.QColor(min(255, c.red() + amount), min(255, c.green() + amount),
                         min(255, c.blue() + amount))
-
-
-def _is_dark(theme):
-    c = QtGui.QColor((theme or {}).get("bg", "#f0f0f0"))
-    return c.lightness() < 128
 
 
 class _Bar(QtWidgets.QWidget):
@@ -97,7 +93,7 @@ class _Bar(QtWidgets.QWidget):
         return float(label_end), float(self.width()) - 6.0
 
     def tail_available(self):
-        """尾部药丸区真正能用的宽度。宽度为 0(还没布局)时返回 0,调用方据此跳过判断。
+        """按原始页签宽度计算尾部可用空间，先决定哪些入口可见，再压缩页签。
 
         和 layout_items 取同一段区间(见 _tail_span):差一个 GAP 就会出现「这里判定放得下、
         实际画出来过界」。
@@ -119,10 +115,21 @@ class _Bar(QtWidgets.QWidget):
         返回的 (x, w) 是绘制和命中测试的唯一来源,别在别处另算一套。
         """
         fm = QtGui.QFontMetrics(self.font_())
+        widths = [fm.horizontalAdvance(t) + PAD_X * 2 for t in self._tabs._labels]
+        # 大字体、三组计数和英文标签可能占满整条。先收窄页签内边距，
+        # 再按比例缩短标签，保证右侧按钮与页签不重叠。
+        count = len(self._tabs._tails)
+        reserve = max(0, count * (40 + GAP) - GAP)
+        budget = self.width() - LEFT * 2 - GAP * len(widths) - reserve
+        if widths and 0 < self.width() and sum(widths) > budget:
+            cut = min(PAD_X * 2 - 12, (sum(widths) - budget) / len(widths))
+            widths = [w - cut for w in widths]
+            scale = max(0., min(1., budget / sum(widths)))
+            widths = [int(w * scale) for w in widths]
+            widths[-1] += max(0, budget) - sum(widths)  # 把各段取整余量留给末页，右侧保持整宽。
         x = LEFT
         tabs = []
-        for t in self._tabs._labels:
-            w = fm.horizontalAdvance(t) + PAD_X * 2
+        for w in widths:
             tabs.append((x, w))
             x += w + GAP
         tails = []
@@ -133,12 +140,13 @@ class _Bar(QtWidgets.QWidget):
             first, right = self._tail_span(x)
             avail = max(0.0, right - first)
             if sum(ws) + gaps > avail:
-                # 均分可用宽度:下限 40 是「还看得出是个药丸、手指点得中」的底线。
-                # 文字放不下由 _tail_text 的右端省略收尾,这里只管几何。
-                # ⚠ 药丸区窄到 46px 以下时这个下限就兜不住了(右边缘会越界 40-avail)。
-                # 主窗口最小 720 ⇒ 药丸区最少也有 240 左右,走不到;嵌进更窄的宿主时才会。
-                cap = max(40.0, (avail - gaps) / n) if n else 0.0
-                ws = [min(w, cap) for w in ws]
+                # 先均分要收掉的留白，避免短按钮仍有箭头、长按钮却已截字。
+                # 留白用尽后按剩余宽度等比收缩，任何入口至少保留 40px。
+                extra = [w - 40 for w in ws]
+                room = max(0., avail - gaps - 40 * n)
+                cut = min(20., min(extra), (sum(extra) - room) / n)
+                scale = room / max(1., sum(extra) - cut * n)
+                ws = [40 + (v - cut) * scale for v in extra]
             # 从右端倒推起点:哪怕压到下限也顶多贴着标签,绝不会越过右内边距
             start = max(0.0, right - (sum(ws) + gaps))
             for w in ws:
@@ -185,34 +193,47 @@ class _Bar(QtWidgets.QWidget):
                 return i
         return -1
 
-    def _hit_tail(self, x):
+    def _hit_tail(self, x, y=PILL_Y + PILL_H / 2):
+        if not PILL_Y <= y < PILL_Y + PILL_H:
+            return -1
         _, tails = self.layout_items()
         for i, (px, pw) in enumerate(tails):
             if px <= x < px + pw:
-                return i
+                # 排除圆角外的透明区域，按下、移动、松开和提示共用一个判定。
+                dx = max(0, px + RADIUS - x, x - (px + pw - RADIUS))
+                dy = max(0, PILL_Y + RADIUS - y, y - (PILL_Y + PILL_H - RADIUS))
+                return i if dx * dx + dy * dy <= RADIUS * RADIUS else -1
         return -1
+
+    def _reset_pointer(self):
+        self._cancel_press()
+        icons.forget(self)
+        self.unsetCursor()
+        if self._hover != -1 or self._tail_hover != -1:
+            self._hover = self._tail_hover = -1
+            self.update()
 
     # ---- 事件 ----
     def resizeEvent(self, e):
         super().resizeEvent(e)
+        self._reset_pointer()
         self._anim.stop()
         self.snap_selection()
 
     def hideEvent(self, e):
-        self._cancel_press()
+        self._reset_pointer()
         self._anim.stop()
         self.snap_selection()
         super().hideEvent(e)
 
     def mouseMoveEvent(self, e):
-        x = int(e.position().x())
+        x, y = e.position().toTuple()
         if self._tabs.locked:
             self.setCursor(QtCore.Qt.ArrowCursor)
             return
-        i, tail = self._hit(x), self._hit_tail(x)
+        i, tail = self._hit(x), self._hit_tail(x, y)
         if tail >= 0 and not self._tabs._tails[tail].get("enabled", True):
             tail = -1                           # 禁用的药丸:不给悬停、不给手型
-            i = -1 if self._hit(x) < 0 else i
         if self._press >= 0 and tail != self._press:
             self._cancel_press()
         self.setCursor(QtCore.Qt.PointingHandCursor if (i >= 0 or tail >= 0)
@@ -224,41 +245,67 @@ class _Bar(QtWidgets.QWidget):
             self.update()
 
     def leaveEvent(self, e):
-        self._cancel_press()
-        if self._hover != -1 or self._tail_hover != -1:
-            self._hover = self._tail_hover = -1
-            self.update()
+        self._reset_pointer()
         super().leaveEvent(e)
 
     def event(self, e):
-        """抓取被收回 / 窗口失活时也取消长按 —— 这两种情况都收不到 mouseReleaseEvent。"""
-        if e.type() in (QtCore.QEvent.UngrabMouse, QtCore.QEvent.WindowDeactivate):
-            self._cancel_press()
+        if e.type() in (QtCore.QEvent.UngrabMouse, QtCore.QEvent.WindowDeactivate,
+                        QtCore.QEvent.EnabledChange):
+            self._reset_pointer()
+        elif e.type() == QtCore.QEvent.ToolTip:
+            i = self._hit_tail(e.pos().x(), e.pos().y())
+            if i >= 0:
+                h = self._tabs._tails[i]["handle"]
+                QtWidgets.QToolTip.showText(e.globalPos(), h.tip or h.text(), self)
+                return True
+            i = self._hit(e.pos().x())
+            if i >= 0:
+                label = self._tabs._labels[i]
+                if QtGui.QFontMetrics(self.font_()).horizontalAdvance(label) > self.layout_items()[0][i][1] - 12:
+                    QtWidgets.QToolTip.showText(e.globalPos(), label, self)
+                    return True
+            QtWidgets.QToolTip.hideText()
         return super().event(e)
 
     def mousePressEvent(self, e):
         if e.button() != QtCore.Qt.LeftButton or self._tabs.locked:
             return
-        x = int(e.position().x())
-        tail = self._hit_tail(x)
+        x, y = e.position().toTuple()
+        tail = self._hit_tail(x, y)
         if tail >= 0:
-            if not self._tabs._tails[tail].get("enabled", True):
+            handle = self._tabs._tails[tail]["handle"]
+            if not handle.isEnabled():
                 return
-            self._press, self._press_t0 = tail, time.perf_counter()
-            self._press_timer.start()
+            self._press = tail
+            if handle.hold:
+                self._press_t0 = time.perf_counter()
+                self._press_timer.start()
             self.update()
             return
         i = self._hit(x)
         if i >= 0:
             self.clicked.emit(i)
 
+    def mouseDoubleClickEvent(self, e):
+        # 窗口弹出前收到第二次按下时，不能再打开一份或立即撤销。
+        i = self._hit_tail(*e.position().toTuple())
+        if i < 0 or self._tabs._tails[i]["handle"].hold:
+            super().mouseDoubleClickEvent(e)
+
     def mouseReleaseEvent(self, e):
-        self._cancel_press()
+        if e.button() == QtCore.Qt.LeftButton and self._press >= 0:
+            idx = self._press
+            self._cancel_press()
+            if idx == self._hit_tail(*e.position().toTuple()):
+                handle = self._tabs._tails[idx]["handle"]
+                if not handle.hold:
+                    handle.click()
+            return
         super().mouseReleaseEvent(e)
 
     # ---- 长按尾按钮 ----
     def press_progress(self):
-        if self._press < 0:
+        if self._press < 0 or not self._press_timer.isActive():
             return 0.0
         return min(1.0, (time.perf_counter() - self._press_t0) / LONG_PRESS_S)
 
@@ -269,7 +316,7 @@ class _Bar(QtWidgets.QWidget):
             self.update()
 
     def _tick_press(self):
-        if self._press < 0:
+        if self._press < 0 or not self._press_timer.isActive():
             self._press_timer.stop()
             return
         # 鼠标抓取可能被系统收回(弹出菜单 / 切窗口 / 别的窗口抢走 capture):这时收不到
@@ -297,33 +344,106 @@ class _Bar(QtWidgets.QWidget):
         sel_fg = QtGui.QColor(th.get("accent_ink", "#202020" if lum > 170 else "#ffffff"))
         return base, hover, sel, sel_fg
 
-    def _tail_color(self, kind, slot):
-        dark = _is_dark(self._tabs.theme)
-        if slot == "apply":
-            if kind == "hover":
-                return "#155a86" if dark else "#bfe0f7"
-            return "#12496e" if dark else "#d6ecfb"
-        if kind == "hover":
-            return "#5f1b1e" if dark else "#f8cfc9"
-        return "#4d1517" if dark else "#fde5e1"
-
-    def _tail_fg(self, slot):
-        dark = _is_dark(self._tabs.theme)
-        if slot == "apply":
-            return "#66c6ff" if dark else "#1565a8"
-        return "#ff6b70" if dark else "#c5221f"
+    def _tail_colors(self, kind, enabled):
+        """视频上用实底保证字的对比度。只给图标、细边和很浅的底色着色。"""
+        th = self._tabs.theme
+        dark = look.is_dark(th)
+        base = "#2d3440" if dark else "#ffffff"
+        ink = "#f3f7ff" if dark else "#233249"
+        if not enabled:
+            ink = th.get("muted_fg", "#9fa7b4" if dark else "#697485")
+            return base, ink, ink
+        if kind == "warn":
+            tint = "#ffc568" if dark else "#aa5008"
+        elif th.get("theme_accent") and th.get("card_sel_bar"):
+            tint = _mix(th["card_sel_bar"], ink, .34)
+        else:
+            tint = "#88cbff" if dark else "#1262ae"
+        return base, ink, tint
 
     # ---- 绘制 ----
-    def _tail_text(self, j, w):
-        """药丸上真正要画的字。
+    def _draw_tail(self, p, j, rect, fm):
+        item = self._tabs._tails[j]
+        handle = item["handle"]
+        enabled = item["enabled"] and not self._tabs.locked and self.isEnabled()
+        active = enabled and j == self._tail_hover
+        pressed = enabled and j == self._press
+        base, ink, tint = self._tail_colors(item["kind"], enabled)
 
-        宽度可能被 layout_items 压缩过:原文照画只会被裁掉半截字,看着像坏了。
-        留 12px 给两端的内边距做右端省略;放得下时 elidedText 原样返回 ——
-        和压缩功能加进来之前逐像素一致。
-        """
-        fm = QtGui.QFontMetrics(self.font_())
-        return fm.elidedText(self._tabs._tails[j]["text"], QtCore.Qt.ElideRight,
-                             int(max(0, w - 12)))
+        # 与图标共用悬停时钟，过渡后只刷新图标。滚动中不主动提交装饰帧。
+        heat = 0.
+        if active:
+            duration = .16 * fx.anim_scale()
+            t = min(1., icons.hover_seconds(self, True) / duration) if duration else 1.
+            heat = 1. - .7 * (1. - t) ** 2
+        if pressed:
+            heat = 1.35
+        fill = QtGui.QLinearGradient(rect.topLeft(), rect.topRight())
+        fill.setColorAt(0, _mix(base, tint, .10 + .12 * heat))
+        fill.setColorAt(1, _mix(base, tint, .025 + .07 * heat))
+        edge = _mix(base, tint, .30 + .40 * heat)
+        look.draw_physical_rounded_border(p, rect, RADIUS, edge, fill=fill)
+        if pressed and handle.hold:
+            # 只有独立的「还原清单」需要长按。进度不盖住图标和文字。
+            bar = rect.adjusted(10, PILL_H - 4, -10, -2)
+            bar.setWidth(bar.width() * self.press_progress())
+            p.fillRect(bar, QtGui.QColor(tint))
+
+        caption = self._tail_text(j, rect.width(), fm)
+        glyph, label = icons.split(caption)
+        p.setPen(QtGui.QColor(ink))
+        if not glyph:
+            p.drawText(rect, QtCore.Qt.AlignCenter, label)
+            return
+        if label == "…":
+            label = ""
+        # 只有打开说明/预览的入口显示箭头。窄窗先让出箭头，再换短标题，最后只留图标。
+        spare = rect.width() - fm.horizontalAdvance(label)
+        arrow = (label and caption == item["text"] and not handle.hold
+                 and glyph in ("⚠", "🔁") and spare >= 54)
+        if arrow:
+            cx = rect.left() + 19
+        elif label:
+            cx = rect.left() + (spare - 7) / 2
+        else:
+            cx = rect.center().x()
+        cy = rect.center().y()
+        badge = not label or spare >= 42
+        if badge:
+            p.setPen(QtCore.Qt.NoPen)
+            p.setBrush(_mix(base, tint, .19 + .055 * heat))
+            p.drawRoundedRect(QtCore.QRectF(cx - 11, cy - 11, 22, 22), 7, 7)
+        slot = QtCore.QRectF(cx - 8, cy - 8, 16, 16)
+        icons.draw(self, p, glyph, slot, tint, schedule=False, hovered=active)
+        if label:
+            area = QtCore.QRectF(rect)
+            area.setLeft(cx + (18 if badge else 15))
+            p.setPen(QtGui.QColor(ink))
+            p.drawText(area, QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft, label)
+        if arrow:
+            x = rect.right() - min(14., spare - 44) + 2 * heat
+            p.setPen(QtGui.QPen(_mix(base, tint, .76 + .24 * heat), 1.6, QtCore.Qt.SolidLine,
+                                QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+            p.drawPolyline([QtCore.QPointF(x - 1.6, cy - 3.2), QtCore.QPointF(x + 1.6, cy),
+                            QtCore.QPointF(x - 1.6, cy + 3.2)])
+        if active:
+            return (rect if heat < 1. else slot).toAlignedRect().adjusted(-1, -1, 1, 1)
+
+    def _tail_text(self, j, w, fm=None):
+        """窄窗按图标底座 22px、图文间距 7px 和两侧留白计算可用字宽。"""
+        fm = fm or QtGui.QFontMetrics(self.font_())
+        item = self._tabs._tails[j]
+        text = item["text"]
+        glyph, body = icons.split(text)
+        if not glyph:
+            return fm.elidedText(text, QtCore.Qt.ElideRight, max(0, int(w) - 12))
+        available = max(0, int(w) - 36)
+        short = item["handle"].compact
+        if short and fm.horizontalAdvance(body) > available:
+            label = short if fm.horizontalAdvance(short) <= available else ""
+        else:
+            label = fm.elidedText(body, QtCore.Qt.ElideRight, available)
+        return glyph + " " + label if label else glyph
 
     def paintEvent(self, e):
         p = QtGui.QPainter(self)
@@ -349,26 +469,6 @@ class _Bar(QtWidgets.QWidget):
             p.setBrush(sel)
             p.drawRoundedRect(QtCore.QRectF(self._sel_x, PILL_Y, self._sel_w, PILL_H),
                               RADIUS, RADIUS)
-        for j, (x, w) in enumerate(tails):
-            t = self._tabs._tails[j]
-            col = QtGui.QColor(self._tail_color("hover" if j == self._tail_hover else "normal",
-                                                t["kind"]))
-            if not t.get("enabled", True):          # 禁用:往窗口底色靠 65%,看着是「点不动」
-                bgc = QtGui.QColor(th.get("bg", "#f0f0f0"))
-                col = QtGui.QColor(int(col.red() * 0.35 + bgc.red() * 0.65),
-                                   int(col.green() * 0.35 + bgc.green() * 0.65),
-                                   int(col.blue() * 0.35 + bgc.blue() * 0.65))
-            p.setBrush(col)
-            p.drawRoundedRect(QtCore.QRectF(x, PILL_Y, w, PILL_H), RADIUS, RADIUS)
-            if j == self._press:                   # 长按进度:从左往右填满(提亮 46)
-                filled = w * self.press_progress()
-                p.save()
-                clip = QtGui.QPainterPath()
-                clip.addRoundedRect(QtCore.QRectF(x, PILL_Y, w, PILL_H), RADIUS, RADIUS)
-                p.setClipPath(clip)
-                p.fillRect(QtCore.QRectF(x, PILL_Y, filled, PILL_H),
-                           _lighten(self._tail_color("normal", t["kind"]), 46))
-                p.restore()
         # 字
         cy = PILL_Y + PILL_H / 2.0
         animated = None
@@ -377,12 +477,21 @@ class _Bar(QtWidgets.QWidget):
             m = _TAIL_NUM.match(label)
             main, num = (m.group(1), m.group(2)) if m else (label, "")
             is_sel = (i == self._tabs._cur)
-            total = max(fm.horizontalAdvance(main) + (fm.horizontalAdvance(num) if num else 0),
-                        fm.horizontalAdvance(label))
+            if fm.horizontalAdvance(label) > w - 12:
+                if fm.horizontalAdvance(num) + 42 > w:
+                    num = ""
+                main = fm.elidedText(main, QtCore.Qt.ElideRight,
+                                     max(0, int(w) - 12 - fm.horizontalAdvance(num)))
+                if not main or main == "…":
+                    main = icons.split(label)[0] or main
+                    num = ""
+            total = fm.horizontalAdvance(main) + fm.horizontalAdvance(num)
             x0 = x + max(0, (w - total) // 2)
             p.setPen(sel_fg if is_sel else QtGui.QColor(th.get("fg", "#000000")))
             rect = QtCore.QRectF(x0, cy - 20, fm.horizontalAdvance(main) + 4, 40)
             active = i == self._hover and not self._tabs.locked
+            p.save()
+            p.setClipRect(QtCore.QRectF(x, PILL_Y, w, PILL_H), QtCore.Qt.IntersectClip)
             area = icons.paint_label(self, p, rect, main, centered=False, schedule=False,
                                      hovered=active)
             if active and area:
@@ -393,20 +502,12 @@ class _Bar(QtWidgets.QWidget):
                 p.drawText(QtCore.QRectF(x0 + fm.horizontalAdvance(main), cy - 20,
                                          fm.horizontalAdvance(num) + 4, 40),
                            QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, num)
+            p.restore()
         for j, (x, w) in enumerate(tails):
-            t = self._tabs._tails[j]
-            p.setPen(QtGui.QColor(self._tail_fg(t["kind"]) if t.get("enabled", True)
-                                  else th.get("muted_fg", "#888888")))
-            # 宽度被压缩过就右端省略(见 _tail_text),别让文字压在邻居身上
-            txt = self._tail_text(j, w)
             rect = QtCore.QRectF(x, PILL_Y, w, PILL_H)
-            if t.get("enabled", True):
-                active = j == self._tail_hover and not self._tabs.locked
-                area = icons.paint_label(self, p, rect, txt, schedule=False, hovered=active)
-                if active and area:
-                    animated = area
-            else:
-                p.drawText(rect, QtCore.Qt.AlignCenter, txt)
+            area = self._draw_tail(p, j, rect, fm)
+            if area is not None:
+                animated = area
         p.end()
         if animated is not None and self.isVisible() and self.isEnabled():
             icons.schedule_area(self, animated)
@@ -760,12 +861,15 @@ class TailHandle:
     """尾部药丸的句柄:一个自绘药丸没有自己的 QWidget,这里模仿 QPushButton 的最小接口,
     让主窗口和测试可以按「按钮」的方式读写它(文字 / 可用 / 可见 / 点击)。
 
-    click() 直接触发命令——给键盘和程序用;真人鼠标走长按 1 秒(防误点,同 Tk)。
+    click() 直接触发命令。鼠标默认长按，hold=False 的入口在原按钮上松开即触发。
     """
 
     def __init__(self, tabs, key, kind, text="", command=None, visible=True,
-                 priority=5):
+                 priority=5, *, hold=True, tip=""):
         self._tabs = tabs
+        self.hold = hold
+        self.tip = tip
+        self.compact = ""  # 窄窗短标题；不改 text()、提示或命中区域。
         self.key = key
         self.kind = kind
         self._text = str(text)
@@ -781,25 +885,29 @@ class TailHandle:
         return self._text
 
     def setText(self, text):
-        self._text = str(text)
-        self._tabs._sync_tails()
+        if self._text != str(text):
+            self._text = str(text)
+            self._tabs._sync_tails()
 
     def isEnabled(self):
         return self._enabled
 
     def setEnabled(self, on):
-        self._enabled = bool(on)
-        self._tabs._sync_tails()
+        if self._enabled != bool(on):
+            self._enabled = bool(on)
+            self._tabs._sync_tails()
 
     def isVisible(self):
         return self._visible
 
     def setVisible(self, on):
-        self._visible = bool(on)
-        self._tabs._sync_tails()
+        if self._visible != bool(on):
+            self._visible = bool(on)
+            self._tabs._sync_tails()
 
     def click(self):
-        if self._enabled and self._visible and self.command:
+        if (self._enabled and self._visible and self.command
+                and self._tabs.isEnabled() and not self._tabs.locked):
             self.command()
 
     def parentWidget(self):
@@ -892,16 +1000,15 @@ class MainTabs(QtWidgets.QWidget):
         self.locked = bool(locked)
         self.bar.setCursor(QtCore.Qt.ArrowCursor)
         if self.locked:
-            self.bar._hover = self.bar._tail_hover = -1
-            self.bar._cancel_press()
+            self.bar._reset_pointer()
         self.bar.update()
 
-    def add_tail(self, key, kind, text, command, visible=True, priority=5):
-        """加一颗尾部药丸,返回它的句柄。kind: "warn"(红)/"apply"(蓝)。
+    def add_tail(self, key, kind, text, command, visible=True, priority=5, *, hold=True, tip=""):
+        """加一颗尾部药丸,返回它的句柄。kind: "warn" 用琥珀色，"apply" 随强调色。
 
         priority 决定窗口放不下时谁先被省掉(小的先走)。主入口别用默认值。
         """
-        h = TailHandle(self, key, kind, text, command, visible, priority)
+        h = TailHandle(self, key, kind, text, command, visible, priority, hold=hold, tip=tip)
         self._handles.append(h)
         self._sync_tails()
         return h
@@ -930,10 +1037,11 @@ class MainTabs(QtWidgets.QWidget):
                 # 同优先级从右往左丢(右边的通常更次要)
                 idx = max(i for i, t in enumerate(tails) if t["priority"] == lowest)
                 tails.pop(idx)
-        if [t["handle"].key for t in tails] != [t["handle"].key for t in self._tails]:
-            self.bar._tail_hover = -1         # 列表换了,旧下标指着别人了
+        # 列表顺序或几何变化后旧按压、悬停位置都不再可靠。
+        self.bar._reset_pointer()
         self._tails = tails
-        self.bar._cancel_press()
+        if self.bar._anim.state() != QtCore.QAbstractAnimation.Running:
+            self.bar.snap_selection()
         self.bar.update()
 
     def resizeEvent(self, event):

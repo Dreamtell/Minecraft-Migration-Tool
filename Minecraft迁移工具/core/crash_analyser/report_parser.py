@@ -37,7 +37,8 @@ _DESC_RE = re.compile(r"^Description:\s*(.+)$")
 _EXC_LINE_RE = re.compile(
     r"^(?:Caused by:\s*)?([A-Za-z0-9_$.]+(?:Exception|Error|Throwable))(?::\s*(.*))?$"
 )
-_STACK_AT_RE = re.compile(r"^\s*at\s+([A-Za-z0-9_$.<>]+)\(([^)]*)\)\s*(.*)$")
+# Java 9+ 的堆栈可能带模块/类加载器前缀，如 TRANSFORMER/foo@1.2/ 或 knot//。
+_STACK_AT_RE = re.compile(r"^\s*at\s+(?:[^\s(]*/)?([A-Za-z0-9_$.<>]+)\(([^)]*)\)\s*(.*)$")
 _JAR_TAG_RE = re.compile(r"~?\[([^:\]]+\.jar)[^\]]*\]")
 _TRANSFORMER_MOD_RE = re.compile(r"TRANSFORMER/([a-z0-9_.\-]+)@([^/\s]+)/")
 _MOD_SECTION_RE = re.compile(r"^--\s*MOD\s+(.+?)\s*--$")
@@ -282,6 +283,7 @@ class CrashReportSummary:
     java_version: str = ""
     gpu: str = ""
     memory: str = ""
+    exception_index: int | None = None
 
     @property
     def is_meaningful(self):
@@ -319,21 +321,23 @@ def _esc(text):
 
 
 def _split_sections(lines):
-    """把 `-- Section Name --` 分割成 [(section_title, [lines...]), ...]。"""
+    """分割报告并保留每段正文在样本中的起始行。"""
     sections = []
     cur_title = None
     cur_lines = []
-    for line in lines:
+    start = 0
+    for i, line in enumerate(lines):
         s = line.strip()
         if s.startswith("-- ") and s.endswith(" --") and len(s) > 6:
             if cur_title is not None:
-                sections.append((cur_title, cur_lines))
+                sections.append((cur_title, cur_lines, start))
+            start = i + 1
             cur_title = s[3:-3].strip()
             cur_lines = []
         elif cur_title is not None:
             cur_lines.append(line)
     if cur_title is not None:
-        sections.append((cur_title, cur_lines))
+        sections.append((cur_title, cur_lines, start))
     return sections
 
 
@@ -443,7 +447,7 @@ def _extract_mixin_hints(lines, limit=4):
     return found
 
 
-def _extract_stack_mods(lines, limit=5):
+def extract_stack_mods(lines, limit=5):
     """从异常堆栈里捞出最靠前的非原版/非框架模组 jar 与调用帧。"""
     found = []
     seen = set()
@@ -478,7 +482,8 @@ def _extract_exceptions(lines):
     """从崩溃报告头部（或整段堆栈）提取主异常与最深层 Caused by。"""
     primary = ""
     root_cause = ""
-    for line in lines:
+    index = None
+    for i, line in enumerate(lines):
         s = line.strip()
         if not s:
             continue
@@ -486,10 +491,13 @@ def _extract_exceptions(lines):
             break
         if s.startswith("Caused by:"):
             root_cause = s[len("Caused by:"):].strip()
+            index = i
             continue
         if not primary and _EXC_LINE_RE.match(s):
             primary = s
-    return primary, root_cause
+            if not root_cause:
+                index = i
+    return primary, root_cause, index
 
 
 def _parse_system_details(sec_lines, summary):
@@ -546,13 +554,13 @@ def parse_crash_report(log):
         if tm and not summary.embeddium_tainted:
             summary.embeddium_tainted = [x.strip() for x in tm.group(1).split(",") if x.strip()]
 
-    primary, root_cause = _extract_exceptions(lines[:200])
+    primary, root_cause, summary.exception_index = _extract_exceptions(lines[:200])
     summary.exception = primary
     summary.root_cause = root_cause
 
     sections = _split_sections(lines)
     head_section_lines = []
-    for title, sec_lines in sections:
+    for title, sec_lines, start in sections:
         if title == "Head":
             head_section_lines = sec_lines
             for sl in sec_lines:
@@ -565,11 +573,13 @@ def parse_crash_report(log):
             fm = _parse_failed_mod(mod_label, sec_lines)
             summary.failed_mods.append(fm)
             # MOD 节里往往有真正的 Caused by 堆栈
-            sub_p, sub_r = _extract_exceptions(sec_lines)
+            sub_p, sub_r, index = _extract_exceptions(sec_lines)
             if sub_r and not summary.root_cause:
                 summary.root_cause = sub_r
+                summary.exception_index = start + index
             elif sub_p and not summary.root_cause and summary.exception.startswith("java.lang.Exception: Mod Loading has failed"):
                 summary.root_cause = sub_p
+                summary.exception_index = start + index
         elif title in ("Entity being ticked", "Entity being rendered"):
             for sl in sec_lines:
                 st = sl.strip()
@@ -595,7 +605,7 @@ def parse_crash_report(log):
 
     # 堆栈归因：先扫顶层异常堆栈，再补 Head 堆栈；同步抽取 Mixin 注入方法线索
     stack_region = lines[:140] + head_section_lines[:100]
-    summary.stack_mods = _extract_stack_mods(stack_region)
+    summary.stack_mods = extract_stack_mods(stack_region)
     summary.mixin_hints = _extract_mixin_hints(stack_region)
 
     # 如果 System Details 没标出 loader，但堆栈里有 forge-x.y.z jar，顺手识别
@@ -623,37 +633,46 @@ def parse_log_exception(log):
 
     summary = CrashReportSummary(file_name=log.file_name)
     tail = lines[-800:]
-    exc_idx = -1
-    # 从后往前找最后一个真正的异常行（后面紧跟 at ... 堆栈帧）
-    for i in range(len(tail) - 1, -1, -1):
-        s = tail[i].strip()
-        # 去掉常见前缀 [HH:MM:SS] [Thread/ERROR] ...:
-        candidate = s
-        if "]: " in candidate:
-            candidate = candidate.split("]: ", 1)[1].strip()
-        m = _EXC_LINE_RE.match(candidate)
-        if not m:
+    # 按堆栈组装异常链。日志里可能先有一次可恢复的错误，不能把后一次的
+    # Caused by 拼到它上面。最深层原因的模组优先于外层调度/包装调用。
+    chain = []
+    last = []
+    warning = False
+    for i, line in enumerate(tail):
+        if "]: " in line:
+            warning = any(level in line for level in ("/WARN]", "/DEBUG]", "/TRACE]"))
+        if warning:
+            chain = []
             continue
-        has_stack = any(
-            tail[j].lstrip().startswith("at ")
-            for j in range(i + 1, min(len(tail), i + 5))
-        )
-        if not has_stack:
-            continue
-        if s.startswith("Caused by:"):
-            if not summary.root_cause:
-                summary.root_cause = candidate[len("Caused by:"):].strip()
-        else:
-            summary.exception = candidate
-            summary.stack_mods = _extract_stack_mods(tail[i:i + 80])
-            exc_idx = i
-            break
-    if not summary.exception and summary.root_cause:
-        summary.exception = summary.root_cause
-        summary.root_cause = ""
-    # 同步捞取 Mixin 注入线索（即便 latest.log 只有堆栈没有 Suspected Mods 也能点名）
-    if summary.exception and exc_idx >= 0:
-        summary.mixin_hints = _extract_mixin_hints(tail[exc_idx:exc_idx + 80])
+        candidate = line.strip().split("]: ", 1)[-1].strip()
+        if candidate.startswith('Exception in thread "'):
+            candidate = candidate.partition('" ')[2]
+        if _EXC_LINE_RE.match(candidate):
+            caused = candidate.startswith("Caused by:")
+            if not caused:
+                chain = []
+            chain.append((i, candidate.removeprefix("Caused by:").strip()))
+            if caused and last and chain[0] == last[0]:
+                # 最深的 Caused by 可能恰好是终行，外层已有堆栈证据。
+                last = chain[:]
+        elif chain and candidate.startswith(("at ", "... ")):
+            last = chain[:]
+        elif candidate and not candidate.startswith(("Suppressed:", "Wrapped by:")):
+            chain = []
+    if last:
+        summary.exception = last[0][1]
+        summary.exception_index = len(lines) - len(tail) + last[-1][0]
+        if len(last) > 1:
+            summary.root_cause = last[-1][1]
+        frames = []
+        for start, _ in reversed(last):
+            for line in tail[start + 1:start + 81]:
+                line = line.split("]: ", 1)[-1]
+                if not line.lstrip().startswith("at "):
+                    break
+                frames.append(line)
+        summary.stack_mods = extract_stack_mods(frames)
+        summary.mixin_hints = _extract_mixin_hints(frames)
     return summary
 
 

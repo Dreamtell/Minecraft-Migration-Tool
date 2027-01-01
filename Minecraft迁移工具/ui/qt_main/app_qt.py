@@ -1,39 +1,8 @@
 # ui/qt_main/app_qt.py
-"""Qt 主界面的正式启动入口(app.py 在 main_window_backend == "qt" 时调这里)。
-
-和 Tk 版 app.main() 的分工对应:
-  - 单实例:app.py 已经持锁，QWinEventNotifier 等待同一用户的唤起请求（见 tray.py）
-  - 语言:首次启动(配置里没有 language 键)用 Qt 小窗问一次,再 i18n.install_qt()
-    (⚠ 不能用 set_language/install:那两个会往进程里装 Tk 控件钩子)
-  - 闪屏:复用 ui/splash_qt 的独立进程闪屏(launch → wait_ready → close)
-  - 托盘:QSystemTrayIcon(ui/qt_main/tray.py),不依赖 pywin32
-  - 通知:winotify(和 Tk 版同一个 app_id),装不上就退回托盘气泡
-
-⚠ 这个进程里**绝不 import tkinter 界面模块**:Tk 和 Qt 共享主线程就是 HANDOFF.md
-  里那个 GIL 致命错误的根源。app.py 走到这里之前只 import 了 tkinter 模块本身
-  (没建 Tk()),不会起 Tcl 解释器,不冲突。
-"""
+"""正式启动 Qt 主界面：语言、闪屏、托盘与系统通知。单实例锁由 app.py 持有。"""
 import sys
-from pathlib import Path
 
 from utils import fx
-
-_QT_DIR = Path(__file__).resolve().parent.parent.parent / "_qt"
-if _QT_DIR.is_dir() and str(_QT_DIR) not in sys.path:
-    sys.path.insert(0, str(_QT_DIR))
-
-# 闪屏最短时长：真实定义在 boot_splash（两个入口共用），这里只留个别名，
-# 老的引用（和排查脚本）还能拿到。
-from ui.qt_main.boot_splash import SPLASH_MIN_SEC  # noqa: E402,F401
-
-
-def qt_available():
-    """只探测不 import(和 mw_qt._qt_available 同一个原则)。"""
-    try:
-        import importlib.util
-        return importlib.util.find_spec("PySide6") is not None
-    except Exception:
-        return False
 
 
 def _send_toast(title, msg):
@@ -48,7 +17,7 @@ def _send_toast(title, msg):
 
 
 def _ask_language_qt(QtWidgets, icon_path):
-    """首次启动选语言(Qt 版的 ui/lang_picker.ask_language)。返回 "zh" / "en"。"""
+    """首次启动选语言。返回 "zh" / "en"。"""
     from PySide6 import QtGui
     dlg = QtWidgets.QDialog()
     dlg.setWindowTitle("Language / 语言")
@@ -87,14 +56,14 @@ def run(icon_path=None, *, instance=None, restart_app=None):
 
     from ui.qt_main.tray import QtTray, watch_show_requests
 
-    # 首次启动先问语言 —— 必须在 install() 和界面模块 import 之前
+    # 首次启动先问语言 —— 必须在 install_qt() 之前
     if "language" not in load_raw_config():
         try:
             lang = _ask_language_qt(QtWidgets, icon_path)
         except Exception:
             lang = "zh"
         try:
-            i18n.set_language_qt(lang)          # 不走 install()(那是 Tk 钩子)
+            i18n.set_language_qt(lang)
             save_raw_config({"language": lang})
         except Exception:
             pass
@@ -118,8 +87,7 @@ def run(icon_path=None, *, instance=None, restart_app=None):
 
     from ui.qt_main.window import QtMainWindow
     win = QtMainWindow()
-    # 设置页切语言后要能调它（设置窗按名字找 restart_app）；
-    # 测试里直接建 QtMainWindow 不走这里，拿不到就退回"请手动重启"。
+    # 保留正式入口的进程重启回调。界面语言切换在当前进程内完成。
     win.restart_app = restart_app
 
     # 主窗口背景图:铺在 central widget 最底下。卡片(look.SectionFrame)只画边线、

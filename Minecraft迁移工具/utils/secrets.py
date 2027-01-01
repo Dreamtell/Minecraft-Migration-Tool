@@ -10,13 +10,12 @@
 
   1. **仓库里永远没有 key**：key 有个优先级链（见 `get_key()`）——
      用户自己填的（存在用户主目录的独立文件里）> 环境变量 > **构建时注入的内置 key**。
-     ⚠ **发布版一个 key 都不带**：联网搜索开箱能用是因为默认走 Modrinth 的公开接口
-     （那个不需要 key），只有用户自己粘了 key 才会去查 CurseForge。
-     内置那条路**只给维护者给自己机器打私有构建用** —— key 是发给"某个人"的，内置进
+     发布版可以带中转默认值，真正的上游 Key 只在 Worker 中。没有中转或 Key 时只查 Modrinth。
+     内置直连 Key **只给维护者给自己机器打私有构建用** —— key 是发给"某个人"的，内置进
      分发给所有人的 exe 等于把同一把凭证交给每个下载者：配额被匿名用户分摊、出问题
      无法归因，最后多半被限流甚至吊销。（`打包_命令行.bat` 只在你显式设了
      `MCTOOL_CF_KEY` 时才注入；不设就完全没有内置 key，带 key 的构建不要分发。）
-     源码仓库里是个占位文件、且被 .gitignore 挡住，所以审核人点开 Git URL 看到的是干净的仓库；
+     临时构建模块被 .gitignore 排除，常规打包结束后清理。
   2. **不主动泄露**：不写日志、不进报错、不进崩溃记录、不进临时文件、不进子进程参数。
 
 关于"桌面程序里 key 终究藏不住"这件事：这是**明知故为** —— 反编译 `.pyc`、dump 内存、
@@ -45,7 +44,11 @@ import hashlib
 import json
 import os
 import re
+import threading
 from pathlib import Path
+from urllib.parse import urlsplit
+
+from utils.file_io import atomic_json
 
 # 密钥文件：默认在用户主目录。`MCTOOL_SECRET_FILE` 供验证脚本指到临时目录
 # （和 utils/config.py 的 MCTOOL_CONFIG 一个套路），免得动到用户真实的 key。
@@ -58,10 +61,19 @@ ENV_KEY = "MCTOOL_CURSEFORGE_KEY"
 ENV_BUILD_KEY = "MCTOOL_CF_KEY"
 FIELD = "curseforge_api_key"
 
+# Cloudflare 中转（可选）：真实 CurseForge Key 只存在 Worker 的 Secret 里，
+# 程序只拿着中转地址 + APP_TOKEN 去问中转，本地可以完全不存 CF Key。
+# 配置优先级：环境变量 > 本地密钥文件里同名字段 > 打包时注入的内置默认值
+# （env 排前面是为了自动化/测试能临时覆盖；内置默认值让发布版开箱即用）。
+ENV_PROXY_URL = "MCTOOL_CF_PROXY_URL"
+ENV_PROXY_TOKEN = "MCTOOL_CF_PROXY_TOKEN"
+FIELD_PROXY_URL = "curseforge_proxy_url"
+FIELD_PROXY_TOKEN = "curseforge_proxy_token"
+
 # 构建时注入的"内置 Key"：
 #   · 源码仓库里**永远没有真值** —— 那是个占位文件，由打包脚本在构建那一刻从本机
 #     环境变量生成，且已被 .gitignore 挡住（审核人要点的 Git URL 上干干净净）；
-#   · 发布出去的 exe 里才带着它，普通用户开箱即用；
+#   · 公开构建只能带中转默认值，不应带个人 API Key。
 #   · 正常 clone 下来开发时这个文件不存在，自动当"没有内置 Key"。
 #   · **进程内只读一次**（import 那一刻就定了）：换了内置 Key 必须重启程序才生效 ——
 #     实际路径是"重新打包 + 用户重开"，正常用不到这条。
@@ -72,23 +84,28 @@ FIELD = "curseforge_api_key"
 # 搜不到东西。**再强调一次这不是加密** —— 仓库是开源的，_解() 就在下面，
 # 谁愿意读一眼代码就能还原。它挡的是"搜一下就完事"的那一档。
 try:
-    from utils._build_seed import BLOB as _BUILTIN_BLOB          # noqa: F401
+    from utils import _build_seed as _seed                 # noqa: F401
 except Exception:
-    _BUILTIN_BLOB = ""
+    _seed = None
+_BUILTIN_BLOB = getattr(_seed, "BLOB", "") if _seed else ""
+_BUILTIN_PROXY_URL_BLOB = getattr(_seed, "PROXY_URL_BLOB", "") if _seed else ""
+_BUILTIN_PROXY_TOKEN_BLOB = getattr(_seed, "PROXY_TOKEN_BLOB", "") if _seed else ""
 
 # 内置 key 的混淆用的固定盐（改它会让旧构建解不出来，别乱动）
 _SEED_MASK = "MinecraftMigrateTool/builtin-seed-v1::"
 
 MASK = "***"
-# 兜底：key 被写进 header 文本或查询串时也要认出来（防的是"以后有人图省事这么写"）。
-# 值太短或有中文的不动它 —— 免得把"请在设置里填 api_key: 你的密钥"这种说明文字抹了。
-_RE_HEADER = re.compile(r"(?i)((?:x-api-key|api[-_]?key)\s*[:=]\s*)([^\s,;'\"&]+)")
-_RE_QUERY = re.compile(r"(?i)((?:api[-_]?key|cf[-_]?key)=)([^\s&'\"]+)")
-
-
-def _抹长值(m):
-    v = m.group(2)
-    return m.group(1) + (MASK if len(v) >= 6 and v.isascii() else v)
+# 也覆盖未加载到内存的配置片段、HTTP 头和查询串，保留字段名方便定位。
+_SENSITIVE = (r"x-api-key|x-mct-app-token|(?:curseforge[-_])?api[-_]?key|"
+              r"(?:mctool[-_])?(?:cf|curseforge)[-_]?key|(?:mctool[-_]cf[-_]|curseforge[-_])?"
+              r"(?:proxy[-_])?(?:app[-_])?token|authorization")
+_RE_FIELD = re.compile(_SENSITIVE, re.I)
+# 头名以 ASCII 标识符为界，值取可打印 ASCII 到分隔符为止。
+# 中文日志常在头名前紧接说明文字，或在令牌后直接加中文标点。
+_RE_HEADER = re.compile(
+    rf"""(?i)(?<![a-z0-9_-])((?:{_SENSITIVE})["']?\s*[:=]\s*["']?(?:(?:bearer|basic)\s+)?)"""
+    r"""(?:(?![,;'"&}])[!-~])+""")
+_写锁 = threading.RLock()
 
 
 # 读了就缓存：log() 每行都要过 redact()，不能每次都去读盘。
@@ -145,17 +162,96 @@ def 打包用_编码(key):
 
 # 内置 key：从构建时生成的那份 BLOB 还原出来（文件不在就是空）
 BUILTIN_KEY = _解(_BUILTIN_BLOB)
+# 内置中转默认值（发布版开箱即用）：同样来自构建时的 _build_seed.py；
+# 它不是 CurseForge Key —— 真实 Key 只在 Worker 的 Secret 里，这里只是
+# Worker 地址 + APP_TOKEN。程序开源、exe 可反编译，它挡不住有心人，只挡顺手滥用。
+BUILTIN_PROXY_URL = _解(_BUILTIN_PROXY_URL_BLOB)
+BUILTIN_PROXY_TOKEN = _解(_BUILTIN_PROXY_TOKEN_BLOB)
 
 
-def _从文件读():
-    """读用户自己填的那份（文件不存在或读坏了都算空）。"""
+def _读全部字段(*, strict=False):
+    """查询时允许无配置，修改时拒绝覆盖不可读、损坏或非对象的文件。"""
     try:
-        data = json.loads(SECRET_FILE.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            return clean(data.get(FIELD) or "")
-    except Exception:
-        pass
-    return ""
+        data = json.loads(SECRET_FILE.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict):
+            raise ValueError("Expected a JSON object")
+        return data
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError):
+        if strict:
+            raise
+        return {}
+
+
+def _代理配置():
+    """只取同一来源的完整一对。文件中的两个字段来自同一次读取。"""
+    url, token = (clean(os.environ.get(name)) for name in (ENV_PROXY_URL, ENV_PROXY_TOKEN))
+    url = url.rstrip("/")
+    if url and token:
+        return url, token, "环境变量"
+    fields = _读全部字段()
+    url = clean(fields[FIELD_PROXY_URL]).rstrip("/") if isinstance(fields.get(FIELD_PROXY_URL), str) else ""
+    token = clean(fields[FIELD_PROXY_TOKEN]) if isinstance(fields.get(FIELD_PROXY_TOKEN), str) else ""
+    _缓存["文件令牌"] = token
+    if url and token:
+        return url, token, "用户设置"
+    url = clean(BUILTIN_PROXY_URL).rstrip("/")
+    token = clean(BUILTIN_PROXY_TOKEN)
+    return (url, token, "内置") if url and token else ("", "", "")
+
+
+def get_proxy_config():
+    """返回成对的中转地址和 APP_TOKEN。"""
+    return _代理配置()[:2]
+
+
+def get_proxy_url():
+    return get_proxy_config()[0]
+
+
+def get_proxy_token():
+    return get_proxy_config()[1]
+
+
+def proxy_source():
+    return _代理配置()[2]
+
+
+def has_proxy():
+    return bool(proxy_source())
+
+
+def active_proxy():
+    """给请求、设置状态和延迟探测使用。用户 Key 优先于构建时的默认中转。"""
+    url, token, source = _代理配置()
+    if source == "内置" and has_user_key():
+        return "", "", ""
+    return url, token, source
+
+
+def proxy_url_parts(url):
+    """只接受有主机名的 HTTPS 基址，禁止嵌入凭据、查询串和片段。"""
+    try:
+        if not url or re.search(r"[\s\x00-\x1f\x7f\\?#]", url):
+            return None
+        parts = urlsplit(url)
+        if (parts.scheme != "https" or not parts.hostname or parts.username is not None
+                or "%" in parts.netloc or parts.netloc.endswith(":") or parts.port == 0):
+            return None
+        # IPv6 的方括号与端口由 urlsplit 验证，其他主机按 DNS 标签验证。
+        if ":" in parts.hostname:
+            if not re.fullmatch(r"\[[0-9a-fA-F:.]+\](?::[0-9]+)?", parts.netloc):
+                return None
+        else:
+            host = parts.hostname.encode("idna").decode("ascii").removesuffix(".")
+            if not host or len(host) > 253 or any(
+                    not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", name)
+                    for name in host.split(".")):
+                return None
+        return parts
+    except (TypeError, ValueError):
+        return None
 
 
 def get_key(默认=""):
@@ -170,7 +266,9 @@ def get_key(默认=""):
     """
     if _缓存["值"] is not None:
         return _缓存["值"] or 默认
-    值, 来源 = _从文件读(), "用户设置"
+    fields = _读全部字段()
+    _缓存["文件令牌"] = clean(fields.get(FIELD_PROXY_TOKEN))
+    值, 来源 = clean(fields.get(FIELD)), "用户设置"
     if not 值:
         值, 来源 = clean(os.environ.get(ENV_KEY) or ""), "环境变量"
     if not 值:
@@ -195,39 +293,83 @@ def has_key():
     return bool(get_key())
 
 
-def set_key(raw):
-    """保存 key（空字符串 = 删除）。返回 True/False。
+def has_user_key():
+    """用户自己配的 key（密钥文件或环境变量），不含构建时内置的那把。"""
+    return key_source() in ("用户设置", "环境变量")
 
-    权限：POSIX 下按 0600 创建（只有本人可读）；Windows 下 chmod 只动只读位、
-    基本是 no-op，那边靠的是"文件在用户主目录里，别的用户本来就没权限进去"。
-    """
-    值 = clean(raw)
-    if not 值:
-        return clear_key()
-    try:
-        SECRET_FILE.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(SECRET_FILE), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({FIELD: 值}, f, ensure_ascii=False, indent=2)
+
+def _更新字段(更新):
+    """在锁内读改写。一次替换整个文件，保留其他凭据和不认识的字段。"""
+    with _写锁:
         try:
-            os.chmod(SECRET_FILE, 0o600)
-        except Exception:
-            pass
-        _缓存["值"] = None
-        return True
-    except Exception:
-        return False
+            数据 = _读全部字段(strict=True)
+            新数据 = dict(数据)
+            for 字段, 值 in 更新.items():
+                if 值:
+                    新数据[字段] = 值
+                else:
+                    新数据.pop(字段, None)
+            if 新数据 and 新数据 != 数据:
+                atomic_json(SECRET_FILE, 新数据)
+            elif 数据 and not 新数据:
+                SECRET_FILE.unlink()
+            _缓存["值"] = None
+            return True
+        except (OSError, ValueError, TypeError, RecursionError):
+            return False
+
+
+def set_key(raw):
+    """空值仅清除用户 Key。"""
+    return _更新字段({FIELD: clean(raw)})
 
 
 def clear_key():
-    """删掉密钥文件。"""
-    try:
-        if SECRET_FILE.exists():
-            SECRET_FILE.unlink()
-        _缓存["值"] = None
-        return True
-    except Exception:
+    """只移除独立文件中保存的 API Key，保留中转和其他配置。"""
+    return set_key("")
+
+
+def proxy_error(url, token):
+    """返回不含输入内容的错误说明。设置页、构建和发请求使用同一校验。"""
+    from utils.i18n import tr
+    if not url or not token:
+        return tr("请同时填写中转地址和 APP_TOKEN。")
+    if not proxy_url_parts(url):
+        return tr("中转地址必须是有效的 https:// 地址，不能包含凭据、查询串或片段。")
+    if not token.isascii() or not token.isprintable():
+        return tr("中转令牌格式无效，请检查 APP_TOKEN。")
+    return ""
+
+
+def set_proxy(url, token):
+    """只写入用户明确提供的完整配置，不从现有来源补全或回填令牌。"""
+    url, token = clean(url).rstrip("/"), clean(token)
+    if proxy_error(url, token):
         return False
+    return _更新字段({FIELD_PROXY_URL: url, FIELD_PROXY_TOKEN: token})
+
+
+def clear_proxy():
+    """仅清除用户文件中的中转。环境变量和内置默认值不受影响。"""
+    return _更新字段({FIELD_PROXY_URL: "", FIELD_PROXY_TOKEN: ""})
+
+
+def update_proxy_settings(url, token, *, clear=False):
+    """两端设置页共用验证和提示。空输入不能意外清除已保存的中转。"""
+    from utils.i18n import tr
+    if clear:
+        ok = clear_proxy()
+    else:
+        error = proxy_error(clean(url).rstrip("/"), clean(token))
+        if error:
+            return False, error
+        ok = set_proxy(url, token)
+    if not ok:
+        return False, tr("无法修改密钥文件。请检查 JSON 格式和写入权限，原文件已保留。")
+    msg = tr("已清除本机保存的中转。") if clear else tr("已保存自定义中转。")
+    if proxy_source() == "环境变量":
+        msg += " " + tr("当前仍使用环境变量中的中转。")
+    return True, msg
 
 
 def mask(key=None):
@@ -260,20 +402,25 @@ def redact(text, *额外):
         return "<无法显示的文本>"
     if not s:
         return s
-    for k in [get_key()] + [clean(x) for x in 额外 if x]:
-        if k and len(k) >= 6 and k in s:
+    # get_key 在首次加载时同时缓存文件令牌，写日志时不重复访问磁盘。
+    候选 = [get_key(), _缓存.get("文件令牌"), BUILTIN_KEY, BUILTIN_PROXY_TOKEN,
+          os.environ.get(ENV_KEY), os.environ.get(ENV_PROXY_TOKEN), *额外]
+    for k in sorted({clean(x) for x in 候选 if x}, key=len, reverse=True):
+        if len(k) >= 6 and k in s:
             s = s.replace(k, MASK)
-    # 快路径：没有 "key" 字样就不必扫正则（log() 每行都走这里，省一点是一点）
-    if "key" in s.lower():
-        s = _RE_HEADER.sub(_抹长值, s)
-        s = _RE_QUERY.sub(_抹长值, s)
+    lower = s.lower()
+    if "key" in lower or "token" in lower or "authorization" in lower:
+        s = _RE_HEADER.sub(r"\g<1>" + MASK, s)
     return s
 
 
-def redact_exc(exc):
-    """异常 → 脱敏后的单行说明（异常里最可能夹着 URL / 请求头）。"""
+def redact_exc(exc, *额外):
+    """异常 → 脱敏后的单行说明（异常里最可能夹着 URL / 请求头）。
+
+    ``额外`` 用来把调用点手里的凭据也纳入打码（比如还没落进缓存的中转 TOKEN）。
+    """
     try:
-        return redact("%s: %s" % (type(exc).__name__, exc))
+        return redact("%s: %s" % (type(exc).__name__, exc), *额外)
     except Exception:
         from utils import i18n
         return i18n.trp("请求失败（细节已省略）")
@@ -288,22 +435,34 @@ def scrub_obj(值):
     if isinstance(值, str):
         return redact(值)
     if isinstance(值, dict):
-        return {k: scrub_obj(v) for k, v in 值.items()}
+        return {(redact(k) if isinstance(k, str) else k):
+                (MASK if isinstance(k, str) and _RE_FIELD.fullmatch(k) else scrub_obj(v))
+                for k, v in 值.items()}
     if isinstance(值, (list, tuple)):
         return [scrub_obj(v) for v in 值]
     return 值
 
 
-def status_text():
-    """设置页那一行状态（不含 key 本身，只说"从哪儿来的 + 末 4 位 + 指纹"）。"""
+def connection_status() -> tuple[str, str]:
+    """分开返回普通说明与高亮的脱敏信息，配置状态不代表联网测试结果。"""
     from utils import i18n
+    _, token, source = active_proxy()
+    if source:
+        return "", i18n.trf("Cloudflare 中转 · {source}（指纹 {fp}）", source=i18n.tr(source),
+                            fp=fingerprint(token))
     if not has_key():
-        return i18n.tr("未设置 —— 联网搜索仍然走 Modrinth，功能不受影响")
-    前缀 = {"用户设置": "你自己填的",
-            "环境变量": "来自环境变量",
-            "内置": "程序内置的（想用自己的配额就在上面填一个）"}.get(key_source(), "已保存")
-    return i18n.trf("{prefix}：{masked}（指纹 {fp}）",
-                    prefix=i18n.tr(前缀), masked=mask(), fp=fingerprint())
+        return i18n.tr("未设置 —— 联网搜索仍然走 Modrinth，功能不受影响"), ""
+    source = key_source()
+    value = i18n.trf("{masked}（指纹 {fp}）", masked=mask(), fp=fingerprint())
+    if source == "用户设置":
+        return i18n.tr("你自己填的："), value
+    prefix = {"环境变量": "来自环境变量",
+              "内置": "程序内置的（想用自己的配额就在上面填一个）"}.get(source, "已保存")
+    return "", i18n.trf("{prefix}：{value}", prefix=i18n.tr(prefix), value=value)
+
+
+def status_text():
+    return "".join(connection_status())
 
 
 def where_text():

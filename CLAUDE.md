@@ -4,15 +4,27 @@
 
 ## 改任何文件前必须执行（硬要求）
 
-本仓库常有多个 agent（Claude Code / Antigravity / Codex 等）同时在同一个工作区并行工作。**动手改任何文件之前，必须先检查有没有别的 agent 正在动它**：
+多个会话可能共享工作区。每次写入前先确认目标文件的归属。以下示例在仓库根运行，先换成自己的唯一 ID 和实际路径。
 
-```bash
+```powershell
+$agentId = 'agy-docs'
+$targets = @('docs/README.md')
 python tools/agent_board.py status
-python tools/agent_board.py claim <你的id> -t "任务简介" -f <要改的文件...>
+python tools/agent_board.py check --as $agentId @targets
 git status --short
+git diff -- @targets
+git diff --cached -- @targets
 ```
 
-- **中途扩大改动范围**前，先跑 `python tools/agent_board.py check --as <你的id> <新文件>` 和 `add-files`。
-- 若目标文件已被其他活跃 agent 认领，或 `git status` 显示未认领的 `M` 状态 / 刚被外部修改，**不要动该文件，先停手询问用户或换文件**。
+逐一对照文件内容和改动归属。确认无冲突后，首次认领用 `python tools/agent_board.py claim $agentId -t "更新导航" -f @targets`。
+
+- 已认领的文件每次写入前也要重复检查。重命名查新旧路径。扩大范围时，将 `$targets` 设为新增路径，核对通过后用 `python tools/agent_board.py add-files $agentId @targets`。
+- 他人已认领、内容变化或归属不明时，停止对该文件的操作，先协调或询问用户。确认后重新检查，禁止强行认领。
 - **禁止**执行 `git checkout -- .`、`git reset --hard`、不带路径的 `git stash`、`git clean -fd`（会毁掉同伴未提交的改动）。
-- **收工前**跑 `python tools/agent_board.py done <你的id> --note "交接说明"` 释放认领。
+
+## 收工与交接
+
+遵守 [AGENTS.md 的收工核对与交接](AGENTS.md#收工核对与交接)。重查看板、工作区、暂存区和本次提交，逐一认领自己改过的已跟踪文件。在看板写明所有相对路径、改动原因、验证结果、提交号或未提交原因。
+
+- 自己的改动已全部提交时，用 `python tools/agent_board.py done <你的id> --note "交接说明"` 释放认领。
+- 仍有自己的未提交改动时，只用 `drop-files` 释放已完成的路径，保留未提交文件的认领。用 `python tools/agent_board.py ping <你的id> -s paused --note "交接说明和下一步"` 留言，提交后再执行 `done --note`。

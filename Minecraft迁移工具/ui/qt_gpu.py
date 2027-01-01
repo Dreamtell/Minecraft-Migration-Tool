@@ -17,7 +17,7 @@ def _startup_mode():
     return normalize_ui_gpu(load_raw_config().get("ui_gpu"))
 
 
-def enabled(feature):
+def enabled(feature, *, allow_auto=False):
     """进程开关优先，单项开关可以收窄范围。软件渲染和离屏时保持普通视口。"""
     platform = QtGui.QGuiApplication.platformName()
     if (platform in ("offscreen", "minimal")
@@ -35,7 +35,7 @@ def enabled(feature):
             and os.getenv("QT_WIDGETS_RHI_BACKEND", "").lower() != "opengl")):
         return False
     # 普通文本和小面积切换通常只需局部重画。单独使用 GL 有可能多等一次垂直同步。
-    return mode == "on" or feature in ("MAP", "VIDEO")
+    return mode == "on" or allow_auto or feature in ("MAP", "VIDEO")
 
 
 def _hardware(context, renderer=None):
@@ -70,9 +70,9 @@ def _supported():
         surface.destroy()
 
 
-def attach(parent, draw, feature):
+def attach(parent, draw, feature, *, allow_auto=False):
     """在宿主窗口首次显示前调用。QtOpenGLWidgets 为可选依赖。"""
-    if not enabled(feature):
+    if not enabled(feature, allow_auto=allow_auto):
         return None
     try:
         if _supported():

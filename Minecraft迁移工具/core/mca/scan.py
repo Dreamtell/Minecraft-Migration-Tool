@@ -18,6 +18,13 @@ import os
 import struct
 import time
 from pathlib import Path
+from operator import index as integer_index
+
+import numpy as np
+
+from .pack_sources import SourceChangedError
+from .errors import ChunkReadError, RegionFormatError
+from .region import HEADER_SIZE, SECTOR_SIZE
 
 try:
     from concurrent.futures.process import BrokenProcessPool
@@ -62,21 +69,30 @@ def scan_payload(dim_dir, expression) -> dict:
     }
 
 
+def _read_header(path):
+    """仅读取位置表。区块内容、外置文件与 NBT 留给完整扫描验证。"""
+    with open(path, "rb") as handle:
+        size = os.fstat(handle.fileno()).st_size
+        if not size:
+            return b"", []
+        header = handle.read(SECTOR_SIZE)
+    if size < HEADER_SIZE or len(header) < SECTOR_SIZE:
+        raise RegionFormatError(f"区域文件头不完整（{size} 字节，至少要 {HEADER_SIZE}）")
+    # 一次验证 1024 个槽位，实际数据至少要放得下长度和压缩类型的 5 字节。
+    slots = np.frombuffer(header, dtype=">u4")
+    offsets = slots >> 8
+    valid = ((offsets >= 2) & (offsets <= (size - 5) // SECTOR_SIZE)
+             & ((slots & 255) != 0))
+    invalid = np.flatnonzero((slots != 0) & ~valid).tolist()
+    return np.packbits(valid).tobytes(), invalid
+
+
 def header_occupancy(path):
-    """按槽位顺序返回 128 字节位图，供计数和远景共用。"""
+    """按槽位顺序返回 128 字节位图，远景遇到坏文件留空。"""
     try:
-        with open(path, "rb") as handle:
-            header = handle.read(4096)
-    except OSError:
+        return _read_header(path)[0]
+    except (OSError, RegionFormatError):
         return b""
-    if len(header) < 4096:
-        return b""
-    # 高 24 位是扇区偏移，低 8 位是长度，两者均非零才存在。
-    bits = bytearray(128)
-    for index, (slot,) in enumerate(struct.iter_unpack(">I", header)):
-        if slot >= 256 and slot & 255:
-            bits[index >> 3] |= 128 >> (index & 7)
-    return bytes(bits)
 
 
 def count_chunks(dim_dir, progress=None, cancel=None, *, occupancy=None) -> dict:
@@ -101,7 +117,6 @@ def count_chunks(dim_dir, progress=None, cancel=None, *, occupancy=None) -> dict
 
     total = 0
     scanned = 0
-    broken = 0
     try:
         with DimensionRegions(dim) as regions:
             coords = sorted(set(regions.region_coords()))
@@ -112,11 +127,25 @@ def count_chunks(dim_dir, progress=None, cancel=None, *, occupancy=None) -> dict
                                    elapsed=time.time() - started)
                     return payload
                 path = dim / "region" / ("r.%d.%d.mca" % (region_x, region_z))
-                bits = header_occupancy(path)
+                try:
+                    bits, invalid = _read_header(path)
+                except (OSError, RegionFormatError) as exc:
+                    payload["broken_total"] += 1
+                    if len(payload["broken_regions"]) < MAX_BROKEN_REGIONS_REPORTED:
+                        payload["broken_regions"].append([region_x, region_z, str(exc)])
+                    bits, invalid = b"", ()
+                else:
+                    scanned += 1
+                payload["unreadable_total"] += len(invalid)
+                for index in invalid:
+                    if len(payload["unreadable"]) >= MAX_UNREADABLE_REPORTED:
+                        break
+                    payload["unreadable"].append(
+                        [region_x * 32 + index % 32, region_z * 32 + index // 32,
+                         "区域文件头中的区块位置或长度无效"])
                 total += int.from_bytes(bits, "big").bit_count()
                 if occupancy is not None:
                     occupancy[region_x, region_z] = bits
-                scanned += 1
                 _emit(progress, position + 1, len(coords))
     except (McaError, OSError, RuntimeError) as exc:
         payload.update(ok=False, error=str(exc), error_kind=type(exc).__name__,
@@ -129,7 +158,6 @@ def count_chunks(dim_dir, progress=None, cancel=None, *, occupancy=None) -> dict
         selection={"version": 1, "inverted": False, "regions": {}},
         terrain={},
         scanned_regions=scanned,
-        broken_total=broken,
         elapsed=time.time() - started,
     )
     return payload
@@ -144,10 +172,29 @@ def _emit(progress, done, total):
         pass
 
 
+def _check_chunk_position(nbt, chunk_x, chunk_z, entities=None):
+    """兼容旧版 Level 和没有坐标的样本，拒绝把错位数据用于选区或预览。"""
+    if nbt is None:
+        return
+    level = nbt.get("Level")
+    if level is not None and not hasattr(level, "get"):
+        raise ChunkReadError("区块 Level 字段格式不正确")
+    for key, expected in (("xPos", chunk_x), ("zPos", chunk_z)):
+        for source in (nbt, level) if level is not None else (nbt,):
+            value = source.get(key)
+            if value is not None and (not isinstance(value, int) or value != expected):
+                raise ChunkReadError(f"区块坐标与文件位置不符（{key} 应为 {expected}）")
+    if entities is not None and "Position" in entities:
+        position = entities["Position"]
+        if len(position) != 2 or tuple(map(integer_index, position)) != (chunk_x, chunk_z):
+            raise ChunkReadError("实体区块坐标与文件位置不符")
+
+
 def scan_region_batch(dim_dir, region_coords, expression="", terrain=False,
                       progress=None, progress_total=None, cancel=None,
                       render=False, cache_dir=None,
-                      render_height=319, render_layer_only=False, render_caves=False):
+                      render_height=319, render_layer_only=False, render_caves=False,
+                      palette_plan=None):
     """扫一批区域，返回只含这批区域结果的 dict。
 
     这是进程池的任务函数，必须是模块级函数（Windows spawn 按名字 pickle）。
@@ -171,12 +218,16 @@ def scan_region_batch(dim_dir, region_coords, expression="", terrain=False,
     scanned = 0
     terrain_failures = 0
     cancelled = False
-    palette = terrain_mod.load_palette() if terrain else None
-    render_palette = terrain_mod.load_palette() if render else None
+    if (terrain or render) and palette_plan is None:
+        from .pack_palette import prepare_palette
+        palette_plan = prepare_palette(dim_dir, cache_dir=cache_dir, cancel=cancel)
+    colors = terrain_mod.load_palette(palette_plan) if terrain or render else None
+    palette = colors if terrain else None
+    render_palette = colors if render else None
     terrain_regions = {}
     rendered = []
     render_failures = 0
-    render_key = maprender.render_key(render_height, render_layer_only, render_caves)
+    render_key = maprender.render_key(render_height, render_layer_only, render_caves, palette_plan)
 
     try:
         group = parse_filter(text) if text else None
@@ -185,6 +236,10 @@ def scan_region_batch(dim_dir, region_coords, expression="", terrain=False,
                 if cancel is not None and cancel.is_set():
                     cancelled = True
                     break
+                before = unreadable_total + render_failures
+                if render:
+                    path = Path(dim_dir) / "region" / ("r.%d.%d.mca" % (region_x, region_z))
+                    stamp = maprender.region_stamp(path)
                 try:
                     region = regions.region("region", region_x, region_z)
                     indices = region.indices()
@@ -194,6 +249,11 @@ def scan_region_batch(dim_dir, region_coords, expression="", terrain=False,
                         broken.append([region_x, region_z, str(exc)])
                     _emit(progress, position + 1, total)
                     continue
+                unreadable_total += len(region.corrupt)
+                for index, reason in region.corrupt.items():
+                    if len(unreadable) >= MAX_UNREADABLE_REPORTED:
+                        break
+                    unreadable.append([*region.chunk_coords(index), reason])
                 if render:
                     try:
                         empty_file = Path(region.path).stat().st_size == 0
@@ -214,14 +274,16 @@ def scan_region_batch(dim_dir, region_coords, expression="", terrain=False,
                         break
                     chunk_x, chunk_z = region.chunk_coords(index)
                     try:
+                        data = None
                         if group is None:
                             # 不过滤时不需要 entities / poi，少解两份 NBT
                             chunk_nbt = region.get_chunk(index)
-                            matched = True
                         else:
                             data = regions.chunk_data(chunk_x, chunk_z)
                             chunk_nbt = data.region if data is not None else None
-                            matched = data is not None and group.matches(data)
+                        _check_chunk_position(chunk_nbt, chunk_x, chunk_z,
+                                              data.entities if data is not None else None)
+                        matched = group is None or (data is not None and group.matches(data))
                     except RuntimeError as exc:            # 缺 lz4 包
                         needs_lz4 = True
                         unreadable_total += 1
@@ -250,12 +312,16 @@ def scan_region_batch(dim_dir, region_coords, expression="", terrain=False,
                                 height=render_height,
                                 layer_only=render_layer_only,
                                 caves=render_caves)
+                        except SourceChangedError:
+                            raise
                         except Exception:       # 单个区块坏了不影响整次扫描
                             render_failures += 1
                     # 旧地形色路径（terrain=True）保留给不落盘缓存的调用方。
                     if palette is not None:
                         try:
                             rgb = terrain_mod.chunk_terrain_color(chunk_nbt, palette)
+                        except SourceChangedError:
+                            raise
                         except Exception:       # 单个区块的数据坏了不影响整次扫描
                             rgb = None
                             terrain_failures += 1
@@ -266,7 +332,19 @@ def scan_region_batch(dim_dir, region_coords, expression="", terrain=False,
                                 terrain_regions[(region_x, region_z)] = buf
                             struct.pack_into("<I", buf, index * 4,
                                              0xFF000000 | (int(rgb) & 0xFFFFFF))
+                # 包括最后一个区块内收到的取消。半张图不能覆盖或清除原缓存。
+                if cancelled or (cancel is not None and cancel.is_set()):
+                    cancelled = True
+                    break
                 if bufs is not None:
+                    render_failures += bufs.failures
+                    if not stamp or maprender.region_stamp(region.path) != stamp:
+                        render_failures += 1
+                    if unreadable_total + render_failures != before:
+                        # 本区域没有完整结果，不能覆盖之前可用的贴图。
+                        scanned += 1
+                        _emit(progress, position + 1, total)
+                        continue
                     try:
                         maprender.compose_region(
                             bufs, caves=render_caves, layer_only=render_layer_only)
@@ -279,13 +357,11 @@ def scan_region_batch(dim_dir, region_coords, expression="", terrain=False,
                             maprender.write_region_cache(
                                 cache_dir or maprender.cache_dir(), dim_dir,
                                 region_x, region_z, region.path, bufs,
-                                indices=indices, key=render_key,
+                                indices=indices, key=render_key, stamp=stamp,
                                 caves=render_caves, layer_only=render_layer_only)
                             rendered.append([region_x, region_z])
                     except Exception:
                         render_failures += 1
-                if cancelled:
-                    break
                 scanned += 1
                 _emit(progress, position + 1, total)
     except (McaError, OSError, RuntimeError) as exc:
@@ -293,6 +369,9 @@ def scan_region_batch(dim_dir, region_coords, expression="", terrain=False,
             "ok": False, "error": str(exc), "error_kind": type(exc).__name__,
             "regions": len(region_coords),
         }
+    finally:
+        if colors is not None:
+            colors.close()
 
     return {
         "ok": True,
@@ -357,10 +436,13 @@ def _worker_count(requested, region_count):
 
 def _scan_parallel(dim_text, text, coords, terrain, workers, progress, cancel=None,
                    render=False, cache_dir=None,
-                   render_height=319, render_layer_only=False, render_caves=False):
+                   render_height=319, render_layer_only=False, render_caves=False,
+                   palette_plan=None):
     import multiprocessing
     from concurrent.futures import ProcessPoolExecutor, as_completed
 
+    if cancel is not None and cancel.is_set():
+        return [], True
     tasks = [coords[i:i + REGIONS_PER_TASK]
              for i in range(0, len(coords), REGIONS_PER_TASK)]
     results = [None] * len(tasks)
@@ -374,11 +456,14 @@ def _scan_parallel(dim_text, text, coords, terrain, workers, progress, cancel=No
     futures = {}
     try:
         for position, task in enumerate(tasks):
+            if cancel is not None and cancel.is_set():
+                cancelled = True
+                return [], True
             # cancel 是 threading.Event，不能跨进程 pickle；并行时只在父进程的
             # as_completed 循环里检查，子进程把手上的 2 个区域扫完就停。
             futures[pool.submit(scan_region_batch, dim_text, task, text, terrain,
                                 None, None, None, render, cache_dir,
-                                render_height, render_layer_only, render_caves)] = position
+                                render_height, render_layer_only, render_caves, palette_plan)] = position
         for future in as_completed(futures):
             position = futures[future]
             if future.cancelled():
@@ -453,11 +538,8 @@ def _merge_parts(parts, payload, started, cancelled=False):
     return payload
 
 
-def _render_worker_count(requested, region_count):
-    """懒渲染的并行度：默认 clamp(cpu-2, 1, 4)，实测 4 个进程最快。
-
-    区域太少（<8）时 spawn 开销大于收益，直接单进程。
-    """
+def _render_worker_count(requested, region_count, large=False):
+    """大区域即使只有几张也值得并行，小批轻量任务避开 spawn 开销。"""
     if requested is not None:
         try:
             requested = int(requested)
@@ -466,7 +548,7 @@ def _render_worker_count(requested, region_count):
         if requested > 0:
             return max(1, min(requested, max(1, min(MAX_RENDER_WORKERS,
                                                    region_count))))
-    if region_count < 8:
+    if region_count < 8 and not large:
         return 1
     limit = max(1, min(MAX_RENDER_WORKERS, region_count))
     raw = os.environ.get(_RENDER_WORKERS_ENV, "").strip()
@@ -482,16 +564,17 @@ def _render_worker_count(requested, region_count):
 
 
 def _render_regions_serial(dim_text, region_coords, height, layer_only, caves,
-                           cache_dir, cancel=None):
+                           cache_dir, palette_plan, cancel=None, *, zoom=1, on_tile=None):
     from . import DimensionRegions, McaError
     from . import terrain as terrain_mod
     from . import maprender
 
     cache_dir = cache_dir or maprender.cache_dir()
-    palette = terrain_mod.load_palette()
-    key = maprender.render_key(height, layer_only, caves)
+    palette = terrain_mod.load_palette(palette_plan)
+    key = maprender.render_key(height, layer_only, caves, palette_plan)
     rendered = []
     attempted = []
+    failed_regions = []
     failures = 0
     try:
         with DimensionRegions(dim_text) as regions:
@@ -499,15 +582,11 @@ def _render_regions_serial(dim_text, region_coords, height, layer_only, caves,
                 if cancel is not None and cancel.is_set():
                     break
                 attempted.append([region_x, region_z])
+                before = failures
                 try:
                     region_path = (Path(dim_text) / "region"
                                    / ("r.%d.%d.mca" % (region_x, region_z)))
-                    if (cache_dir and maprender.has_fresh_tile(
-                            cache_dir, dim_text, region_x, region_z, 1, key,
-                            region_path)):
-                        # 缓存与区域文件 mtime+size 完全一致：一次解析都不做
-                        rendered.append([region_x, region_z])
-                        continue
+                    stamp = maprender.region_stamp(region_path)
                     region = regions.region("region", region_x, region_z)
                     if region_path.stat().st_size == 0:
                         maprender.clear_region_cache(
@@ -515,12 +594,14 @@ def _render_regions_serial(dim_text, region_coords, height, layer_only, caves,
                         continue
                     bufs = maprender.new_buffers()
                     chunk_indices = region.indices()
+                    failures += len(region.corrupt)
                     for index in chunk_indices:
                         if cancel is not None and cancel.is_set():
                             break
                         chunk_x, chunk_z = region.chunk_coords(index)
                         try:
                             nbt = region.get_chunk(index)
+                            _check_chunk_position(nbt, chunk_x, chunk_z)
                         except (McaError, OSError):
                             failures += 1
                             continue
@@ -529,104 +610,179 @@ def _render_regions_serial(dim_text, region_coords, height, layer_only, caves,
                                 nbt, chunk_x, chunk_z, bufs, palette=palette,
                                 height=height, layer_only=layer_only,
                                 caves=caves)
+                        except SourceChangedError:
+                            raise
                         except Exception:
                             failures += 1
+                    failures += bufs.failures
                     # 切换高度中断时，半张图不能写成新鲜缓存，也不能算作空区域。
                     if cancel is not None and cancel.is_set():
                         attempted.pop()
                         break
-                    maprender.compose_region(
-                        bufs, caves=caves, layer_only=layer_only)
+                    if not stamp or maprender.region_stamp(region_path) != stamp:
+                        failures += 1
+                        continue
                     if bufs.touched.any():
-                        maprender.write_region_cache(
-                            cache_dir, dim_text, region_x, region_z, region.path,
-                            bufs, indices=chunk_indices, key=key,
-                            caves=caves, layer_only=layer_only)
+                        maprender.compose_region(bufs, caves=caves, layer_only=layer_only)
+                        complete = failures == before
+                        if complete:
+                            try:
+                                maprender.write_region_cache(
+                                    cache_dir, dim_text, region_x, region_z, region.path,
+                                    bufs, indices=chunk_indices, key=key, stamp=stamp,
+                                    caves=caves, layer_only=layer_only)
+                            except OSError:
+                                if on_tile is None:
+                                    raise
+                                # 缓存目录不可写时，仍能把内存中的图交给预览。
+                                failures += 1
+                        if on_tile is not None:
+                            if zoom == 16:
+                                pixels = maprender.header_pixels(chunk_indices)
+                            elif zoom == 1:
+                                pixels = bufs.color
+                            else:
+                                pixels = maprender.lod_pixels(bufs, zoom, caves=caves,
+                                                               layer_only=layer_only)
+                            ceiling = None
+                            if complete and height == maprender.DEFAULT_HEIGHT and not (caves or layer_only):
+                                ceiling = int(bufs.water_h[bufs.touched].max())
+                            on_tile(dict(rendered=[(region_x, region_z)], key=key, pixels=pixels,
+                                         zoom=zoom, stamp=stamp if complete else None, ceiling=ceiling))
                         rendered.append([region_x, region_z])
-                    else:
+                    elif failures == before:
                         maprender.clear_region_cache(
                             cache_dir, dim_text, region_x, region_z, key)
                 except (McaError, OSError):
                     failures += 1
+                finally:
+                    if failures != before:
+                        failed_regions.append([region_x, region_z])
     except (McaError, OSError, RuntimeError) as exc:
-        return {"ok": False, "error": str(exc), "rendered": rendered,
+        return {"ok": False, "error": str(exc), "error_kind": type(exc).__name__,
+                "rendered": rendered, "failed_regions": failed_regions,
                 "attempted": attempted, "failures": failures, "key": key}
-    return {"ok": True, "rendered": rendered, "attempted": attempted,
+    finally:
+        if palette is not None:
+            palette.close()
+    return {"ok": True, "rendered": rendered, "attempted": attempted, "failed_regions": failed_regions,
             "failures": failures, "key": key}
 
 
-def _render_regions_task(args):
-    """进程池入口：一组区域，串行渲染（palette 每进程只加载一次）。"""
-    dim_text, coords, height, layer_only, caves, cache_dir = args
-    return _render_regions_serial(dim_text, coords, height, layer_only, caves,
-                                  cache_dir)
+def _init_render_worker(stop, options):
+    # spawn 后只传一次色表快照。取消标记只能通过进程初始化参数共享。
+    global _render_stop, _render_options
+    _render_stop, _render_options = stop, options
+
+
+def _render_region_task(coord):
+    """一个区域完成即可回传。Qt 回调只在父进程的工作线程执行。"""
+    dim, height, layer, caves, cache, plan, zoom, send_pixels = _render_options
+    tiles = []
+    result = _render_regions_serial(
+        dim, [coord], height, layer, caves, cache, plan, cancel=_render_stop,
+        zoom=zoom, on_tile=tiles.append if send_pixels else None)
+    return result, tiles
 
 
 def render_regions(dim_dir, region_coords, *, render_height=319,
                    render_layer_only=False, render_caves=False,
-                   cache_dir=None, cancel=None, workers=None):
-    """只渲染若干区域的地图缓存，不解析过滤器、不产出选区。
+                   cache_dir=None, cancel=None, workers=None, palette_plan=None,
+                   zoom=1, on_tile=None):
+    """按需绘制区域。on_tile 在调用线程逐张收到当前缩放的像素。
 
-    workers=None 自动（最多 4 个进程）。用于 Y / 仅此层 / 洞穴切换后按可见
-    区域懒加载，避免为了看一眼 Y=64 把整个 502 区域的世界重扫一遍。
-    返回的 ``attempted`` 包含没能产出贴图的区域（0 字节/全空气），UI 据此做
-    负缓存，避免平移到同一处时反复重试。
+    先解码实际需要的缓存层，只有未命中或解码失败才进入渲染池。
+    attempted 包含空区域，但不包含中途取消的区域。
     """
     from . import maprender
 
-    dim_text = str(Path(dim_dir).expanduser())
+    dim = Path(dim_dir).expanduser()
+    dim_text = str(dim)
     cache_dir = cache_dir or maprender.cache_dir()
     coords = [(int(x), int(z)) for x, z in region_coords]
-    if not coords:
-        return {"ok": True, "rendered": [], "attempted": [], "failures": 0,
-                "key": maprender.render_key(render_height, render_layer_only,
-                                            render_caves)}
-    count = _render_worker_count(workers, len(coords))
-    if count <= 1 or len(coords) == 1:
-        return _render_regions_serial(
-            dim_text, coords, render_height, render_layer_only, render_caves,
-            cache_dir, cancel=cancel)
+    if coords and palette_plan is None:
+        from .pack_palette import prepare_palette
+        palette_plan = prepare_palette(dim_text, cache_dir=cache_dir, cancel=cancel)
+    key = maprender.render_key(render_height, render_layer_only, render_caves, palette_plan)
+    if zoom not in (1, 2, 4, 8, 16):
+        raise ValueError("Invalid map zoom")
+    result = dict(ok=True, rendered=[], attempted=[], failed_regions=[], failures=0, key=key)
+    missing = []
+    for coord in coords:
+        if cancel is not None and cancel.is_set():
+            return result
+        path = dim / "region" / ("r.%d.%d.mca" % coord)
+        pixels = maprender.load_region_tile(cache_dir, dim_text, *coord, zoom, key, path)
+        if pixels is None:
+            missing.append(coord)
+            continue
+        result["attempted"].append(list(coord))
+        result["rendered"].append(list(coord))
+        if on_tile is not None:
+            on_tile(dict(rendered=[coord], pixels=pixels, zoom=zoom, key=key))
+
+    if not missing or (cancel is not None and cancel.is_set()):
+        return result
+
+    def merge(part):
+        result["rendered"].extend(part["rendered"])
+        result["attempted"].extend(part["attempted"])
+        result["failed_regions"].extend(part["failed_regions"])
+        result["failures"] += part["failures"]
+        if not part["ok"]:
+            result.update(ok=False, error=part["error"], error_kind=part["error_kind"])
+
+    def serial(todo):
+        merge(_render_regions_serial(
+            dim_text, todo, render_height, render_layer_only, render_caves,
+            cache_dir, palette_plan, cancel=cancel, zoom=zoom, on_tile=on_tile))
+        return result
+
+    large = len(missing) >= 2 and _region_bytes(dim, missing) >= 8 * 1024 * 1024
+    count = _render_worker_count(workers, len(missing), large)
+    if count <= 1:
+        return serial(missing)
 
     import multiprocessing
-    from concurrent.futures import ProcessPoolExecutor
-    from concurrent.futures.process import BrokenProcessPool
+    from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 
-    groups = [coords[i::count] for i in range(count)]
-    tasks = [(dim_text, group, render_height, render_layer_only, render_caves,
-              cache_dir) for group in groups if group]
-    parts = []
+    context = multiprocessing.get_context("spawn")
+    options = (dim_text, render_height, render_layer_only, render_caves,
+               cache_dir, palette_plan, zoom, on_tile is not None)
     try:
-        with ProcessPoolExecutor(
-                max_workers=len(tasks),
-                mp_context=multiprocessing.get_context("spawn")) as pool:
-            futures = [pool.submit(_render_regions_task, task) for task in tasks]
-            for future in futures:
-                parts.append(future.result())
+        stop = context.Event()
+        with ProcessPoolExecutor(max_workers=count, mp_context=context,
+                                 initializer=_init_render_worker, initargs=(stop, options)) as pool:
+            pending = {pool.submit(_render_region_task, coord) for coord in missing}
+            while pending:
+                if cancel is not None and cancel.is_set():
+                    stop.set()
+                    for future in pending:
+                        future.cancel()
+                    break
+                ready, pending = wait(pending, timeout=0.05, return_when=FIRST_COMPLETED)
+                for future in ready:
+                    if cancel is not None and cancel.is_set():
+                        stop.set()
+                        break
+                    part, tiles = future.result()
+                    merge(part)
+                    if not part["ok"]:
+                        stop.set()
+                        return result
+                    for tile in tiles:
+                        on_tile(tile)
     except (OSError, BrokenProcessPool):
-        # 进程池起不来/被回收：退回单进程，结果一样只是慢一点
-        return _render_regions_serial(
-            dim_text, coords, render_height, render_layer_only, render_caves,
-            cache_dir, cancel=cancel)
-
-    rendered = []
-    attempted = []
-    failures = 0
-    key = maprender.render_key(render_height, render_layer_only, render_caves)
-    for part in parts:
-        if not part.get("ok"):
-            return {"ok": False, "error": part.get("error") or "渲染子进程失败",
-                    "rendered": rendered, "attempted": attempted,
-                    "failures": failures, "key": key}
-        rendered.extend(part.get("rendered") or ())
-        attempted.extend(part.get("attempted") or ())
-        failures += int(part.get("failures") or 0)
-    return {"ok": True, "rendered": rendered, "attempted": attempted,
-            "failures": failures, "key": key}
+        # 已经交给界面的区域不用再画。
+        done = set(map(tuple, result["attempted"]))
+        return serial([coord for coord in missing if coord not in done])
+    return result
 
 
 def scan_dimension(dim_dir, expression="", *, progress=None, terrain=False, workers=None,
                    cancel=None, render=False, cache_dir=None,
-                   render_height=319, render_layer_only=False, render_caves=False):
+                   render_height=319, render_layer_only=False, render_caves=False,
+                   palette_plan=None):
     """扫描一个维度目录。workers=None 自动；workers=1 强制单进程。
 
     cancel 是 threading.Event 之类，置位后在区块/区域边界停下，返回已扫到的部分
@@ -669,6 +825,13 @@ def scan_dimension(dim_dir, expression="", *, progress=None, terrain=False, work
                        elapsed=time.time() - started)
         return payload
 
+    if not (terrain or render):
+        palette_plan = None  # 纯选区扫描无需向每个子任务复制整份采色表。
+    elif palette_plan is None:
+        from .pack_palette import prepare_palette
+        palette_plan = prepare_palette(dim_text, cache_dir=cache_dir, cancel=cancel)
+        if cancel is not None and cancel.is_set():
+            return _merge_parts([], payload, started, cancelled=True)
     forced = workers is not None or bool(os.environ.get(_WORKERS_ENV, "").strip())
     if not forced and not _should_parallel(dim, coords):
         worker_count = 1
@@ -681,7 +844,7 @@ def scan_dimension(dim_dir, expression="", *, progress=None, terrain=False, work
                                               render=render, cache_dir=cache_dir,
                                               render_height=render_height,
                                               render_layer_only=render_layer_only,
-                                              render_caves=render_caves)
+                                              render_caves=render_caves, palette_plan=palette_plan)
         except (OSError, BrokenProcessPool) as exc:   # 只是进程池起不来
             _LOG.warning("并行扫描失败，改单进程：%s", exc)
             _emit(progress, 0, len(coords))           # 进度条从头算，别倒着跳
@@ -691,7 +854,7 @@ def scan_dimension(dim_dir, expression="", *, progress=None, terrain=False, work
                                        cache_dir=cache_dir,
                                        render_height=render_height,
                                        render_layer_only=render_layer_only,
-                                       render_caves=render_caves)]
+                                       render_caves=render_caves, palette_plan=palette_plan)]
             cancelled = False
     else:
         parts = [scan_region_batch(dim_text, coords, text, terrain,
@@ -700,6 +863,6 @@ def scan_dimension(dim_dir, expression="", *, progress=None, terrain=False, work
                                    cache_dir=cache_dir,
                                    render_height=render_height,
                                    render_layer_only=render_layer_only,
-                                   render_caves=render_caves)]
+                                   render_caves=render_caves, palette_plan=palette_plan)]
         cancelled = False
     return _merge_parts(parts, payload, started, cancelled=cancelled)

@@ -2,6 +2,7 @@
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ui.qt_data_colors import DataLabel
 from ui.qt_frame_anim import FrameAnim
 from utils import fx
 
@@ -150,7 +151,7 @@ class MotionButton(QtWidgets.QPushButton, _Frame):
         painter.end()
 
 
-class PulseLabel(QtWidgets.QLabel, _Frame):
+class PulseLabel(DataLabel, _Frame):
     """A single sweep for a committed selection or a change of overlay."""
 
     def __init__(self, text, parent):

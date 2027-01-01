@@ -85,6 +85,27 @@ class MainActionRowTests(_Win):
         self.assertEqual(self.w.start_btn.height(), 44)
         self.assertEqual(self.w.start_btn.minimumHeight(), 44)
         self.assertEqual(self.w.history_btn.height(), 44)
+        self.assertEqual(self.w.history_btn.y(), self.w.start_btn.y())
+
+    def test_history_button_scales_with_the_action_row(self):
+        from unittest.mock import patch
+        from ui.qt_main import grad_button
+
+        btn = self.w.history_btn
+        for label in ("📋 查看历史", "📋 History"):
+            for dpr in (1., 1.25, 1.5, 2.):
+                with self.subTest(label=label, dpr=dpr), patch.object(grad_button, "_dpr", return_value=dpr):
+                    btn.setText(label)
+                    btn.grab()
+                    self.assertEqual(btn.sizeHint(), btn.size())
+                    self.assertEqual(btn.height(), self.w.start_btn.height())
+                    # 同一逻辑尺寸下，图标和左右留白在各档缩放都应保持比例。
+                    icon = btn._cached_icon[1]
+                    self.assertAlmostEqual(icon.center().y(), btn.height() / 2)
+                    if dpr == 1.:
+                        reference = btn.size(), icon
+                    else:
+                        self.assertEqual((btn.size(), icon), reference)
 
     def test_button_font_tiers_match_tk(self):
         """主按钮 14pt（≈19px）、辅助按钮 11pt 粗体。"""
@@ -258,8 +279,7 @@ class LogColorTests(_Win):
 
 class GradientButtonHeightTests(_Win):
     def test_qss_does_not_stretch_self_drawn_buttons(self):
-        """全局 QSS 的 kind 规则有 min-height:30，会把 28 高（快捷链接）和
-        20 高（底栏 📌）的自绘按钮一起撑高，圆角与内留白全错位。"""
+        """全局 QSS 不能覆盖自绘高度。底栏保留小图钉，设置页快捷链接使用 40 逻辑像素。"""
         from ui.qt_main.grad_button import GradientButton
         pump(40)
         self.assertEqual(self.w.bottom_bar.pin_btn.height(), 20)
@@ -269,7 +289,8 @@ class GradientButtonHeightTests(_Win):
         d = self.w._settings_dlg
         for btn in d.link_buttons.values():
             self.assertIsInstance(btn, GradientButton)
-            self.assertEqual(btn.height(), 28, btn.text())
+            self.assertEqual(btn.height(), 40, btn.text())
+            self.assertGreaterEqual(btn.height(), btn.fontMetrics().height() + 12)
         d.close()
 
 
@@ -684,7 +705,7 @@ class ThemeSyncTests(_Win):
             w._switch_theme(LIGHT_THEME)
             scan.assert_not_called()
             self.probe.assert_not_called()
-        self.assertIn(LIGHT_THEME["ok_fg"], w.net_label.styleSheet())
+        self.assertIn(LIGHT_THEME["ok_fg"], w.bottom_bar.net_dot.styleSheet())
         self.assertIn(LIGHT_THEME["warn_fg"], w.world_status.styleSheet())
         for box in (w.mod_text, w.config_text, w.extra_text):
             marks = box.extraSelections()

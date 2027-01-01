@@ -5,6 +5,7 @@ from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 
 from core import mod_search as api
 from ui.qt_big_view import FilterList, _SolidListView, _combo_qss
+from ui.qt_data_colors import DataLabel, ink
 from ui.qt_mod_style import FilterCombo
 from utils.i18n import tr
 from utils.netmeter import format_bytes
@@ -20,6 +21,10 @@ def loader_names(values):
 
 def channel_name(kind):
     return {"release": tr("正式版"), "beta": tr("测试版"), "alpha": tr("预览版")}.get(kind, "")
+
+
+def channel_color(theme, kind):
+    return ink(theme, {"release": "good", "alpha": "warn"}.get(kind, "path"))
 
 
 def primary_file(version):
@@ -94,10 +99,13 @@ class VersionFilters(W.QWidget):
         return self.game.currentData() or "", self.loader.currentData() or ""
 
     def set_theme(self, theme):
+        color = ink(theme, "id")
         for combo in (self.game, self.loader):
-            combo.setStyleSheet(_combo_qss(theme) + """
-                QComboBox::down-arrow {image:none}
-                QComboBox QAbstractItemView::item {padding:5px 8px}
+            combo.setStyleSheet(_combo_qss(theme) + f"""
+                QComboBox:enabled, QComboBox QAbstractItemView {{color:{color}}}
+                QComboBox QAbstractItemView {{selection-color:{color}}}
+                QComboBox::down-arrow {{image:none}}
+                QComboBox QAbstractItemView::item {{padding:5px 8px}}
             """)
 
 
@@ -145,17 +153,16 @@ class _VersionDelegate(W.QStyledItemDelegate):
                 painter.drawRoundedRect(row.left() + 1, row.top() + 10, 3, row.height() - 20, 1.5, 1.5)
         elif index + 1 < table.rowCount():
             painter.fillRect(16, height - 1, width - 32, 1, _tint(th["fg"], 18))
-        fg = G.QColor(th["card_sel_fg"] if selected else th["fg"])
         for col in range(table.columnCount()):
             if not table.isColumnHidden(col):
                 rect = C.QRect(table.columnViewportPosition(col), 0, table.columnWidth(col), height)
-                self._cell(painter, rect, table.model().index(index, col), th, fg, selected, hovered)
+                self._cell(painter, rect, table.model().index(index, col), th, selected, hovered)
 
-    def _cell(self, painter, rect, index, th, fg, selected, hovered):
+    def _cell(self, painter, rect, index, th, selected, hovered):
         col = index.column()
         text = index.data()
         if col == _VERSION:
-            self._version(painter, rect, index, th, fg, selected)
+            self._version(painter, rect, index, th)
         elif col == _LOG:
             accent = G.QColor(th.get("data_fg", th["card_sel_fg"]))
             active = hovered or selected
@@ -171,15 +178,15 @@ class _VersionDelegate(W.QStyledItemDelegate):
                 values = text.split(", ")
                 if len(values) > 1:
                     text = f"{values[0]}  +{len(values) - 1}"
-            painter.setPen(fg)
+            kind = "number" if col == _DOWNLOADS else "id"
+            painter.setPen(G.QColor(th["muted_fg"] if text == "—" else ink(th, kind)))
             painter.drawText(rect, Qt.AlignCenter, fm.elidedText(text, Qt.ElideRight, rect.width() - 10))
 
     @staticmethod
-    def _version(painter, rect, index, th, fg, selected):
+    def _version(painter, rect, index, th):
         kind, meta = index.data(Qt.UserRole)
         channel = channel_name(kind)
-        color_key = {"release": "ok_fg", "alpha": "warn_fg"}.get(kind, "data_fg")
-        color = G.QColor(th.get(color_key, th["card_sel_fg"]))
+        color = G.QColor(channel_color(th, kind))
         mid = rect.center().y()
         left = rect.left() + 17
         # 用简洁的等距方块指代模组文件，标记配色与更新日志一致。
@@ -204,7 +211,7 @@ class _VersionDelegate(W.QStyledItemDelegate):
         bold = painter.fontMetrics()
         available = rect.right() - left - 6
         title = bold.elidedText(index.data(), Qt.ElideMiddle, max(1, available - label_width - 9))
-        painter.setPen(fg)
+        painter.setPen(G.QColor(th["muted_fg"] if title == "—" else ink(th, "id")))
         painter.drawText(C.QRect(left, mid - height, available, height), Qt.AlignVCenter, title)
         font.setBold(False)
         painter.setFont(font)
@@ -215,7 +222,7 @@ class _VersionDelegate(W.QStyledItemDelegate):
             painter.drawRoundedRect(badge, 6, 6)
             painter.setPen(color)
             painter.drawText(badge, Qt.AlignCenter, channel)
-        painter.setPen(fg if selected else G.QColor(th["muted_fg"]))
+        painter.setPen(G.QColor(ink(th, "number")))
         painter.drawText(C.QRect(left, mid + 2, available, height), Qt.AlignVCenter,
                          fm.elidedText(meta, Qt.ElideRight, available))
 
@@ -248,10 +255,9 @@ class VersionTable(_SolidListView, W.QTableWidget):
         self.setMouseTracking(True)
         self.cellDoubleClicked.connect(self._open)
         self.cellClicked.connect(self._click)
-        self.empty = W.QLabel(self.viewport())
+        self.empty = DataLabel(parent=self.viewport(), theme=theme)
         self.empty.setAlignment(Qt.AlignCenter)
         self.empty.setObjectName("muted")
-        self.empty.setTextFormat(Qt.PlainText)
         self.empty.setWordWrap(True)
         self.empty.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.horizontalHeader().hide()
@@ -261,6 +267,7 @@ class VersionTable(_SolidListView, W.QTableWidget):
 
     def set_theme(self, theme):
         self.theme = theme
+        self.empty.set_theme(theme)
         self._tiles.clear()
         self.viewport().update()
 
