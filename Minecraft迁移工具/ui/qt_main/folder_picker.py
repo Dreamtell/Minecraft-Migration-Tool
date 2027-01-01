@@ -10,8 +10,9 @@ Qt 自带的 getExistingDirectory 只能选一个,所以这里直接做树形多
 """
 from pathlib import Path
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
+from ui.qt_data_colors import DataLabel, ink
 from ui.qt_win import fit_window
 from ui.qt_main.dialog_style import theme_for
 from ui.qt_scenery import Scenery
@@ -48,6 +49,8 @@ class FolderPickerDialog(QtWidgets.QDialog):
     def __init__(self, parent, base, title=None):
         super().__init__(parent)
         self._base = Path(base)
+        self.theme = theme_for(self)
+        self._path_color = QtGui.QColor(ink(self.theme, "path"))
         self._checked = set()
         self.setWindowTitle(title or tr("选择 config 下的文件夹（可多选）"))
         fit_window(self, 780, 640, 820, 700)
@@ -67,7 +70,7 @@ class FolderPickerDialog(QtWidgets.QDialog):
         self.tree.itemExpanded.connect(self._on_expanded)
         root.addWidget(self.tree, 1)
 
-        self.count_label = QtWidgets.QLabel()
+        self.count_label = DataLabel(self)
         root.addWidget(self.count_label)
 
         row = QtWidgets.QHBoxLayout()
@@ -82,7 +85,7 @@ class FolderPickerDialog(QtWidgets.QDialog):
         self.ok_btn.clicked.connect(self.accept)
         row.addWidget(self.top_btn)
         row.addWidget(self.none_btn)
-        row.addWidget(Scenery("harbour", theme_for(self)), 1)
+        row.addWidget(Scenery("harbour", self.theme), 1)
         row.addWidget(self.cancel_btn)
         row.addWidget(self.ok_btn)
         root.addLayout(row)
@@ -95,6 +98,7 @@ class FolderPickerDialog(QtWidgets.QDialog):
     def _make_item(self, folder):
         rel = folder.relative_to(self._base).as_posix()
         it = QtWidgets.QTreeWidgetItem([folder.name, rel])
+        it.setForeground(1, self._path_color)
         it.setData(0, _REL_ROLE, rel)
         it.setFlags(it.flags() | QtCore.Qt.ItemIsUserCheckable)
         it.setCheckState(0, QtCore.Qt.Checked if rel in self._checked else QtCore.Qt.Unchecked)

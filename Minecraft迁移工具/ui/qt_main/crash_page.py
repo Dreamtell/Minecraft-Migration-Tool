@@ -49,6 +49,7 @@ from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 from ui.qt_frame_anim import FrameAnim, TransitionInput, draw_slide  # noqa: E402
 from ui import qt_gpu
 from ui.qt_button_icons import IconButton  # noqa: E402
+from ui.qt_data_colors import DataLabel, colored_html, ink
 from ui import qt_button_icons as icons
 from ui.qt_mod_style import SingleLineLabel
 from ui.qt_main import fonts, look  # noqa: E402
@@ -119,6 +120,40 @@ def rich_text(message):
 
 # 只移除规则的排版标签，保留 Java 堆栈中的 <init>、<clinit> 以及版本比较符。
 _HTML_TAG_RE = _re.compile(r"</?(?:strong|span|code|b|i|em|a)(?:\s[^>]*)?>", _re.I)
+_REPORT_PARTS = _re.compile(f"({_HTML_TAG_RE.pattern}|<br\\s*/?>)", _re.I)
+
+
+def _report_html(body, theme, fail):
+    """只给规则正文中的数据片段上色。已有强调色、链接和复制原文不动。"""
+    result = []
+    roles = []
+    for i, part in enumerate(_REPORT_PARTS.split(body)):
+        if not part:
+            continue
+        if i % 2:  # 分隔符只包含已知的行内标签和换行。
+            if part.startswith("</"):
+                if roles:
+                    roles.pop()
+            elif not part.lower().startswith("<br"):
+                part = part.replace("style='color: red;'", f"style='color: {fail};'")
+                roles.append("keep" if part.startswith("<a") or "style=" in part else "inline")
+            result.append(part)
+            continue
+        value = _html.unescape(part)
+        if "keep" in roles:
+            result.append(_html.escape(value))
+        elif value.rstrip().endswith((":", "：")):
+            # 英文参数名可能包含空格，整段是同一个字段。
+            result.append(colored_html(value, theme, data_kind="key"))
+        elif roles or _re.search(r"[\d.:：=\\/]", value):
+            html = colored_html(value, theme)
+            if roles and "<span" not in html:
+                html = colored_html(value, theme, data_kind="id")
+            result.append(html)
+        else:
+            # 保留叙述句的原色，避免把普通说明中的游戏名称标成参数。
+            result.append(_html.escape(value))
+    return "".join(result)
 
 
 def strip_html(text):
@@ -410,12 +445,11 @@ class FindingCard(_CardBase):
         self._display_mode = display_mode if display_mode in DISPLAY_MODES else "both"
         self._has_plain = bool(str(item.get("plain_message") or "").strip())
 
-        self.title_label = QtWidgets.QLabel(str(item.get("title") or ""), self)
-        self.title_label.setTextFormat(QtCore.Qt.PlainText)
+        self.title_label = DataLabel(str(item.get("title") or ""), self)
         self.title_label.setWordWrap(True)
         self.title_label.setFont(_title_font(self.title_label.font()))
 
-        self.plain_title_label = QtWidgets.QLabel(self)
+        self.plain_title_label = DataLabel(self)
         self.plain_title_label.setWordWrap(True)
         self.plain_title_label.setFont(_title_font(self.plain_title_label.font(), 10.0))
         plain_title = str(item.get("plain_title") or "").strip()
@@ -441,8 +475,7 @@ class FindingCard(_CardBase):
 
         self.body_label = _ReportBody(self)
         self._tech_text = rich_text(item.get("message"))
-        self.logs_label = QtWidgets.QLabel(self)
-        self.logs_label.setTextFormat(QtCore.Qt.PlainText)
+        self.logs_label = DataLabel(self)
         self.logs_label.setWordWrap(True)
         names = [str(n) for n in (item.get("logs") or []) if str(n or "").strip()]
         if item.get("kind") == "health":
@@ -524,9 +557,10 @@ class FindingCard(_CardBase):
         c = card_colors(self._theme)
         dark = look.is_dark(self._theme)
         plain_bg = _mix(c["bg"], c["accent"], 0.14 if dark else 0.08)
-        # core 使用固定的红色标记。只替换样式，不改原始证据与复制报告。
+        for label in (self.title_label, self.plain_title_label, self.logs_label):
+            label.set_theme(self._theme)
         for label, body in ((self.plain_body_label, self._plain_text), (self.body_label, self._tech_text)):
-            label.setText(body.replace("style='color: red;'", "style='color: %s;'" % c["fail"]))
+            label.setText(_report_html(body, self._theme, c["fail"]))
         # 高优先级（>0）用警示色标标题，普通规则用强调色
         self.title_label.setStyleSheet(
             "color: %s; background: transparent;"
@@ -550,12 +584,11 @@ class InfoCard(_CardBase):
 
     def __init__(self, title, body, theme=None, parent=None):
         super().__init__(theme, parent)
-        self.title_label = QtWidgets.QLabel(str(title or ""), self)
+        self.title_label = DataLabel(str(title or ""), self)
         self.title_label.setWordWrap(True)
         self.title_label.setFont(_title_font(self.title_label.font(), 10.0))
-        self.body_label = QtWidgets.QLabel(str(body or ""), self)
+        self.body_label = DataLabel(str(body or ""), self)
         self.body_label.setWordWrap(True)
-        self.body_label.setTextFormat(QtCore.Qt.PlainText)
         self.body_label.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
         self.priority = 0
         self.action_buttons = []
@@ -571,6 +604,8 @@ class InfoCard(_CardBase):
     def set_theme(self, theme):
         super().set_theme(theme)
         c = card_colors(self._theme)
+        self.title_label.set_theme(self._theme)
+        self.body_label.set_theme(self._theme)
         self.title_label.setStyleSheet("color: %s; background: transparent;" % c["fg"])
         self.body_label.setStyleSheet(
             "color: %s; background: transparent; font-size: 9pt;" % c["muted"])
@@ -1013,7 +1048,7 @@ class CrashWindow(QtWidgets.QDialog):
         self.analyse_btn.clicked.connect(self.start_analysis)
         top.addWidget(self.analyse_btn)
 
-        self.status_label = QtWidgets.QLabel(
+        self.status_label = DataLabel(
             trf("尚未分析 · {k} 条规则未启用", k=self.skipped_count), self)
         self.status_label.setWordWrap(True)
         self.status_label.setMinimumWidth(150)
@@ -1037,7 +1072,7 @@ class CrashWindow(QtWidgets.QDialog):
         self.clear_files_btn.clicked.connect(self.clear_custom_files)
         custom_bar.addWidget(self.clear_files_btn)
 
-        self.custom_hint_label = QtWidgets.QLabel(self)
+        self.custom_hint_label = DataLabel(self)
         self.custom_hint_label.setWordWrap(True)
         custom_bar.addWidget(self.custom_hint_label, 1)
 
@@ -1210,7 +1245,7 @@ class CrashWindow(QtWidgets.QDialog):
         self._transition.background = QtGui.QColor(bg)
         self._transition.accent = QtGui.QColor(c["accent"])
         fg, muted, edge = c["fg"], c["muted"], c["edge"]
-        entry_bg, entry_fg = ("#152031" if dark else "#f7faff"), fg
+        entry_bg, entry_fg = ("#152031" if dark else "#f7faff"), ink(th, "path")
         hover = "#304866" if dark else "#e5f0ff"
         sel_bg = th.get("text_sel_bg", "#bcdcff")
         sel_fg = th.get("text_sel_fg", "#0b2b45")
@@ -1277,12 +1312,14 @@ class CrashWindow(QtWidgets.QDialog):
             }}
         """)
         if self.detail is not None:
-            self.detail.set_theme(th, c)
+            self._style_detail(c)
         # 内容区与结果面板同色，保留实底让 Qt 滚动时复用已画好的富文本。
         palette = self.inner.palette()
         palette.setColor(self.inner.backgroundRole(), QtGui.QColor(bg))
         self.inner.setPalette(palette)
         self.inner.setAutoFillBackground(True)
+        for label in (self.status_label, self.custom_hint_label, self.evidence_label, self.copy_feedback):
+            label.set_theme(th)
         self.status_label.setStyleSheet(
             "color: %s; background: transparent; font-size: 9pt;" % muted)
         self.evidence_label.setStyleSheet("color: %s; background: transparent; font-size: 9pt;" % muted)
@@ -1372,11 +1409,20 @@ class CrashWindow(QtWidgets.QDialog):
         self.overview_card = card
         self.overview_card.setVisible(self.display_mode in ("both", "plain"))
 
+    def _style_detail(self, colors):
+        self.detail.set_theme(self._theme, colors)
+        # 单份日志和多份日志分别使用标签和下拉框，保留完整文件名及原有省略行为。
+        path = ink(self._theme, "path")
+        self.detail.filename.setStyleSheet(f"color:{path}; background:transparent")
+        self.detail.source.setStyleSheet(f"QComboBox, QComboBox QAbstractItemView {{ color:{path}; }}")
+        self.detail.counter.setStyleSheet(f"color:{ink(self._theme, 'number')}; background:transparent")
+        self.detail.status.set_theme(self._theme)
+
     def _prepare_detail(self):
         if self.detail is None:
             self.detail = CrashDetail(_empty_conclusion)
             self.pages.addWidget(self.detail)
-            self.detail.set_theme(self._theme, card_colors(self._theme))
+            self._style_detail(card_colors(self._theme))
             self.detail.back_requested.connect(self._back_to_report)
 
     def _warm_detail(self):
@@ -1779,7 +1825,8 @@ class CrashWindow(QtWidgets.QDialog):
         except (RuntimeError, OSError):
             pass
         feedback = tr("已复制完整报告") if report else tr("已复制卡片内容")
-        self.copy_feedback.setText(feedback if ok else tr("复制失败，请稍后重试"))
+        self.copy_feedback.setText(feedback if ok else tr("复制失败，请稍后重试"),
+                                   data_kind="good" if ok else "bad")
         self._feedback_timer.start(2500 if ok else 4500)
 
     @QtCore.Slot(str)

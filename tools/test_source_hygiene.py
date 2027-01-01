@@ -66,6 +66,26 @@ class SourceHygieneTests(unittest.TestCase):
                         found.append((str(path.relative_to(SOURCE)), node.lineno, name))
         self.assertEqual(found, [])
 
+    def test_setup_validates_the_chosen_directory_before_writing(self):
+        script = (SOURCE.parent / "tools/windows/installer.nsi").read_text(encoding="utf-8")
+        self.assertIn('InstallDirRegKey HKCU "${KEY}" "InstallLocation"', script)
+        pages = script.split("!insertmacro MUI_PAGE_INSTFILES", 1)[0]
+        self.assertIn("!define MUI_PAGE_CUSTOMFUNCTION_LEAVE CheckInstallDir\n"
+                      "!insertmacro MUI_PAGE_DIRECTORY", pages)
+        # 静默安装不走向导页面，也要检查最终目录。
+        main = script.split('" MainApp\n', 1)[1].split("SectionEnd", 1)[0]
+        self.assertLess(main.index("Call CheckInstallDir"), main.index('SetOutPath "$INSTDIR"'))
+
+    def test_both_build_profiles_include_the_sample_video(self):
+        command = (SOURCE.parent / "打包_命令行.bat").read_text(encoding="utf-8").replace("\\", "/")
+        options = json.loads((SOURCE / "1.json").read_text(encoding="utf-8"))["pyinstallerOptions"]
+        video = "assets/backgrounds/main.mp4"
+        data = f"{video};assets/backgrounds"
+        self.assertGreater((SOURCE / video).stat().st_size, 0)
+        self.assertIn(f'--add-data "%PROJ%/{data}"', command)
+        self.assertIn({"optionDest": "datas", "value": data}, options)
+        self.assertIn(f'if not exist "%ROOT%dist/app/_internal/{video}"', command)
+
     def test_both_build_profiles_bundle_diagnostic_rules_and_exclude_tk(self):
         command = (SOURCE.parent / "打包_命令行.bat").read_text(encoding="utf-8").replace("\\", "/")
         options = json.loads((SOURCE / "1.json").read_text(encoding="utf-8"))["pyinstallerOptions"]

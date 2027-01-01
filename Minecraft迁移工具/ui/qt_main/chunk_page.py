@@ -26,6 +26,7 @@ import sys
 import threading
 import time
 from collections import deque
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -37,6 +38,7 @@ if _QT_DIR.is_dir() and str(_QT_DIR) not in sys.path:
 from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
 from ui.qt_main import look  # noqa: E402
+from ui.qt_data_colors import DataHighlighter, DataLabel, ink  # noqa: E402
 from ui.qt_gpu import PaintWidget  # noqa: E402
 from ui.qt_main.chunk_tools import ChunkTools  # noqa: E402
 from ui.qt_main.chunk_motion import MotionButton, MotionMenu, PulseLabel, ToolDialog  # noqa: E402
@@ -69,8 +71,10 @@ BACKGROUND_COLOR = QtGui.QColor(0, 0, 0, 255)
 
 # 动作名 → 日志里显示的中文（纯函数/已校验入口都会用到）
 _ACTION_NAMES = {
+    "clear_cache": "清除缓存",
     "preview": "预览",
     "terrain": "加载地图",
+    "palette": "地图配色",
     "select_all": "全选",
     "import_scan": "扫描源",
     "load_selection": "打开选区",
@@ -85,12 +89,14 @@ _ACTION_NAMES = {
 
 # 忙碌时状态行的阶段文案
 _PHASE_TEXT = {
+    "clear_cache": "正在清除当前维度的地图缓存…",
     "inspect": "正在读取区块…",
     "edit_preview": "正在检查区块修改…",
     "edit_apply": "正在准备备份并写入区块…",
     "sum": "正在统计选区…",
     "preview": "正在扫描…",
     "terrain": "正在加载地图…",
+    "palette": "正在读取方块颜色…",
     "select_all": "正在扫描…",
     "import_scan": "正在扫描源维度…",
     "load_selection": "正在读取选区…",
@@ -114,7 +120,7 @@ def discover_dimensions(world_dir) -> list:
       主世界   <world>/{region,entities,poi}
       下界     <world>/DIM-1/{region,entities,poi}
       末地     <world>/DIM1/{region,entities,poi}
-      自定义   <world>/dimensions/<namespace>/<path>/{region,entities,poi}（只下一层）
+      自定义   <world>/dimensions/<namespace>/<path>/{region,entities,poi}（含多级路径）
       旧模组   <world>/DIM*（排除 DIM-1、DIM1）
     world_dir 本身含 region/entities/poi 时也算一个「主世界」条目（兼容
     服务端把维度拆成 world_nether/ 这种独立世界目录的用法）。
@@ -183,14 +189,21 @@ def discover_dimensions(world_dir) -> list:
         })
 
     _add("overworld", root, "主世界")
-    _add("nether", root / "DIM-1", "下界")
-    _add("end", root / "DIM1", "末地")
+    # 支持多级资源路径。跳过数据目录和链接，避免沿联接遍历别的存档。
+    def _real_dir(path):
+        return path.is_dir() and not path.is_symlink() and not path.is_junction()
 
-    # 自定义维度：<world>/dimensions/<namespace>/<path>（只下一层）
+    for kind, name, label in (("nether", "DIM-1", "下界"), ("end", "DIM1", "末地")):
+        try:
+            if _real_dir(root / name):
+                _add(kind, root / name, label)
+        except OSError as exc:
+            _LOG.debug("检查维度失败 %s：%s", name, exc)
+
     customs = []
     dimensions = root / "dimensions"
     try:
-        if dimensions.is_dir():
+        if _real_dir(dimensions):
             namespaces = sorted(dimensions.iterdir(), key=lambda p: p.name.lower())
         else:
             namespaces = []
@@ -199,20 +212,22 @@ def discover_dimensions(world_dir) -> list:
         namespaces = []
     for namespace in namespaces:
         try:
-            if not namespace.is_dir():
+            if not _real_dir(namespace):
                 continue
-            children = sorted(namespace.iterdir(), key=lambda p: p.name.lower())
+            children = list(namespace.iterdir())
         except OSError as exc:
             _LOG.debug("读取命名空间失败 %s：%s", namespace, exc)
             continue
-        for child in children:
+        while children:
+            child = children.pop()
             try:
-                if not child.is_dir():
+                if not _real_dir(child):
                     continue
+                customs.append((namespace.name, child.relative_to(namespace).as_posix(), child))
+                children.extend(p for p in child.iterdir() if p.name not in _KIND_DIRS)
             except OSError as exc:
                 _LOG.debug("检查自定义维度失败 %s：%s", child, exc)
                 continue
-            customs.append((namespace.name, child.name, child))
     for namespace_name, path_name, child in sorted(
             customs, key=lambda item: (item[0].lower(), item[1].lower())):
         _add("custom", child, "%s:%s" % (namespace_name, path_name),
@@ -223,7 +238,7 @@ def discover_dimensions(world_dir) -> list:
     try:
         for child in root.iterdir():
             try:
-                if not child.is_dir():
+                if not _real_dir(child):
                     continue
             except OSError as exc:
                 _LOG.debug("检查旧维度失败 %s：%s", child, exc)
@@ -256,7 +271,7 @@ def validate_expression(expression) -> None:
 
 def scan_selection(dim_dir, expression="", *, progress=None, terrain=False, workers=None,
                    cancel=None, render=False, render_height=319,
-                   render_layer_only=False, render_caves=False) -> dict:
+                   render_layer_only=False, render_caves=False, palette_plan=None) -> dict:
     """扫描一个维度目录，返回命中区块的 Selection.dump() 与坏块/坏区域统计。
 
     expression 为空（None 或 ""）表示不过滤：该维度 region/ 里登记的全部区块。
@@ -271,7 +286,7 @@ def scan_selection(dim_dir, expression="", *, progress=None, terrain=False, work
                           workers=workers, cancel=cancel, render=render,
                           render_height=render_height,
                           render_layer_only=render_layer_only,
-                          render_caves=render_caves)
+                          render_caves=render_caves, palette_plan=palette_plan)
 
 
 def do_delete(dim_dir, selection, *, backup_root=None, dry_run=True, detect_corrupt=True,
@@ -579,44 +594,79 @@ class _SelectionFileWorker(_ChunkWorkerBase):
         return result
 
 
-class ChunkScanWorker(_ChunkWorkerBase):
+class ChunkPaletteWorker(_ChunkWorkerBase):
+    """只刷新着色时不重扫选区，也不清空视角或撤销栈。"""
+
+    def __init__(self, dim_dir, parent=None, cancel=None, *, palette_options=None):
+        super().__init__(parent)
+        self.dim_dir = str(dim_dir or "")
+        self.cancel = cancel if cancel is not None else threading.Event()
+        self.options = dict(palette_options or {})
+
+    def _work(self):
+        from core.mca.pack_palette import prepare_palette
+        from core.mca.pack_sources import SourceChangedError
+        try:
+            plan = prepare_palette(self.dim_dir, cancel=self.cancel, **self.options)
+        except SourceChangedError as error:
+            raise RuntimeError(tr("模组或资源包已变化，请刷新方块颜色或重新预览。")) from error
+        instance = self.options.get("instance")
+        linked = not instance or any((Path(instance) / name).is_dir()
+                                     for name in ("mods", "resourcepacks"))
+        if not linked and plan.table:
+            linked = Path(plan.table).parent == Path(instance)
+        return dict(dim_dir=self.dim_dir, palette_plan=plan, options=self.options,
+                    linked=linked, cancelled=self.cancel.is_set())
+
+
+class ChunkScanWorker(ChunkPaletteWorker):
     """扫描一个维度目录（预览 / 全选 / 扫描源）。"""
 
     def __init__(self, dim_dir, expression="", parent=None, cancel=None, *,
                  render=True, render_height=319, render_layer_only=False,
-                 render_caves=False):
-        super().__init__(parent)
-        self.dim_dir = str(dim_dir or "")
+                 render_caves=False, palette_options=None):
+        super().__init__(dim_dir, parent, cancel, palette_options=palette_options)
         self.expression = str(expression or "")
-        self.cancel = cancel if cancel is not None else threading.Event()
         self.render = bool(render)
         self.render_height = int(render_height)
         self.render_layer_only = bool(render_layer_only)
         self.render_caves = bool(render_caves)
 
     def _work(self):
-        return scan_selection(
+        data = super()._work()
+        result = scan_selection(
             self.dim_dir, self.expression, progress=self.progress.emit,
             render=self.render, cancel=self.cancel,
             render_height=self.render_height,
             render_layer_only=self.render_layer_only,
-            render_caves=self.render_caves)
+            render_caves=self.render_caves,
+            palette_plan=data["palette_plan"] if self.render else None)
+        result["palette_plan"] = data["palette_plan"]
+        return result
 
 
-class ChunkTerrainPreviewWorker(_ChunkWorkerBase):
+class ChunkTerrainPreviewWorker(ChunkPaletteWorker):
     """空表达式预览：只数区块并让地图按可见区域懒渲染，不解析 NBT。"""
-
-    def __init__(self, dim_dir, parent=None, cancel=None):
-        super().__init__(parent)
-        self.dim_dir = str(dim_dir or "")
-        self.cancel = cancel if cancel is not None else threading.Event()
 
     def _work(self):
         from core.mca.scan import count_chunks
         occupancy = {}
-        result = count_chunks(self.dim_dir, progress=self.progress.emit,
+        last_percent = -1
+
+        def report(payload):
+            # 大存档有上万个区域，避免逐文件排队更新 Qt 控件。
+            nonlocal last_percent
+            percent = payload["done"] * 100 // payload["total"]
+            if percent != last_percent:
+                last_percent = percent
+                self.progress.emit(payload)
+
+        result = count_chunks(self.dim_dir, progress=report,
                               cancel=self.cancel, occupancy=occupancy)
         result["occupancy"] = occupancy
+        if result.get("ok") and not result.get("cancelled"):
+            self.progress.emit({"phase": "palette"})
+            result.update(super()._work())
         return result
 
 
@@ -625,11 +675,13 @@ class ChunkTerrainWorker(_ChunkWorkerBase):
 
     def __init__(self, dim_dir, region_coords, *, render_height=319,
                  render_layer_only=False, render_caves=False, cancel=None,
-                 height_cache=None, zoom=1):
+                 height_cache=None, zoom=1, palette_plan=None, reuse_stamps=None):
         super().__init__(None)
         self.dim_dir = str(dim_dir or "")
         self.region_coords = list(region_coords)
         self.height_cache = height_cache
+        self.reuse_stamps = reuse_stamps or {}
+        self.palette_plan = palette_plan
         self.zoom = zoom
         self.render_height = int(render_height)
         self.render_layer_only = bool(render_layer_only)
@@ -637,6 +689,13 @@ class ChunkTerrainWorker(_ChunkWorkerBase):
         self.cancel = cancel if cancel is not None else threading.Event()
 
     def _work(self):
+        from core.mca.pack_sources import SourceChangedError
+        try:
+            return self._render()
+        except SourceChangedError as error:
+            return {"ok": False, "error_kind": type(error).__name__, "error": str(error)}
+
+    def _render(self):
         if self.zoom == 16:
             # 表达式扫描、导入来源和清缓存后没有预览位图，后台补读文件头。
             from core.mca.scan import header_occupancy
@@ -647,55 +706,77 @@ class ChunkTerrainWorker(_ChunkWorkerBase):
                     break
                 occupancy[coord] = header_occupancy(root / ("r.%d.%d.mca" % coord))
             return {"occupancy": occupancy}
-        if self.zoom > 1:
-            # 中景可能同时覆盖上千个区域。在工作线程里命中磁盘缓存，
-            # 未命中才解析地形，界面线程只接收当前比例的像素。
-            from core.mca import maprender
-            root = Path(self.dim_dir) / "region"
-            key = maprender.render_key(self.render_height, self.render_layer_only,
-                                       self.render_caves)
-            missing = []
-            for coord in self.region_coords:
-                if self.cancel.is_set():
-                    return {}
-                path = root / ("r.%d.%d.mca" % coord)
+        if self.palette_plan is None:
+            from core.mca.pack_palette import prepare_palette
+            self.palette_plan = prepare_palette(self.dim_dir, cancel=self.cancel)
+        from core.mca import maprender
+        root = Path(self.dim_dir) / "region"
+        key = maprender.render_key(self.render_height, self.render_layer_only,
+                                   self.render_caves, self.palette_plan)
+        missing = []
+        for coord in self.region_coords:
+            if self.cancel.is_set():
+                return {}
+            path = root / ("r.%d.%d.mca" % coord)
+            stamp = self.reuse_stamps.get(coord)
+            if stamp and maprender.region_stamp(path) == stamp:
+                self.progress.emit(dict(rendered=[coord], reuse=True, zoom=self.zoom, key=key))
+                continue
+            if self.height_cache is not None:
                 pixels = maprender.load_region_tile(maprender.cache_dir(), self.dim_dir,
                                                     *coord, self.zoom, key, path)
-                if pixels is None:
-                    missing.append(coord)
-                else:
+                if pixels is not None:
                     self.progress.emit(dict(rendered=[coord], pixels=pixels,
                                             zoom=self.zoom, key=key))
-            if not missing:
-                return {}
-        else:
-            missing = self.region_coords
+                    continue
+            missing.append(coord)
+        if not missing:
+            return {}
         if self.height_cache is not None:
             return self.height_cache.render(
                 self.dim_dir, missing, self.render_height,
                 self.render_layer_only, self.render_caves, self.zoom,
-                self.cancel, self.progress.emit)
+                self.cancel, self.progress.emit, palette_plan=self.palette_plan)
+        # 地表只解析到各列的首个可见方块和水底。缓存命中与新图都逐张回传。
         from core.mca.scan import render_regions
-        result = render_regions(
+        return render_regions(
             self.dim_dir, missing,
             render_height=self.render_height,
             render_layer_only=self.render_layer_only,
-            render_caves=self.render_caves,
-            cancel=self.cancel)
-        if self.zoom > 1:
-            for x, z in result.get("rendered", ()):
-                if self.cancel.is_set():
-                    break
-                path = root / ("r.%d.%d.mca" % (x, z))
-                pixels = maprender.load_region_tile(maprender.cache_dir(), self.dim_dir,
-                                                    x, z, self.zoom, key, path)
-                if pixels is not None:
-                    self.progress.emit(dict(rendered=[(x, z)], pixels=pixels,
-                                            zoom=self.zoom, key=key))
+            render_caves=self.render_caves, zoom=self.zoom,
+            cancel=self.cancel, palette_plan=self.palette_plan, on_tile=self.progress.emit)
+
+
+class _ClearCacheWorker(_ChunkWorkerBase):
+    def __init__(self, dim):
+        super().__init__()
+        self.dim = dim
+
+    def _work(self):
+        from core.mca.maprender import clear_dimension_cache
+        return {"removed": clear_dimension_cache(self.dim)}
+
+
+class _PlannedOperation(_ChunkWorkerBase):
+    """在工作线程核对预览前后、用户确认后三次的文件状态和操作参数。"""
+
+    expected = None
+
+    def _work(self):
+        from core.mca.plan import operation_snapshot
+        selection = _as_selection(self.selection)
+        before = operation_snapshot(selection, **self._inputs())
+        if not self.dry_run and self.expected != before:
+            raise ValueError(tr("文件或操作参数已变化，请重新预览。"))
+        result = self._execute()
+        if self.dry_run:
+            if before != operation_snapshot(selection, **self._inputs()):
+                raise ValueError(tr("文件或操作参数已变化，请重新预览。"))
+            result["snapshot"] = before
         return result
 
 
-class ChunkDeleteWorker(_ChunkWorkerBase):
+class ChunkDeleteWorker(_PlannedOperation):
     """删除选区区块（计划 / 真跑各起一次）。"""
 
     def __init__(self, dim_dir, selection, *, backup_root=None, dry_run=True,
@@ -707,7 +788,10 @@ class ChunkDeleteWorker(_ChunkWorkerBase):
         self.dry_run = bool(dry_run)
         self.detect_corrupt = bool(detect_corrupt)
 
-    def _work(self):
+    def _inputs(self):
+        return dict(source=self.dim_dir, options=("delete", self.backup_root))
+
+    def _execute(self):
         return do_delete(self.dim_dir, self.selection,
                          backup_root=self.backup_root,
                          dry_run=self.dry_run,
@@ -715,7 +799,7 @@ class ChunkDeleteWorker(_ChunkWorkerBase):
                          progress=self.progress.emit)
 
 
-class ChunkExportWorker(_ChunkWorkerBase):
+class ChunkExportWorker(_PlannedOperation):
     """把选区导出成新的维度目录（计划 / 真跑各起一次）。"""
 
     def __init__(self, dim_dir, selection, out_dir, *, copy_entities=True, copy_poi=True,
@@ -728,7 +812,11 @@ class ChunkExportWorker(_ChunkWorkerBase):
         self.copy_poi = bool(copy_poi)
         self.dry_run = bool(dry_run)
 
-    def _work(self):
+    def _inputs(self):
+        return dict(source=self.dim_dir, target=self.out_dir,
+                    options=("export", self.copy_entities, self.copy_poi))
+
+    def _execute(self):
         return do_export(self.dim_dir, self.selection, self.out_dir,
                          copy_entities=self.copy_entities,
                          copy_poi=self.copy_poi,
@@ -736,7 +824,7 @@ class ChunkExportWorker(_ChunkWorkerBase):
                          progress=self.progress.emit)
 
 
-class ChunkImportWorker(_ChunkWorkerBase):
+class ChunkImportWorker(_PlannedOperation):
     """把源维度选区块导入目标维度（计划 / 真跑各起一次）。"""
 
     def __init__(self, source_dir, target_dir, selection, *, offset=(0, 0, 0),
@@ -753,7 +841,12 @@ class ChunkImportWorker(_ChunkWorkerBase):
         self.backup_root = str(backup_root) if backup_root else None
         self.dry_run = bool(dry_run)
 
-    def _work(self):
+    def _inputs(self):
+        return dict(source=self.source_dir, target=self.target_dir, offset=self.offset,
+                    options=("import", self.overwrite, self.copy_entities,
+                             self.copy_poi, self.backup_root))
+
+    def _execute(self):
         return do_import(self.source_dir, self.target_dir, self.selection,
                          offset=self.offset,
                          overwrite=self.overwrite,
@@ -884,9 +977,10 @@ class ChunkPreview(PaintWidget):
         self._render_caves = False
         from core.mca import maprender
         self._render_key = maprender.render_key(self._render_height)
+        self.palette_plan = None
         self._requested = set()           # 已请求懒渲染的 (rx,rz,key)
         self._tiles = {}                 # (rx,rz,zoom,key) -> QPixmap | None
-        self._managed_tiles = False       # 窗口负责中景异步加载
+        self._managed_tiles = False       # 窗口负责所有比例的异步加载
         self._tile_cost = 0
         self._reference = {}             # 仅保留同维度视野内上次画出的真实贴图
         self._tile_states = {}           # 当前模式下缺图的原因，按区域记录
@@ -925,6 +1019,7 @@ class ChunkPreview(PaintWidget):
     def clear(self, note=""):
         self.finish_stroke()
         self._dim_dir = ""
+        self.set_palette(None)
         self._selection = None
         self._selection_keys.clear()
         self.invalidate_tiles()
@@ -936,7 +1031,7 @@ class ChunkPreview(PaintWidget):
         self.update()
 
     def set_dimension(self, dim_dir, *, occupancy=None):
-        """换维度：清空贴图缓存并按原版把视角重置到方块 (0,0)。"""
+        """先看原点；裁剪过的存档若原点附近没有区块，就定位到已生成区块。"""
         text = str(dim_dir or "")
         if text == self._dim_dir:
             return
@@ -947,8 +1042,35 @@ class ChunkPreview(PaintWidget):
         self._scale = 1.0
         self._first_pos = self._last_pos = None
         self._disabled = not bool(text)
+        if occupancy:
+            self._focus_generated_area()
         self.update()
         self.viewChanged.emit()
+
+    def _focus_generated_area(self):
+        # 每个区域的 128 字节位图按行排列，先只检查原点视野覆盖的几张。
+        for rx, rz in self.terrain_regions():
+            bits = self._occupancy[rx, rz]
+            if not bits:
+                continue
+            rect = self.region_rect(rx, rz)
+            x0 = max(0, math.floor(-rect.left() / CHUNK_BLOCKS))
+            z0 = max(0, math.floor(-rect.top() / CHUNK_BLOCKS))
+            x1 = math.ceil((self.width() - rect.left()) / CHUNK_BLOCKS)
+            z1 = math.ceil((self.height() - rect.top()) / CHUNK_BLOCKS)
+            grid = np.unpackbits(np.frombuffer(bits, np.uint8)).reshape(32, 32)
+            if grid[z0:z1, x0:x1].any():
+                return
+        empty = bytes(128)
+        nearest = min((c for c, bits in self._occupancy.items() if bits and bits != empty),
+                      key=lambda c: (c[0] + 0.5)**2 + (c[1] + 0.5)**2, default=None)
+        if nearest is None:
+            return
+        bits = self._occupancy[nearest]
+        z, x = np.nonzero(np.unpackbits(np.frombuffer(bits, np.uint8)).reshape(32, 32))
+        i = np.argmin((x - 15.5)**2 + (z - 15.5)**2)
+        self._offset = QtCore.QPointF(nearest[0] * REGION_BLOCKS + int(x[i]) * 16 + 8 - self.width() / 2,
+                                       nearest[1] * REGION_BLOCKS + int(z[i]) * 16 + 8 - self.height() / 2)
 
     def dimension(self):
         return self._dim_dir
@@ -970,10 +1092,17 @@ class ChunkPreview(PaintWidget):
             self._drawing = False
             self.strokeFinished.emit()
 
+    def set_palette(self, plan):
+        self.palette_plan = plan
+        if self.set_render_mode(self._render_height, self._render_layer_only, self._render_caves):
+            # 切高度可临时借用上一帧，切颜色来源则不能借用。
+            self._reference.clear()
+            self._recent_tiles.clear()
+
     def set_render_mode(self, height=319, layer_only=False, caves=False):
         """切换 Y/仅此层/洞穴；返回是否真的变了。"""
         from core.mca import maprender
-        key = maprender.render_key(height, layer_only, caves)
+        key = maprender.render_key(height, layer_only, caves, self.palette_plan)
         if (key == self._render_key
                 and int(height) == self._render_height
                 and bool(layer_only) == self._render_layer_only
@@ -998,6 +1127,10 @@ class ChunkPreview(PaintWidget):
         self._page_keys = {(x // self.PAGE, z // self.PAGE) for x, z in self._occupancy}
         self._pages.clear()
         self._selection_pages.clear()
+        self.invalidate_colors()
+
+    def invalidate_colors(self):
+        """换色不重建区域索引。表达式扫描后的占用位图可能只覆盖部分区域。"""
         self._view_key = None
         self._tiles.clear()
         self._tile_cost = 0
@@ -1021,39 +1154,38 @@ class ChunkPreview(PaintWidget):
             if old is not None:
                 self._tile_cost -= old.width() * old.height()
 
-    def reuse_tile(self, coord, zoom, stamp):
-        key = (*coord, zoom, self._render_key, stamp)
-        cached = self._recent_tiles.get(key)
-        source = key
-        if cached is None and not self._render_layer_only and not self._render_caves:
-            # 只有整片地形都低于两个高度上限，才能复用同一张顶视图。
-            for candidate, entry in reversed(self._recent_tiles.items()):
-                ceiling = entry[1]
-                if (candidate[:3] == key[:3] and candidate[-1] == stamp
-                        and ceiling is not None and self._render_height >= ceiling):
-                    source, cached = candidate, entry
-                    break
-        if cached is None:
-            return False
-        self._recent_tiles[source] = self._recent_tiles.pop(source)
-        image, _ = cached
-        self._requested.discard((*coord, self._render_key))
-        self._cache_image(key[:-1], image)
-        self.update()
-        return True
+    def reusable_tiles(self, coords, zoom):
+        """缓存中的图留在 GUI 线程，交给后台核对的只有区域文件指纹。"""
+        wanted = set(coords)
+        candidates = {}
+        for key, (image, ceiling) in reversed(self._recent_tiles.items()):
+            coord = key[:2]
+            if coord not in wanted or key[2] != zoom:
+                continue
+            # 默认地表的最高可见点不保证 Y>319 的自定义世界也没有方块。
+            if key[3] != self._render_key and (
+                    self._render_layer_only or self._render_caves or ceiling is None
+                    or not ceiling <= self._render_height <= 319):
+                continue
+            candidates[coord] = (key[4], image, ceiling)
+            wanted.remove(coord)
+            if not wanted:
+                break
+        return candidates
 
     def accept_tile(self, coord, zoom, pixels, stamp, ceiling=None):
         # 只在 GUI 线程建 QPixmap；同一高度换缩放后仍可重新请求。
         self._tile_states.pop(coord, None)
         self._requested.discard((*coord, self._render_key))
         key = (*coord, zoom, self._render_key)
-        image = self._pixmap(pixels)
+        image = pixels if isinstance(pixels, QtGui.QPixmap) else self._pixmap(pixels)
         self._cache_image(key, image)
         self.update()
         if stamp:
             if (self._render_layer_only or self._render_caves
                     or ceiling is None or self._render_height < ceiling):
                 ceiling = None
+            self._recent_tiles.pop((*key, stamp), None)
             self._recent_tiles[(*key, stamp)] = (image, ceiling)
             if len(self._recent_tiles) > 64:
                 self._recent_tiles.pop(next(iter(self._recent_tiles)))
@@ -1101,6 +1233,18 @@ class ChunkPreview(PaintWidget):
             self.set_editable(editable)
         if reset_view:
             self.reset_view()
+
+    def focus_initial_matches(self):
+        """首次没有区域头的扫描只在视野中没有命中时移动地图。"""
+        selection = self._selection
+        if not selection or selection.inverted or not selection.regions:
+            return
+        x0, z0 = self.chunk_at(QtCore.QPoint(0, 0))
+        x1, z1 = self.chunk_at(self.rect().bottomRight())
+        if selection.count_in_area(x0, z0, x1, z1):
+            return
+        cx, cz = next(iter(selection))
+        self.go_to(cx * CHUNK_BLOCKS + 8, cz * CHUNK_BLOCKS + 8)
 
     def clear_selection(self, label="", note=""):
         from core.mca import Selection
@@ -1236,7 +1380,7 @@ class ChunkPreview(PaintWidget):
             image = self._tiles.pop(key)
             self._tiles[key] = image
             return image
-        if zoom > 1 and self._managed_tiles:
+        if self._managed_tiles:
             return None
         image = None
         try:
@@ -1387,7 +1531,7 @@ class ChunkPreview(PaintWidget):
             image.setColorTable([0, SELECT_COLOR.rgba()])
             regions = self._selection.regions
             packed = b"".join(regions[c].bits.to_bytes(128, "little")
-                              if c in regions and (not self._selection.inverted or c in self._occupancy)
+                              if c in regions
                               else bytes(128) for c in coords)
             values = np.unpackbits(np.frombuffer(packed, np.uint8), bitorder="little")
             if self._selection.inverted:
@@ -1441,7 +1585,7 @@ class ChunkPreview(PaintWidget):
                 else:
                     painter.drawImage(rect, self._overview_page(px, pz, selected))
 
-    def _draw_overlays(self, painter, present):
+    def _draw_overlays(self, painter):
         for coord in self._in_view(self.overlay_tiles):
             tile = self.overlay_tiles[coord]
             if tile and tile[0] is not None:
@@ -1455,7 +1599,6 @@ class ChunkPreview(PaintWidget):
         coords = self._in_view(selection.regions)
         if selection.inverted:
             # 反选的空白背景一次填充，排除有局部例外的区域。
-            coords = {c for c in coords if present.get(c) is not None}
             outside = QtGui.QRegion(self.rect())
             for coord in coords:
                 outside -= QtGui.QRegion(self.region_rect(*coord).toRect())
@@ -1464,7 +1607,7 @@ class ChunkPreview(PaintWidget):
             painter.fillRect(self.rect(), SELECT_COLOR)
             painter.restore()
         for coord in coords:
-            self._draw_selection(painter, *coord, self.region_rect(*coord), False)
+            self._draw_selection(painter, *coord, self.region_rect(*coord))
 
     # ---------------- 绘制 ----------------
     def draw_content(self, painter):
@@ -1494,7 +1637,7 @@ class ChunkPreview(PaintWidget):
             painter.fillRect(self.rect(), EMPTY_COLOR)
         if self._tile_zoom() == 16:
             self._draw_overview(painter)
-            self._draw_overlays(painter, self._occupancy)
+            self._draw_overlays(painter)
             notice = ""
         else:
             notice = self._draw_terrain(painter)
@@ -1513,6 +1656,14 @@ class ChunkPreview(PaintWidget):
             painter.drawRoundedRect(box, 8, 8)
             painter.setPen(QtGui.QColor("#f7fafc"))
             painter.drawText(box, QtCore.Qt.AlignCenter, notice)
+
+    @staticmethod
+    @lru_cache(maxsize=256)
+    def _chunk_outline(bits):
+        # 只显示文件头登记的区块范围，等真实地表返回后替换。颜色与选区分开。
+        image = QtGui.QImage(bits, 32, 32, 4, QtGui.QImage.Format_Mono)
+        image.setColorTable([0, 0x80597990])
+        return image.convertToFormat(QtGui.QImage.Format_ARGB32_Premultiplied)
 
     def _draw_terrain(self, painter):
         # 先确定整屏是否为空。部分为空时不能用别的高度填补空洞。
@@ -1537,18 +1688,26 @@ class ChunkPreview(PaintWidget):
                     painter.setOpacity(0.68 if state == "pending" else 0.35)
                     painter.drawPixmap(rect, old, QtCore.QRectF(old.rect()))
                     painter.setOpacity(1.0)
+                    states.add("reference")
+                elif state == "pending" and self._occupancy.get(coord):
+                    painter.drawImage(rect, self._chunk_outline(self._occupancy[coord]))
+                    states.add("outline")
             else:
                 reference[coord] = image
                 if self._show_nonexistent and image.hasAlphaChannel():
                     painter.fillRect(rect, BACKGROUND_COLOR)
                 painter.drawPixmap(rect, image, QtCore.QRectF(image.rect()))
         self._reference = reference
-        self._draw_overlays(painter, tiles)
+        self._draw_overlays(painter)
         return self._terrain_notice(states, has_image)
 
     def _terrain_notice(self, states, has_image):
         if "pending" in states:
-            return trp("正在渲染 Y={0} · 淡色为上次地图", self._render_height)
+            if "reference" in states:
+                return trp("正在渲染 Y={0} · 淡色为上次地图", self._render_height)
+            if "outline" in states:
+                return tr("正在绘制地形 · 蓝灰色为已生成区块")
+            return tr("正在加载地图…")
         if "failed" in states:
             return trp("Y={0} 部分区域加载失败 · 请重新预览", self._render_height)
         if "empty" in states and not has_image:
@@ -1563,8 +1722,8 @@ class ChunkPreview(PaintWidget):
         s = self._scale
         min_rx = int(math.floor(ox / REGION_BLOCKS))
         min_rz = int(math.floor(oz / REGION_BLOCKS))
-        max_rx = int(math.floor((ox + self.width() * s) / REGION_BLOCKS))
-        max_rz = int(math.floor((oz + self.height() * s) / REGION_BLOCKS))
+        max_rx = math.ceil((ox + self.width() * s) / REGION_BLOCKS) - 1
+        max_rz = math.ceil((oz + self.height() * s) / REGION_BLOCKS) - 1
         return min_rx, min_rz, max_rx, max_rz
 
     def _visible_regions(self):
@@ -1596,14 +1755,14 @@ class ChunkPreview(PaintWidget):
             painter.drawLine(QtCore.QPointF(0, y), QtCore.QPointF(width, y))
             y += step
 
-    def _draw_selection(self, painter, region_x, region_z, rect, missing):
+    def _draw_selection(self, painter, region_x, region_z, rect):
         selection = self._selection
         if selection is None:
             return
         chunk_set = selection.regions.get((region_x, region_z))
         raw = chunk_set.bits if chunk_set is not None else 0
         if selection.inverted:
-            if raw == 0 or missing:
+            if raw == 0:
                 painter.fillRect(rect, QtGui.QColor(SELECT_COLOR))
                 return
             selected_bits = (~raw) & ALL_CHUNK_BITS
@@ -1775,6 +1934,26 @@ class ChunkPreview(PaintWidget):
 # ======================================================================
 # 窗口
 # ======================================================================
+class _ChunkMenuBar(QtWidgets.QMenuBar):
+    """先留出所有菜单的位置，再按实际字体宽度缩短署名。"""
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        credit = self.cornerWidget()
+        actions = self.actions()
+        if credit is None or not actions:
+            return
+        metrics = credit.fontMetrics()
+        padding = credit.sizeHint().width() - metrics.horizontalAdvance(credit.text())
+        available = self.width() - self.actionGeometry(actions[-1]).right() - padding - 12
+        labels = (credit.accessibleName(), "MCA Selector · Querz", "Querz")
+        text = next((s for s in labels if metrics.horizontalAdvance(s) <= available), "ⓘ")
+        if credit.text() != text:
+            credit.setText(text)
+            # 仅更新按钮文字不会让 QMenuBar 重新计算右上角占用宽度。
+            self.setCornerWidget(credit)
+
+
 class ChunkWindow(QtWidgets.QDialog, ChunkTools):
     """区块管理窗口（非模态、单例复用；由 open_chunk_window 创建）。"""
 
@@ -1800,9 +1979,12 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         self._stroke_saved = False
         self._hover_block = None       # 鼠标所在方块坐标（状态栏用）
         self._import_scan = None       # 源维度扫描结果（dict，含 selection）
+        self._target_expression = ""
         self._external_sources = []    # 用户通过「选择存档」加进来的外部维度条目
         self._last_payload = None
         self._loaded_world = ""        # 当前维度列表是按哪个世界目录发现的
+        self._palette_options = {}     # 仅关联当前世界，源维度独立发现
+        self._palette_stale = False
         self._render_height = 319      # MCA Selector renderHeight
         self._render_layer_only = False
         self._render_caves = False
@@ -1811,6 +1993,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         self._terrain_dim = ""         # 地图当前显示/需要渲染的维度（可与选区维度不同）
         self._terrain_thread = None
         self._terrain_worker = None
+        self._terrain_reuse = {}
         self._terrain_pending_tiles = {}
         self._terrain_pending_results = []
         from core.mca.height_render import HeightCache
@@ -1887,6 +2070,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         parent_layout.addLayout(row)
 
         self.y_slider.valueChanged.connect(self._on_y_slider)
+        self.y_slider.sliderReleased.connect(self._schedule_render_refresh)
         self.y_spin.valueChanged.connect(self._on_y_spin)
         self.layer_check.toggled.connect(self._on_render_mode_toggled)
         self.caves_check.toggled.connect(self._on_render_mode_toggled)
@@ -1931,6 +2115,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
     def _reset_terrain_requests(self):
         if self._terrain_worker is not None:
             self._terrain_worker.cancel.set()
+        self._terrain_reuse.clear()
         self._terrain_pending_tiles.clear()
         self._terrain_pending_results.clear()
         self._terrain_queue.clear()
@@ -1955,28 +2140,17 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             self.preview_map.set_dimension(dim)
             self._queue_visible_regions(dim)
 
-    def _needs_render(self, region_x, region_z, dim_dir=None):
-        """缓存里已有新鲜贴图 / 已知没有地形，就不用再排渲染。"""
-        dim_dir = str(dim_dir or self._terrain_dim or self._scan_dim)
-        if not dim_dir:
-            return False
-        from core.mca import maprender
-        token = (int(region_x), int(region_z), maprender.render_key(
-            self._render_height, self._render_layer_only, self._render_caves))
-        if token in self._terrain_skipped:
-            return False
-        region_path = (Path(dim_dir) / "region"
-                       / ("r.%d.%d.mca" % (int(region_x), int(region_z))))
-        stamp = maprender.region_stamp(region_path)
-        if not stamp:
-            return False
-        zoom = self.preview_map._tile_zoom()
-        if self.preview_map.reuse_tile((region_x, region_z), zoom, stamp):
-            return False
-        return not maprender.tile_path(maprender.cache_dir(), dim_dir, region_x, region_z,
-                                       zoom, token[2], stamp).is_file()
+    def _needs_render(self, region_x, region_z):
+        """只查内存；磁盘命中、损坏和文件变化都由地形线程核实。"""
+        view = self.preview_map
+        key = view._render_key
+        return (bool(self._terrain_dim)
+                and (region_x, region_z, key) not in self._terrain_skipped
+                and view._tiles.get((region_x, region_z, view._tile_zoom(), key)) is None)
 
     def _queue_visible_regions(self, dim_dir=None):
+        if self._palette_stale:
+            return
         if dim_dir is not None:
             self._terrain_dim = str(dim_dir)
         if not self._terrain_dim:
@@ -1995,48 +2169,34 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             self._terrain_queue.clear()
             return
         visible = view.terrain_regions()
-        self._terrain_queue.intersection_update(visible)
         worker = self._terrain_worker
         if worker and not worker.cancel.is_set():
-            visible.difference_update(worker.region_coords)
-        if zoom > 1:
-            if zoom == 16:
-                self._terrain_queue = {c for c in visible if c not in view._occupancy}
+            if visible.isdisjoint(worker.region_coords):
+                worker.cancel.set()
+                self._terrain_pending_tiles.clear()
+                self._terrain_pending_results.clear()
             else:
-                self._terrain_queue = {c for c in visible
-                                       if view._tiles.get((*c, zoom, view._render_key)) is None
-                                       and (*c, view._render_key) not in self._terrain_skipped}
-                for coord in self._terrain_queue:
-                    view._tile_states[coord] = "pending"
-            if self._terrain_queue and not self._busy:
-                self._schedule_render_refresh()
-            return
-        for coord in visible:
-            if view._tiles.get((*coord, zoom, view._render_key)) is not None:
-                continue
-            self._on_region_needed(*coord)
+                visible.difference_update(worker.region_coords)
+        if zoom == 16:
+            self._terrain_queue = {c for c in visible if c not in view._occupancy}
+        else:
+            self._terrain_queue = {c for c in visible if self._needs_render(*c)}
+            for coord in self._terrain_queue:
+                view._tile_states[coord] = "pending"
+        if self._terrain_queue and not self._busy and self._terrain_thread is None:
+            self._schedule_render_refresh()
 
     def _on_region_needed(self, region_x, region_z):
-        coord = (region_x, region_z)
-        if not self._terrain_dim or coord in self._terrain_queue or self.preview_map._tile_zoom() > 1:
-            return
-        worker = self._terrain_worker
-        if worker and not worker.cancel.is_set() and coord in worker.region_coords:
-            return
-        if not self._needs_render(region_x, region_z, self._terrain_dim):
-            return
-        # 忙时也要记下请求：地图的同一令牌只会发一次。
-        self._terrain_queue.add(coord)
-        self.preview_map.set_tile_state(coord, "pending")
-        if self._terrain_thread is None and not self._busy:
-            self._schedule_render_refresh()
+        if not self._palette_stale and self._terrain_dim:
+            self._queue_visible_regions()
 
     def _flush_terrain_queue(self):
         # 关窗后不能在 wait_all_workers 已经返回时再创建渲染线程。
         if self._closing:
             return
-        # 拖动时先让正在生成的帧出图，完成后直接跳到最新高度。
-        if self._terrain_thread is not None and self.y_slider.isSliderDown():
+        # 只等待小批切层帧，旧地表大批次要及时取消。松手直接切到最终高度。
+        if (self._terrain_worker is not None and self._terrain_worker.height_cache is not None
+                and self.y_slider.isSliderDown()):
             return
         self._apply_render_settings()
         if (self._terrain_thread is not None or self._busy
@@ -2057,12 +2217,15 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         batch_size = 256 if zoom == 16 else (4 if interactive else 24)
         coords = sorted(self._terrain_queue, key=distance)[:batch_size]
         self._terrain_queue.difference_update(coords)
+        self._terrain_reuse = self.preview_map.reusable_tiles(coords, zoom)
         worker = ChunkTerrainWorker(
             self._terrain_dim, coords,
             render_height=self._render_height,
             render_layer_only=self._render_layer_only,
             render_caves=self._render_caves, zoom=zoom,
-            height_cache=self._height_cache if len(coords) < 8 else None)
+            palette_plan=self.preview_map.palette_plan,
+            height_cache=self._height_cache if interactive else None,
+            reuse_stamps={c: entry[0] for c, entry in self._terrain_reuse.items()})
         thread = QtCore.QThread()                  # 无 parent，窗口关闭也能收尾
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -2081,10 +2244,20 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         thread.start()
 
     def _on_terrain_progress(self, payload):
-        """收集一批区域的结果，整批完成后一次性替换。"""
+        """地表逐张显示。切高度时仍一起替换，避免两层地形交错。"""
         if not isinstance(payload, dict):
             return
-        if self._terrain_worker and self._terrain_worker.cancel.is_set():
+        worker = self._terrain_worker
+        if worker and worker.cancel.is_set():
+            return
+        if payload.get("reuse"):
+            coord = tuple(payload["rendered"][0])
+            stamp, image, ceiling = self._terrain_reuse[coord]
+            payload = dict(payload, pixels=image, stamp=stamp, ceiling=ceiling)
+        if worker and worker.height_cache is None and payload.get("pixels") is not None:
+            for coord in payload["rendered"]:
+                self.preview_map.accept_tile(tuple(coord), payload["zoom"], payload["pixels"],
+                                             payload.get("stamp"), payload.get("ceiling"))
             return
         self._terrain_pending_results.append(payload)
         for coord in payload.get("rendered") or ():
@@ -2108,38 +2281,51 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             self._terrain_pending_tiles.clear()
             self._terrain_pending_results.clear()
             return
+        if isinstance(payload, dict) and payload.get("error_kind") == "SourceChangedError":
+            self._palette_stale = True
+            self._reset_terrain_requests()
+            self.preview_map._tile_states.clear()
+            message = tr("模组或资源包已变化，请刷新方块颜色或重新预览。")
+            self._set_status(message, "error")
+            self._log(message, "WARN")
+            self.preview_map.update()
+            return
         results = self._commit_terrain_pending()
         if isinstance(payload, dict) and "occupancy" in payload:
             self.preview_map.add_occupancy(payload["occupancy"])
             return
-        if isinstance(payload, dict) and payload.get("attempted"):
+        if isinstance(payload, dict) and payload.get("ok") is False and not payload.get("error"):
+            payload = dict(payload, error=payload.get("error_kind") or tr("未知错误"))
+        if isinstance(payload, dict) and (payload.get("attempted") or payload.get("error")):
             results.append(payload)
         rendered = {tuple(item) for result in results
                     for item in (result.get("rendered") or ())}
         for result in results:
             key = str(result.get("key") or "")
+            failed = set(map(tuple, result.get("failed_regions") or ()))
             for region_x, region_z in result.get("attempted") or ():
                 coord = (region_x, region_z)
                 if coord in rendered or result.get("error"):
                     continue
-                if result.get("failures"):
+                if coord in failed or (result.get("failures") and "failed_regions" not in result):
                     self.preview_map.set_tile_state(coord, "failed")
                 else:
                     self._terrain_skipped.add((*coord, key))
                     self.preview_map.set_tile_state(coord, "empty")
             if result.get("error"):
-                self._on_terrain_failed(result["error"])
+                # 地表图已经逐张显示，切层图也已在上面提交。只标记没有结果的区域。
+                if self._terrain_worker:
+                    view = self.preview_map
+                    for coord in self._terrain_worker.region_coords:
+                        if coord not in rendered and view._tile_states.get(coord) == "pending":
+                            view.set_tile_state(coord, "failed")
+                self._log(trp("地图局部渲染失败：{0}", result["error"]), "WARN")
             elif result.get("failures"):
                 self._log(trp("地图局部渲染失败 {0} 次", int(result["failures"])), "WARN")
         self.preview_map.update()
 
     def _on_terrain_failed(self, message):
-        if self._terrain_worker:
-            if self._terrain_worker.cancel.is_set():
-                return
-            for coord in self._terrain_worker.region_coords:
-                self.preview_map.set_tile_state(coord, "failed")
-        self._log(trp("地图局部渲染失败：{0}", message), "WARN")
+        self._on_terrain_done({"ok": False, "error": message})
 
     @QtCore.Slot()
     def _on_terrain_thread_finished(self):
@@ -2147,6 +2333,13 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             self._terrain_thread.wait()
         self._terrain_thread = None
         self._terrain_worker = None
+        self._terrain_reuse.clear()
+        if self._busy_action == "clear_cache" and self._thread is None:
+            if self._closing:
+                self._set_busy(False)
+            else:
+                self._launch_pending(_ClearCacheWorker(self.preview_map.dimension()), "clear_cache")
+            return
         self._apply_render_settings()
         if self._terrain_queue and not self._busy:
             self._schedule_render_refresh()
@@ -2207,7 +2400,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
                 spin.setMinimumWidth(124)
                 fields.append(spin)
                 grid.addWidget(spin, row, column + 1)
-        summary = QtWidgets.QLabel(dialog)
+        summary = DataLabel(dialog, theme=self._theme)
         layout.addWidget(summary)
         actions = QtWidgets.QHBoxLayout()
         layout.addLayout(actions)
@@ -2299,11 +2492,11 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         dim_row.addWidget(self.refresh_dims_btn)
         dim_layout.addLayout(dim_row)
 
-        self.dim_hint = QtWidgets.QLabel(self.dim_card)
+        self.dim_hint = DataLabel(self.dim_card, theme=self._theme)
         self.dim_hint.setWordWrap(True)
         dim_layout.addWidget(self.dim_hint)
 
-        self.world_hint = QtWidgets.QLabel(self.dim_card)
+        self.world_hint = DataLabel(self.dim_card, theme=self._theme)
         self.world_hint.setWordWrap(True)
         self.world_hint.hide()
         dim_layout.addWidget(self.world_hint)
@@ -2325,7 +2518,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         expr_row.addWidget(self.preview_btn)
         filter_layout.addLayout(expr_row)
 
-        self.expr_hint = QtWidgets.QLabel(self.filter_card)
+        self.expr_hint = DataLabel(self.filter_card, theme=self._theme)
         self.expr_hint.setWordWrap(True)
         self.expr_hint.setText(tr("示例  InhabitedTime > 30m   ·   悬停查看语法"))
         self.expr_hint.setToolTip(tr(
@@ -2335,8 +2528,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             '空表达式 = 只加载地形，不选中任何区块（要全选用「全选」）。'))
         filter_layout.addWidget(self.expr_hint)
 
-        self.status_label = QtWidgets.QLabel(self)
-        self.status_label.setTextFormat(QtCore.Qt.PlainText)
+        self.status_label = DataLabel(self, theme=self._theme)
         self.status_label.setWordWrap(True)
         inner_layout.addWidget(self.filter_card)
 
@@ -2353,7 +2545,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         self.mode_label = QtWidgets.QLabel(tr("等待预览"), self.map_card)
         self.mode_label.setObjectName("modeLabel")
         readout.addWidget(self.mode_label)
-        self.map_status = QtWidgets.QLabel(self.map_card)
+        self.map_status = DataLabel(self.map_card, theme=self._theme)
         self.map_status.setWordWrap(True)
         readout.addWidget(self.map_status, 1)
         map_layout.addLayout(readout)
@@ -2362,7 +2554,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             tr("左键加选 · 右键取消 · Shift 涂刷 · 中键平移 · 滚轮缩放"), self.map_card)
         self.legend.setWordWrap(True)
         map_layout.addWidget(self.legend)
-        self.legend.setToolTip(tr("白色 = 颜色表里没有的模组方块（与 MCA Selector 一致）"))
+        self.legend.setToolTip(tr("缺少贴图时按同类方块估色。仍无法识别的方块显示为白色。可在「地图配色」导入采色表。"))
         self.map_card.setMinimumWidth(480)
         body.addWidget(self.map_card, 5)
 
@@ -2370,6 +2562,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         self.select_card = _ChunkCard(tr("当前选区"), self._theme, self.inner)
         select_layout = self._card_body(self.select_card)
         self.selection_label = PulseLabel(tr("还没有选区"), self.select_card)
+        self.selection_label.set_theme(self._theme)
         self.selection_label.setWordWrap(True)
         selection_info = QtWidgets.QHBoxLayout()
         selection_info.addWidget(self.selection_label, 1)
@@ -2443,7 +2636,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         self.import_scan_btn = _button("扫描源", self.action_card)
         self.import_scan_btn.setToolTip(tr("按上面的表达式扫描源维度，得到要导入的区块"))
         import_row.addWidget(self.import_scan_btn)
-        self.import_count_label = QtWidgets.QLabel("", self.action_card)
+        self.import_count_label = DataLabel("", self.action_card, theme=self._theme)
         action_layout.addLayout(import_row)
 
         import_row2 = QtWidgets.QHBoxLayout()
@@ -2504,6 +2697,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         self.log_view.setUndoRedoEnabled(False)
         self.log_view.setLineWrapMode(QtWidgets.QTextEdit.WidgetWidth)
         self.log_view.document().setMaximumBlockCount(MAX_LOG_LINES)
+        self._log_colors = DataHighlighter(self.log_view.document(), self._theme)
         self.log_view.setMinimumHeight(68)
         self.log_view.setMaximumHeight(130)
         self.log_view.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Ignored)
@@ -2561,10 +2755,11 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         self.overwrite_check.toggled.connect(lambda _=False: self._refresh_actions())
         self.import_src_combo.currentIndexChanged.connect(lambda _=0: self._on_import_src_changed())
         self.expr_edit.returnPressed.connect(self.start_scan)
+        self.expr_edit.textChanged.connect(self._filter_changed)
 
     def _build_menu_bar(self, root):
         """恢复 MCA Selector 风格的顶部菜单，并复用窗口已有操作。"""
-        self.menu_bar = QtWidgets.QMenuBar(self)
+        self.menu_bar = _ChunkMenuBar(self)
         self.menu_bar.setNativeMenuBar(False)
         self.menu_bar.setObjectName("chunkMenuBar")
         def menu(title):
@@ -2623,11 +2818,11 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         add_action(selection, "selection_load_csv", tr("从 .csv 导入选区"),
                    self._choose_selection, "Ctrl+I")
         add_action(selection, "selection_save_csv", tr("将选定的区块导出为 .csv"),
-                   lambda: self._choose_selection(save=True), "Ctrl+E")
+                   lambda: self._choose_selection(save=True, csv=True), "Ctrl+E")
         add_action(selection, "selection_image", tr("导出为图片"),
                    enabled=False, tooltip=tr("当前版本尚未接入图片导出"))
         add_action(selection, "selection_clear_cache", tr("清除缓存"),
-                   self._clear_map_cache, "Ctrl+J")
+                   self._purge_map_cache, "Ctrl+J")
 
         selection.addSeparator()
         add_action(selection, "selection_undo", tr("撤销"), self.undo_selection)
@@ -2641,6 +2836,27 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
 
         tools = menu("工具")
         self._build_tools(tools, add_action)
+
+        colors = menu("地图配色")
+        self._palette_info = colors.addAction(tr("预览后显示颜色来源"))
+        self._palette_info.setEnabled(False)
+        colors.addSeparator()
+        add_action(colors, "palette_table", tr("导入采色表…"), self._choose_palette_table)
+        add_action(colors, "palette_instance", tr("关联整合包…"), self._choose_palette_instance)
+        colors.addSeparator()
+        add_action(colors, "palette_refresh", tr("刷新方块颜色"), self._reload_palette)
+        add_action(colors, "palette_auto", tr("恢复自动识别"), lambda: self._reload_palette({}))
+
+        credit = QtWidgets.QToolButton(self.menu_bar)
+        credit.setObjectName("mcaCredit")
+        credit.setText(tr("基于 MCA Selector · 原作者 Querz"))
+        credit.setAccessibleName(credit.text())
+        credit.setToolTip(credit.text() + "\n" + tr("在 GitHub 上查看 MCA Selector 原项目（MIT 许可）"))
+        credit.setCursor(QtCore.Qt.PointingHandCursor)
+        credit.setFocusPolicy(QtCore.Qt.StrongFocus)
+        credit.clicked.connect(lambda: QtGui.QDesktopServices.openUrl(
+            QtCore.QUrl("https://github.com/Querz/mcaselector")))
+        self.menu_bar.setCornerWidget(credit, QtCore.Qt.TopRightCorner)
         root.insertWidget(0, self.menu_bar)
 
     def _invert_selection(self):
@@ -2664,9 +2880,81 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
                 result.regions[region] = flipped
         self._edit_selection(result)
 
+    def _choose_palette_table(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, tr("选择客户端导出的采色表"), self.current_dim_dir(),
+            tr("方块采色表 (*.json)"))
+        if path:
+            self._reload_palette(dict(self._palette_options, table=path))
+
+    def _choose_palette_instance(self):
+        path = QtWidgets.QFileDialog.getExistingDirectory(
+            self, tr("选择含 mods 或 resourcepacks 的实例目录"), self.current_dim_dir())
+        if path:
+            self._reload_palette(dict(self._palette_options, instance=path))
+
+    def _reload_palette(self, options=None):
+        if self.is_busy() or not self.current_dim_dir():
+            return
+        options = self._palette_options if options is None else options
+        worker = ChunkPaletteWorker if self._has_target_map() else ChunkTerrainPreviewWorker
+        self._start_worker(worker(self.current_dim_dir(), palette_options=options), "palette")
+
+    def _on_palette_done(self, data):
+        if not data.get("ok", True):
+            self._on_scan_done(data, "terrain")
+            return
+        if data.get("cancelled") or data.get("dim_dir") != self.current_dim_dir():
+            self._set_status(tr("扫描已取消"))
+            return
+        plan, options = data["palette_plan"], data["options"]
+        if options.get("table") and not plan.table:
+            self._set_status(tr("采色表无效或无法读取，已保留原配色。"), "error")
+            return
+        if not data["linked"]:
+            self._set_status(tr("所选目录没有模组、资源包或采色表，已保留原配色。"), "error")
+            return
+        self._palette_options = options
+        if "occupancy" in data:
+            self._on_scan_done(data, "terrain")
+            return
+        self._reset_terrain_requests()
+        self._apply_palette(plan)
+        self.preview_map.invalidate_colors()
+        self._queue_visible_regions(self._scan_dim)
+        self._set_status(self._palette_info.text(), "ok")
+
+    def _apply_palette(self, plan):
+        self._palette_stale = False
+        self.preview_map.set_palette(plan)
+        if plan and plan.count:
+            text = trp("客户端采色 · {0} 种方块", plan.count)
+            self._log(trp("已读取采色表 {0}", plan.table))
+        elif plan and plan.index.sources:
+            text = trp("本地贴图 · {0} 个资源来源", len(plan.index.sources))
+        else:
+            text = tr("内置颜色与同类方块估色")
+        self._palette_info.setText(text)
+        if plan:
+            for path in plan.skipped:
+                self._log(trp("已跳过无法读取的采色表 {0}", path), "WARN")
+
+    def _purge_map_cache(self):
+        """只在用户主动清缓存时清理整个维度的磁盘贴图。"""
+        if self.is_busy() or not self.preview_map.has_dimension():
+            return
+        self._reset_terrain_requests()
+        if self._terrain_thread is not None:
+            # 等旧渲染线程退出后再清盘，避免它把旧结果重新写回来。
+            self._set_busy(True, "clear_cache")
+        else:
+            self._start_worker(_ClearCacheWorker(self.preview_map.dimension()), "clear_cache")
+
     def _clear_map_cache(self):
         if self.is_busy():
             return
+        from core.mca.height_render import HeightCache
+        self._height_cache = HeightCache()
         self._reset_overlay()
         self.preview_map.invalidate_tiles()
         self._reset_terrain_requests()
@@ -2690,6 +2978,9 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             return
         self._theme = dict(theme)
         self._apply_style()
+        for label in self.findChildren(DataLabel):
+            label.set_theme(self._theme)
+        self._log_colors.set_theme(self._theme)
         for widget in self.findChildren(look.SectionFrame):
             widget.set_theme(self._theme)
         self.preview_map.set_theme(self._theme)
@@ -2716,6 +3007,10 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
     def is_analysing(self) -> bool:
         """主窗口 busy_task_name 用；和 is_busy 等价。"""
         return self.is_busy()
+
+    def is_writing(self) -> bool:
+        """这些任务可能正在发布区域文件，退出时不能走强制终止路径。"""
+        return self._busy and self._busy_action in ("delete", "export", "import", "edit_apply")
 
     def wait_for_worker(self, ms=10000) -> bool:
         thread = self._thread
@@ -2795,6 +3090,8 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
     # ---------------- 样式 ----------------
     def _apply_style(self):
         c = _colors(self._theme)
+        c.update(number=ink(self._theme, "number"), identifier=ink(self._theme, "id"),
+                 path=ink(self._theme, "path"))
         self.setProperty("chunkAccent", c["accent"])
         for popup in self.menu_bar.findChildren(MotionMenu):
             popup.setProperty("chunkAccent", c["accent"])
@@ -2804,7 +3101,14 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
                 background: %(field)s; color: %(fg)s; gridline-color: %(edge)s;
             }
             QMenuBar { border: 1px solid %(edge)s; border-radius: 9px; padding: 2px 4px; }
-            QMenuBar::item { background: transparent; padding: 3px 10px; border-radius: 6px; }
+            QMenuBar::item { background: transparent; padding: 3px 8px; border-radius: 6px; }
+            QToolButton#mcaCredit {
+                background: transparent; color: %(muted)s; border: none;
+                border-radius: 6px; padding: 2px 8px;
+            }
+            QToolButton#mcaCredit:hover, QToolButton#mcaCredit:focus {
+                background: %(tint)s; color: %(accent)s;
+            }
             QTableWidget { border: 1px solid %(edge)s; border-radius: 10px; padding: 5px; }
             QMenu { border: 1px solid %(edge)s; padding: 3px; }
             QMenu::item { padding: 5px 12px; }
@@ -2822,6 +3126,9 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
                 background: %(field)s; color: %(fg)s; selection-background-color: #237e81;
                 border: 1px solid %(edge)s; border-radius: 6px; padding: 0 6px; min-height: 26px;
             }
+            QLineEdit:enabled { color: %(path)s; }
+            QComboBox:enabled { color: %(identifier)s; }
+            QSpinBox:enabled, QSpinBox QLineEdit:enabled { color: %(number)s; }
             QComboBox:focus, QSpinBox:focus, QLineEdit:focus { border-color: %(accent)s; }
             QSpinBox::up-button, QSpinBox::down-button { border: none; width: 16px; }
             QCheckBox::indicator { width: 12px; height: 12px; }
@@ -2862,7 +3169,8 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         for label in (self.dim_hint, self.expr_hint, self.world_hint, self.legend,
                       self.import_count_label, self.map_status):
             label.setStyleSheet("color: %s;" % c["muted"])
-        self.selection_label.setStyleSheet("color: %s; font-weight: bold;" % c["accent"])
+        self.selection_label.setStyleSheet("font-weight: bold;")
+        self.expr_edit.setStyleSheet("QLineEdit:enabled { color: %s; }" % ink(self._theme, "key"))
         self._set_status(self.status_label.text(), getattr(self, "_status_kind", None))
 
     # ---------------- 维度列表 ----------------
@@ -2929,6 +3237,8 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         if not isinstance(entry, dict):
             return ""
         label = tr(str(entry.get("label") or ""))
+        if entry.get("external_world"):
+            label = str(entry["external_world"]) + " · " + label
         if entry.get("has_region"):
             return label + trp("（{0} 个区域文件）", int(entry.get("region_files") or 0))
         return label + tr("（无 region/，扫描结果为 0）")
@@ -2964,6 +3274,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
     def _on_dim_changed(self):
         if self._filling_dims:
             return
+        self.import_src_combo.setToolTip(self._import_source_dir())
         data = self.dim_combo.currentData() if self.dim_combo.currentIndex() >= 0 else None
         entry = data if isinstance(data, dict) else None
         if entry is None:
@@ -2991,11 +3302,27 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
     def _on_import_src_changed(self):
         if self._filling_dims:
             return
+        self.import_src_combo.setToolTip(self._import_source_dir())
+        self._invalidate_import_scan()
+        self._refresh_actions()
+
+    def _filter_changed(self):
+        self._invalidate_import_scan()
+        if self._has_target_map() and self._has_selection():
+            if self.expr_edit.text().strip() != self._target_expression:
+                self._set_status(tr("筛选条件已改变，地图仍保留原选区。请重新预览。"), "warn")
+            else:
+                self._set_status(self.selection_label.text())
+
+    def _invalidate_import_scan(self):
+        if self._import_scan is None:
+            return
         # 换源后也移走旧的只读地图，避免把之前的高亮误认为新来源。
         if not self._scan_dim and self.preview_map.has_dimension():
             self._clear_selection(silent=True, keep_map=False)
         self._import_scan = None
         self.import_count_label.setText("")
+        self._set_status(tr("请重新扫描来源以更新导入选区。"))
         self._refresh_actions()
 
     def _on_world_text_changed(self):
@@ -3004,6 +3331,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             # 路径改了但还没重新发现维度：旧维度条目立刻作废，
             # 否则删除 / 导出会按上一个存档的维度执行。
             self._loaded_world = text
+            self._palette_options = {}
             self._reset_dimensions()
             if text:
                 self._show_world_hint(tr("世界目录已修改，按回车或点「刷新」重新发现维度"))
@@ -3038,6 +3366,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             self._reset_terrain_requests()
             self._hover_block = None
             self.preview_map.clear()
+            self._palette_info.setText(tr("预览后显示颜色来源"))
             self._reset_overlay()
             self._show_selection(None)
         if not silent:
@@ -3130,14 +3459,16 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         self.preview_map.go_to(cx * CHUNK_BLOCKS + 8, cz * CHUNK_BLOCKS + 8)
         self.preview_map.setFocus()
 
-    def _choose_selection(self, save=False):
+    def _choose_selection(self, save=False, csv=False):
         if self.is_busy() or not self._has_target_map():
             return
         if save:
+            filters = ("MCA Selector (*.csv);;JSON (*.json)" if csv
+                       else "JSON (*.json);;MCA Selector (*.csv)")
             name, kind = QtWidgets.QFileDialog.getSaveFileName(
-                self, tr("保存选区"), "selection", "JSON (*.json);;MCA Selector (*.csv)")
+                self, tr("保存选区"), "selection", filters)
             if name and not Path(name).suffix:
-                name += ".csv" if "*.csv" in kind else ".json"
+                name += ".csv" if "*.csv" in kind or (not kind and csv) else ".json"
                 if Path(name).exists() and QtWidgets.QMessageBox.question(
                         self, tr("保存选区"), trp("替换已有选区文件 {0}？", name),
                         QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
@@ -3228,6 +3559,9 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         self.select_all_btn.setEnabled(not busy and has_dim)
         editable = not busy and self._has_target_map()
         self.preview_map.set_editable(editable)
+        for key in ("palette_table", "palette_instance", "palette_refresh", "palette_auto"):
+            self._menu_actions[key].setEnabled(not busy and has_dim and (
+                editable or not self.preview_map.has_dimension()))
         self.clear_sel_btn.setEnabled(editable and self._selection_dump is not None)
         self.undo_sel_btn.setEnabled(editable and bool(self._undo))
         self.redo_sel_btn.setEnabled(editable and bool(self._redo))
@@ -3239,7 +3573,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         self.import_src_browse_btn.setEnabled(not busy)
         self.progress_bar.setVisible(busy)
         self.cancel_btn.setVisible(self._busy and self._busy_action in (
-            "preview", "terrain", "select_all", "import_scan", "edit_preview", "sum"))
+            "preview", "terrain", "palette", "select_all", "import_scan", "edit_preview", "sum"))
         self.delete_btn.setEnabled(editable and has_sel)
         self.backup_check.setEnabled(not busy)
         self.backup_edit.setEnabled(not busy and self.backup_check.isChecked())
@@ -3305,7 +3639,8 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         self.status_label.setText(str(text))
         self._status_kind = kind
         c = _colors(self._theme)
-        color = c["danger"] if kind == "error" else c["accent"] if kind == "ok" else c["muted"]
+        color = {"error": ink(self._theme, "bad"), "ok": ink(self._theme, "good"),
+                 "warn": ink(self._theme, "warn")}.get(kind, c["muted"])
         self.status_label.setStyleSheet("color: %s;" % color)
 
     def _log(self, message, level="INFO"):
@@ -3384,6 +3719,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
                 if not any(_same_path(str(item.get("dim_dir") or ""), wanted)
                            for item in self._external_sources):
                     item = dict(entry)
+                    item["external_world"] = str(Path(text).resolve())
                     item["label"] = trp("{0}（外部）", tr(str(item.get("label") or "")))
                     self._external_sources.append(item)
                 position = -1
@@ -3420,8 +3756,9 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         worker.progress.connect(self._on_progress)
         worker.finished.connect(self._on_task_done)
         worker.failed.connect(self._on_task_failed)
-        worker.finished.connect(thread.quit)
-        worker.failed.connect(thread.quit)
+        # 主线程可能正在同步等待退出，不能依赖它来派发 quit。
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
+        worker.failed.connect(thread.quit, QtCore.Qt.DirectConnection)
         thread.finished.connect(worker.deleteLater)
         thread.finished.connect(self._on_thread_finished)
         thread.finished.connect(thread.deleteLater)
@@ -3476,6 +3813,10 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
     def _on_progress(self, payload):
         if not isinstance(payload, dict):
             return
+        if payload.get("phase") == "palette":
+            self.progress_bar.setRange(0, 0)
+            self._set_status(tr("正在读取方块颜色…"))
+            return
         try:
             done = int(payload.get("done") or 0)
             total = int(payload.get("total") or 0)
@@ -3495,6 +3836,13 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         action = self._busy_action
         data = payload if isinstance(payload, dict) else {}
         self._last_payload = data
+        if action == "clear_cache":
+            self._queue_worker(self._finish_cache_clear)
+            return
+        if action == "palette":
+            self._set_busy(False)
+            self._on_palette_done(data)
+            return
         if action in ("inspect", "edit_preview", "edit_apply", "sum"):
             # Dialog event loops must only run after the originating thread has finished.
             self._queue_worker(lambda: self._finish_tool(data, action))
@@ -3508,10 +3856,15 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             self._on_selection_file_done(data)
             return
         if action.endswith("_plan"):
-            self._on_plan_done(data, action)
+            # 等待旧线程完全退出，避免确认框的嵌套事件循环提前解除忙碌状态。
+            self._queue_worker(lambda: self._on_plan_done(data, action))
             return
         self._set_busy(False)
         self._on_op_done(data, action)
+
+    def _finish_cache_clear(self):
+        self._set_busy(False)
+        self._clear_map_cache()
 
     def _finish_tool(self, data, action):
         self._set_busy(False)
@@ -3525,7 +3878,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
     def _on_task_failed(self, message):
         action = self._busy_action
         self._set_busy(False)
-        if action == "edit_apply":
+        if action in ("edit_apply", "clear_cache"):
             self._clear_map_cache()
         self._set_status(trp("操作失败：{0}", message), "error")
         self._log(trp("❌ {0}失败：{1}", self._action_name(action), message), "ERROR")
@@ -3545,16 +3898,22 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         unreadable = int(data.get("unreadable_total") or 0)
         broken = int(data.get("broken_total") or 0)
         if action == "import_scan":
+            if (str(data.get("expression") or "").strip() != self.expr_edit.text().strip()
+                    or not _same_path(data.get("dim_dir"), self._import_source_dir())):
+                self._set_status(tr("请重新扫描来源以更新导入选区。"), "warn")
+                return
             # 地图即将切换为只读来源。此时不能沿用旧的目标选区删除或导出。
             self._clear_selection(silent=True, keep_map=False)
             self._import_scan = data
             self.import_count_label.setText(trp("源维度命中 {0} 个区块", count))
             source_dim = str(data.get("dim_dir") or "")
+            self._apply_palette(data.get("palette_plan"))
             self.preview_map.set_dimension(source_dim)
             self.preview_map.set_selection(
                 data.get("selection"),
                 trp("来源：{0} · {1} 个区块", self._import_source_label(), count),
                 editable=False)
+            self.preview_map.focus_initial_matches()
             self._queue_visible_regions(source_dim)
             self._update_map_status()
             self._set_status(self.import_count_label.text())
@@ -3567,6 +3926,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         from core.mca import Selection
         self._reset_history()
         self._scan_dim = str(data.get("dim_dir") or "")
+        self._target_expression = str(data.get("expression") or "").strip()
         dump = data.get("selection")
         try:
             selection = Selection.load(dump) if dump and action != "terrain" else Selection()
@@ -3581,14 +3941,18 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         # 重新扫描保留当前视角/缩放；换维度时 set_dimension 自己会重新居中。
         self._reset_terrain_requests()
         self._terrain_dim = self._scan_dim
-        if self.preview_map.dimension() == self._scan_dim:
+        self._apply_palette(data.get("palette_plan"))
+        first_view = self.preview_map.dimension() != self._scan_dim
+        if not first_view:
             self.preview_map.invalidate_tiles(data.get("occupancy"))
         else:
             self.preview_map.set_dimension(self._scan_dim, occupancy=data.get("occupancy"))
         self._show_selection(selection)
+        if first_view and action != "terrain":
+            self.preview_map.focus_initial_matches()
         self._reset_overlay()
         if action == "terrain":
-            self._set_status(trp("地形已加载 · 共 {0} 个区块（未选中）", count))
+            self._set_status(trp("共 {0} 个区块（未选中）", count))
             self._log(trp("加载地图：{0} 个区块 · 不可读 {1} 个 · 坏区域 {2} 个",
                           count, unreadable, broken))
         elif action == "select_all":
@@ -3632,8 +3996,8 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
             QtWidgets.QMessageBox.No) == QtWidgets.QMessageBox.Yes
 
-    def _session_lock_present(self) -> bool:
-        world = self.path_edit.text().strip()
+    def _session_lock_present(self, world=None) -> bool:
+        world = world or self.path_edit.text().strip()
         if not world:
             return False
         try:
@@ -3648,12 +4012,18 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         return trp("备份：{0}", backup) + "\n" + tr(
             "写入前备份原 .mca 和关联的 .mcc。已有备份会保留，恢复需手动操作。")
 
+    def _target_selection_text(self):
+        if self.expr_edit.text().strip() != self._target_expression:
+            return tr("当前筛选条件未应用，本次只处理地图上的选区。")
+        return tr("本次只处理地图上的选区。")
+
     def _delete_plan_text(self, plan):
         dim_label = self._current_dim_label()
         lines = [
             trp("将删除 {0} 个区块，涉及 {1} 个区域文件。",
                 int(plan.get("deleted") or 0), len(plan.get("files") or [])),
             trp("维度：{0}", dim_label),
+            self._target_selection_text(),
             self._backup_plan_text(),
             tr("⚠ 部分区域文件删空后会直接消失。"),
         ]
@@ -3678,6 +4048,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         lines = [
             trp("将导出 {0} 个区块到：{1}", int(plan.get("exported") or 0),
                 self.export_edit.text().strip()),
+            self._target_selection_text(),
             tr("目标目录已有同名区域文件时会合并，同序号区块会被直接覆盖。导出不会自动备份。"),
         ]
         if plan.get("errors"):
@@ -3697,6 +4068,9 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             trp("将把「{0}」的 {1} 个区块导入「{2}」。",
                 self._import_source_label(), int(plan.get("imported") or 0),
                 self._current_dim_label()),
+            trp("来源维度路径：{0}", self._import_source_dir()),
+            trp("目标维度路径：{0}", self.current_dim_dir()),
+            trp("来源筛选：{0}", self.expr_edit.text().strip() or tr("全选")),
             trp("方块偏移：({0}, {1}, {2}) → 区块偏移 ({3}, {4})",
                 offset[0], offset[1], offset[2], offset[0] // 16, offset[2] // 16),
             tr("Y 偏移会同时移动方块、实体和兴趣点。"),
@@ -3712,7 +4086,9 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         if plan.get("errors"):
             lines.append(trp("导入计划中有 {0} 个错误，受影响的区块将跳过，详情见日志。",
                              len(plan["errors"])))
-        if self._session_lock_present():
+        source = self.import_src_combo.currentData() or {}
+        external = source.get("external_world")
+        if self._session_lock_present() or (external and self._session_lock_present(external)):
             lines.append(tr("检测到 session.lock，游戏可能正在运行，请先退出游戏。"))
         lines.append(tr("是否继续？"))
         return "\n".join(lines)
@@ -3771,21 +4147,30 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             self._log(text, "ERROR" if data.get("errors") else "WARN")
             QtWidgets.QMessageBox.information(self, tr("没有导入区块"), self._import_plan_text(data))
             return
+        # 暂时打不开的区域在确认后可能恢复可读，不能让执行范围扩大。
+        if data.get("errors"):
+            self._set_busy(False)
+            text = trp("预览中有 {0} 个错误，未写入任何文件。请检查日志后重新预览。",
+                       len(data["errors"]))
+            self._set_status(text, "error")
+            self._log(text, "ERROR")
+            return
         if kind == "delete":
             ok = self._ask_plan(tr("确认删除"), self._delete_plan_text(data))
         elif kind == "export":
             ok = self._ask_plan(tr("确认导出"), self._export_plan_text(data))
         else:
             ok = self._ask_plan(tr("确认导入"), self._import_plan_text(data))
-        if not ok:
+        if not ok or self._closing or not self.isVisible():
             self._set_busy(False)
             self._log(trp("已取消{0}", self._action_name(kind)))
             return
         worker = self._build_real_worker(kind)
-        if worker is None:
+        if worker is None or not data.get("snapshot"):
             self._set_busy(False)
             self._set_status(tr("任务参数已失效，请重新操作"), "error")
             return
+        worker.expected = data.pop("snapshot")
         self._chain(worker, kind)
 
     def _build_real_worker(self, kind):
@@ -3899,10 +4284,10 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             return
         expression = self.expr_edit.text()
         if not expression.strip():
-            self._chain(ChunkTerrainPreviewWorker(dim), "terrain")
+            self._chain(ChunkTerrainPreviewWorker(dim, palette_options=self._palette_options), "terrain")
             return
         self._chain(ChunkScanWorker(
-            dim, expression, render=False,
+            dim, expression, render=False, palette_options=self._palette_options,
             render_height=self._render_height,
             render_layer_only=self._render_layer_only,
             render_caves=self._render_caves), "preview")
@@ -3960,7 +4345,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             return
         expression = "" if select_all else self.expr_edit.text()
         if not select_all and not expression.strip():
-            self._start_worker(ChunkTerrainPreviewWorker(dim), "terrain")
+            self._start_worker(ChunkTerrainPreviewWorker(dim, palette_options=self._palette_options), "terrain")
             return
         if not select_all and not self._check_expression():
             return
@@ -3968,7 +4353,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         # 表达式预览只需要选区，地图交给可见区域懒渲染；render=True 会把
         # 整个维度重新渲染一遍，比 Java 版慢一个数量级。
         self._start_worker(ChunkScanWorker(
-            dim, expression, render=False,
+            dim, expression, render=False, palette_options=self._palette_options,
             render_height=self._render_height,
             render_layer_only=self._render_layer_only,
             render_caves=self._render_caves), action)
@@ -4029,7 +4414,9 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             self._set_status(tr("请选择一个不同于当前维度的源维度"))
             return
         dump = (self._import_scan or {}).get("selection")
-        if not self._import_scan or int(self._import_scan.get("count") or 0) <= 0 or not dump:
+        if (not self._import_scan or int(self._import_scan.get("count") or 0) <= 0 or not dump
+                or not _same_path(self._import_scan.get("dim_dir"), source)
+                or str(self._import_scan.get("expression") or "").strip() != self.expr_edit.text().strip()):
             self._set_status(tr("请先点「扫描源」得到要导入的区块"))
             return
         checked = self._checked_backup_root(source)
@@ -4049,6 +4436,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
     def start_import_scan(self):
         if self.is_busy():
             return
+        self._invalidate_import_scan()
         source = self._import_source_dir()
         if not source:
             self._set_status(tr("请先选择一个源维度"))

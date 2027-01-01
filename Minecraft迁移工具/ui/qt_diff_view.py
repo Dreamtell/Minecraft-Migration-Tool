@@ -16,19 +16,20 @@ from ui.qt_big_view import (AnimButton, CardDelegate, CardModel,
 from core.scanner import detect_instance_env
 # 界面语言：见 utils/i18n.py。中文（默认）时 tr() 原样返回，行为不变。
 from utils.i18n import tr, trf, trp
+from ui.qt_data_colors import DataLabel, ink
 from utils.helpers import trace_exc
 
 ROLE_ITEM = Q.ROLE_ITEM
 
-# 列：(key, 标题, 宽度)
-_COLS = (("check", tr("☑ 选择"), 68),
-         ("name", tr("📄 文件名"), 240),
-         ("status", tr("🔵 状态"), 92),
-         ("type", tr("🧩 类型"), 92),
+# 列：(key, 标题原文, 宽度)，读取表头时再按当前语言翻译。
+_COLS = (("check", "☑ 选择", 68),
+         ("name", "📄 文件名", 240),
+         ("status", "🔵 状态", 92),
+         ("type", "🧩 类型", 92),
          ("modid", "🆔 Mod ID", 150),
-         ("version", tr("🔖 版本"), 112),
-         ("size", tr("💾 大小(KB)"), 92),
-         ("note", tr("📝 备注"), 280))
+         ("version", "🔖 版本", 112),
+         ("size", "💾 大小(KB)", 92),
+         ("note", "📝 备注", 280))
 
 _STATUS_ORDER = {"新增": 0, "更新": 1, "降级": 2, "目标独有": 3}
 # 状态 → 主题色键 / 行底色键。降级用红：那一条复制过去是倒退，得显眼
@@ -210,7 +211,7 @@ class DiffTableModel(QtCore.QAbstractTableModel):
 
     def headerData(self, section, orientation, role=QtCore.Qt.DisplayRole):
         if orientation == QtCore.Qt.Horizontal and role == QtCore.Qt.DisplayRole:
-            return self.cols[section][1]
+            return tr(self.cols[section][1])
         return None
 
     def _dot(self, status):
@@ -270,6 +271,10 @@ class DiffTableModel(QtCore.QAbstractTableModel):
             return c
         if role == QtCore.Qt.ForegroundRole and it.checked:
             return QtGui.QColor(self.theme.get("card_sel_fg", "#0d3d63"))
+        if role == QtCore.Qt.ForegroundRole:
+            kind = Q._file_kind(it, cname)
+            if kind:
+                return QtGui.QColor(ink(self.theme, kind))
         return None
 
     def _make_bg(self, it, hovered):
@@ -303,6 +308,7 @@ class QtDiffView(Q.CardWindow):
         self.store = DiffStore(data, theme, parent=self)
         self._match_enabled = card_matching
         self.setWindowTitle(tr("智能模组差异扫描（元数据级）"))
+        Q._set_window_icon(self)
         fit_window(self, 900, 480, 1040, 580,
                    screen=QtWidgets.QApplication.screenAt(QtGui.QCursor.pos()))
         self._dc_row = None
@@ -333,7 +339,7 @@ class QtDiffView(Q.CardWindow):
 
         # ---- 标题 ----
         bar = QtWidgets.QHBoxLayout()
-        self.title_label = QtWidgets.QLabel(tr("🧩 模组差异扫描"))
+        self.title_label = DataLabel(tr("🧩 模组差异扫描"), theme=self.theme)
         f = self.title_label.font()
         f.setPointSize(11)
         f.setBold(True)
@@ -422,7 +428,7 @@ class QtDiffView(Q.CardWindow):
 
         # ---- 滚动进度条（液态，和放大窗口同一套）----
         self.scroll_progress = ScrollProgress(th, self)
-        self.scroll_pct = QtWidgets.QLabel("0%")
+        self.scroll_pct = DataLabel("0%", theme=self.theme)
         self.scroll_pct.setFixedWidth(44)
         self.scroll_pct.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
         行 = QtWidgets.QHBoxLayout()
@@ -533,6 +539,8 @@ class QtDiffView(Q.CardWindow):
         for button in self.frame.findChildren(AnimButton):
             button.theme = th
             button.update()
+        self.title_label.set_theme(th)
+        self.scroll_pct.set_theme(th)
         self.title_label.setStyleSheet("color:%s;" % th.get("fg"))
         self.tag_label.setStyleSheet("color:%s;background:%s;border-radius:7px;"
                                      "padding:1px 8px;"
@@ -843,7 +851,6 @@ class QtDiffView(Q.CardWindow):
         picked = sum(1 for it in self.store.items if it.checked)
         shown = len(self.store.order)
         th = self.theme
-        fg = th.get("fg", "#eeeeee")
         muted = th.get("muted_fg", "#9a9a9a")
         accent = th.get("card_sel_bar", "#2f7fd1")
         good = th.get("ok_fg") or th.get("log_success_fg", "#2e7d32")
@@ -859,7 +866,7 @@ class QtDiffView(Q.CardWindow):
         def label(text, color=muted):
             return '<span style="color:%s;">%s</span>' % (color, text)
 
-        段 = [num(tr("总计 %d 项差异") % total, fg, True)]
+        段 = [num(tr("总计 %d 项差异") % total, ink(th, "number"), True)]
         if self.store.query.strip():
             段.append(num(tr("已过滤，显示 %d 项") % shown, accent, True))
             hidden = sum(it.checked and it.status != "目标独有" and self.store.row_of(it) < 0

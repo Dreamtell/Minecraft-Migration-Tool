@@ -85,6 +85,27 @@ class MainActionRowTests(_Win):
         self.assertEqual(self.w.start_btn.height(), 44)
         self.assertEqual(self.w.start_btn.minimumHeight(), 44)
         self.assertEqual(self.w.history_btn.height(), 44)
+        self.assertEqual(self.w.history_btn.y(), self.w.start_btn.y())
+
+    def test_history_button_scales_with_the_action_row(self):
+        from unittest.mock import patch
+        from ui.qt_main import grad_button
+
+        btn = self.w.history_btn
+        for label in ("📋 查看历史", "📋 History"):
+            for dpr in (1., 1.25, 1.5, 2.):
+                with self.subTest(label=label, dpr=dpr), patch.object(grad_button, "_dpr", return_value=dpr):
+                    btn.setText(label)
+                    btn.grab()
+                    self.assertEqual(btn.sizeHint(), btn.size())
+                    self.assertEqual(btn.height(), self.w.start_btn.height())
+                    # 同一逻辑尺寸下，图标和左右留白在各档缩放都应保持比例。
+                    icon = btn._cached_icon[1]
+                    self.assertAlmostEqual(icon.center().y(), btn.height() / 2)
+                    if dpr == 1.:
+                        reference = btn.size(), icon
+                    else:
+                        self.assertEqual((btn.size(), icon), reference)
 
     def test_button_font_tiers_match_tk(self):
         """主按钮 14pt（≈19px）、辅助按钮 11pt 粗体。"""

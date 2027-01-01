@@ -86,6 +86,130 @@ class _Base(unittest.TestCase):
         return SettingsDialog(self.host, cfg)
 
 
+class LanguageSwitchTests(_Base):
+    def setUp(self):
+        super().setUp()
+        from utils import i18n
+        self.addCleanup(CFG.write_bytes, CFG.read_bytes())
+        self.addCleanup(i18n.install_qt)
+        self.addCleanup(i18n.set_language_qt, i18n.language())
+
+    def test_builtin_video_is_opt_in_clearable_and_translated(self):
+        from ui import qt_card_surface
+        from ui.qt_main import backdrop
+        with (mock.patch.object(backdrop, "has_multimedia", return_value=True),
+              mock.patch.object(qt_card_surface, "set_background_for_all") as cards):
+            d = self.dialog()
+            d.resize(660, 460)
+            d.show()
+            self.assertEqual(backdrop.current_path(), "")
+            self.assertFalse(d.bg_clear_btn.isVisible())
+            self.assertTrue(d.bg_sample_btn.isVisible())
+            cards.assert_not_called()
+            d.bg_sample_btn.click()
+            self.assertEqual(backdrop.current_selection(), backdrop.BUILTIN_VIDEO)
+            self.assertEqual(d.bg_name.toolTip(), "示例视频")
+            self.assertTrue(d.bg_off_x.isVisible())
+            cards.assert_called_once_with(str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"
+                                              / "assets" / "backgrounds" / "main.mp4"))
+            d.lang_seg.setValue("en", emit=True)
+            pump(60)
+            self.assertEqual(d.bg_sample_btn.text(), "Sample")
+            self.assertEqual(d.bg_name.toolTip(), "Sample video")
+            # 无字体的 offscreen 平台可能由主题色控件撑宽。核对展开取景区不额外增宽。
+            expanded = page(d, "look").horizontalScrollBar().maximum()
+            d.bg_clear_btn.click()
+            pump(60)
+            self.assertEqual(expanded, page(d, "look").horizontalScrollBar().maximum())
+            self.assertEqual(backdrop.current_selection(), "")
+            self.assertFalse(d.bg_off_x.isVisible())
+            self.assertTrue(d.bg_sample_btn.isVisible())
+            cards.assert_called_with("")
+
+    def test_missing_builtin_video_preserves_custom_background(self):
+        from ui.qt_main import backdrop
+        d = self.dialog(main_bg_image="local.png")
+        with (mock.patch.object(sys, "_MEIPASS", _tmp.name, create=True),
+              mock.patch.object(backdrop, "has_multimedia", return_value=True),
+              mock.patch.object(backdrop, "apply_to_all") as apply):
+            d.bg_sample_btn.click()
+            apply.assert_not_called()
+        self.assertEqual(d._cfg["main_bg_image"], "local.png")
+        self.assertEqual(d.bg_name.toolTip(), "local.png")
+        self.assertIn("内置示例", self.host.toasts[-1][1])
+
+    def test_translation_keeps_folds_search_and_custom_controls(self):
+        from utils import i18n
+        from core.extra_presets import describe
+        from ui.qt_main.history import PartPickerDialog
+
+        d = self.dialog(net_float_size=60, rename_marker="【新】")
+        d.cf_proxy_toggle.setChecked(True)
+        d.cf_proxy_token.setText("设置")
+        group = d.btn_tree.topLevelItem(0)
+        group.setExpanded(False)
+        d.search.setText("语言")
+        d.lang_seg.setValue("en", emit=True)
+        self.assertTrue(i18n.active())
+        self.assertEqual(d.search.text(), "语言")
+        self.assertIs(d._tabs.currentWidget(), page(d, "look"))
+        self.assertFalse(d._tabs.isHidden())
+        self.assertTrue(d._tabs.isTabEnabled(d._tabs.currentIndex()))
+        self.assertEqual(d.close_cards.value(), "ask")
+        self.assertIn("Minimize", d.close_cards.accessibleName())
+        self.assertEqual(d.scroll_stepper.plus_btn.toolTip(), "Increase scroll speed")
+        self.assertEqual(d.float_size_seg.items()[-1][:2], ("60 px", "60"))
+        self.assertEqual(d.marker_seg.value(), "【新】")
+        self.assertIn("Path", group.text(0))
+        self.assertFalse(group.isExpanded())
+        self.assertIn("Shaders", describe("shaderpacks/"))
+        self.assertIn("Mods", PartPickerDialog._label_for("mods", 1))
+        d.search.setText("custom proxy")
+        self.assertIs(d._tabs.currentWidget(), page(d, "mods"))
+        d.search.clear()
+        self.assertTrue(d.cf_proxy_toggle.isChecked())
+        self.assertEqual(d.cf_proxy_token.text(), "设置")
+        self.assertFalse(SECRET.exists())
+        d.lang_seg.setValue("zh", emit=True)
+        self.assertFalse(i18n.active())
+        self.assertIn("路径区", group.text(0))
+        self.assertIn("光影包", describe("shaderpacks/"))
+        self.assertIn("模组", PartPickerDialog._label_for("mods", 1))
+        self.assertEqual(QtWidgets.QLabel("设置").text(), "设置")
+
+    def test_switch_reuses_extra_file_check(self):
+        self.host.source_path = str(CFG.parent)
+        self.host.extra_text = QtWidgets.QPlainTextEdit(self.host)
+        self.host.extra_text.setPlainText(f"{CFG.name}\nmissing.txt")
+        d = self.dialog()
+        before = d.extra_status_label.text()
+        self.assertIn("找得到 1 条", before)
+        with mock.patch("ui.qt_main.settings._check_extra_files") as check:
+            d.lang_seg.setValue("en", emit=True)
+            self.assertIn("2 entries, 1 of them found", d.extra_status_label.text())
+            self.assertIn("missing.txt", d.extra_status_label.toolTip())
+            d.lang_seg.setValue("zh", emit=True)
+            self.assertEqual(d.extra_status_label.text(), before)
+            check.assert_not_called()
+
+    def test_switch_from_english_saves_only_language_and_reports_save_failure(self):
+        from utils import i18n
+        i18n.set_language_qt("en")
+        i18n.install_qt()
+        d = self.dialog(theme="light")
+        _cfg.save_raw_config({"theme": "dark", "external_value": 42})
+        before = _cfg.load_raw_config()
+        d.lang_seg.setValue("zh", emit=True)
+        self.assertEqual(d.heading.text(), "设置")
+        self.assertEqual(_cfg.load_raw_config(), dict(before, language="zh"))
+        with mock.patch.object(_cfg, "save_raw_config", return_value=False) as save:
+            d.lang_seg.setValue("en", emit=True)
+            save.assert_called_once_with({"language": "en"})
+        self.assertEqual(d.heading.text(), "Settings")
+        self.assertEqual(self.host.toasts[-1][0], "warn")
+        self.assertIn("could not be saved", self.host.toasts[-1][1])
+
+
 class RollbackDefaultsTests(_Base):
     def test_order_matches_core(self):
         from core.migrator import _RESTORE_PARTS
@@ -311,6 +435,115 @@ class SettingsNavigationTests(_Base):
         self.assertIn("3 / 5", d.rollback_toggle.accessibleName())
         self.assertEqual(d.values()["rollback_parts"], ["mods", "config", "extras"])
         self.host._apply_settings.assert_called_once()
+
+    def test_collapsing_details_never_paints_controls_in_an_oversized_section(self):
+        from PySide6.QtTest import QTest
+
+        class PaintTrace(QtCore.QObject):
+            def eventFilter(self, obj, event):
+                if event.type() == QtCore.QEvent.Paint and not detail.isVisible():
+                    frames.append(geometry())
+                return False
+
+        def geometry():
+            return section.height(), toggle.mapTo(p.viewport(), QtCore.QPoint()).y()
+
+        d = self.dialog(net_float_on=False)
+        d.setAttribute(QtCore.Qt.WA_DontShowOnScreen)
+        trace = PaintTrace()
+        for key, size, section, toggle, detail in (
+                ("mods", (960, 720), d._cf_section, d.cf_proxy_toggle, d.cf_proxy_url),
+                ("migrate", (660, 460), d._rollback_section, d.rollback_toggle, d._rollback_switches["mods"]),
+                ("mods", (660, 460), d._float_section, d.float_switch, d.float_dock_switch)):
+            with self.subTest(section=section.head.text()):
+                p = page(d, key)
+                d._tabs.setCurrentWidget(p)
+                d.resize(*size)
+                d.show()
+                pump(40)
+                p.ensureWidgetVisible(toggle, 0, 6)
+                QTest.mouseClick(toggle, QtCore.Qt.LeftButton)
+                pump(40)
+                self.assertTrue(detail.isVisible())
+                expanded = section.height()
+                frames = []
+                section.installEventFilter(trace)
+                try:
+                    QTest.mouseClick(toggle, QtCore.Qt.LeftButton)
+                    pump(50)
+                finally:
+                    section.removeEventFilter(trace)
+                self.assertFalse(detail.isVisible())
+                self.assertLess(section.height(), expanded)
+                # 允许滚动条随内容缩短而退回，但不能先画一帧旧高度再跳回去。
+                self.assertEqual(set(frames), {geometry()})
+                d.hide()
+
+    def test_clearing_background_does_not_scroll_to_next_section(self):
+        from PySide6.QtTest import QTest
+        from ui.qt_main import backdrop
+        d = self.dialog(main_bg_image="scene.png")
+        d.setAttribute(QtCore.Qt.WA_DontShowOnScreen)
+        d.resize(660, 460)
+        d.show()
+        pump(40)
+        p = page(d, "look")
+        p.ensureWidgetVisible(d.bg_clear_btn, 0, 12)
+        d.bg_clear_btn.setFocus()
+        before = p.verticalScrollBar().value()
+        with (mock.patch.object(backdrop, "current_path", return_value=""),
+              mock.patch.object(backdrop, "apply_to_all")):
+            QTest.mouseClick(d.bg_clear_btn, QtCore.Qt.LeftButton)
+            pump(40)
+        self.assertFalse(d.bg_off_x.isVisible())
+        self.assertIs(d.focusWidget(), d.bg_pick_btn)
+        self.assertEqual(p.verticalScrollBar().value(), before)
+
+    def test_card_selection_has_one_flush_border_and_an_inactive_gap(self):
+        from utils.theme import LIGHT_THEME
+        d = self.dialog(theme="light", close_action="tray")
+        d.close_cards.setFixedWidth(503)  # 扣除两道间隔后不能被三整除
+        accent = QtGui.QColor(LIGHT_THEME["card_sel_bar"])
+        for widget, values in ((d.theme_seg, ("light", "dark")),
+                               (d.close_cards, ("tray", "exit", "ask"))):
+            widget.set_theme(LIGHT_THEME)
+            n = len(values)
+            self.assertEqual(widget._index_at(0), 0)
+            self.assertEqual(widget._index_at(widget.width() - 1), n - 1)
+            for i in range(1, n):
+                self.assertEqual(widget._index_at(i * widget.width() / n), -1)
+            for i, value in enumerate(values):
+                widget.setValue(value)
+                for focused in (False, True):
+                    with (self.subTest(value=value, focused=focused),
+                          mock.patch.object(widget, "hasFocus", return_value=focused)):
+                        img = widget.grab().toImage()
+                        w, h = img.width(), img.height()
+                        x = round((i + .5) * w / n)
+                        # 焦点只加粗原描边，顶底边之间及卡间不应多画一圈。
+                        line = [img.pixelColor(x, y) == accent for y in range(6)]
+                        self.assertEqual(line, [True, True, focused, False, False, False])
+                        self.assertEqual(img.pixelColor(x, h - 1), accent)
+                        self.assertNotEqual(img.pixelColor(w // n, 0), accent)
+                        if i in (0, n - 1):
+                            self.assertEqual(img.pixelColor(0 if i == 0 else w - 1, h // 2), accent)
+
+    def test_segment_fill_and_hit_area_reach_track_edges(self):
+        from utils.theme import LIGHT_THEME
+        d = self.dialog()
+        for widget in (d.lang_seg, d.gpu_seg):
+            widget.set_theme(LIGHT_THEME)
+            items = widget.items()
+            self.assertEqual(widget._index_at(widget.width()), -1)
+            for i in (0, len(items) - 1):
+                widget.setValue(items[i][1])
+                self.assertEqual(widget._index_at(0 if i == 0 else widget.width() - 1), i)
+                with mock.patch.object(widget, "hasFocus", return_value=False):
+                    img = widget.grab().toImage()
+                w, h = img.width(), img.height()
+                x = round((i + .5) * w / len(items))
+                for point in ((x, 0), (x, h - 1), (0 if i == 0 else w - 1, h // 2)):
+                    self.assertEqual(img.pixelColor(*point), widget._accent())
 
     def test_keyboard_switches_theme_and_close_action(self):
         from PySide6.QtTest import QTest
@@ -855,6 +1088,7 @@ class CurseForgeKeyTests(_Base):
         with mock.patch.dict(os.environ, MCTOOL_CF_PROXY_URL="https://example.test", MCTOOL_CF_PROXY_TOKEN=token):
             d = self.dialog()
             self.assertIn("环境变量", d.cf_status_label.text())
+            self.assertIn("#2e7d32", d.cf_status_label.styleSheet())
             net = self._run_test(d, (True, "中转可用"))
             net.assert_called_once_with(None)
             self.assertTrue(d.cf_test_btn.isEnabled())
@@ -874,6 +1108,70 @@ class CurseForgeKeyTests(_Base):
     def test_status_line_when_unset(self):
         d = self.dialog()
         self.assertIn("未设置", d.cf_status_label.text())
+
+    def test_status_color_follows_configuration_testing_and_theme(self):
+        d = self.dialog(theme="dark")
+        label = d.cf_status_label
+        self.assertIn("#aaaaaa", label.styleSheet())
+        d.cf_key_edit.setText(FAKE_KEY)
+        d.cf_save_btn.click()
+        self.assertIn("#7ee787", label.styleSheet())
+        self.assertIn('color: #aaaaaa">你自己填的：</span>', label.text())
+        with mock.patch.object(secrets, "connection_status") as read:
+            d.set_theme("light")
+            read.assert_not_called()
+        self.assertIn("#2e7d32", label.styleSheet())
+        self.assertIn('color: #6b6b6b">你自己填的：</span>', label.text())
+        self.assertEqual(QtGui.QTextDocumentFragment.fromHtml(label.text()).toPlainText(), secrets.status_text())
+        with mock.patch("core.mod_search.test_curseforge_key", return_value=(True, "ok")):
+            d.cf_test_btn.click()
+            self.assertIn("#6b6b6b", label.styleSheet())
+            d.set_theme("dark")
+            self.assertIn("#aaaaaa", label.styleSheet())
+            self.assertEqual(label.text(), "正在测试…")
+            end = time.perf_counter() + 3
+            while d._cf_testing and time.perf_counter() < end:
+                pump(10)
+        self.assertIn("#7ee787", label.styleSheet())
+        d.cf_clear_btn.click()
+        self.assertIn("#aaaaaa", label.styleSheet())
+
+    def test_personal_key_suffix_is_literal_text_in_both_languages(self):
+        from utils import i18n
+        secrets.set_key(FAKE_KEY[:-4] + "<b>&")
+        for english, prefix in ((False, "你自己填的："), (True, "set by you: ")):
+            with mock.patch.object(i18n, "_激活", english):
+                label = self.dialog().cf_status_label
+                self.assertEqual(label.textFormat(), QtCore.Qt.RichText)
+                plain = QtGui.QTextDocumentFragment.fromHtml(label.text()).toPlainText()
+                self.assertTrue(plain.startswith(prefix + secrets.mask()))
+                self.assertEqual(plain, secrets.status_text())
+
+    def test_open_credentials_uses_only_the_saved_file(self):
+        d = self.dialog()
+        d.cf_key_edit.setText(FAKE_KEY)
+        with mock.patch.object(QtGui.QDesktopServices, "openUrl", return_value=True) as launch:
+            d.cf_open_btn.click()
+            launch.assert_not_called()
+            self.assertFalse(SECRET.exists())
+            self.assertIn("尚无密钥文件", self.host.toasts[-1][1])
+            d.cf_save_btn.click()
+            before = SECRET.read_bytes()
+            d.cf_open_btn.click()
+            launch.assert_called_once_with(QtCore.QUrl.fromLocalFile(str(SECRET.absolute())))
+            self.assertEqual(SECRET.read_bytes(), before)
+        self.assertNotIn(FAKE_KEY, repr(self.host.logs) + repr(self.host.toasts))
+
+    def test_open_credentials_handles_rejection_without_logging_details(self):
+        secrets.set_key(FAKE_KEY)
+        d = self.dialog()
+        for error in (None, OSError(FAKE_KEY)):
+            with mock.patch.object(QtGui.QDesktopServices, "openUrl", return_value=False, side_effect=error):
+                d.cf_open_btn.click()
+                self.assertEqual(self.host.toasts[-1][0], "warn")
+                self.assertIn("无法打开密钥文件", self.host.toasts[-1][1])
+        self.assertEqual(len(self.host.toasts), 2)
+        self.assertNotIn(FAKE_KEY, repr(self.host.logs) + repr(self.host.toasts))
 
     def test_input_is_masked(self):
         d = self.dialog()
@@ -920,7 +1218,7 @@ class CurseForgeKeyTests(_Base):
 
     def test_buttons_do_not_trigger_the_ok_button(self):
         d = self.dialog()
-        for b in (d.cf_save_btn, d.cf_test_btn, d.cf_clear_btn):
+        for b in (d.cf_save_btn, d.cf_test_btn, d.cf_clear_btn, d.cf_open_btn):
             self.assertFalse(b.autoDefault())
 
     def test_test_without_any_key_does_not_hit_the_network(self):

@@ -1,5 +1,6 @@
 # ui/qt_main/settings.py
 """Qt 设置：按任务分区，宽窗侧栏、窄窗标签，搜索不索引个人设置或凭据。"""
+from html import escape
 import math
 import sys
 import threading
@@ -15,6 +16,7 @@ from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 from core.config_schema import normalize_ui_gpu
 from utils import i18n  # noqa: E402
 from ui.qt_win import fit_window
+from ui.qt_data_colors import DataLabel, ink
 from utils.i18n import tr, trp  # noqa: E402
 from utils import history_store  # noqa: E402
 from utils import fx  # noqa: E402
@@ -122,6 +124,7 @@ class _BtnTree(SmoothTree):
         self._rows.clear()
         self._face = section_color(theme)
         self.fg = QtGui.QColor(theme.get("fg") or "#26394b")
+        self.number = QtGui.QColor(ink(theme, "number"))
         self.accent = QtGui.QColor(theme.get("accent_fill") or theme.get("switch_on") or "#307dcc")
         self.dim = QtGui.QColor(self.fg)
         self.dim.setAlpha(160)
@@ -303,7 +306,7 @@ class _BtnTree(SmoothTree):
             self._chevron(p, QtCore.QPoint(17, r.center().y()), 0 if item.isExpanded() else -90, self.dim)
             p.setPen(self.fg)
             p.drawText(r.adjusted(32, 0, -88, 0), QtCore.Qt.AlignVCenter, item.text(0))
-            p.setPen(self.dim)
+            p.setPen(self.number)
             p.drawText(r.adjusted(0, 0, -20, 0), QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter, item.text(1))
         else:
             self._draw_button(p, item, r)
@@ -344,22 +347,32 @@ class _BtnTree(SmoothTree):
 
 def extra_status_text(lines, source):
     """「默认携带的目录」那行状态。"""
+    return _format_extra_status(*_check_extra_files(lines, source))
+
+
+def _check_extra_files(lines, source):
     entries = [x.strip() for x in (lines or []) if str(x).strip()]
     source = str(source or "").strip()
-    if not entries:
-        return tr("当前清单是空的。可在主窗口的「其它文件」中添加。")
-    if not source:
-        return i18n.trf("清单里 {n} 条；选了源整合包目录后才能显示哪些实际存在。",
-                        n=len(entries))
+    if not entries or not source:
+        return len(entries), None
     base = Path(source)
-    found, missing = [], []
+    missing = []
     for e in entries:
         try:
             ok = (base / e.replace("\\", "/").rstrip("/")).exists()
         except Exception:
             ok = False
-        (found if ok else missing).append(e)
-    text = i18n.trf("清单里 {n} 条，源目录里找得到 {m} 条", n=len(entries), m=len(found))
+        if not ok:
+            missing.append(e)
+    return len(entries), missing
+
+
+def _format_extra_status(total, missing):
+    if not total:
+        return tr("当前清单是空的。可在主窗口的「其它文件」中添加。")
+    if missing is None:
+        return i18n.trf("清单里 {n} 条；选了源整合包目录后才能显示哪些实际存在。", n=total)
+    text = i18n.trf("清单里 {n} 条，源目录里找得到 {m} 条", n=total, m=total - len(missing))
     if missing:
         text += i18n.trf("（找不到：{names}{more}）", names="、".join(missing[:4]),
                          more=tr(" 等") if len(missing) > 4 else "")
@@ -611,8 +624,6 @@ class _SearchField(QtWidgets.QLineEdit):
         self.setProperty("roundedEdit", True)
         self.setFrame(False)
         self.setTextMargins(35, 0, 8, 0)
-        self.setPlaceholderText(tr("搜索设置"))
-        self.setAccessibleName(self.placeholderText())
         self.setClearButtonEnabled(True)
         self.setFixedWidth(294)
 
@@ -827,6 +838,42 @@ class _PillTabBar(QtWidgets.QTabBar):
         p.end()
 
 
+class _DataHint(DataLabel):
+    """设置页的辅助文字，动态值按数据类型着色。"""
+
+    def __init__(self, theme):
+        super().__init__(theme=theme)
+        self.setContentsMargins(6, 0, 6, 0)
+        self.setWordWrap(True)
+        self.set_theme(theme)
+
+    def set_theme(self, theme):
+        super().set_theme(theme)
+        self.setStyleSheet("color: %s;" % (theme.get("muted_fg") or "#888888"))
+
+
+class _ConnectionStatus(MutedLabel):
+    """切换主题时保留当前状态，不重新读取密钥文件。"""
+
+    _note = _value = ""
+
+    def set_status(self, note, value, theme):
+        self._note, self._value = note, value
+        self.set_theme(theme)
+
+    def set_theme(self, theme):
+        if not self._value:
+            super().set_theme(theme)
+            self.setTextFormat(QtCore.Qt.PlainText)
+            self.setText(self._note)
+            return
+        green = theme.get("ok_fg") or ("#7ee787" if look.is_dark(theme) else "#2e7d32")
+        self.setStyleSheet("color: %s;" % green)
+        muted = theme.get("muted_fg") or "#888888"
+        self.setTextFormat(QtCore.Qt.RichText)
+        self.setText(f'<span style="color: {muted}">{escape(self._note)}</span>{escape(self._value)}')
+
+
 class _BackgroundName(MutedLabel):
     """给操作按钮留空间，保留文件扩展名，悬停查看完整名称。"""
 
@@ -835,6 +882,9 @@ class _BackgroundName(MutedLabel):
         self.setTextFormat(QtCore.Qt.PlainText)
         self.setWordWrap(False)
         self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+
+    def set_theme(self, theme):
+        self.setStyleSheet("color: %s;" % ink(theme, "path"))
 
     def show_name(self, name):
         self.setToolTip(name)
@@ -911,7 +961,8 @@ class SettingsDialog(QtWidgets.QDialog):
 
     def __init__(self, parent, config=None):
         super().__init__(parent)
-        self.setWindowTitle(tr("⚙ 设置"))
+        self._text_bindings = []
+        self._bind(self.setWindowTitle, "⚙ 设置")
         cfg = dict(config if config is not None else getattr(parent, "config", {}) or {})
         self._cfg = cfg
         self._parent_win = parent
@@ -935,32 +986,33 @@ class SettingsDialog(QtWidgets.QDialog):
         root.setSpacing(10)
         header = QtWidgets.QHBoxLayout()
         header.setContentsMargins(6, 0, 6, 0)
-        self.heading = QtWidgets.QLabel(tr("设置"))
+        self.heading = self._text(QtWidgets.QLabel(), "设置")
         font = self.heading.font()
         font.setPointSizeF(18)
         font.setBold(True)
         self.heading.setFont(font)
         header.addWidget(self.heading)
-        self.context_label = MutedLabel("", self._theme)
+        self.context_label = _DataHint(self._theme)
         self.context_label.setWordWrap(False)
         self.context_label.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
         header.addWidget(self.context_label, 1)
         self.search = _SearchField()
+        self._bind_placeholder(self.search, "搜索设置")
         self.search_shortcut = QtGui.QShortcut(QtGui.QKeySequence.Find, self)
         self.search_shortcut.activated.connect(self.search.setFocus)
         self.search_shortcut.activated.connect(self.search.selectAll)
         header.addWidget(self.search)
         root.addLayout(header)
         root.addWidget(self._tabs, 1)
-        self.empty = QtWidgets.QLabel(tr("没有匹配的设置"))
+        self.empty = self._text(QtWidgets.QLabel(), "没有匹配的设置")
         self.empty.setAlignment(QtCore.Qt.AlignCenter)
         self.empty.hide()
         root.addWidget(self.empty, 1)
         bar = QtWidgets.QWidget()
         bar_lay = QtWidgets.QHBoxLayout(bar)
         bar_lay.setContentsMargins(6, 0, 6, 0)
-        bar_lay.addWidget(MutedLabel(tr("常规设置自动保存，连接凭据需手动保存"), self._theme), 1)
-        self.close_btn = icons.IconButton(tr("✕ 关闭"))
+        bar_lay.addWidget(self._text(MutedLabel(theme=self._theme), "常规设置自动保存，连接凭据需手动保存"), 1)
+        self.close_btn = self._text(icons.IconButton(), "✕ 关闭")
         set_button_kind(self.close_btn, "danger")
         self.close_btn.clicked.connect(self.close)
         bar_lay.addWidget(self.close_btn)
@@ -978,10 +1030,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self._tab_style()
         self._page_slide = _PageSlide(self)
         self._tabs.currentChanged.connect(self._on_tab_changed)
-        self._sections = [
-            [(sec, self._search_terms(sec)) for sec in self._tabs.widget(i).findChildren(SettingsSection)]
-            for i in range(self._tabs.count())
-        ]
+        self._index_sections()
         self.search.textChanged.connect(self._filter_sections)
         # 回车只处理搜索，不触发打开文件、清除或关闭。
         for button in self.findChildren(QtWidgets.QPushButton):
@@ -989,12 +1038,40 @@ class SettingsDialog(QtWidgets.QDialog):
         self._layout_navigation()
         self._update_context()
 
+    def _bind(self, setter, *sources):
+        """保留静态文案的源键。换语言只重放这些赋值，不读取或改写用户输入。"""
+        self._text_bindings.append((setter, sources))
+        setter(*map(tr, sources))
+
+    def _text(self, widget, *sources):
+        self._bind(widget.setText, *sources)
+        return widget
+
+    def _bind_placeholder(self, edit, source):
+        self._bind(edit.setPlaceholderText, source)
+        self._bind(edit.setAccessibleName, source)
+
     def _add_page(self, page, key, title, short, hint):
         page.setObjectName(key)
-        index = self._tabs.addTab(page, tr(title))
-        bar = self._tabs.tabBar()
-        bar.setTabData(index, (key, tr(short), tr(hint)))
-        bar.setAccessibleTabName(index, tr(title))
+        index = self._tabs.addTab(page, "")
+
+        def set_labels(name, compact, description):
+            self._tabs.setTabText(index, name)
+            bar = self._tabs.tabBar()
+            bar.setTabData(index, (key, compact, description))
+            bar.setAccessibleTabName(index, name)
+
+        self._bind(set_labels, title, short, hint)
+
+    def _index_sections(self):
+        self._sections = [
+            [(sec, self._search_terms(sec)) for sec in self._tabs.widget(i).findChildren(SettingsSection)]
+            for i in range(self._tabs.count())
+        ]
+        self._proxy_terms = " ".join([
+            self.cf_proxy_toggle.text(), self.cf_proxy_url.placeholderText(),
+            self.cf_proxy_token.placeholderText(), *(b.text() for b in self._proxy_buttons)
+        ]).casefold()
 
     def _update_context(self):
         if self._search_origin is None:
@@ -1098,7 +1175,7 @@ class SettingsDialog(QtWidgets.QDialog):
         detail_hits = set()
         button_words = [w for w in words if w not in (tr("按钮").casefold(), tr("按钮布局").casefold())]
         button_keys = {key for key, label in self._btn_labels.items()
-                       if button_words and all(w in label.casefold() for w in button_words)}
+                       if button_words and all(w in tr(label).casefold() for w in button_words)}
         for i, sections in enumerate(self._sections):
             score, matches = self._match_page(i, sections, words, button_keys)
             if matches:
@@ -1289,6 +1366,8 @@ class SettingsDialog(QtWidgets.QDialog):
                 fn = getattr(w, "set_theme", None)
                 if callable(fn):
                     fn(th)
+        for label in self.findChildren(DataLabel):
+            label.set_theme(th)
         # make_row 生成的左标签是裸 QLabel，颜色写在自己的样式表里
         fg = th.get("fg") or "#000000"
         for lab in self.findChildren(QtWidgets.QLabel):
@@ -1339,18 +1418,29 @@ class SettingsDialog(QtWidgets.QDialog):
         return scroll, lay
 
     def _add_section(self, lay, title, *, note="", cache=True):
-        sec = SettingsSection(tr(title), self._theme, tr(note) if note else "")
+        sec = SettingsSection("", self._theme, note)
+        self._bind(sec.head.setText, title)
+        if sec.note is not None:
+            self._bind(sec.note.setText, note)
         if cache:  # 按钮树有自己的行缓存，不叠加第二层快照。
             _SectionCache(sec)
         lay.insertWidget(lay.count() - 1, sec)
         return sec
 
     def _row(self, sec, title, widget, *, stretch=False):
-        row, _ = make_row(tr(title), widget, self._theme, stretch=stretch)
+        own_name = bool(widget.accessibleName())
+        row, label = make_row("", widget, self._theme, stretch=stretch)
+
+        def set_title(text):
+            label.setText(text.rstrip("：:"))
+            if not own_name:
+                widget.setAccessibleName(label.text())
+
+        self._bind(set_title, title)
         return sec.add(row)
 
     def _switch(self, sec, title, desc, key, default=False, spacing=0, after=None):
-        sw = SettingsSwitch(self._theme, tr(title), tr(desc) if desc else "")
+        sw = self._text(SettingsSwitch(self._theme, ""), title, desc)
         sw.setChecked(bool(self._cfg.get(key, default)))
         sec.add(sw, spacing)
         # 只在用户操作时保存，初始化或程序同步状态不触发配置写回。
@@ -1396,12 +1486,24 @@ class SettingsDialog(QtWidgets.QDialog):
             self._applying = False
 
     # ---------- 主窗口背景图 ----------
+    def _sync_bg_name(self):
+        from ui.qt_main import backdrop
+        selection = self._cfg.get("main_bg_image")
+        if selection is None:
+            selection = backdrop.current_selection()
+        if selection == backdrop.BUILTIN_VIDEO:
+            name = tr("示例视频")
+        else:
+            name = Path(str(selection)).name if selection else tr("未设置（用纯色底）")
+        self.bg_name.show_name(name)
+        return bool(selection)
+
     def _sync_bg_row(self):
-        from ui.qt_main import backdrop as _backdrop
-        # 配置里有就用配置的;没有就问一下 backdrop(图可能是别处/上次装的)
-        path = str(self._cfg.get("main_bg_image") or _backdrop.current_path() or "")
-        self.bg_name.show_name(Path(path).name if path else tr("未设置（用纯色底）"))
-        self.bg_clear_btn.setEnabled(bool(path))
+        has_bg = self._sync_bg_name()
+        if not has_bg and self.focusWidget() is self.bg_clear_btn:
+            # 禁用前把焦点留在同一行，避免滚动区跟着焦点跳到下一张卡。
+            self.bg_pick_btn.setFocus()
+        self.bg_clear_btn.setEnabled(has_bg)
         if not hasattr(self, "bg_off_x"):
             return
         off = self._cfg.get("main_bg_offset") or [0, 0]
@@ -1412,10 +1514,10 @@ class SettingsDialog(QtWidgets.QDialog):
         self.bg_off_x.setValue(x)      # SliderRow.setValue 默认不回调,不会把配置又写一遍
         self.bg_off_y.setValue(y)
         for sl in (self.bg_off_x, self.bg_off_y):
-            sl.setEnabled(bool(path))
-        self.bg_center_btn.setEnabled(bool(path))
-        for widget in (self.bg_center_btn, self.bg_clear_btn, self._x_row, self._y_row, self._bg_hint):
-            widget.setVisible(bool(path))
+            sl.setEnabled(has_bg)
+        self.bg_center_btn.setEnabled(has_bg)
+        self._set_section_details(self._bg_section, has_bg, self.bg_center_btn, self.bg_clear_btn,
+                                  self._x_row, self._y_row, self._bg_hint)
 
     def _on_bg_offset(self, _v=0):
         """滑杆松手才走到这里:写配置 + 立刻挪图,不用重启。"""
@@ -1441,7 +1543,8 @@ class SettingsDialog(QtWidgets.QDialog):
     def _set_background(self, path):
         """换背景(静态图/动图/视频):写配置 + 已装上的背景立刻换(不重启)。"""
         from ui.qt_main import backdrop as _backdrop
-        path = str(path or "")
+        selection = str(path or "")
+        path = _backdrop.resolve_path(selection)
         if path and not _backdrop.can_load(path):
             # 文件选择框收图片与视频,但文件损坏、扩展名标错、或者当前 Qt 构建
             # 缺对应格式/多媒体插件时都读不出来。不拦的话配置照写、界面照显示
@@ -1451,17 +1554,19 @@ class SettingsDialog(QtWidgets.QDialog):
             if callable(toast):
                 if _backdrop.is_video_path(path) and not _backdrop.has_multimedia():
                     toast(tr("当前环境缺少视频解码组件，无法加载动态视频背景"), "warn")
+                elif selection == _backdrop.BUILTIN_VIDEO:
+                    toast(tr("内置示例视频无法读取，请检查程序文件。"), "warn")
                 elif _backdrop.is_video_path(path):
                     toast(tr("这个视频读不出来，换一个试试"), "warn")
                 else:
                     toast(tr("这张图读不出来，换一张试试"), "warn")
             return
-        self._cfg["main_bg_image"] = path          # 本窗 OK 时会整份写回,这里要同步
-        _backdrop.apply_to_all(path)
+        self._cfg["main_bg_image"] = selection
+        _backdrop.apply_to_all(selection)
         self._sync_bg_row()
 
     def _muted(self, sec, text, spacing=0):
-        lab = MutedLabel(text, self._theme)
+        lab = self._text(MutedLabel(theme=self._theme), text)
         sec.add(lab, spacing)
         return lab
 
@@ -1504,6 +1609,15 @@ class SettingsDialog(QtWidgets.QDialog):
         if page is not None and page.isVisible():
             self._page_slide.play(page)
 
+    def _segment(self, choices, value):
+        control = SegmentedControl(choices, value, self._theme)
+
+        def set_labels(*labels):
+            control.setLabels([text[:1].upper() + text[1:] for text in labels])
+
+        self._bind(set_labels, *(choice[0] for choice in choices))
+        return control
+
     def _build_look_tab(self):
         page, lay = self._page()
         sec = self._add_section(lay, "主题与语言")
@@ -1514,34 +1628,36 @@ class SettingsDialog(QtWidgets.QDialog):
         self.accent_picker.changed.connect(lambda color: self._live({"theme_accent": color}))
         self._row(sec, "主题色：", self.accent_picker)
 
-        self.lang_seg = SegmentedControl(
-            [(tr("中文"), "zh", "cn"), ("English", "en", "us")],
-            i18n.language(), self._theme)
+        self.lang_seg = self._segment([("中文", "zh", "cn"), ("English", "en", "us")], i18n.language())
         self.lang_seg.valueChanged.connect(lambda v: self._change_language(v))
         self._row(sec, "界面语言：", self.lang_seg)
 
-        sec = self._add_section(lay, "背景与取景")
-        # 主窗口背景图:键 main_bg_image。
-        # 选完立刻换图,不用重启。
+        self._bg_section = sec = self._add_section(lay, "背景与取景")
+        from ui.qt_main.backdrop import BUILTIN_VIDEO
         bg_row = QtWidgets.QWidget()
         bgl = QtWidgets.QHBoxLayout(bg_row)
         bgl.setContentsMargins(0, 0, 0, 0)
         bgl.setSpacing(8)
-        self.bg_pick_btn = QtWidgets.QPushButton(tr("选择文件…"))
-        self.bg_pick_btn.setToolTip(tr(
-            "支持 PNG、JPG、GIF、WebP 图片和 MP4、WebM、MOV 等视频。弹窗沿用主窗口取景，图片模糊显示，视频和动图取一帧模糊显示。"))
+        self.bg_pick_btn = self._text(QtWidgets.QPushButton(), "选择文件…")
+        self._bind(self.bg_pick_btn.setToolTip,
+                   "支持 PNG、JPG、GIF、WebP 图片和 MP4、WebM、MOV 等视频。弹窗沿用主窗口取景，图片模糊显示，视频和动图取一帧模糊显示。")
         set_button_kind(self.bg_pick_btn, "neutral")
         self.bg_pick_btn.setProperty("mainAction", True)
         self.bg_pick_btn.clicked.connect(self._pick_background)
-        self.bg_clear_btn = QtWidgets.QPushButton(tr("清除"))
+        self.bg_sample_btn = self._text(QtWidgets.QPushButton(), "内置示例")
+        self._bind(self.bg_sample_btn.setToolTip, "使用随程序提供的示例视频作为背景")
+        set_button_kind(self.bg_sample_btn, "neutral")
+        self.bg_sample_btn.clicked.connect(lambda: self._set_background(BUILTIN_VIDEO))
+        self.bg_clear_btn = self._text(QtWidgets.QPushButton(), "清除")
         set_button_kind(self.bg_clear_btn, "neutral")
         self.bg_clear_btn.clicked.connect(lambda: self._set_background(""))
-        self.bg_center_btn = QtWidgets.QPushButton(tr("居中"))
+        self.bg_center_btn = self._text(QtWidgets.QPushButton(), "居中")
         set_button_kind(self.bg_center_btn, "neutral")
         self.bg_center_btn.clicked.connect(self._center_bg)
         self.bg_name = _BackgroundName(self._theme)
         bgl.addWidget(self.bg_name, 1)
         bgl.addWidget(self.bg_pick_btn)
+        bgl.addWidget(self.bg_sample_btn)
         bgl.addWidget(self.bg_center_btn)
         bgl.addWidget(self.bg_clear_btn)
         self._row(sec, "图片或视频", bg_row, stretch=True)
@@ -1559,17 +1675,16 @@ class SettingsDialog(QtWidgets.QDialog):
         self.bg_off_y = SliderRow(-100, 100, off_y, self._theme, width_hint=300)
         self.bg_off_y.valueChanged.connect(self._on_bg_offset)
         self._y_row = self._row(sec, "垂直取景：", self.bg_off_y, stretch=True)
-        self._bg_hint = self._muted(sec, tr("0 = 居中；负值取左/上，正值取右/下（松手生效）"))
+        self._bg_hint = self._muted(sec, "0 = 居中；负值取左/上，正值取右/下（松手生效）")
         self._sync_bg_row()
 
         sec = self._add_section(lay, "渲染性能", note="重启后生效")
-        self.gpu_seg = SegmentedControl(
-            [(tr("自动"), "auto"), (tr("优先 GPU"), "on"), (tr("关闭").capitalize(), "off")],
-            normalize_ui_gpu(self._cfg.get("ui_gpu")), self._theme)
-        self.gpu_seg.setAccessibleName(tr("GPU 加速"))
+        self.gpu_seg = self._segment(
+            [("自动", "auto"), ("优先 GPU", "on"), ("关闭", "off")],
+            normalize_ui_gpu(self._cfg.get("ui_gpu")))
         self.gpu_seg.valueChanged.connect(lambda v: self._live({"ui_gpu": v}))
         self._row(sec, "GPU 加速", self.gpu_seg)
-        self._muted(sec, tr("自动加速地图、视频和卡片。优先 GPU 还会加速日志和切换动画。"))
+        self._muted(sec, "自动加速地图、视频和卡片。优先 GPU 还会加速日志和切换动画。")
         self._add_page(page, "look", "外观与显示", "外观", "主题、背景、语言")
 
     def _build_input_tab(self):
@@ -1578,22 +1693,22 @@ class SettingsDialog(QtWidgets.QDialog):
         self.scroll_stepper = StepperRow(1, 5, self._scroll_speed_value(), self._theme)
         self.scroll_stepper.valueChanged.connect(lambda v: self._live({"scroll_speed": v}))
         self._row(sec, "平滑滚动速度", self.scroll_stepper)
-        self.scroll_stepper.setToolTip(tr("平滑滚动速度（1 最慢，5 最快，3 为默认值）"))
+        self._bind(self.scroll_stepper.setToolTip, "平滑滚动速度（1 最慢，5 最快，3 为默认值）")
         self.blank_exit_switch = self._switch(
             sec, "点空白处取消清单文本框焦点", "只移开输入焦点，编辑开关保持不变。", "blank_exit_edit", True)
 
         sec = self._add_section(lay, "按钮反馈")
-        self.feel_seg = SegmentedControl(
-            [(tr("干脆"), "crisp"), (tr("标准"), "standard"), (tr("沉"), "heavy")],
-            str(self._cfg.get("start_btn_feel", "standard") or "standard"), self._theme)
+        self.feel_seg = self._segment(
+            [("干脆", "crisp"), ("标准", "standard"), ("沉", "heavy")],
+            str(self._cfg.get("start_btn_feel", "standard") or "standard"))
         self.feel_seg.valueChanged.connect(lambda v: self._live({"start_btn_feel": v}))
         self._row(sec, "开始迁移按钮手感：", self.feel_seg)
         # 音效：开关 + 试听同一行
-        self.sfx_test_btn = icons.IconButton(tr("▶ 试听"))
+        self.sfx_test_btn = self._text(icons.IconButton(), "▶ 试听")
         set_button_kind(self.sfx_test_btn, "neutral")
         self.sfx_test_btn.clicked.connect(self._test_sfx)
-        self.sfx_switch = SettingsSwitch(self._theme, tr("按钮音效"), tr("鼠标悬停或按下按钮时播放。"),
-                                         action=self.sfx_test_btn)
+        self.sfx_switch = self._text(SettingsSwitch(self._theme, "", action=self.sfx_test_btn),
+                                     "按钮音效", "鼠标悬停或按下按钮时播放。")
         self.sfx_switch.setChecked(bool(self._cfg.get("sfx_on", False)))
         self.sfx_switch.toggle = self._wrap_toggle(self.sfx_switch, "sfx_on")
         sec.add(self.sfx_switch)
@@ -1614,13 +1729,15 @@ class SettingsDialog(QtWidgets.QDialog):
         self.countdown_slider = SliderRow(1, 10, cd, self._theme)
         self.countdown_slider.valueChanged.connect(lambda v: self._live({"start_countdown": v}))
         self._row(sec, "倒计时（秒）", self.countdown_slider, stretch=True)
-        self._muted(sec, tr("倒计时期间再次点击「开始迁移」可取消。"))
+        self._muted(sec, "倒计时期间再次点击「开始迁移」可取消。")
         # 这是只读的本次迁移范围，不再让它单独占据一张卡片。
-        self.extra_status_label = MutedLabel(self._extra_status_from_parent(), self._theme)
-        self.extra_status_label.setTextFormat(QtCore.Qt.PlainText)
+        self.extra_status_label = DataLabel(theme=self._theme)
+        self.extra_status_label.setWordWrap(True)
         self.extra_status_label.setContentsMargins(0, 0, 0, 0)
         self.extra_status_label.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
-        self.extra_status_label.setToolTip(self.extra_status_label.text())
+        # 与主窗口的目录提示一样，切换语言时只重排文字，不再访问源目录。
+        self._extra_status = self._extra_status_from_parent()
+        self._update_extra_status()
         self._row(sec, "其它文件", self.extra_status_label, stretch=True)
 
         sec = self._add_section(lay, "模组文件名")
@@ -1632,7 +1749,7 @@ class SettingsDialog(QtWidgets.QDialog):
             str(self._cfg.get("rename_marker", "★") or "★"), self._theme, height=28, min_seg_w=44)
         self.marker_seg.valueChanged.connect(self._on_marker_changed)
         self._row(sec, "标记：", self.marker_seg)
-        self.marker_preview = MutedLabel("", self._theme)
+        self.marker_preview = _DataHint(self._theme)
         sec.add(self.marker_preview)
         self._refresh_marker_preview()
 
@@ -1645,19 +1762,19 @@ class SettingsDialog(QtWidgets.QDialog):
                                         hl_val, self._theme)
         self.history_slider.valueChanged.connect(lambda v: self._live({"history_limit": v}))
         self._row(sec, "保留记录（份）", self.history_slider, stretch=True)
-        self.history_slider.setToolTip(tr("迁移历史保留份数（1–15，超出后删除最旧记录）"))
+        self._bind(self.history_slider.setToolTip, "迁移历史保留份数（1–15，超出后删除最旧记录）")
 
         self._rollback_section = sec = self._add_section(lay, "回滚范围")
         panel = QtWidgets.QWidget()
         checks = QtWidgets.QVBoxLayout(panel)
         checks.setContentsMargins(0, 0, 0, 0)
         checks.setSpacing(5)
-        self.rollback_toggle = self._disclosure(panel, tr("回滚范围"))
+        self.rollback_toggle = self._disclosure(sec, panel, "回滚范围")
         sec.header.addWidget(self.rollback_toggle)
         sec.add(panel)
-        rollback_items = (("mods", tr("模组（mods/）")), ("config", tr("配置（config/）")),
-                          ("saves", tr("存档（saves/）")), ("files", tr("根目录文件（options.txt 等）")),
-                          ("extras", tr("「其它文件」清单里的条目")))
+        rollback_items = (("mods", "模组（mods/）"), ("config", "配置（config/）"),
+                          ("saves", "存档（saves/）"), ("files", "根目录文件（options.txt 等）"),
+                          ("extras", "「其它文件」清单里的条目"))
         saved = self._cfg.get("rollback_parts")
         if isinstance(saved, (list, tuple)) and saved:
             saved = {key for key in self._ROLLBACK_ORDER if key in saved} or {"mods"}
@@ -1665,12 +1782,12 @@ class SettingsDialog(QtWidgets.QDialog):
             saved = set(self._ROLLBACK_ORDER)
         self._rollback_switches = {}
         for key, text in rollback_items:
-            sw = SettingsSwitch(self._theme, text)
+            sw = self._text(SettingsSwitch(self._theme, ""), text)
             sw.setChecked(key in saved)
             sw.toggle = self._wrap_rollback_toggle(sw, key)
             checks.addWidget(sw)
             self._rollback_switches[key] = sw
-        checks.addWidget(MutedLabel(tr("至少保留一项。回滚时勾选「记住我的选择」可更新默认范围。"), self._theme))
+        checks.addWidget(self._text(MutedLabel(theme=self._theme), "至少保留一项。回滚时勾选「记住我的选择」可更新默认范围。"))
         self._update_rollback_count()
 
         self._add_page(page, "migrate", "迁移与回滚", "迁移", "确认、标记、历史")
@@ -1678,8 +1795,7 @@ class SettingsDialog(QtWidgets.QDialog):
     def _connection_input(self, placeholder, *, secret=False):
         edit = RoundedLineEdit(theme=self._theme, radius=10, pad_x=12)
         edit.set_corner_bg(section_color(self._theme).name())
-        edit.setPlaceholderText(placeholder)
-        edit.setAccessibleName(placeholder)
+        self._bind_placeholder(edit, placeholder)
         edit.setStyleSheet('QLineEdit[roundedEdit="true"] {background:transparent; border:none;'
                            ' padding:0; min-height:32px; max-height:32px;}')
         if secret:
@@ -1692,9 +1808,9 @@ class SettingsDialog(QtWidgets.QDialog):
         self.match_switch = self._switch(
             sec, "在后台匹配联网模组详情", "匹配成功后，右键打开联网详情，双击查看本地信息。",
             "card_matching", True)
-        sec.add(MutedLabel(tr(
+        self._muted(sec,
             "打开卡片视图时向 Modrinth 发送文件摘要。未匹配时，如已配置 CurseForge，再查询文件指纹。"
-            "不上传文件内容或路径。关闭后仍可手动联网搜索。"), self._theme))
+            "不上传文件内容或路径。关闭后仍可手动联网搜索。")
 
         self.tags_switch = self._switch(
             sec, "联网获取模组分类", "从 Modrinth 获取分类并缓存，离线时按关键词推测。",
@@ -1706,12 +1822,12 @@ class SettingsDialog(QtWidgets.QDialog):
         key_row = QtWidgets.QWidget()
         kl = QtWidgets.QHBoxLayout(key_row)
         kl.setContentsMargins(6, 0, 6, 0)
-        self.cf_key_edit = self._connection_input(tr("CurseForge API Key（可选）"), secret=True)
+        self.cf_key_edit = self._connection_input("CurseForge API Key（可选）", secret=True)
         self.cf_key_edit.setClearButtonEnabled(True)
         kl.addWidget(self.cf_key_edit, 1)
-        self.cf_save_btn = QtWidgets.QPushButton(tr("保存"))
-        self.cf_test_btn = QtWidgets.QPushButton(tr("测试"))
-        self.cf_clear_btn = QtWidgets.QPushButton(tr("清除"))
+        self.cf_save_btn = self._text(QtWidgets.QPushButton(), "保存")
+        self.cf_test_btn = self._text(QtWidgets.QPushButton(), "测试")
+        self.cf_clear_btn = self._text(QtWidgets.QPushButton(), "清除")
         set_button_kind(self.cf_save_btn, "add")
         set_button_kind(self.cf_test_btn, "neutral")
         set_button_kind(self.cf_clear_btn, "danger")
@@ -1722,13 +1838,12 @@ class SettingsDialog(QtWidgets.QDialog):
         self.cf_test_btn.clicked.connect(self._test_cf_key)
         self.cf_clear_btn.clicked.connect(self._clear_cf_key)
         tags.add(key_row)
-        self.cf_status_label = MutedLabel("", self._theme)
+        self.cf_status_label = _ConnectionStatus("", self._theme)
         tags.add(self.cf_status_label)
         self._cf_testing = False
         self._cf_test_done.connect(self._on_cf_test_done)
         self._update_cf_status()
-        self._muted(tags, tr("连接顺序：自定义中转、个人 Key、内置中转。"))
-        self.cf_status_label.setToolTip(trp("密钥和中转配置单独保存在 {0}。", secrets.where_text()))
+        self._muted(tags, "连接顺序：自定义中转、个人 Key、内置中转。")
         self._add_cf_proxy_editor(tags)
 
         self._float_section = sec = self._add_section(lay, "模组平台延迟浮标")
@@ -1739,10 +1854,10 @@ class SettingsDialog(QtWidgets.QDialog):
             fs = max(40, min(96, int(self._cfg.get("net_float_size", 56))))
         except Exception:
             fs = 56
-        sizes = [(tr("小"), "44"), (tr("中"), "56"), (tr("大"), "72")]
+        sizes = [("小", "44"), ("中", "56"), ("大", "72")]
         if fs not in (44, 56, 72):   # 旧版可填其它尺寸，不能把已有的值显示成“小”。
             sizes.append((f"{fs} px", str(fs)))
-        self.float_size_seg = SegmentedControl(sizes, str(fs), self._theme)
+        self.float_size_seg = self._segment(sizes, str(fs))
         self.float_size_seg.valueChanged.connect(
             lambda v: self._live({"net_float_size": int(v)}))
         self._float_size = self._row(sec, "延迟浮标大小：", self.float_size_seg)
@@ -1755,18 +1870,18 @@ class SettingsDialog(QtWidgets.QDialog):
 
     def _show_float_options(self, enabled):
         # 搜索期间露出命中的子选项，不需要实际开启桌面浮标。
-        for widget in (self._float_size, self.float_shadow_switch, self.float_dock_switch):
-            widget.setVisible(enabled or self._search_float)
+        self._set_section_details(self._float_section, enabled or self._search_float,
+                                  self._float_size, self.float_shadow_switch, self.float_dock_switch)
 
     def _build_links_tab(self):
         page, lay = self._page()
         cfg_row = QtWidgets.QWidget()
         cl = QtWidgets.QHBoxLayout(cfg_row)
         cl.setContentsMargins(6, 0, 6, 0)
-        self.open_cfg_btn = icons.IconButton(tr("📝 打开配置文件"))
+        self.open_cfg_btn = self._text(icons.IconButton(), "📝 打开配置文件")
         set_button_kind(self.open_cfg_btn, "neutral")
         self.open_cfg_btn.clicked.connect(self.open_config_file)
-        cl.addWidget(MutedLabel(tr("手动编辑配置文件后，请重启程序。"), self._theme), 1)
+        cl.addWidget(self._text(MutedLabel(theme=self._theme), "手动编辑配置文件后，请重启程序。"), 1)
         cl.addWidget(self.open_cfg_btn)
 
         self._add_section(lay, "本地配置").add(cfg_row)
@@ -1782,7 +1897,8 @@ class SettingsDialog(QtWidgets.QDialog):
                                  font_pt=9.0, bold=True, colors=colors)
             # GradientButton 默认按物理像素定高。此处按逻辑高度布局，避免高 DPI 下压到文字。
             btn.setFixedHeight(40)
-            btn.setAccessibleName(btn.text())
+            self._bind(btn.setText, label)
+            self._bind(btn.setAccessibleName, label)
             btn.set_corner_bg(section_color(self._theme).name())
             btn.setToolTip(url)
             btn.clicked.connect(lambda _=False, u=url: self.open_link(u))
@@ -1795,8 +1911,22 @@ class SettingsDialog(QtWidgets.QDialog):
         ll.setColumnStretch(0, 1)
         ll.setColumnStretch(1, 1)
         links.add(link_row)
-        self._muted(links, tr("模组资料可查阅 MC 百科，问题和建议可在 GitHub 上反馈。"))
+        self._muted(links, "模组资料可查阅 MC 百科，问题和建议可在 GitHub 上反馈。")
         self._add_page(page, "links", "配置与链接", "链接", "本地文件、常用站点")
+
+    def _set_section_details(self, section, visible, *widgets):
+        for widget in widgets:
+            widget.setVisible(visible)
+        if self._building or not section.isVisible():
+            return
+        # 按钮松开时可能立即重绘。先从内到外完成布局，否则旧高度会把
+        # 剩余控件撑开一帧，滚动区随后缩短时它们又跳回原处。
+        page = self._tabs.currentWidget()
+        page.stop_scroll()
+        self._page_slide.cancel()
+        section.layout().activate()
+        page.widget().layout().activate()
+        QtCore.QCoreApplication.sendPostedEvents(page.viewport(), QtCore.QEvent.LayoutRequest)
 
     def _reveal_on_expand(self, panel):
         # 只连接用户操作，不响应程序同步；等布局更新后再滚动。
@@ -1809,11 +1939,11 @@ class SettingsDialog(QtWidgets.QDialog):
         if panel.isVisible():
             QtCore.QTimer.singleShot(0, panel, reveal)
 
-    def _disclosure(self, panel, title):
+    def _disclosure(self, section, panel, title):
         toggle = QtWidgets.QToolButton()
         toggle.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
-        toggle.setAccessibleName(title)
-        toggle.setText(title)
+        self._bind(toggle.setAccessibleName, title)
+        self._bind(toggle.setText, title)
         toggle.setProperty("disclosure", True)
         toggle.setCursor(QtCore.Qt.PointingHandCursor)
         toggle.setFocusPolicy(QtCore.Qt.StrongFocus)
@@ -1821,7 +1951,7 @@ class SettingsDialog(QtWidgets.QDialog):
 
         def show_panel(on):
             toggle.setArrowType(QtCore.Qt.DownArrow if on else QtCore.Qt.RightArrow)
-            panel.setVisible(on)
+            self._set_section_details(section, on, panel)
 
         toggle.toggled.connect(show_panel)
         toggle.clicked.connect(lambda on: on and self._reveal_on_expand(panel))
@@ -1830,34 +1960,37 @@ class SettingsDialog(QtWidgets.QDialog):
 
     def _add_cf_proxy_editor(self, tags):
         panel = QtWidgets.QWidget()
-        self.cf_proxy_toggle = self._disclosure(panel, tr("自定义中转"))
+        self.cf_proxy_toggle = self._disclosure(tags, panel, "自定义中转")
         head = QtWidgets.QHBoxLayout()
         head.setContentsMargins(6, 0, 6, 0)
         head.addWidget(self.cf_proxy_toggle)
         head.addStretch()
+        self.cf_open_btn = self._text(icons.IconButton(), "📝 打开密钥文件")
+        self.cf_open_btn.setAutoDefault(False)
+        set_button_kind(self.cf_open_btn, "neutral")
+        self._bind(self.cf_open_btn.setToolTip, "用系统默认应用打开。文件可能包含明文密钥，请勿分享。")
+        self.cf_open_btn.clicked.connect(self._open_cf_secret_file)
+        head.addWidget(self.cf_open_btn)
         tags.add_layout(head)
         layout = QtWidgets.QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(MutedLabel(tr(
-            "仅使用可信中转。中转可看到搜索词、项目编号和单个文件指纹。保存后留空个人 Key 输入框，点上方「测试」验证当前连接。"),
-            self._theme))
-        self.cf_proxy_url = self._connection_input(tr("中转地址（HTTPS）"))
-        self.cf_proxy_token = self._connection_input(tr("中转令牌（APP_TOKEN）"), secret=True)
+        layout.addWidget(self._text(MutedLabel(theme=self._theme),
+            "仅使用可信中转。中转可看到搜索词、项目编号和单个文件指纹。保存后留空个人 Key 输入框，点上方「测试」验证当前连接。"))
+        self.cf_proxy_url = self._connection_input("中转地址（HTTPS）")
+        self.cf_proxy_token = self._connection_input("中转令牌（APP_TOKEN）", secret=True)
         layout.addWidget(self.cf_proxy_url)
         layout.addWidget(self.cf_proxy_token)
         buttons = QtWidgets.QHBoxLayout()
-        proxy_terms = [self.cf_proxy_toggle.text(), self.cf_proxy_url.placeholderText(),
-                       self.cf_proxy_token.placeholderText()]
-        for clear, label in ((False, tr("保存中转")), (True, tr("清除中转"))):
-            proxy_terms.append(label)
-            button = QtWidgets.QPushButton(label)
+        self._proxy_buttons = []
+        for clear, label in ((False, "保存中转"), (True, "清除中转")):
+            button = self._text(QtWidgets.QPushButton(), label)
+            self._proxy_buttons.append(button)
             button.setAutoDefault(False)
             set_button_kind(button, "danger" if clear else "add")
             button.clicked.connect(lambda checked=False, remove=clear: self._edit_cf_proxy(remove))
             buttons.addWidget(button)
         buttons.addStretch()
         layout.addLayout(buttons)
-        self._proxy_terms = " ".join(proxy_terms).casefold()
         tags.add(panel)
 
     def _edit_cf_proxy(self, clear=False):
@@ -1866,7 +1999,7 @@ class SettingsDialog(QtWidgets.QDialog):
         if ok:
             self.cf_proxy_url.clear()
             self.cf_proxy_token.clear()
-        self._cf_toast(msg, "ok" if ok else "warn")
+        self._toast(msg, "ok" if ok else "warn")
         self._update_cf_status()
 
     def _scroll_speed_value(self):
@@ -1931,8 +2064,9 @@ class SettingsDialog(QtWidgets.QDialog):
             self._btn_order[gkey] = saved + rest
 
         self.btn_tree = _BtnTree()
-        self.btn_tree.setAccessibleName(tr("界面按钮"))
-        self.btn_tree.setAccessibleDescription(tr("开关控制显示，箭头调整组内顺序。也可以按空格切换，Alt + ↑ / ↓ 移动。"))
+        help_text = "开关控制显示，箭头调整组内顺序。也可以按空格切换，Alt + ↑ / ↓ 移动。"
+        self._bind(self.btn_tree.setAccessibleName, "界面按钮")
+        self._bind(self.btn_tree.setAccessibleDescription, help_text)
         self.btn_tree.set_theme(self._theme)
         self.btn_tree.toggleRequested.connect(self._toggle_btn_visible)
         self.btn_tree.moveRequested.connect(self._move_btn)
@@ -1942,7 +2076,7 @@ class SettingsDialog(QtWidgets.QDialog):
         sec.body.setStretch(0, 1)
 
         bar = QtWidgets.QHBoxLayout()
-        self.btn_summary = MutedLabel("", self._theme)
+        self.btn_summary = DataLabel(theme=self._theme)
         self.btn_summary.setWordWrap(False)
         bar.addWidget(self.btn_summary)
         bar.addStretch()
@@ -1950,13 +2084,13 @@ class SettingsDialog(QtWidgets.QDialog):
         self.btn_fold.clicked.connect(self._fold_btn_groups)
         self.btn_tree.itemExpanded.connect(self._sync_fold_button)
         self.btn_tree.itemCollapsed.connect(self._sync_fold_button)
-        reset = QtWidgets.QPushButton(tr("恢复默认"))
+        reset = self._text(QtWidgets.QPushButton(), "恢复默认")
         reset.clicked.connect(self._reset_btns)
         for button in (self.btn_fold, reset):
             set_button_kind(button, "neutral")
             bar.addWidget(button)
         sec.add_layout(bar)
-        sec.add(MutedLabel(self.btn_tree.accessibleDescription(), self._theme))
+        self._muted(sec, help_text)
         self._fill_btn_tree(hidden)
         self._add_page(page, "buttons", "按钮布局", "按钮", "显示、隐藏、排序")
 
@@ -1986,9 +2120,9 @@ class SettingsDialog(QtWidgets.QDialog):
         collapsed = {i for i in range(tree.topLevelItemCount()) if not tree.topLevelItem(i).isExpanded()}
         tree.clear()
         for i, (gkey, glabel) in enumerate(self._btn_groups):
-            top = QtWidgets.QTreeWidgetItem(tree, [glabel, ""])
+            top = QtWidgets.QTreeWidgetItem(tree, [tr(glabel), ""])
             for key in self._btn_order.get(gkey, []):
-                label = self._btn_labels.get(key, key)
+                label = tr(self._btn_labels.get(key, key))
                 item = QtWidgets.QTreeWidgetItem(top, [label, ""])
                 item.setData(0, QtCore.Qt.UserRole, (gkey, key))
                 item.setData(0, _ROLE_LOCKED, key in self._btn_locked)
@@ -2091,9 +2225,9 @@ class SettingsDialog(QtWidgets.QDialog):
 
         sec = self._add_section(lay, "关闭窗口时")
         self.close_cards = OptionCards(
-            [("tray", tr("最小化到托盘"), tr("后台继续运行")),
-             ("exit", tr("直接退出程序"), tr("结束整个程序")),
-             ("ask", tr("每次问我"), tr("每次选择关闭方式"))],
+            [("tray", "最小化到托盘", "后台继续运行"),
+             ("exit", "直接退出程序", "结束整个程序"),
+             ("ask", "每次问我", "每次选择关闭方式")],
             str(self._cfg.get("close_action", "ask") or "ask"), self._theme)
         self.close_cards.valueChanged.connect(lambda v: self._live({"close_action": v}))
         sec.add(self.close_cards)
@@ -2152,62 +2286,71 @@ class SettingsDialog(QtWidgets.QDialog):
     def _values_full(self):
         return self.values()
 
-    # ================= 语言 / 配置 / 链接（业务逻辑沿用原实现） =================
+    # ================= 语言 / 配置 / 链接 =================
     def _change_language(self, lang):
-        if lang == i18n.language():
+        if lang not in (i18n.ZH, i18n.EN) or lang == i18n.language():
             return
-        name = tr("中文") if lang == "zh" else "English"
-        box = QtWidgets.QMessageBox(self)
-        box.setIcon(QtWidgets.QMessageBox.Question)
-        box.setWindowTitle(tr("切换界面语言"))
-        box.setText(trp("改成「{0}」后需要重启程序才会生效。现在重启吗？", name))
-        restart = box.addButton(tr("现在重启"), QtWidgets.QMessageBox.AcceptRole)
-        later = box.addButton(tr("稍后再说"), QtWidgets.QMessageBox.RejectRole)
-        box.setDefaultButton(later)
-        box.exec()
-        if box.clickedButton() is not restart:
-            # 还原分段条,什么都不写
-            if hasattr(self, "lang_seg"):
-                self.lang_seg.setValue(i18n.language())
-            return
-        try:
-            # 只写 language 这一个键。原先写的是 `dict(self._cfg)` 整份回写，
-            # 而 _cfg 是设置窗打开时从主窗口 config（启动时的磁盘快照）拷来的
-            # 副本 —— 用户在程序运行期间手改过的配置会被整份盖回去，
-            # 正是主窗口 save_config 已经修掉的那个坑。
-            self._cfg["language"] = lang
-            from utils.config import save_raw_config
-            save_raw_config({"language": lang})
-        except Exception:
-            pass
-        # 记下目标语言、写进配置，**界面保持原样**（当场翻会看到"哗"地变色），
-        # 提示一句再重启。没有重启入口时别谎称"正在重启"。
-        if self._restart_callable() is None:
-            self._restart_app()
-            return
-        toast = getattr(self._parent_win, "toast", None)
-        if callable(toast):
-            toast(trp("🌐 界面语言已改成「{0}」，正在重启…", name), "ok")
-        QtCore.QTimer.singleShot(650, self._restart_app)
+        from utils.config import save_raw_config
 
-    def _restart_callable(self):
-        win = self._parent_win
-        for name in ("_restart_for_language", "restart_app", "_restart"):
-            fn = getattr(win, name, None)
-            if callable(fn):
-                return fn
-        return None
+        self._stop_scrolling()
+        self._page_slide.cancel()
+        i18n.set_language_qt(lang)
+        i18n.install_qt()
+        self.lang_seg.setValue(lang)
+        self._cfg["language"] = lang
+        config = getattr(self._parent_win, "config", None)
+        if isinstance(config, dict):
+            config["language"] = lang
+        # 仅合并语言，避免用打开设置时的快照覆盖外部修改和未保存的输入。
+        saved = save_raw_config({"language": lang})
+        self._refresh_language()
+        refresh = getattr(self._parent_win, "_refresh_language", None)
+        if callable(refresh):
+            refresh()
+        if not saved:
+            self._toast(tr("语言已切换，但设置未能保存。下次启动可能恢复原语言。"), "warn")
 
-    def _restart_app(self):
-        fn = self._restart_callable()
-        if fn is not None:
-            try:
-                fn()
-                return
-            except Exception:
-                pass
-        QtWidgets.QMessageBox.information(
-            self, tr("设置"), tr("请关闭程序后重新打开，新设置才会生效。"))
+    def _refresh_language(self):
+        for setter, sources in self._text_bindings:
+            setter(*map(tr, sources))
+        self.theme_seg.setLabels([tr("浅色").capitalize(), tr("深色").capitalize()])
+        self.close_cards.retranslate()
+        self.scroll_stepper.retranslate()
+        picker = self.accent_picker
+        picker.reset.setText(tr("恢复默认"))
+        picker.custom.setAccessibleName(tr("选择主题色"))
+        picker.custom.setToolTip(tr("选择主题色"))
+        picker.custom.setText(picker.value().upper() or tr("自定义…"))
+        self._sync_bg_name()
+        self._refresh_marker_preview()
+        self._update_extra_status()
+        self._update_rollback_count()
+        self._update_tag_cache_label()
+        self._update_cf_status()
+        self._refresh_button_texts()
+        # 保留当前搜索命中、展开状态和滚动位置。下一次输入时按新语言匹配。
+        self._index_sections()
+        self._update_context()
+        for layer in self.findChildren(_SectionCache):
+            layer.pix = None
+        self.update()
+
+    def _refresh_button_texts(self):
+        tree = self.btn_tree
+        tree.setHeaderLabels([tr("按钮"), tr("状态")])
+        tree._rows.clear()
+        for i, (_, group) in enumerate(self._btn_groups):
+            top = tree.topLevelItem(i)
+            top.setText(0, tr(group))
+            for j in range(top.childCount()):
+                item = top.child(j)
+                _, key = item.data(0, QtCore.Qt.UserRole)
+                text = tr(self._btn_labels.get(key, key))
+                item.setText(0, text)
+                item.setToolTip(0, text)
+                self._set_btn_state(item, item.data(0, _ROLE_HIDDEN))
+        self._sync_fold_button()
+        self._update_btn_counts()
 
     def open_link(self, url):
         """打开外部链接：成功给提示，失败要说出来。"""
@@ -2263,13 +2406,29 @@ class SettingsDialog(QtWidgets.QDialog):
         self.tag_cache_label.setToolTip(str(where))
 
     def _update_cf_status(self):
-        try:
-            text = secrets.status_text()
-        except Exception as error:
-            text = secrets.redact_exc(error)
-        self.cf_status_label.setText(text)
+        self.cf_status_label.setToolTip(trp("密钥和中转配置单独保存在 {0}。", secrets.where_text()))
+        if self._cf_testing:
+            note, value = tr("正在测试…"), ""
+        else:
+            try:
+                note, value = secrets.connection_status()
+            except Exception as error:
+                note, value = secrets.redact_exc(error), ""
+        self.cf_status_label.set_status(note, value, self._theme)
 
-    def _cf_toast(self, text, level="info"):
+    def _open_cf_secret_file(self):
+        try:
+            path = secrets.SECRET_FILE.absolute()
+            if not path.is_file():
+                self._toast(tr("尚无密钥文件，请先保存个人 Key 或自定义中转。"), "warn")
+                return
+            if QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(path))):
+                return
+        except (OSError, RuntimeError, ValueError):
+            pass
+        self._toast(tr("无法打开密钥文件，请检查文件权限和 JSON 的默认打开方式。"), "warn")
+
+    def _toast(self, text, level="info"):
         win = self._parent_win
         if hasattr(win, "toast"):
             win.toast(text, level)
@@ -2283,18 +2442,18 @@ class SettingsDialog(QtWidgets.QDialog):
         """把输入框里的 key 存进密钥文件（不进主配置、不进日志）。"""
         raw = self.cf_key_edit.text()
         if not secrets.clean(raw):
-            self._cf_toast(tr("ℹ️ 输入框是空的：没有保存任何东西（要删掉已保存的 Key 请点「清除」）。"),
+            self._toast(tr("ℹ️ 输入框是空的：没有保存任何东西（要删掉已保存的 Key 请点「清除」）。"),
                            "warn")
             return
         if secrets.set_key(raw):
             self.cf_key_edit.clear()
             self._cf_log(trp("🔑 CurseForge API Key 已保存：{0}（指纹 {1}）",
                              secrets.mask(), secrets.fingerprint()), "INFO")
-            self._cf_toast(tr("🔑 CurseForge API Key 已保存"), "ok")
+            self._toast(tr("🔑 CurseForge API Key 已保存"), "ok")
         else:
             self._cf_log(trp("❌ CurseForge API Key 保存失败：写不了 {0}",
                              secrets.where_text()), "ERROR")
-            self._cf_toast(tr("无法修改密钥文件。请检查 JSON 格式和写入权限，原文件已保留。"), "warn")
+            self._toast(tr("无法修改密钥文件。请检查 JSON 格式和写入权限，原文件已保留。"), "warn")
         self._update_cf_status()
 
     def _clear_cf_key(self):
@@ -2302,9 +2461,9 @@ class SettingsDialog(QtWidgets.QDialog):
         if secrets.clear_key():
             msg = tr("🗑 已清除本机保存的 CurseForge API Key。")
             self._cf_log(msg, "INFO")
-            self._cf_toast(msg, "ok")
+            self._toast(msg, "ok")
         else:
-            self._cf_toast(tr("无法修改密钥文件。请检查 JSON 格式和写入权限，原文件已保留。"), "warn")
+            self._toast(tr("无法修改密钥文件。请检查 JSON 格式和写入权限，原文件已保留。"), "warn")
         self._update_cf_status()
 
     def _test_cf_key(self):
@@ -2313,17 +2472,17 @@ class SettingsDialog(QtWidgets.QDialog):
             return
         pending = secrets.clean(self.cf_key_edit.text())
         if not pending and (self.cf_proxy_url.text().strip() or self.cf_proxy_token.text().strip()):
-            self._cf_toast(tr("请先保存中转设置，再测试当前连接。"), "warn")
+            self._toast(tr("请先保存中转设置，再测试当前连接。"), "warn")
             return
         self._cf_testing_proxy = not pending and bool(secrets.active_proxy()[2])
         if not pending and not self._cf_testing_proxy and not secrets.has_key():
-            self._cf_toast(tr("ℹ️ 先在输入框里粘一个 Key，或者先「保存」一个再测。"), "warn")
+            self._toast(tr("ℹ️ 先在输入框里粘一个 Key，或者先「保存」一个再测。"), "warn")
             return
-        self._cf_toast(tr("🌐 正在测试 CurseForge 中转…") if self._cf_testing_proxy else
+        self._toast(tr("🌐 正在测试 CurseForge 中转…") if self._cf_testing_proxy else
                        tr("🌐 正在测试 CurseForge API Key…（首次联网可能要几秒）"), "info")
         self._cf_testing = True
         self.cf_test_btn.setEnabled(False)
-        self.cf_status_label.setText(tr("正在测试…"))
+        self._update_cf_status()
 
         def run():
             try:
@@ -2344,13 +2503,13 @@ class SettingsDialog(QtWidgets.QDialog):
         self.cf_test_btn.setEnabled(True)
         if self._cf_testing_proxy:
             self._cf_log(note, "INFO" if ok else "ERROR")
-            self._cf_toast(tr("✅ CurseForge 中转可用") if ok else tr("❌ CurseForge 中转不可用，详见日志"),
+            self._toast(tr("✅ CurseForge 中转可用") if ok else tr("❌ CurseForge 中转不可用，详见日志"),
                            "ok" if ok else "warn")
         else:
             self._cf_log(trp("✅ CurseForge Key 可用：{0}", note) if ok
                          else trp("❌ CurseForge Key 不可用：{0}", note),
                          "INFO" if ok else "ERROR")
-            self._cf_toast(tr("✅ CurseForge Key 可用") if ok
+            self._toast(tr("✅ CurseForge Key 可用") if ok
                            else tr("❌ CurseForge Key 不可用，详见日志"),
                            "ok" if ok else "warn")
         self._update_cf_status()
@@ -2369,6 +2528,11 @@ class SettingsDialog(QtWidgets.QDialog):
             QtWidgets.QMessageBox.warning(self, tr("音效"), str(error))
 
     # ---- 其它 ----
+    def _update_extra_status(self):
+        text = _format_extra_status(*self._extra_status)
+        self.extra_status_label.setText(text)
+        self.extra_status_label.setToolTip(text)
+
     def _extra_status_from_parent(self):
         parent = self._parent_win
         lines, source = [], ""
@@ -2379,4 +2543,4 @@ class SettingsDialog(QtWidgets.QDialog):
             source = str(getattr(parent, "source_path", "") or "")
         except Exception:
             pass
-        return extra_status_text(lines, source)
+        return _check_extra_files(lines, source)

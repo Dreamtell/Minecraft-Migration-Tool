@@ -31,6 +31,7 @@ if _QT_DIR.is_dir() and str(_QT_DIR) not in sys.path:
 from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
 from ui.qt_button_icons import IconToolButton  # noqa: E402
+from ui.qt_data_colors import DataHighlighter, DataLabel  # noqa: E402
 from ui.qt_frame_anim import FrameAnim  # noqa: E402
 from ui.qt_main import popup_backdrop  # noqa: E402
 from ui.qt_main.grad_button import GradientButton, tk  # noqa: E402
@@ -136,7 +137,7 @@ class _Card(QtWidgets.QDialog):
     def __init__(self, parent, 调色, 标题, 副标题="", 正文="", 条目=(), 键值行=(),
                  按钮=(), 宽=600, 图标级别="warn", 脚注=(), 标题色=None):
         super().__init__(parent)
-        self.theme = dict(getattr(parent, "theme", None) or {})
+        self.theme = dict(getattr(parent, "theme", None) or {"bg": 调色["卡"]})
         self._pal = 调色
         self._value = None
         self._done = False
@@ -181,7 +182,7 @@ class _Card(QtWidgets.QDialog):
         图.setFont(_字体(15))
         图.setStyleSheet("color: %s; background: transparent;" % 色)
         head.addWidget(图, 0, QtCore.Qt.AlignTop)
-        题 = QtWidgets.QLabel(标题 or "", self._head)
+        题 = DataLabel(标题 or "", self._head)
         题.setFont(_字体(13, True))
         题.setStyleSheet("color: %s; background: transparent;"
                           % (self._标题色 or 调色["字"]))
@@ -204,7 +205,7 @@ class _Card(QtWidgets.QDialog):
             self._outer.addWidget(self._副标题(副标题))
 
         if 正文:
-            身 = QtWidgets.QLabel(trp(正文), self)
+            身 = DataLabel(trp(正文), self)
             身.setFont(_字体(10))
             身.setWordWrap(True)
             身.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
@@ -218,7 +219,7 @@ class _Card(QtWidgets.QDialog):
             self._outer.addWidget(self._条目区(条目), 1)
 
         for 文本 in 脚注:
-            脚 = QtWidgets.QLabel(trp(文本), self)
+            脚 = DataLabel(trp(文本), self)
             脚.setFont(_字体(8))
             脚.setWordWrap(True)
             脚.setStyleSheet("color: %s; background: transparent;" % 调色["弱"])
@@ -251,7 +252,7 @@ class _Card(QtWidgets.QDialog):
 
     def _副标题(self, 文本):
         调色 = self._pal
-        lbl = QtWidgets.QLabel(trp(文本), self)
+        lbl = DataLabel(trp(文本), self)
         lbl.setFont(_字体(9))
         lbl.setWordWrap(True)
         lbl.setStyleSheet("color: %s; background: transparent;" % 调色["弱"])
@@ -265,21 +266,25 @@ class _Card(QtWidgets.QDialog):
         v = QtWidgets.QVBoxLayout(卡)
         v.setContentsMargins(_u(12), _u(6), _u(12), _u(6))
         v.setSpacing(_u(4))
+        标签字体 = _字体(9)
+        度量 = QtGui.QFontMetrics(标签字体, 卡)
+        标签宽 = max(_u(64), max(度量.horizontalAdvance(str(项[0])) for 项 in 行们) + 2)
         for 项 in 行们:
             标签, 值 = 项[0], 项[1]
             强调 = bool(项[2]) if len(项) > 2 else False
             h = QtWidgets.QHBoxLayout()
             h.setSpacing(_u(6))
-            a = QtWidgets.QLabel(str(标签), 卡)
-            a.setFont(_字体(9))
-            a.setFixedWidth(_u(64))
+            a = DataLabel(str(标签), 卡, data_kind="bad" if 强调 else "key")
+            a.setFont(标签字体)
+            a.setFixedWidth(min(_u(140), 标签宽))
+            a.setWordWrap(True)
             a.setStyleSheet("color: %s; background: transparent;" % 调色["弱"])
-            b = QtWidgets.QLabel(str(值), 卡)
+            类型 = 项[3] if len(项) > 3 else None
+            b = DataLabel(str(值), 卡, data_kind=类型)
             b.setFont(_字体(9, bool(强调)))
             b.setWordWrap(True)
             b.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
-            b.setStyleSheet("color: %s; background: transparent;"
-                            % (调色["错"] if 强调 else 调色["字"]))
+            b.setStyleSheet("color: %s; background: transparent;" % 调色["字"])
             h.addWidget(a, 0, QtCore.Qt.AlignTop)
             h.addWidget(b, 1)
             v.addLayout(h)
@@ -309,7 +314,7 @@ class _Card(QtWidgets.QDialog):
             d = QtWidgets.QLabel(点, 行)
             d.setFont(_字体(9))
             d.setStyleSheet("color: %s; background: transparent;" % 色)
-            t = QtWidgets.QLabel(str(文本), 行)
+            t = DataLabel(str(文本), 行)
             t.setFont(_字体(9))
             t.setWordWrap(True)
             t.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
@@ -576,9 +581,10 @@ def ask_migrate_confirm(parent, 主题, info):
     覆盖 = bool(info.get("overwrite"))
     其它覆盖 = bool(info.get("extra_overwrite"))
     行们 = [
-        (trp("源"), _shorten_path(info.get("src"))),
-        (trp("目标"), _shorten_path(info.get("tgt"))),
-        (trp("存档"), str(info.get("world") or trp("（未填）"))),
+        (trp("源"), _shorten_path(info.get("src")), False, "path"),
+        (trp("目标"), _shorten_path(info.get("tgt")), False, "path"),
+        (trp("存档"), str(info.get("world") or trp("（未填）")), False,
+         "id" if info.get("world") else None),
         (trp("要复制"), trp("模组 {0} · config {1} · 其它 {2} ｜ 共 {3} 个文件 / {4:.1f} MB",
                             info.get("mods", 0), info.get("configs", 0),
                             info.get("extras", 0), info.get("files", 0),
@@ -586,7 +592,7 @@ def ask_migrate_confirm(parent, 主题, info):
         (trp("同名文件"), trp("模组：{0} ｜ 其它文件：{1}",
                              trp("覆盖（先备份）" if 覆盖 else "跳过（目标保持不动）"),
                              trp("覆盖（先备份）" if 其它覆盖 else "跳过（目标保持不动）")),
-         覆盖 or 其它覆盖),
+         覆盖 or 其它覆盖, "bad" if 覆盖 or 其它覆盖 else None),
     ]
     调色 = 配色(主题)
     impact = info.get("impact")
@@ -607,6 +613,7 @@ def ask_migrate_confirm(parent, 主题, info):
         details.setStyleSheet("QTextEdit {color:%s;background:%s;border:1px solid %s;"
                               "border-radius:6px;padding:5px;}" %
                               (调色["字"], 调色["条"], 调色["边"]))
+        details._data_colors = DataHighlighter(details.document(), dlg.theme)
         details.setPlainText(impact["text"])
         details.setFixedHeight(_u(118))
         dlg._outer.insertWidget(2, details)

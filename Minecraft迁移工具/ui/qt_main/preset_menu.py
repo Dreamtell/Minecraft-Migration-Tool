@@ -43,6 +43,7 @@ if _QT_DIR.is_dir() and str(_QT_DIR) not in sys.path:
 from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
 from core.extra_presets import norm_entry, preset_groups  # noqa: E402
+from ui.qt_data_colors import ink  # noqa: E402
 from ui.qt_frame_anim import FrameAnim  # noqa: E402
 from ui.qt_main import fonts, popup_backdrop  # noqa: E402
 from ui.qt_main.grad_button import tk  # noqa: E402
@@ -172,7 +173,7 @@ class _PresetRow(QtWidgets.QWidget):
         chip_x = r.width() - m.chip_w
         name_w = max(1, min(m.name_w, chip_x - m.name_x))
         p.setFont(m.f_name)
-        p.setPen(QtGui.QColor(m.fg))
+        p.setPen(m.path_ink)
         p.drawText(QtCore.QRect(m.name_x, y, name_w, h),
                    QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter,
                    m.elide_name(self.entry, name_w))
@@ -252,6 +253,7 @@ class PresetMenu(QtWidgets.QWidget):
         self.line = _mix(self.card, self.theme.get("fg", "#000000"), 0.14)
         self.hover = QtGui.QColor(self.theme.get("hover_bg", "#e9eef5"))
         self.fg = self.theme.get("fg", "#000000")
+        self.path_ink = QtGui.QColor(ink(self.theme, "path"))
         self.muted = self.theme.get("muted_fg", "#6b6b6b")
         self.ok = self.theme.get("ok_fg", "#2e7d32")
         self.dark = self._is_dark()

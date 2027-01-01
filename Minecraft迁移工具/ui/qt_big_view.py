@@ -41,6 +41,7 @@ from core.mod_search import (fetch_icon,                                 # noqa:
 from utils.helpers import (get_icon_path, style_window_hwnd, text_delta,  # noqa: E402
                            trace_exc, trace_line)
 from utils.i18n import tr, trf, trp                                 # noqa: E402
+from ui.qt_data_colors import DataHighlighter, DataLabel, ink
 from ui.qt_win import fit_window, timer_hooks                          # noqa: E402
 from ui.qt_frame_anim import FrameAnim, TransitionInput, draw_slide, translate_slide  # noqa: E402
 from ui.qt_gpu import PaintWidget                                      # noqa: E402
@@ -1130,11 +1131,36 @@ class AnimButton(QtWidgets.QPushButton):
 # --------------------------------------------------------------------------- #
 # 表格视图
 # --------------------------------------------------------------------------- #
-_COLS = (("status", tr("🔵 状态"), 88), ("name", tr("📄 文件名"), 220), ("path", tr("📁 完整路径"), 320),
-         ("type", tr("🧩 类型"), 92), ("modid", "🆔 Mod ID", 150), ("version", tr("🔖 版本"), 110),
-         ("size", tr("💾 大小KB"), 84))
-_COLS_CFG = (("status", tr("🔵 状态"), 88), ("name", tr("📄 名称"), 220),
-             ("path", tr("📁 相对路径/完整路径"), 380), ("type", tr("🏷️ 类型"), 100))
+# 表头保留原文，由 headerData 按当前语言翻译，避免沿用模块首次加载时的语言。
+_COLS = (("status", "🔵 状态", 88), ("name", "📄 文件名", 220), ("path", "📁 完整路径", 320),
+         ("type", "🧩 类型", 92), ("modid", "🆔 Mod ID", 150), ("version", "🔖 版本", 110),
+         ("size", "💾 大小KB", 84))
+_COLS_CFG = (("status", "🔵 状态", 88), ("name", "📄 名称", 220),
+             ("path", "📁 相对路径/完整路径", 380), ("type", "🏷️ 类型", 100))
+
+_FILE_KINDS = {"name": "path", "path": "path", "type": "id", "modid": "id",
+               "version": "id", "size": "number"}
+_STATUS_KINDS = {"✅ 存在": "good", "❌ 缺失": "bad", "新增": "good", "更新": "warn", "降级": "bad"}
+
+
+def _has_value(value):
+    return value not in (None, "", "—", "?", "…", "未知", "Unknown")
+
+
+def _file_kind(item, column):
+    if column == "status":
+        return _STATUS_KINDS.get(item.status)
+    if column in _FILE_KINDS and _has_value(getattr(item, column, None)):
+        return _FILE_KINDS[column]
+    return None
+
+
+def _version_kind(result):
+    if result.get("ver_status") == "error":
+        return "bad"
+    if result.get("ver_status") == "no_match" or result.get("updatable"):
+        return "warn"
+    return "id"
 
 
 class TableModel(QtCore.QAbstractTableModel):
@@ -1183,7 +1209,7 @@ class TableModel(QtCore.QAbstractTableModel):
 
     def headerData(self, section, orientation, role=QtCore.Qt.DisplayRole):
         if orientation == QtCore.Qt.Horizontal and role == QtCore.Qt.DisplayRole:
-            return self.cols[section][1]
+            return tr(self.cols[section][1])
         return None
 
     def _status_pixmap(self, status):
@@ -1254,6 +1280,12 @@ class TableModel(QtCore.QAbstractTableModel):
             if c is None:
                 c = self._fg_cache["fail"] = QtGui.QColor(_fail_red(self.theme))
             return c
+        if role == QtCore.Qt.ForegroundRole:
+            kind = _file_kind(it, cname)
+            if kind:
+                if kind not in self._fg_cache:
+                    self._fg_cache[kind] = QtGui.QColor(ink(self.theme, kind))
+                return self._fg_cache[kind]
         return None
 
     def _make_bg(self, it, hovered: bool):
@@ -2607,8 +2639,7 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
         top = rect.top() + 9
         align = QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter
         painter.setFont(self._f_small)
-        painter.setPen(QtGui.QColor(muted))
-        if it.version and it.version not in ("?", "未知", tr("未知")):
+        if _has_value(it.version):
             version = str(it.version)
             if isinstance(it, SearchCardItem):
                 version = it.version_text()
@@ -2617,20 +2648,29 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
             version = self._elide(painter, version, (right - left) * .32)
             width = painter.fontMetrics().horizontalAdvance(version) + 2
             right -= width
+            kind = _version_kind(it._r) if isinstance(it, SearchCardItem) else "id"
+            painter.setPen(QtGui.QColor(ink(th, kind)))
             painter.drawText(QtCore.QRectF(right, top, width, 24), align, version)
             right -= 14
 
         painter.setFont(self._f_title)
-        painter.setPen(QtGui.QColor(_fail_red(th) if it.failed else fg))
+        title_color = ink(th, "path") if it.title == it.name else fg
+        painter.setPen(QtGui.QColor(_fail_red(th) if it.failed else title_color))
         title = self._elide(painter, it.title, right - left)
         painter.drawText(QtCore.QRectF(left, top, right - left, 24), align, title)
         sx = left + painter.fontMetrics().horizontalAdvance(title) + 12
         painter.setFont(self._f_small)
         sub = it.subtitle or it.name
         if sub and sub != it.title and right - sx > 45:
-            painter.setPen(QtGui.QColor(muted))
-            painter.drawText(QtCore.QRectF(sx, top, right - sx, 24), align,
-                             self._elide(painter, tr(sub), right - sx))
+            # 搜索副标题最后一段是下载量。按现有省略宽度分段，不额外排版描述。
+            text = self._elide(painter, tr(sub), right - sx)
+            author, marker, downloads = text.partition("⬇") if isinstance(it, SearchCardItem) else (text, "", "")
+            painter.setPen(QtGui.QColor(ink(th, "path" if sub == it.name else "id")))
+            painter.drawText(QtCore.QRectF(sx, top, right - sx, 24), align, author)
+            if marker:
+                sx += painter.fontMetrics().horizontalAdvance(author)
+                painter.setPen(QtGui.QColor(ink(th, "number")))
+                painter.drawText(QtCore.QRectF(sx, top, right - sx, 24), align, marker + downloads)
 
         right = rect.right() - 16 - len(self.actions) * self.ACTION_W
         status, color = self._status_chip(it)
@@ -3070,17 +3110,19 @@ class DetailDialog(QtWidgets.QDialog):
         fields = (("Mod ID", it.modid), (tr("版本"), it.version),
                   (tr("类型"), it.type), (tr("大小(KB)"), it.size),
                   (tr("状态"), tr(it.status)))
+        status_kind = _STATUS_KINDS.get(it.status)
+        kinds = ("id", "id", "id", "number", status_kind)
         for column, (title, value) in enumerate(fields):
             label = QtWidgets.QLabel(title)
             label.setObjectName("meta")
             grid.addWidget(label, 0, column)
-            grid.addWidget(self._field(title, value), 1, column)
+            grid.addWidget(self._field(title, value, kinds[column]), 1, column)
             grid.setColumnStretch(column, 3 if column < 2 else 2)
         lay.addWidget(info)
 
         path = QtWidgets.QHBoxLayout()
         path.addWidget(QtWidgets.QLabel(tr("📁 完整路径")))
-        self.path_field = self._field(tr("📁 完整路径"), it.path)
+        self.path_field = self._field(tr("📁 完整路径"), it.path, "path")
         self.path_field.setObjectName("modPath")
         self.path_field.setFixedHeight(32)
         path.addWidget(self.path_field, 1)
@@ -3103,6 +3145,7 @@ class DetailDialog(QtWidgets.QDialog):
         self._desc = _DescEdit()
         self._desc.setReadOnly(True)
         self._desc.setPlainText(it.desc or tr("（该模组未提供描述）"))
+        self._desc_colors = DataHighlighter(self._desc.document(), theme)
         lay.addWidget(self._desc, 1)
         btns = QtWidgets.QHBoxLayout()
         btns.addStretch(1)
@@ -3230,9 +3273,11 @@ class DetailDialog(QtWidgets.QDialog):
             super().reject()
 
     @staticmethod
-    def _field(title, value):
+    def _field(title, value, kind):
         text = str(value) if value is not None and value != "" else "—"
         field = QtWidgets.QLineEdit(text)
+        if kind and _has_value(text):
+            field.setProperty("dataKind", kind)
         field.setReadOnly(True)
         field.setCursorPosition(0)
         field.setAccessibleName(title)
@@ -3250,6 +3295,7 @@ class DetailDialog(QtWidgets.QDialog):
         self.banner.update()
         self.tabs.tabBar().set_color(theme["card_sel_bg"])
         self.reveal.theme = self.close_btn.theme = theme
+        self._desc_colors.set_theme(theme)
         tab_padding = 12 if self._back else 8
         # 内嵌详情直接透出卡片窗口的背景，避免重复取景。
         self.setStyleSheet(f"""
@@ -3268,6 +3314,12 @@ class DetailDialog(QtWidgets.QDialog):
             QLineEdit#modPath {{ color:{fg}; background:{surface}; border:1px solid {edge};
                                  border-radius:8px; padding:0 10px; }}
             QLineEdit#modPath:focus {{ border-color:{accent}; }}
+            QLineEdit#modPath[dataKind="path"] {{ color:{ink(theme, "path")}; }}
+            QFrame#modInfo QLineEdit[dataKind="id"] {{ color:{ink(theme, "id")}; }}
+            QFrame#modInfo QLineEdit[dataKind="number"] {{ color:{ink(theme, "number")}; }}
+            QFrame#modInfo QLineEdit[dataKind="bad"] {{ color:{ink(theme, "bad")}; }}
+            QFrame#modInfo QLineEdit[dataKind="warn"] {{ color:{ink(theme, "warn")}; }}
+            QFrame#modInfo QLineEdit[dataKind="good"] {{ color:{ink(theme, "good")}; }}
             QTextEdit {{ padding:12px; color:{fg}; font-size:10pt; }}
         """)
         for label, color in self._tags:
@@ -3397,10 +3449,10 @@ class _VersionTask(QtCore.QRunnable):
 
 class SearchModel(QtCore.QAbstractTableModel):
     """搜索结果与版本状态。优先显示已核对的项目，用户自行选择。"""
-    COLS = (("name", tr("📄 名称"), 225), ("source", tr("🏷️ 来源"), 100),
-            ("author", tr("👤 作者"), 105),
-            ("downloads", tr("⬇️ 下载量"), 90), ("version", tr("🔖 最新版本"), 215),
-            ("slug", tr("🆔 项目ID"), 115))
+    COLS = (("name", "📄 名称", 225), ("source", "🏷️ 来源", 100),
+            ("author", "👤 作者", 105),
+            ("downloads", "⬇️ 下载量", 90), ("version", "🔖 最新版本", 215),
+            ("slug", "🆔 项目ID", 115))
 
     def __init__(self, theme: dict, local_version: str = "", parent=None):
         super().__init__(parent)
@@ -3441,7 +3493,7 @@ class SearchModel(QtCore.QAbstractTableModel):
 
     def headerData(self, section, orientation, role=QtCore.Qt.DisplayRole):
         if orientation == QtCore.Qt.Horizontal and role == QtCore.Qt.DisplayRole:
-            return self.COLS[section][1]
+            return tr(self.COLS[section][1])
         return None
 
     def item(self, row: int) -> dict:
@@ -3517,8 +3569,13 @@ class SearchModel(QtCore.QAbstractTableModel):
             row = index.row()
             if row == self.hover_row:
                 return QtGui.QColor(th.get("hover_fg") or th.get("fg", "#000000"))
-            if r.get("updatable") and not r.get("is_match"):
-                return QtGui.QColor(th.get("warn_fg", "#e65100"))
+            if key == "version":
+                if not _has_value(r.get("latest_version")) and r.get("ver_status") not in ("error", "no_match"):
+                    return None
+                return QtGui.QColor(ink(th, _version_kind(r)))
+            if key in ("downloads", "slug", "author", "name"):
+                return QtGui.QColor(ink(th, "number" if key == "downloads" else
+                                       "path" if key == "name" else "id"))
         return None
 
 
@@ -3734,7 +3791,7 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         self.btn_detail.clicked.connect(lambda: self._open_detail())
         sources.addWidget(self.btn_detail)
         for source in ("Modrinth", "CurseForge"):
-            label = QtWidgets.QLabel(source)
+            label = DataLabel(source, theme=th, only=("number",))
             self.sources[source] = label
             sources.addWidget(label)
         lay.addLayout(sources)
@@ -3904,7 +3961,10 @@ class OnlineSearchDialog(QtWidgets.QDialog):
         bg = "transparent" if self._navigation is not None else th["bg"]
         self.setStyleSheet("QDialog{background:%s;}" % bg)
         self.context_label.setStyleSheet("color:%s;font-size:13pt;font-weight:bold;" % th["fg"])
+        for label in (self.context_label, self.status, self.lbl_filter):
+            label.set_theme(th)
         for source, label in self.sources.items():
+            label.set_theme(th)
             color = _tag_color(source)[0]
             label.setStyleSheet("background:%s;color:%s;border-radius:7px;"
                                 "padding:4px 10px;font-weight:bold;"
@@ -4541,7 +4601,7 @@ class QtBigView(CardWindow):
         # ---- 标题栏 ----
         bar = QtWidgets.QHBoxLayout()
         bar.setSpacing(6)
-        self.title_label = QtWidgets.QLabel(tr("🗂 放大查看 · %s") % self.title_text)
+        self.title_label = DataLabel(tr("🗂 放大查看 · %s") % self.title_text, theme=self.theme)
         f = self.title_label.font()
         f.setPointSize(13)
         f.setBold(True)
@@ -4694,7 +4754,7 @@ class QtBigView(CardWindow):
         self.cards.enable_card_surface()
         # 列表上方的滚动进度条：从左往右填充，右边跟一个百分比数字
         self.scroll_progress = ScrollProgress(th, self)
-        self.scroll_pct = QtWidgets.QLabel("0%")
+        self.scroll_pct = DataLabel("0%", theme=self.theme)
         self.scroll_pct.setFixedWidth(44)
         self.scroll_pct.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
         滚动行 = QtWidgets.QHBoxLayout()
@@ -4726,7 +4786,7 @@ class QtBigView(CardWindow):
         # ---- 底栏 ----
         # 原生窗口框自己就能从四边拖拽缩放，不需要 QSizeGrip
         bottom = QtWidgets.QHBoxLayout()
-        self.hint = QtWidgets.QLabel(self._HINT_DEFAULT)
+        self.hint = DataLabel(self._HINT_DEFAULT, theme=self.theme)
         self._hint_backup = None
         self._hint_timer = None
         bottom.addWidget(self.hint)
@@ -4761,6 +4821,8 @@ class QtBigView(CardWindow):
         self._style_card_frame()
         _style_card_surface(self)
         self.scene.set_theme(th)
+        for label in (self.title_label, self.scroll_pct, self.hint):
+            label.set_theme(th)
         self.title_label.setStyleSheet("color:%s;" % th.get("fg"))
         for button in self.frame.findChildren(AnimButton):
             button.theme = th
@@ -5541,13 +5603,12 @@ class QtBigView(CardWindow):
         """顶部摘要行：按语义上色（整行一个灰白色太素，看不出哪个数字要紧）。
 
         QLabel 支持富文本，就把每段数字单独染色：
-        总数=主题前景色加粗、已选>0=选中蓝、存在>0=绿、缺失>0=红（为 0 的那个压成灰，
+        总数=数字色加粗、已选>0=选中蓝、存在>0=绿、缺失>0=红（为 0 的那个压成灰，
         免得"存在 0"顶着绿色看着像好消息）、正在扫描=橙。主题换了也会跟着重出
         （_apply_style 里会立刻调一次）。
         """
         total, shown, sel, ok, miss = self.store.counts()
         th = self.theme
-        fg = th.get("fg", "#eeeeee")
         muted = th.get("muted_fg", "#9a9a9a")
         accent = th.get("card_sel_bar", "#2f7fd1")
         good = th.get("ok_fg") or th.get("log_success_fg", "#2e7d32")
@@ -5562,7 +5623,7 @@ class QtBigView(CardWindow):
         def label(text, color=muted):
             return '<span style="color:%s;">%s</span>' % (color, text)
 
-        parts = [num(tr("共 %d 项") % total, fg, True)]
+        parts = [num(tr("共 %d 项") % total, ink(th, "number"), True)]
         if shown != total:
             # 搜索/过滤把显示数压下来了，值得单独提示一句
             parts.append(num(tr("显示 %d 项") % shown, accent if shown else muted, True))

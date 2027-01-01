@@ -5,6 +5,7 @@ from random import Random
 from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 from shiboken6 import isValid
 
+from ui.qt_data_colors import ink
 from ui.qt_frame_anim import FrameAnim, TransitionInput, draw_slide
 from ui.qt_gpu import PaintWidget
 from utils import fx
@@ -291,8 +292,8 @@ class ReleaseDelegate(W.QStyledItemDelegate):
         for label, offset, strong in ((title, -height, True), (meta, 0, False)):
             font.setBold(strong)
             painter.setFont(font)
-            fg = "card_sel_fg" if selected else ("fg" if strong else "muted_fg")
-            painter.setPen(G.QColor(th[fg]))
+            color = th["muted_fg"] if label == "—" else ink(th, "id" if strong else "number")
+            painter.setPen(G.QColor(color))
             box = C.QRect(x + 13, y + offset, rect.width() - 39, height)
             if strong and loader:
                 metrics = option.fontMetrics

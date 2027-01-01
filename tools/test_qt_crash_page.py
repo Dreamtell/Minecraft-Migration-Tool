@@ -310,6 +310,46 @@ class CrashWindowTests(unittest.TestCase):
         self.assertIn("OutOfMemoryError", rendered)
         self.assertEqual(d.analysis.document().firstBlock().blockFormat().headingLevel(), 2)
 
+    def test_详情转换紧邻加粗标签时仍按Markdown显示(self):
+        from PySide6 import QtGui
+        from ui.qt_main.crash_detail import _rich_html_to_markdown
+
+        converted = _rich_html_to_markdown(
+            "<strong>可能原因：</strong>联网安全证书校验失败。\n"
+            "<strong>另外还查出：</strong><strong style='color: red;'>server.json</strong>")
+        self.assertEqual(
+            converted,
+            "**可能原因：** 联网安全证书校验失败。\n"
+            "**另外还查出：** **server.json**",
+        )
+
+        document = QtGui.QTextDocument()
+        document.setMarkdown(converted, QtGui.QTextDocument.MarkdownDialectGitHub)
+        self.assertNotIn("**", document.toPlainText())
+        cursor = document.find("可能原因：")
+        self.assertFalse(cursor.isNull())
+        self.assertTrue(cursor.charFormat().fontWeight() >= QtGui.QFont.Bold)
+
+    def test_详情Markdown按语义分色并跟随换肤(self):
+        from PySide6 import QtGui
+        d = self._show_detail(OOM_TEXT)
+        payload = self.win._last_payload
+        payload["overview_plain"] = {"message": "💡 <strong>建议：</strong>检查 <code>mods</code> 目录。"}
+        d.refs[0]["omitted"] = True
+        d.display(payload, 0)
+        doc = d.analysis.document()
+        text = doc.toPlainText()
+        for theme in (LIGHT_THEME, DARK_THEME, LIGHT_THEME):
+            self.win.set_theme(theme)
+            self.assertEqual(doc.toPlainText(), text)
+            for token, color in (("总览", "accent"), ("命中规则", "accent"), ("建议：", "warn"),
+                                 ("mods", "file"), ("优先级", "muted"), ("命中行超出", "muted")):
+                match = doc.find(token)
+                self.assertEqual(match.selectedText(), token)
+                self.assertEqual(match.charFormat().foreground().color(), QtGui.QColor(d.colors[color]), token)
+            self.assertGreaterEqual(doc.find("建议：").charFormat().fontWeight(), QtGui.QFont.Bold)
+            self.assertTrue(doc.find("mods").charFormat().fontFixedPitch())
+
     def test_详情正则分色保留可复制的原式(self):
         from PySide6 import QtGui
         d = self._show_detail(OOM_TEXT)
@@ -317,6 +357,10 @@ class CrashWindowTests(unittest.TestCase):
         d.refs[0]["pattern"] = pattern
         d.display(self.win._last_payload, 0)
         doc = d.analysis.document()
+        # 切换到另一份说明后，即便正则没有变化，新文档也要着色。
+        d.refs[0]["message"] = "新的说明"
+        d.display(self.win._last_payload, 0)
+        self.assertIn("新的说明", doc.toPlainText())
         self.assertTrue(doc.toPlainText().endswith(pattern))
         for token, color in (("(?:", "accent"), (r"\d", "file"), ("{2,4}", "warn"), ("[a-z]", "file")):
             match = doc.find(token)

@@ -16,12 +16,16 @@
 import functools
 import hashlib
 import math
+import os
+import re
+import tempfile
 import zlib
 from pathlib import Path
 
 import numpy as np
 
 from . import terrain
+from .region import parse_region_name
 from .terrain import unpack_indices
 from .versions import palette_name
 
@@ -35,7 +39,8 @@ HEADER_COLOR = 0xFF00A300
 
 
 class RegionBuffers:
-    __slots__ = ("color", "terrain_h", "water_rgb", "water_h", "touched", "raw_color")
+    __slots__ = ("color", "terrain_h", "water_rgb", "water_h", "touched", "raw_color",
+                 "failures")
 
     def __init__(self):
         self.color = np.zeros((REGION_PX, REGION_PX), dtype=np.uint32)
@@ -44,6 +49,7 @@ class RegionBuffers:
         self.water_h = np.zeros((REGION_PX, REGION_PX), dtype=np.int16)
         self.touched = np.zeros((REGION_PX, REGION_PX), dtype=bool)
         self.raw_color = None
+        self.failures = 0
 
 
 def new_buffers():
@@ -73,7 +79,7 @@ def _biome_volume(section):
     return lookup[position]
 
 
-def _section_arrays(section, palette, legacy_continuous=False):
+def _section_arrays(section, palette, legacy_continuous=False, *, diagnostics=None):
     entries, data = terrain._section_data(section)
     if not entries:
         return None
@@ -85,18 +91,25 @@ def _section_arrays(section, palette, legacy_continuous=False):
         # 空 section 直接跳过，别为它解 4096 个索引、算 64 个群系再查颜色。
         if len(names) == 1:
             name, prop = names[0], props[0]
-            if (name in palette.transparent and name not in palette.water
-                    and not palette.is_waterlogged(name, prop)):
+            if not name or (name in palette.transparent and name not in palette.water
+                            and not palette.is_waterlogged(name, prop)):
                 return None
+        elif diagnostics is not None:
+            # 同节多种方块却缺少索引。保留首项回退，但不能缓存这张图。
+            diagnostics.failures += 1
         indices = np.zeros(4096, dtype=np.uint16)
     else:
         try:
             indices = unpack_indices(data, 4096, legacy_continuous=legacy_continuous,
                                      palette_size=len(names))
         except ValueError:
+            if diagnostics is not None:
+                diagnostics.failures += 1
             return None                   # 跳过损坏的方块数据，仍能渲染其它节
+        if diagnostics is not None and indices.max() >= len(names):
+            diagnostics.failures += 1
     indices = indices.reshape(16, 16, 16)       # (y, z, x)
-    transparent = np.asarray([name in palette.transparent for name in names], dtype=bool)
+    transparent = np.asarray([not name or name in palette.transparent for name in names], dtype=bool)
     water = np.asarray([name in palette.water for name in names], dtype=bool)
     waterlogged = np.asarray(
         [palette.is_waterlogged(name, prop) for name, prop in zip(names, props)], dtype=bool)
@@ -104,34 +117,16 @@ def _section_arrays(section, palette, legacy_continuous=False):
     return names, props, indices, transparent, water, waterlogged, biomes
 
 
-def _colour_lookup(palette, names, props, biomes, entry_index, biome_pos):
-    """取 (palette_index, biome_position) 对应的 ARGB；只计算用到的组合。"""
-    if entry_index.size == 0:
-        return np.zeros(0, dtype=np.uint32)
-    entry_index = entry_index.astype(np.int64)
-    biome_pos = biome_pos.astype(np.int64)
-    n_biomes = int(biome_pos.max()) + 1 if biome_pos.size else 1
-    flat = entry_index * max(1, n_biomes) + biome_pos
-    unique = np.unique(flat)
-    lut = np.zeros((len(names) * max(1, n_biomes),), dtype=np.uint32)
-    biome_names = np.empty(max(1, n_biomes), dtype=object)
-    # 由 flat 反推 biome 名字；biome_pos 是 _biome_position 的结果
-    # 这里直接由调用方传入的 biomes 建名字表更简单，见 _biome_position。
-    # 用 biomes 的取值集合建表。
-    values, first = np.unique(biomes.reshape(-1).astype(str), return_index=True)
-    # values 的顺序与 _biome_position 的排序一致
-    for position, value in enumerate(values):
-        if position < len(biome_names):
-            biome_names[position] = value
-    for item in unique:
-        item = int(item)
-        entry = item // max(1, n_biomes)
-        biome = item % max(1, n_biomes)
-        if entry >= len(names):
-            continue
-        biome_name = biome_names[biome] if biome < len(biome_names) else terrain.DEFAULT_BIOME
-        rgb = palette.block_color(names[entry], props[entry], biome_name)
-        lut[item] = (0xFF000000 | int(rgb)) if rgb is not None else 0
+def _colour_lookup(palette, names, props, biome_values, entry_index, biome_pos):
+    """复用 _biome_position 的群系列表，只给命中的方块和群系组合取色。"""
+    n_biomes = len(biome_values)
+    flat = entry_index.astype(np.int64) * n_biomes + biome_pos
+    lut = np.zeros(len(names) * n_biomes, dtype=np.uint32)
+    for item in np.unique(flat):
+        entry, biome = divmod(int(item), n_biomes)
+        rgb = palette.block_color(names[entry], props[entry], biome_values[biome])
+        if rgb is not None:
+            lut[item] = 0xFF000000 | int(rgb)
     return lut[flat]
 
 
@@ -199,7 +194,7 @@ def _render_layer(nbt, chunk_x, chunk_z, bufs, palette, height, legacy):
             break
     if section is None:
         return 0
-    arrays = _section_arrays(section, palette, legacy_continuous=legacy)
+    arrays = _section_arrays(section, palette, legacy_continuous=legacy, diagnostics=bufs)
     if arrays is None:
         return 0
     names, props, indices, transparent, _water, _waterlogged, biomes = arrays
@@ -215,7 +210,7 @@ def _render_layer(nbt, chunk_x, chunk_z, bufs, palette, height, legacy):
     ti = safe[zs, xs].astype(np.int64)
     biome_pos, biome_values = _biome_position(biomes)
     bpos = biome_pos[local_y >> 2, zs >> 2, xs >> 2].astype(np.int64)
-    colour = _colour_lookup(palette, names, props, biomes, ti, bpos)
+    colour = _colour_lookup(palette, names, props, biome_values, ti, bpos)
     use = colour != 0
     _write_columns(bufs, chunk_x, chunk_z, xs[use], zs[use], colour[use],
                    np.full(use.sum(), height, dtype=np.int16), 0,
@@ -231,7 +226,7 @@ def _render_caves(nbt, chunk_x, chunk_z, bufs, palette, height, legacy):
         sy = int(sy)
         if sy > section_limit:
             continue
-        arrays = _section_arrays(section, palette, legacy_continuous=legacy)
+        arrays = _section_arrays(section, palette, legacy_continuous=legacy, diagnostics=bufs)
         if arrays is not None:
             sections.append((sy, arrays))
     if not sections:
@@ -243,7 +238,12 @@ def _render_caves(nbt, chunk_x, chunk_z, bufs, palette, height, legacy):
         for x in range(16):
             ignored = 0
             done = False
+            previous_y = None
             for section_y, arrays in sections:
+                # 纯空气节可省略或在解码时跳过，两段实心节中间仍有洞穴。
+                if ignored and previous_y - section_y > 1:
+                    done = True
+                previous_y = section_y
                 names, props, indices, transparent, _water, _wl, biomes = arrays
                 n_entries = len(names)
                 if not n_entries:
@@ -313,7 +313,7 @@ def render_chunk(nbt, chunk_x, chunk_z, bufs, palette=None,
     written = 0
 
     for section_y, section in sections:
-        arrays = _section_arrays(section, palette, legacy_continuous=legacy)
+        arrays = _section_arrays(section, palette, legacy_continuous=legacy, diagnostics=bufs)
         if arrays is None:
             continue
         names, props, indices, transparent, water, waterlogged, biomes = arrays
@@ -341,8 +341,7 @@ def render_chunk(nbt, chunk_x, chunk_z, bufs, palette=None,
                 ty = top_y[zs, xs].astype(np.int64)
                 ti = safe[ty, zs, xs].astype(np.int64)
                 bpos = biome_pos[ty >> 2, zs >> 2, xs >> 2].astype(np.int64)
-                bname = np.asarray(biome_values, dtype=object)[bpos]
-                colour = _colour_lookup(palette, names, props, biomes, ti, bpos)
+                colour = _colour_lookup(palette, names, props, biome_values, ti, bpos)
                 base = section_y * 16 + ty
                 is_water = water[ti]
                 is_wl = waterlogged[ti] & ~is_water
@@ -352,12 +351,14 @@ def render_chunk(nbt, chunk_x, chunk_z, bufs, palette=None,
                                    colour[normal], base[normal], 0, base[normal])
                     filled[zs[normal], xs[normal]] = True
                     written += int(normal.sum())
+                if is_wl.any() or is_water.any():
+                    # 每个群系只查一次水色，避免海面每列都走一遍 Python 查表。
+                    water_colors = np.asarray([_water_argb(palette, name) for name in biome_values],
+                                              dtype=np.uint32)
                 if is_wl.any():
                     wx = xs[is_wl]
                     wz = zs[is_wl]
-                    wcolour = np.asarray(
-                        [_water_argb(palette, bname[i]) for i in range(len(bname))],
-                        dtype=np.uint32)[is_wl]
+                    wcolour = water_colors[bpos[is_wl]]
                     _write_columns(bufs, chunk_x, chunk_z, wx, wz, wcolour,
                                    base[is_wl] - 1, colour[is_wl], base[is_wl])
                     filled[wz, wx] = True
@@ -365,9 +366,7 @@ def render_chunk(nbt, chunk_x, chunk_z, bufs, palette=None,
                 if is_water.any():
                     wx = xs[is_water]
                     wz = zs[is_water]
-                    wcolour = np.asarray(
-                        [_water_argb(palette, bname[i]) for i in range(len(bname))],
-                        dtype=np.uint32)[is_water]
+                    wcolour = water_colors[bpos[is_water]]
                     _write_columns(bufs, chunk_x, chunk_z, wx, wz, wcolour,
                                    base[is_water], 0, base[is_water])
                     water_cols[wz, wx] = True
@@ -389,7 +388,7 @@ def render_chunk(nbt, chunk_x, chunk_z, bufs, palette=None,
                     bi = safe[by, zs, xs].astype(np.int64)
                     bpos = biome_pos[by >> 2, zs >> 2, xs >> 2].astype(np.int64)
                     bottom_colour = _colour_lookup(
-                        palette, names, props, biomes, bi, bpos)
+                        palette, names, props, biome_values, bi, bpos)
                     _write_bottom(bufs, chunk_x, chunk_z, xs, zs,
                                   section_y * 16 + by, bottom_colour)
                     water_cols[zs, xs] = False
@@ -542,19 +541,52 @@ def _dimension_key_cached(dim_dir):
     return hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
 
 
-def render_key(height=DEFAULT_HEIGHT, layer_only=False, caves=False):
-    """渲染模式键：Y / 仅此层 / 洞穴任一变化都必须换一套缓存。"""
+def palette_signature(palette_plan=None):
+    """内置色表更新后，独立存档和带资源包的存档都要重画。"""
+    external = palette_plan.signature if palette_plan else ""
+    return "_".join(filter(None, (terrain.bundled().signature, external)))
+
+
+def render_key(height=DEFAULT_HEIGHT, layer_only=False, caves=False, palette_plan=None):
+    """地形模式或颜色来源变化时，不能复用上一张地图。"""
     mode = "c" if caves else ("l" if layer_only else "t")
-    return "v3_h%d_%s" % (int(height), mode)
+    signature = palette_signature(palette_plan)
+    return "v5_h%d_%s%s" % (int(height), mode, "_" + signature if signature else "")
+
+
+@functools.lru_cache(maxsize=8)
+def _external_files(directory, directory_mtime):
+    """目录增删文件才重建外置区块索引。普通存档无需逐区块探测 .mcc。"""
+    by_region = {}
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if not entry.name.lower().endswith(".mcc"):
+                continue
+            match = re.fullmatch(r"c\.(-?\d+)\.(-?\d+)\.mcc", entry.name, re.I)
+            if match:
+                x, z = map(int, match.groups())
+                by_region.setdefault((x >> 5, z >> 5), []).append(entry.name)
+    return {key: sorted(names) for key, names in by_region.items()}
 
 
 def region_stamp(region_path):
-    """区域文件的缓存指纹；文件不存在/读不到时返回 None。"""
+    """贴图和交互切层共用区域指纹，外置区块可能独立于 .mca 更新。"""
     try:
-        stat = Path(region_path).stat()
+        path = Path(region_path)
+        stat = path.stat()
+        stamp = "%d.%d" % (stat.st_mtime_ns, stat.st_size)
+        directory = path.parent
+        external = _external_files(directory, directory.stat().st_mtime_ns)
+        names = external.get(parse_region_name(path.name)) if external else None
+        if names:
+            digest = hashlib.blake2s(digest_size=12)
+            for name in names:
+                info = (directory / name).lstat()
+                digest.update(f"{name}:{info.st_mtime_ns}:{info.st_size}\n".encode())
+            stamp += "." + digest.hexdigest()
+        return stamp
     except (OSError, TypeError, ValueError):
         return None
-    return "%d.%d" % (stat.st_mtime_ns, stat.st_size)
 
 
 def tile_path(cache_dir, dim_dir, region_x, region_z, zoom, key, stamp):
@@ -566,7 +598,7 @@ def has_fresh_tile(cache_dir, dim_dir, region_x, region_z, zoom, key,
                    region_path):
     """磁盘上是否已有与区域文件 mtime+size 完全对应的贴图。
 
-    只做一次 stat + 一次 exists，不读缓存内容；UI 用它跳过重复渲染。
+    只检查文件是否存在，不能代替实际解码校验。
     """
     stamp = region_stamp(region_path)
     if not stamp:
@@ -577,6 +609,26 @@ def has_fresh_tile(cache_dir, dim_dir, region_x, region_z, zoom, key,
 
 def _mode_folder(cache_dir, dim_dir, key):
     return Path(cache_dir) / _dimension_key(dim_dir) / str(key)
+
+
+def clear_dimension_cache(dim_dir, cache=None):
+    """清理当前维度各高度、缩放和颜色版本的贴图，保留其他维度及色表。"""
+    root = Path(cache or cache_dir())
+    folder = root / _dimension_key(dim_dir)
+    if any(p.is_symlink() or p.is_junction() for p in (root, folder)):
+        raise OSError(f"不能清理链接目录 {folder}")
+    removed = 0
+    for mode in folder.glob("v*_h*"):
+        if mode.is_symlink() or mode.is_junction():
+            continue
+        for zoom in mode.glob("z*"):
+            if zoom.is_symlink() or zoom.is_junction():
+                continue
+            for tile in zoom.glob("r.*.*.*.bin"):
+                if re.fullmatch(r"r\.-?\d+\.-?\d+\.\d+\.\d+(?:\.[0-9a-f]+)?\.bin", tile.name):
+                    tile.unlink(missing_ok=True)
+                    removed += 1
+    return removed
 
 
 def clear_region_cache(cache_dir, dim_dir, region_x, region_z, key):
@@ -590,40 +642,40 @@ def clear_region_cache(cache_dir, dim_dir, region_x, region_z, key):
 
 
 def write_region_cache(cache_dir, dim_dir, region_x, region_z, region_path, bufs,
-                       indices=None, key=None, caves=False, layer_only=False):
+                       indices=None, key=None, caves=False, layer_only=False, stamp=None):
     """写 z1/z2/z4/z8；给了 indices 时再写 z16（32×32 区块存在性）。"""
     key = key or render_key(caves=caves, layer_only=layer_only)
     folder = _mode_folder(cache_dir, dim_dir, key)
-    stamp = region_stamp(region_path) or "0.0"
+    stamp = stamp or region_stamp(region_path) or "0.0"
     paths = []
-    for zoom in (1, 2, 4, 8):
-        data = (bufs.color if zoom == 1
-                else lod_pixels(bufs, zoom, caves=caves, layer_only=layer_only))
+    for zoom in (1, 2, 4, 8, 16):
+        if zoom == 16:
+            if indices is None:
+                break
+            data = header_pixels(indices)
+        else:
+            data = lod_pixels(bufs, zoom, caves=caves, layer_only=layer_only) if zoom > 1 else bufs.color
         target_dir = folder / ("z%d" % zoom)
         target_dir.mkdir(parents=True, exist_ok=True)
-        for old in target_dir.glob("r.%d.%d.*.bin" % (region_x, region_z)):
-            try:
-                old.unlink()
-            except OSError:
-                pass
         target = target_dir / ("r.%d.%d.%s.bin" % (region_x, region_z, stamp))
         payload = zlib.compress(np.ascontiguousarray(data, dtype="<u4").tobytes())
-        target.write_bytes(payload)
+        # 读者只能看到完整的旧图或新图。写入中断时保留已有缓存。
+        temp = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=target_dir, delete=False) as stream:
+                temp = Path(stream.name)
+                stream.write(payload)
+            os.replace(temp, target)
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
         paths.append(str(target))
-    if indices is not None:
-        # zoom >= 16 和 MCA Selector 一样只看区块存在性：32×32，每格一个区块。
-        target_dir = folder / "z16"
-        target_dir.mkdir(parents=True, exist_ok=True)
         for old in target_dir.glob("r.%d.%d.*.bin" % (region_x, region_z)):
-            try:
-                old.unlink()
-            except OSError:
-                pass
-        target = target_dir / ("r.%d.%d.%s.bin" % (region_x, region_z, stamp))
-        payload = zlib.compress(
-            np.ascontiguousarray(header_pixels(indices), dtype="<u4").tobytes())
-        target.write_bytes(payload)
-        paths.append(str(target))
+            if old != target:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
     return paths
 
 
@@ -652,10 +704,13 @@ def load_region_tile(cache_dir, dim_dir, region_x, region_z, zoom, key=None,
         return None
     size = 32 if zoom == 16 else REGION_PX // zoom
     try:
-        raw = zlib.decompress(files[0].read_bytes())
-        array = np.frombuffer(raw, dtype="<u4")
-        if array.size != size * size:
+        expected = size * size * 4
+        decoder = zlib.decompressobj()
+        with files[0].open("rb") as stream:
+            raw = decoder.decompress(stream.read(expected + 4096), expected + 1)
+        if not decoder.eof or len(raw) != expected:
             return None
+        array = np.frombuffer(raw, dtype="<u4")
         return array.reshape(size, size).copy()
     except (OSError, ValueError, zlib.error):
         return None

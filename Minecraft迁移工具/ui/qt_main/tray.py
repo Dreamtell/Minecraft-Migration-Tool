@@ -63,22 +63,30 @@ class QtTray(QtCore.QObject):
             icon = QtWidgets.QApplication.style().standardIcon(
                 QtWidgets.QStyle.SP_ComputerIcon)
         self.tray = QtWidgets.QSystemTrayIcon(icon, self)
-        self.tray.setToolTip(tr("Minecraft 整合包迁移工具"))
 
         menu = QtWidgets.QMenu()
-        act_open = menu.addAction(tr("打开主界面"))
-        act_open.triggered.connect(self.open_requested.emit)
-        self.act_close_to_tray = menu.addAction(tr("关闭窗口时收进托盘"))
+        self.act_open = menu.addAction("")
+        self.act_open.triggered.connect(self.open_requested.emit)
+        self.act_close_to_tray = menu.addAction("")
         self.act_close_to_tray.setCheckable(True)
         self.act_close_to_tray.toggled.connect(self.close_to_tray_toggled.emit)
         menu.addSeparator()
-        act_exit = menu.addAction(tr("退出"))
-        act_exit.triggered.connect(self.exit_requested.emit)
+        self.act_exit = menu.addAction("")
+        self.act_exit.triggered.connect(self.exit_requested.emit)
         self._menu = menu               # 持有引用,防止被回收
+        self.refresh_language()
         self._sync_menu_theme()
         menu.aboutToShow.connect(self._sync_menu_theme)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._on_activated)
+
+    def refresh_language(self, hidden=False):
+        """保留原来的动作、勾选状态及信号连接。"""
+        self.act_open.setText(tr("打开主界面"))
+        self.act_close_to_tray.setText(tr("关闭窗口时收进托盘"))
+        self.act_exit.setText(tr("退出"))
+        self.set_tooltip(tr("Minecraft 整合包迁移工具(后台运行中,点这里打开)") if hidden
+                         else tr("Minecraft 整合包迁移工具"))
 
     def _sync_menu_theme(self):
         # 托盘菜单是独立弹窗，主窗口隐藏后仍须跟随最近一次换色。

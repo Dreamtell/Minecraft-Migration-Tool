@@ -413,6 +413,22 @@ class BackdropTest(unittest.TestCase):
         self.bd.apply_to_all("")
         pump(60)
 
+    def test_sample_uses_current_bundle_after_moving_or_updating(self):
+        from unittest import mock
+        sample = self.bd.BUILTIN_VIDEO
+        layer = self.bd.install(self.win)
+        with (mock.patch.object(layer, "set_path") as load,
+              mock.patch.object(sys, "_MEIPASS", str(Path(_tmp.name) / "v1"), create=True)):
+            self.bd.apply_to_all(sample)
+            load.assert_called_once_with(str(Path(sys._MEIPASS) / "assets" / "backgrounds" / "main.mp4"))
+            self.assertEqual(self.win.config["main_bg_image"], sample)
+            self.assertEqual(_cfg.load_raw_config()["main_bg_image"], sample)
+            sys._MEIPASS = str(Path(_tmp.name) / "v2")
+            self.bd.install(self.win)
+            load.assert_called_with(str(Path(sys._MEIPASS) / "assets" / "backgrounds" / "main.mp4"))
+            self.assertEqual(self.bd.resolve_path("D:/other/main.mp4"), "D:/other/main.mp4")
+        self.bd.apply_to_all("")
+
     def test_04_writes_config_and_keeps_snapshot_in_sync(self):
         pw = Path(_tmp.name) / "red2.png"
         path = _red_image(pw)

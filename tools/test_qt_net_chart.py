@@ -18,6 +18,7 @@ install_qt_autorelease()
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtTest import QTest
 from ui import mw_net
+from ui.qt_data_colors import ink
 from ui.qt_main import fonts
 from ui.qt_main.net_float import NetChartDialog
 from utils.theme import DARK_THEME, LIGHT_THEME
@@ -70,6 +71,28 @@ class LatencyTests(unittest.TestCase):
         runs = list(self.chart.runs(MOD))
         self.assertEqual(runs, [[(980., 100)], [(990., 144), (995., 158)]])
         self.assertIsNone(self.chart.samples[-1][1][CURSE])
+
+    def test_latency_grades_follow_displayed_values_and_theme(self):
+        card = self.dialog.cards[MOD]
+        for theme in (LIGHT_THEME, DARK_THEME):
+            self.dialog.set_theme(theme)
+            APP.processEvents()
+            for field, grade in ((card.current, "warn"), (card.average, "bad"), (card.peak, "bad"),
+                                 (self.dialog.cards[CURSE].current, "bad")):
+                self.assertEqual(field.palette().color(QtGui.QPalette.WindowText).name(), ink(theme, grade))
+        self.samples.clear()
+        self.samples.extend([(999., {MOD: 149, CURSE: None}), (1000., {MOD: 150, CURSE: 499})])
+        self.dialog._tick()
+        self.assertEqual(card.average.text(), "150 ms")
+        self.assertEqual(card.average.property("grade"), "warn")
+        self.samples.append((1000., {MOD: 149, CURSE: 500}))
+        self.dialog._tick()
+        self.assertEqual(card.current.property("grade"), "good")
+        self.assertEqual(self.dialog.cards[CURSE].current.property("grade"), "bad")
+        self.now += 15
+        self.dialog._tick()
+        self.assertEqual(card.current.text(), "等待探测")
+        self.assertEqual(card.current.property("grade"), "")
 
     def test_long_gaps_split_lines_and_range_changes_use_one_snapshot(self):
         self.samples.append((1100., {MOD: 5000, CURSE: 5000}))

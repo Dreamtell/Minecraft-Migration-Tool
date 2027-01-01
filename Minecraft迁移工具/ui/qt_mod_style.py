@@ -6,6 +6,7 @@ from math import sin, tau
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ui.qt_data_colors import ink, qt_ranges
 from ui.qt_frame_anim import FrameAnim
 from ui.qt_scenery import Scenery
 from utils import fx
@@ -68,23 +69,67 @@ class SingleLineLabel(QtWidgets.QLabel):
 
     def __init__(self, text=""):
         super().__init__()
+        self._data_theme = self._line_cache = None
         self.setTextFormat(Qt.PlainText)
         self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
         self.setText(text)
 
-    def setText(self, text):
+    def setText(self, text, *, data_kind=None):
+        self._data_kind = data_kind
+        self._line_cache = None
         super().setText(text)
         self.setToolTip(f"<p>{escape(text)}</p>" if text else "")
+
+    def set_theme(self, theme):
+        """数据行按需启用分段上色。普通标题、简介保持原有样式。"""
+        self._data_theme = theme
+        self._line_cache = None
+        self.update()
 
     def clear(self):
         self.setText("")
 
+    def _colored_line(self, line):
+        # 先识别完整文件名，再把颜色裁到省略后可见的 UTF-16 字符范围。
+        length = len(line.encode("utf-16-le", "surrogatepass")) // 2
+        formats = []
+        for start, size, kind in qt_ranges(self.text()):
+            if start >= length:
+                break
+            span = QtGui.QTextLayout.FormatRange()
+            span.start, span.length = start, min(size, length - start)
+            fmt = QtGui.QTextCharFormat()
+            fmt.setForeground(QtGui.QColor(ink(self._data_theme, kind)))
+            span.format = fmt
+            formats.append(span)
+        if not formats:
+            return None
+        layout = QtGui.QTextLayout(line, self.font(), self)
+        layout.setFormats(formats)
+        layout.setCacheEnabled(True)
+        layout.beginLayout()
+        layout.createLine()
+        layout.endLayout()
+        return layout
+
     def paintEvent(self, event):
-        p = QtGui.QPainter(self)
-        p.setPen(self.palette().windowText().color())
-        line = self.fontMetrics().elidedText(self.text(), Qt.ElideRight, self.width())
-        p.drawText(self.rect(), self.alignment(), line)
-        p.end()
+        key = self.text(), self.width(), self.font().key(), self.logicalDpiY()
+        if self._line_cache is None or self._line_cache[0] != key:
+            line = self.fontMetrics().elidedText(self.text(), Qt.ElideRight, self.width())
+            layout = self._colored_line(line) if self._data_theme and not self._data_kind else None
+            self._line_cache = key, line, layout
+        _, line, layout = self._line_cache
+        with QtGui.QPainter(self) as p:
+            color = self.palette().windowText().color()
+            if self._data_theme and self._data_kind:
+                color = QtGui.QColor(ink(self._data_theme, self._data_kind))
+            p.setPen(color)
+            if layout is None:
+                p.drawText(self.rect(), self.alignment(), line)
+                return
+            box = QtWidgets.QStyle.alignedRect(self.layoutDirection(), self.alignment(),
+                                               layout.boundingRect().size().toSize(), self.rect())
+            layout.draw(p, QtCore.QPointF(box.topLeft()))
 
 
 class FilterCombo(QtWidgets.QComboBox):

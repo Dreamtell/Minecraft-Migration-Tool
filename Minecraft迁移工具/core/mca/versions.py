@@ -100,28 +100,28 @@ class Access:
         value = _root_or_level(nbt, "Status")
         return None if value is None else str(value)
 
-    def entity_ids(self, entities_nbt):
-        """实体区块里的实体 id 集合；没有实体文件就是空集。"""
-        if entities_nbt is None:
-            return frozenset()
+    @staticmethod
+    def _entities(entities_nbt, region_nbt):
+        """独立实体区块优先，缺失时回读旧区块的 Level.Entities。"""
+        source = entities_nbt if entities_nbt is not None else region_nbt
+        return _list(_root_or_level(source, "Entities"))
+
+    def entity_ids(self, entities_nbt, region_nbt=None):
         ids = set()
-        for entity in _list(_root_or_level(entities_nbt, "Entities")):
+        for entity in self._entities(entities_nbt, region_nbt):
             if hasattr(entity, "get"):
                 name = entity.get("id")
                 if name is not None:
                     ids.add(str(name))
         return frozenset(ids)
 
-    def entity_count(self, entities_nbt):
-        if entities_nbt is None:
-            return 0
-        return len(_list(_root_or_level(entities_nbt, "Entities")))
+    def entity_count(self, entities_nbt, region_nbt=None):
+        return len(self._entities(entities_nbt, region_nbt))
 
     def proto_entity_count(self, nbt):
         """还没搬进 entities 文件、仍留在区块里的实体。
 
-        与 Java 的 ProtoEntityAmountFilter 一致：只认根上的 entities 列表，
-        不回退到 Level.entities——那边是 1.12 及更早的正式实体，语义不同。
+        只认根上的小写 entities 列表。旧版 Level.Entities 保存的是正式实体。
         """
         if nbt is None:
             return 0

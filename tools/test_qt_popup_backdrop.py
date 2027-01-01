@@ -221,12 +221,14 @@ class PopupTests(unittest.TestCase):
                     self.assertEqual(m.styleSheet(), original)
                 m.setStyleSheet("")
 
-    def test_tooltip_wallpaper_stays_inside_its_shadow(self):
-        button = self.host.chunk_btn
-        W.QToolTip.showText(button.mapToGlobal(button.rect().center()), button.toolTip(), button)
+    def show_tip(self, button, text=None):
+        W.QToolTip.showText(button.mapToGlobal(button.rect().center()), text or button.toolTip(), button)
         APP.processEvents()
-        tip = next(t for t in APP.topLevelWidgets() if t.isVisible()
-                   and t.windowType() == C.Qt.ToolTip and isinstance(t, W.QLabel))
+        return next(t for t in APP.topLevelWidgets() if t.isVisible()
+                    and t.windowType() == C.Qt.ToolTip and isinstance(t, W.QLabel))
+
+    def test_tooltip_wallpaper_stays_inside_its_shadow(self):
+        tip = self.show_tip(self.host.chunk_btn)
         try:
             shot = tip.grab().toImage()
             # QTipLabel 由 Qt 创建，PySide 可能换过 Python 包装对象。
@@ -236,8 +238,40 @@ class PopupTests(unittest.TestCase):
             self.assertIsInstance(tip.graphicsEffect(), W.QGraphicsDropShadowEffect)
             self.assertEqual(corners(shot), [0] * 4)
             rect, _ = look.tooltip_body(tip)
+            self.assertTrue(rect.contains(C.QRectF(tip.contentsRect())))
             self.assertLess(shot.pixelColor((rect.topLeft() * tip.devicePixelRatioF()).toPoint()).alpha(), 128)
             self.assertGreater(shot.pixelColor(shot.rect().center()).alpha(), 240)
+        finally:
+            tip.close()
+
+    def test_tooltip_reuse_keeps_text_and_wallpaper_aligned(self):
+        tip = self.show_tip(self.host._btn_widgets["copy_target"])
+        try:
+            margins = tip.contentsMargins()
+            # 模拟 Windows 11 样式重新应用时，只剩原生留白的情况。
+            tip.setContentsMargins(3, 0, 4, 0)
+            tip = self.show_tip(self.host.chunk_btn, "第一行\n第二行")
+            self.assertEqual(tip.contentsMargins(), margins)
+            body, _ = look.tooltip_body(tip)
+            self.assertTrue(body.contains(C.QRectF(tip.contentsRect())))
+            shot = tip.grab().toImage()
+            # 换控件时 Qt 会重设提示框样式，正文左侧仍应透出红色壁纸。
+            color = shot.pixelColor((C.QPointF(body.left() + 5, body.center().y())
+                                     * tip.devicePixelRatioF()).toPoint())
+            self.assertGreater(color.red(), color.blue() + 20)
+        finally:
+            tip.close()
+
+    def test_tooltip_video_first_frame_keeps_content_rect(self):
+        self.start_video()
+        tip = self.show_tip(self.host._btn_widgets["copy_target"])
+        try:
+            original = tip.contentsRect()
+            self.bd._video_img = solid("blue")
+            self.bd.videoFrameReady.emit()
+            self.assertEqual(tip.contentsRect(), original)
+            self.bd.set_path("")
+            self.assertEqual(tip.contentsRect(), original)
         finally:
             tip.close()
 

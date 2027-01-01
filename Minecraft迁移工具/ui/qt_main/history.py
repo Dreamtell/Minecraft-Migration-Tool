@@ -20,6 +20,7 @@ if _QT_DIR.is_dir() and str(_QT_DIR) not in sys.path:
 from PySide6 import QtGui, QtWidgets, QtCore  # noqa: E402
 
 from ui.qt_win import fit_window
+from ui.qt_data_colors import DataHighlighter, DataLabel, ink as data_ink
 from ui.qt_scenery import Scenery
 from ui import qt_card_surface, qt_gpu
 from utils.i18n import tr, trp, trf  # noqa: E402
@@ -32,11 +33,11 @@ from ui.qt_big_view import SmoothTextEdit, _SolidListView  # noqa: E402
 
 # 回滚类别的中文标签(键见 core.migrator._RESTORE_PARTS)
 _PART_LABELS = {
-    "mods": tr("模组 (mods)"),
-    "config": tr("配置 (config)"),
-    "saves": tr("存档 (saves)"),
-    "files": tr("根目录文件 (options.txt 等)"),
-    "extras": tr("其它文件(你清单里加的)"),
+    "mods": "模组 (mods)",
+    "config": "配置 (config)",
+    "saves": "存档 (saves)",
+    "files": "根目录文件 (options.txt 等)",
+    "extras": "其它文件(你清单里加的)",
 }
 _PART_ORDER = ("mods", "config", "saves", "files", "extras")
 
@@ -113,7 +114,7 @@ class PartPickerDialog(QtWidgets.QDialog):
 
     @staticmethod
     def _label_for(key, cnt):
-        base = _PART_LABELS.get(key, key)
+        base = tr(_PART_LABELS.get(key, key))
         if cnt == 0:
             return trp("{0} — 这份备份里没有", base)
         if key == "saves":
@@ -265,7 +266,7 @@ class ApplyPreviewDialog(QtWidgets.QDialog):
         meta = QtWidgets.QHBoxLayout()
         meta.setContentsMargins(0, 0, 0, 0)
         meta.setSpacing(8)
-        details = QtWidgets.QLabel(record.get("time", ""))
+        details = DataLabel(record.get("time", ""), theme=theme)
         details.setObjectName("previewMeta")
         meta.addWidget(details)
         meta.addWidget(self.mode_badge)
@@ -290,7 +291,7 @@ class ApplyPreviewDialog(QtWidgets.QDialog):
             box = QtWidgets.QVBoxLayout(card)
             box.setContentsMargins(12, 8, 12, 8)
             box.setSpacing(2)
-            value = QtWidgets.QLabel(str(count) if count else tr("将清空"))
+            value = DataLabel(str(count) if count else tr("将清空"), theme=theme)
             value.setObjectName("previewStatValue")
             value.setProperty("empty", count == 0)
             label = QtWidgets.QLabel(name)
@@ -332,7 +333,7 @@ class ApplyPreviewDialog(QtWidgets.QDialog):
         self.list_title.setObjectName("previewSectionTitle")
         list_heading.addWidget(self.list_title)
         list_heading.addStretch(1)
-        self.list_count = QtWidgets.QLabel()
+        self.list_count = DataLabel(theme=theme)
         self.list_count.setObjectName("previewListCount")
         list_heading.addWidget(self.list_count)
         root.addLayout(list_heading)
@@ -416,7 +417,7 @@ class ApplyPreviewDialog(QtWidgets.QDialog):
             }
             QLabel#previewPathLabel { color: %(soft)s; font-size: 10px; }
             QLineEdit#previewPathValue {
-                color: %(ink)s; background: transparent; padding: 2px 3px; min-height: 24px;
+                color: %(path)s; background: transparent; padding: 2px 3px; min-height: 24px;
                 border: none; selection-background-color: %(accent)s; selection-color: white;
             }
             QLabel#previewSectionTitle { font-size: 12px; font-weight: 650; }
@@ -431,7 +432,7 @@ class ApplyPreviewDialog(QtWidgets.QDialog):
             QLabel#previewNoticeIcon { color: %(accent)s; font-size: 14px; font-weight: 700; }
             QLabel#previewNoticeText { color: %(soft)s; font-size: 10px; }
             QTextEdit#previewItems {
-                color: %(ink)s; background: %(panel)s; border: 1px solid %(edge)s;
+                color: %(path)s; background: %(panel)s; border: 1px solid %(edge)s;
                 border-radius: 11px; padding: 8px 10px;
                 selection-background-color: %(accent)s; selection-color: white;
             }
@@ -450,7 +451,7 @@ class ApplyPreviewDialog(QtWidgets.QDialog):
             QTabBar::tab:selected {
                 background: %(tint)s; color: %(accent)s; border-color: %(accent)s;
             }
-        """ % colors)
+        """ % dict(colors, path=data_ink(theme, "path")))
 
     def _show_list(self, index):
         self.items._sw_cancel()
@@ -552,7 +553,8 @@ class HistoryCardDelegate(QtWidgets.QStyledItemDelegate):
         painter.setPen(QtGui.QPen(QtGui.QColor(edge), 1.5 if selected else 1))
         painter.drawRoundedRect(QtCore.QRectF(card).adjusted(1, 1, -1, -1), CARD_RADIUS, CARD_RADIUS)
         inner = card.adjusted(15, 0, -15, 0)
-        fg, muted = (QtGui.QColor(colors[k]) for k in ("ink", "soft"))
+        number = QtGui.QColor(data_ink(theme, "number"))
+        path = QtGui.QColor(data_ink(theme, "path"))
         dry = rec.get("mode") == "dry"
         mode = tr("模拟") if dry else tr("实际")
         mode_color = QtGui.QColor(theme.get("data_fg", "#1565c0") if dry else colors["accent"])
@@ -564,7 +566,7 @@ class HistoryCardDelegate(QtWidgets.QStyledItemDelegate):
         self._draw_line(painter, badge, 10, mode, self._f_small, mode_color, QtCore.Qt.AlignHCenter)
         time = self._fm_time.elidedText(str(rec.get("time") or "?"), QtCore.Qt.ElideRight,
                                         max(0, inner.width() - width - 8))
-        self._draw_line(painter, inner, 21, time, self._f_time, fg)
+        self._draw_line(painter, inner, 21, time, self._f_time, number)
 
         names = [_card_name(rec.get(k)) for k in ("source", "target")]
         available = inner.width() - self._fm_body.horizontalAdvance("  →  ")
@@ -572,7 +574,7 @@ class HistoryCardDelegate(QtWidgets.QStyledItemDelegate):
         route = "  →  ".join(self._fm_body.elidedText(
             n, QtCore.Qt.ElideMiddle, max(available // 2, available - widths[1-i]))
             for i, n in enumerate(names))
-        self._draw_line(painter, inner, 46, route, self._f_body, muted)
+        self._draw_line(painter, inner, 46, route, self._f_body, path)
         result = tr("已回滚") if rec.get("rolled_back") else tr(str(rec.get("result") or "—"))
         color = QtGui.QColor(colors["accent"] if rec.get("rolled_back") else _result_color(rec, theme))
         painter.setPen(QtCore.Qt.NoPen)
@@ -583,7 +585,7 @@ class HistoryCardDelegate(QtWidgets.QStyledItemDelegate):
         status = self._fm_body.elidedText(result, QtCore.Qt.ElideRight,
                                           inner.width() - self._fm_body.horizontalAdvance(duration) - 24)
         self._draw_line(painter, inner.adjusted(13, 0, 0, 0), 72, status, self._f_body, color)
-        self._draw_line(painter, inner, 72, duration, self._f_body, muted, QtCore.Qt.AlignRight)
+        self._draw_line(painter, inner, 72, duration, self._f_body, number, QtCore.Qt.AlignRight)
 
 
 class _ArchiveSurface(qt_card_surface.Surface):
@@ -865,6 +867,9 @@ class _ZoomTransition(qt_gpu.PaintWidget):
         preview.setTextWidth(area.width())
         QtGui.QTextCursor(preview).insertFragment(self.fragment)
         QtGui.QTextCursor(preview).setBlockFormat(self.first_format)
+        # QTextDocumentFragment 不包含布局层的语法高亮，过渡快照只重算可见片段。
+        colors = DataHighlighter(preview, self.parentWidget()._theme())
+        colors.rehighlight()
         layout = preview.documentLayout()
         block = preview.findBlockByNumber(self.preview_row)
         y = layout.blockBoundingRect(block).top() - self.anchor_y
@@ -1179,8 +1184,7 @@ class HistoryDialog(QtWidgets.QDialog):
         self.title_label = QtWidgets.QLabel(tr("迁移历史"))
         self.title_label.setObjectName("histTitle")
         caption.addWidget(self.title_label)
-        self.header = QtWidgets.QLabel()
-        self.header.setTextFormat(QtCore.Qt.PlainText)
+        self.header = DataLabel(theme=self._theme())
         self.header.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
         caption.addWidget(self.header)
         head.addLayout(caption, 1)
@@ -1232,7 +1236,7 @@ class HistoryDialog(QtWidgets.QDialog):
         log_bar = QtWidgets.QHBoxLayout()
         self.log_title = QtWidgets.QLabel(tr("执行日志"))
         log_bar.addWidget(self.log_title)
-        self.log_count = QtWidgets.QLabel()
+        self.log_count = DataLabel(theme=self._theme())
         log_bar.addWidget(self.log_count)
         log_bar.addStretch(1)
         self.issues_btn = QtWidgets.QPushButton(tr("只看警告和错误"))
@@ -1265,6 +1269,7 @@ class HistoryDialog(QtWidgets.QDialog):
         # 只读视图不要撤销栈:几千行的日志每行一次 insertText,记撤销要另存一份文档
         self.log_view.setUndoRedoEnabled(False)
         self.log_view.setLineWrapMode(QtWidgets.QTextEdit.WidgetWidth)
+        self._log_colors = DataHighlighter(self.log_view.document(), self._theme())
         self.log_view.setObjectName("histLog")
         mono = self.log_view.font()
         mono.setFamily("Consolas")
@@ -1690,7 +1695,7 @@ class HistoryDialog(QtWidgets.QDialog):
         from core.history_view import stat_rows, failed_count
         t, c = self._theme(), self.colors
         muted, ink = c["soft"], c["ink"]
-        num = t.get("data_num_fg", "#6a1b9a")
+        num = data_ink(t, "number")
         warn = t.get("log_warning_fg", "#e65100")
         ok = t.get("ok_fg", "#2e7d32")
         bad = t.get("fail_fg", "#c62828")
@@ -1706,7 +1711,7 @@ class HistoryDialog(QtWidgets.QDialog):
                                                            + tr("目标目录") + "  —"))
 
         mode = tr("模拟运行") if rec.get("mode") == "dry" else tr("实际迁移")
-        title = span(ink, rec.get("time") or "?", "font-size:14pt;font-weight:bold")
+        title = span(num, rec.get("time") or "?", "font-size:14pt;font-weight:bold")
         status = span(_result_color(rec, t), tr(str(rec.get("result") or "—")), "font-weight:bold")
         head = (f'<table width="100%" cellspacing="0" cellpadding="0"><tr>'
                 f'<td>{title} &nbsp; {span(muted, mode)}</td>'
@@ -1716,8 +1721,9 @@ class HistoryDialog(QtWidgets.QDialog):
             paths.append((tr("已回滚"), rec.get("rollback_time") or tr("是")))
         route = '<table width="100%" cellspacing="0" cellpadding="0" style="margin-top:9px;margin-bottom:6px">'
         for label, value in paths:
+            color = num if label == tr("已回滚") else data_ink(t, "path")
             route += ('<tr><td style="padding-right:14px; padding-bottom:4px; white-space:nowrap">'
-                      + span(muted, label) + '</td><td width="88%">' + span(ink, value or "—") + '</td></tr>')
+                      + span(muted, label) + '</td><td width="88%">' + span(color if value else muted, value or "—") + '</td></tr>')
         route += '</table>'
 
         tiles = []
@@ -1727,7 +1733,7 @@ class HistoryDialog(QtWidgets.QDialog):
                 info.append(span(muted, tr("跳过")) + " " + span(warn if skipped else muted, skipped))
             info.append(span(muted, tr("失败")) + " " + span(bad if failed else muted, failed))
             bg = _mix(QtGui.QColor(c["tile"]), QtGui.QColor(bad), .10).name() if failed else c["tile"]
-            total = span(num, success, "font-size:15pt;font-weight:bold")
+            total = span(ok if success else muted, success, "font-size:15pt;font-weight:bold")
             tiles.append(f'<td width="25%" bgcolor="{bg}">{span(ink, tr(name))}<br>'
                          + total + '<br><span style="font-size:8pt">' + " &nbsp; ".join(info) + "</span></td>")
         stats = ('<table width="100%" cellspacing="4" cellpadding="8">'
@@ -1751,7 +1757,7 @@ class HistoryDialog(QtWidgets.QDialog):
         mode = tr("模拟运行") if rec.get("mode") == "dry" else tr("实际迁移")
         result = rec.get("result") or ""
         color = {"ok": ok, "warn": warn, "fail": bad}[result_kind(rec)]
-        return ("<div style='font-size:13pt;font-weight:bold'>%s</div>"
+        return (f"<div style='font-size:13pt;color:{data_ink(t, 'number')};font-weight:bold'>%s</div>"
                 "<div style='font-size:9pt;color:%s'>%s</div>"
                 % (html.escape(trp("{0}　·　{1}", rec.get("time", "?"), mode)),
                    color, html.escape(tr(str(result)) if result else "—")))

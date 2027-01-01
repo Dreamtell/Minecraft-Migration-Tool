@@ -14,6 +14,10 @@ CFG = Path(_tmp.name) / "config.json"
 CFG.write_text('{"language":"zh","theme":"dark","net_float_on":false}', encoding="utf-8")
 os.environ["MCTOOL_CONFIG"] = str(CFG)
 os.environ["MCTOOL_LANG"] = "zh"
+os.environ["MCTOOL_SECRET_FILE"] = str(Path(_tmp.name) / "secret.json")
+os.environ.pop("MCTOOL_CURSEFORGE_KEY", None)
+os.environ.pop("MCTOOL_CF_PROXY_URL", None)
+os.environ.pop("MCTOOL_CF_PROXY_TOKEN", None)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Minecraft迁移工具"))
 
 from _testcfg import use_config as _use_config   # noqa: E402
@@ -308,55 +312,130 @@ class MainWindowTests(unittest.TestCase):
         self.w._open_settings()
         self.assertIsNot(self.w._settings_dlg, d1)           # 下次能重开
 
-    def test_language_switch_restarts_after_a_short_delay(self):
-        """同 Tk：写目标语言 → 提示「正在重启…」→ 650ms 后才真正重启（界面不当场翻）。"""
-        from ui.qt_main.settings import SettingsDialog
-        calls, toasts = [], []
-        self.w.restart_app = lambda: calls.append(1)
-        # 这个用例真会写 language=en；用完必须还原，否则后面的用例建窗口时
-        # 按配置把 i18n 切成英文，断言里的中文文案全对不上。
-        self.addCleanup(_cfg.save_raw_config, {"language": "zh"})
-        d = SettingsDialog(self.w, self.w.config)
+    def test_language_switch_updates_open_windows_and_preserves_edits(self):
+        from PySide6.QtTest import QTest
+        from core import instance_check
+        from utils import i18n
+        self.addCleanup(CFG.write_bytes, CFG.read_bytes())
+        self.addCleanup(i18n.set_language_qt, i18n.language())
+        self.addCleanup(i18n.uninstall)
+        self.w.restart_app = mock.Mock()
+        source = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (source / "config").mkdir()
+        (source / "mods").mkdir()
+        (source / "mods" / "example.jar").touch()
+        (source / "mods" / "other.jar").touch()
+        (source / "options.txt").touch()
+        self.w.source_edit.setText(str(source))
+        self.assertIn("· 模组 2 个", self.w.source_status.toolTip())
+        self.w.world_edit.setText("设置")  # 用户输入恰好匹配词典也不能被翻译。
+        self.w.mod_text.setPlainText("example.jar")
+        self.w.tabs.setCurrentIndex(self.w._config_tab_index)
+        self.w._open_settings()
+        d = self.w._settings_dlg
+        d.cf_key_edit.setText("unsaved")
+        with mock.patch.object(QtWidgets, "QMessageBox") as prompt, \
+                mock.patch.object(instance_check, "is_valid_instance", wraps=instance_check.is_valid_instance) as scan:
+            for key, lang, title, heading, badge, crash, chunk, tip in (
+                    (QtCore.Qt.Key_Right, "en", "Minecraft Modpack Migration Tool", "Settings", "Mods 1",
+                     "🩺 Crash diagnostics", "⛏ Chunk manager", "· Mods: 2"),
+                    (QtCore.Qt.Key_Left, "zh", "Minecraft 整合包迁移工具", "设置", "模组清单 1",
+                     "🩺 崩溃诊断", "⛏ 区块管理", "· 模组 2 个")):
+                with self.subTest(lang=lang):
+                    QTest.keyClick(d.lang_seg, key)
+                    pump(30)
+                    self.assertEqual(i18n.language(), lang)
+                    self.assertEqual(_cfg.load_raw_config()["language"], lang)
+                    self.assertIn(title, self.w.windowTitle())
+                    self.assertEqual(self.w.settings_btn.toolTip(), heading)
+                    self.assertEqual(self.w.crash_btn.text(), crash)
+                    self.assertEqual(self.w.chunk_btn.text(), chunk)
+                    self.assertIn(str(source), self.w.source_status.toolTip())
+                    self.assertIn(tip, self.w.source_status.toolTip())
+                    scan.assert_not_called()
+                    self.assertIn(badge, self.w.tabs.tabText(self.w._mod_tab_index))
+                    self.assertIs(self.w._settings_dlg, d)
+                    self.assertTrue(d.isVisible())
+                    self.assertEqual(d.heading.text(), heading)
+                    self.assertEqual(d.values()["language"], lang)
+                    self.assertEqual(d.cf_key_edit.text(), "unsaved")
+                    self.assertEqual(self.w.world_edit.text(), "设置")
+                    self.assertEqual(self.w.mod_text.toPlainText(), "example.jar")
+                    self.assertEqual(self.w.tabs.currentIndex(), self.w._config_tab_index)
+                    self.w.save_config()
+                    self.assertEqual(_cfg.load_raw_config()["language"], lang)
+            prompt.assert_not_called()
+        pump(750)  # 旧版在 650ms 后重启。
+        self.w.restart_app.assert_not_called()
 
-        class _Box:
-            Question = 0
-            AcceptRole = object()
-            RejectRole = object()
+    def test_language_switch_keeps_window_width_and_list_buttons_reachable(self):
+        from PySide6.QtTest import QTest
+        from utils import i18n
+        self.addCleanup(CFG.write_bytes, CFG.read_bytes())
+        self.addCleanup(i18n.set_language_qt, i18n.language())
+        self.addCleanup(i18n.uninstall)
+        w = self.w
+        w._open_settings()
 
-            def __init__(self, *a, **k):
-                self._buttons, self._clicked = {}, None
+        def switch(lang, width):
+            previous_height = w.height()
+            key = QtCore.Qt.Key_Right if lang == "en" else QtCore.Qt.Key_Left
+            QTest.keyClick(w._settings_dlg.lang_seg, key)
+            pump(60)  # 等待语言、滚动条和窗口最小尺寸的延迟重排。
+            self.assertEqual(i18n.language(), lang)
+            self.assertEqual(w.width(), width)
+            self.assertEqual(w.height(), previous_height)
 
-            def setIcon(self, *a):
-                pass
+        # 离屏默认只有 800×800，两种语言都会碰到屏幕上限，掩盖英文撑宽窗口的问题。
+        screen = mock.Mock()
+        with mock.patch.object(w, "screen", return_value=screen):
+            screen.availableGeometry.return_value = QtCore.QRect(0, 0, 2048, 1300)
+            w._update_window_constraints()
+            w.resize(w.minimumSize())
+            w.tabs.setCurrentIndex(w._mod_tab_index, animate=False)
+            pump(60)
+            initial = w.width()
+            strip = w._list_strips[w._mod_tab_index]
+            view, bar = strip.viewport(), strip.horizontalScrollBar()
+            self.assertFalse(bar.isVisible())
+            height = view.height()
+            # 窗口同宽时，横条首次出现不能挤掉按钮底部，消失后也不能多留一行。
+            with mock.patch.dict(i18n.表, {"📥 从变更日志导入": "📥 Import selected mods from changelog",
+                                           "🔍 扫描差异": "🔍 Compare source and target mod folders"}):
+                switch("en", initial)
+                self.assertTrue(bar.isVisible())
+                self.assertEqual(view.height(), height)
+                self.assertGreaterEqual(view.height(), strip.row.minimumSize().height())
+                switch("zh", initial)
+                self.assertFalse(bar.isVisible())
+                self.assertEqual(strip.height(), height)
+            switch("en", initial)
+            w.resize(initial + 160, w.height())
+            pump(60)
+            switch("zh", initial + 160)  # 用户调过宽度，不能恢复到首次切换前的尺寸。
 
-            def setWindowTitle(self, *a):
-                pass
-
-            def setText(self, *a):
-                pass
-
-            def addButton(self, text, role):
-                self._buttons[text] = object()
-                return self._buttons[text]
-
-            def setDefaultButton(self, b):
-                pass
-
-            def exec(self):
-                self._clicked = [v for k, v in self._buttons.items()
-                                 if "重启" in k and "稍后" not in k][0]
-
-            def clickedButton(self):
-                return self._clicked
-
-        with mock.patch.object(self.w, "toast", lambda *a, **k: toasts.append(a[0])), \
-                mock.patch("ui.qt_main.settings.QtWidgets.QMessageBox", _Box):
-            d._change_language("en")
-        self.assertEqual(calls, [])                          # 不是立刻重启
-        self.assertTrue(any("正在重启" in t for t in toasts))
-        self.assertEqual(_cfg.load_raw_config().get("language"), "en")
-        pump(750)
-        self.assertEqual(calls, [1])
+            screen.availableGeometry.return_value = QtCore.QRect(0, 0, 680, 800)
+            w._update_window_constraints()
+            w.resize(400, 400)
+            pump(60)
+            narrow = w.width()
+            switch("en", narrow)
+            self.assertEqual(w._main_scroll.horizontalScrollBar().maximum(), 0)
+            for i, strip in enumerate(w._list_strips):
+                with self.subTest(page=i):
+                    w.tabs.setCurrentIndex(i, animate=False)
+                    pump(20)
+                    row, view, bar = strip.row, strip.viewport(), strip.horizontalScrollBar()
+                    buttons = [row.itemAt(j).widget() for j in range(row.count()) if row.itemAt(j).widget()]
+                    for left, right in zip(buttons, buttons[1:]):
+                        self.assertEqual(left.y(), right.y())
+                        self.assertGreater(right.x(), left.geometry().right())
+                    self.assertEqual(bar.isVisible(), row.minimumSize().width() > view.width())
+                    for position, button in ((0, buttons[0]), (bar.maximum(), buttons[-1])):
+                        bar.setValue(position)
+                        origin = button.mapTo(view, QtCore.QPoint())
+                        self.assertTrue(view.rect().contains(QtCore.QRect(origin, button.size())))
+            switch("zh", narrow)
 
     def test_top_bar_matches_tk(self):
         """Tk 顶栏只有 ⚙ 和主题按钮；「界面按钮」只在设置窗（第 4 页）。"""

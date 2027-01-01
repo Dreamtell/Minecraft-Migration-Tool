@@ -48,6 +48,91 @@ def versions(n=4):
 URL = "https://cdn.modrinth.com/data/demo/"
 
 
+class ProjectImageTests(unittest.TestCase):
+    def test_only_public_https_urls_are_candidates_without_dns_in_ui(self):
+        api = project.api
+        with patch.object(api.socket, "getaddrinfo") as resolve:
+            for url in ("https://media.example.org/file?id=56&size=320#photo",
+                        "https://images.example.org:443/图标.webp", "https://[2606:4700:4700::1111]/a.png"):
+                self.assertTrue(api.project_image_url(url), url)
+            for host in ("localhost", "store.local", "10.1.2.3", "192.168.0.1", "127.1", "2130706433",
+                         "169.254.169.254", "224.0.0.1", "[::1]", "[fc00::1]", "[::ffff:127.0.0.1]",
+                         "user@images.example.org", "images.example.org:8443", "[bad", "a%2eb.org"):
+                url = f"https://{host}/photo.png"
+                self.assertFalse(api.project_image_url(url), url)
+                with self.assertRaises(ValueError):
+                    api.fetch_project_image(url)
+            resolve.assert_not_called()
+
+    def test_image_connection_checks_every_address_and_keeps_tls_host(self):
+        api = project.api
+        host, ip = "images.example.org", "1.1.1.1"
+
+        def record(addr):
+            return (api.socket.AF_INET, api.socket.SOCK_STREAM, 6, "", (addr, 443))
+
+        with patch.object(api.socket, "getaddrinfo") as resolve, \
+                patch.object(api.http.client.HTTPConnection, "connect", autospec=True) as connect:
+            resolve.return_value = [record(ip), record("192.168.0.1")]
+            with self.assertRaises(ValueError):
+                api._ImageConnection(host, timeout=8).connect()
+            connect.assert_not_called()
+            resolve.return_value = [record(ip)]
+            for proxy in (False, True):
+                resolve.reset_mock()
+                conn = api._ImageConnection("proxy.example.org" if proxy else host, timeout=8)
+                if proxy:
+                    conn.set_tunnel(host)
+                with patch.object(conn._context, "wrap_socket") as wrap:
+                    conn.connect()
+                    wrap.assert_called_once_with(None, server_hostname=host)
+                resolve.assert_called_once_with(host, 443, type=api.socket.SOCK_STREAM)
+                self.assertEqual(conn._tunnel_host if proxy else conn.host, ip)
+                conn.close()
+
+    def test_external_image_response_limits_and_metadata(self):
+        from email.message import Message
+        api = project.api
+        url = "https://images.example.org/file?id=1&size=64#section"
+        with patch.object(api.urllib.request, "build_opener") as build:
+            opener = build.return_value
+            response = opener.open.return_value.__enter__.return_value
+            response.headers = Message()
+            response.headers["Content-Type"] = "image/png"
+            response.status = 200
+            buf = io.BytesIO()
+            Image.new("RGB", (12, 8)).save(buf, "PNG")
+            response.read.return_value = buf.getvalue()
+            self.assertEqual(project._image(url).size(), C.QSize(12, 8))
+            self.assertTrue(any(isinstance(h, api._NoRedirect) for h in build.call_args.args))
+            self.assertTrue(any(isinstance(h, api._ImageHTTPS) for h in build.call_args.args))
+            request = opener.open.call_args.args[0]
+            self.assertEqual(request.full_url, url.split("#")[0])
+            self.assertEqual(set(request.headers), {"User-agent"})
+            response.read.reset_mock()
+            response.status = 302
+            with self.assertRaises(ValueError):
+                api.fetch_project_image(url)
+            response.status = 200
+            response.headers.replace_header("Content-Type", "text/html")
+            with self.assertRaises(ValueError):
+                api.fetch_project_image(url)
+            response.headers.replace_header("Content-Type", "image/png")
+            limit = 6 * 1024 * 1024
+            response.headers["Content-Length"] = str(limit + 1)
+            with self.assertRaises(ValueError):
+                api.fetch_project_image(url)
+            response.read.assert_not_called()
+            del response.headers["Content-Length"]
+            response.read.return_value = bytes(limit + 1)
+            with self.assertRaises(ValueError):
+                api.fetch_project_image(url)
+            response.read.assert_called_once_with(limit + 1)
+            response.read.return_value = b"<svg/>"
+            with self.assertRaises(ValueError):
+                api.fetch_project_image(url)
+
+
 class ProjectTests(unittest.TestCase):
     def setUp(self):
         self.addCleanup(fx.set_level, fx.current())
@@ -206,6 +291,58 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(body.toPlainText(), "Wiki & 中文")
         self.assertEqual(body.document().find("Wiki").charFormat().anchorHref(), url + "&loader=forge")
 
+    def test_external_images_auto_load_in_article_changelog_and_gallery(self):
+        d = self.d
+        banner = "https://media.example.org/banner.png?size=large&region=tw"
+        link = "https://example.org/help"
+        gif = "https://static.example.org/animation.gif"
+        raw = "https://images.example.org/get?id=42"
+        d._received("project", dict(
+            body=f'[![demo]({banner})]({link})\n\n<img src="{banner}" width="40">\n\n'
+                 f'`![]({gif})`\n\n<!-- ![]({raw}) -->',
+            gallery=[dict(raw_url=raw), dict(url=gif), dict(url="file:///ignored.png")]))
+        self.assertEqual(d.pending, {("body", banner)})
+        self.assertEqual(len(d.gallery), 2)
+        d._received(("body", banner), None)
+        self.assertTrue(d.retry.isVisible())
+        self.assertIn(link, [f.charFormat().anchorHref() for f in d.body._fragments()])
+        d.retry.click()
+        self.assertEqual(d.pending, {("body", banner)})
+        d._received(("body", banner), picture("red"))
+        pics = list(d.body.pictures())
+        self.assertEqual(pics[0][1].anchorHref(), link)
+        self.assertEqual(pics[1][1].width(), 40)
+        d.tabs.setCurrentIndex(2)
+        d._received(("versions", 0, d.filters), [dict(id="a", changelog=f"![update]({gif})")])
+        self.assertEqual(d.pending, {("body", gif)})
+        d._received(("body", gif), animation())
+        self.assertIn(gif, d.log.movies)
+        d.tabs.setCurrentIndex(3)
+        self.assertEqual(d.pending, {("photo", 0), ("photo", 1)})
+        with patch.object(project, "_image", return_value=picture("blue")) as fetch:
+            self.assertIsNotNone(project._gallery_image(d.gallery[0]))
+            fetch.assert_called_once_with(raw)
+
+    def test_large_article_keeps_links_instead_of_unbounded_downloads_and_retries(self):
+        d = self.d
+        first, second, third = (f"https://media.example.org/{n}.jpg" for n in range(3))
+        with patch.object(d.body, "_MAX_INLINE_URLS", 2):
+            d._received("project", dict(body=f"![one]({first})\n\n![two]({second})\n\n"
+                                             f"![three]({third})\n\n![one]({first})"))
+        self.assertEqual(d.pending, {("body", first), ("body", second)})
+        img = picture("green")
+        with patch.object(media.ImageCache, "MAX_BYTES", img.sizeInBytes()):
+            d._received(("body", first), img)
+            d._received(("body", second), img)
+        self.assertFalse(d.pending)
+        self.assertFalse(d.body.failed)
+        self.assertEqual([fmt.name() for _, fmt in d.body.pictures()], [first, first])
+        for label, target in (("two", second), ("three", third)):
+            self.assertEqual(d.body.document().find(label).charFormat().anchorHref(), target)
+        d.body.markdown(f"![two]({second})")
+        d.body.put_image(second, img)
+        self.assertEqual(list(d.body.images), [second])
+
     def test_animated_article_scroll_pause_and_cleanup(self):
         d = self.d
         url = URL + "a.gif"
@@ -273,6 +410,10 @@ class ProjectTests(unittest.TestCase):
         d.previous.click()
         self.assertIs(d.photo.image, first)
         self.assertIs(d.photo._previous, second)
+        # 回到第一张，只补尚未预取的末图。
+        self.pool.start.assert_called_once()
+        self.assertEqual(self.pool.start.call_args.args[0].key, ("photo", 3))
+        self.pool.start.reset_mock()
         d.photo.slide.setCurrentTime(d.photo.slide.duration())
         self.assertIsNone(d.photo._previous)
         d.next.click()
@@ -288,6 +429,60 @@ class ProjectTests(unittest.TestCase):
         d.close()
         d._received(("photo", 2), picture("blue"))
         self.assertFalse(d.photos)
+
+    def test_gallery_wraps_both_ways_without_reversing_animation(self):
+        d = self.d
+        self.gallery(3)
+        self.assertTrue(d.previous.isEnabled())
+        d._received(("photo", 0), picture("red"))
+        self.assertEqual(d.pending, {("photo", 1), ("photo", 2)})
+        d.previous.click()
+        self.assertEqual(d.counter.text(), "3 / 3")
+        self.assertTrue(d.next.isEnabled())
+        d._received(("photo", 1), picture("blue"))
+        self.assertIs(d.photo.image, d.photos[0])
+        d._received(("photo", 2), picture("green"))
+        self.assertIs(d.photo.image, d.photos[2])
+        self.assertEqual(d.photo.direction, -1)
+        self.pool.start.reset_mock()
+        for _ in range(3):
+            d.next.click()
+            self.assertEqual(d.counter.text(), "1 / 3")
+            self.assertIs(d.photo.image, d.photos[0])
+            self.assertEqual(d.photo.direction, 1)
+            d.previous.click()
+            self.assertEqual(d.photo.direction, -1)
+        self.pool.start.assert_not_called()
+
+    def test_gallery_empty_or_single_does_not_navigate(self):
+        d = self.d
+        for n in (0, 1):
+            self.gallery(n)
+            self.pool.start.reset_mock()
+            for button in (d.previous, d.next):
+                self.assertTrue(button.isHidden() or not button.isEnabled())
+                button.click()
+            d._move(-1)
+            d._move(1)
+            self.assertEqual(d.photo_index, 0)
+            self.assertEqual(d.pending, {("photo", 0)} if n else set())
+            self.pool.start.assert_not_called()
+
+    def test_gallery_pauses_wraparound_prefetch_when_parked(self):
+        d = self.d
+        self.gallery(4)
+        d.set_parked(True)
+        d._received(("photo", 0), picture("red"))
+        d._received(("photo", 1), picture("blue"))
+        self.assertFalse(d.pending)
+        d.set_parked(False)
+        self.assertEqual(d.pending, {("photo", 3)})
+        d.previous.click()
+        d._received(("photo", 3), None)
+        self.assertTrue(d.retry.isVisible())
+        d.next.click()
+        self.assertFalse(d.retry.isVisible())
+        self.assertIs(d.photo.image, d.photos[0])
 
     def test_gallery_true_crossfade_and_interrupt(self):
         d = self.d

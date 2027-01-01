@@ -26,6 +26,8 @@ from PySide6 import QtWidgets, QtCore, QtGui  # noqa: E402
 
 from utils import fx  # noqa: E402
 from ui import mw_net
+from ui.data_tokens import latency_kind
+from ui.qt_data_colors import DataLabel, ink
 from ui.qt_frame_anim import FrameTimer, draw_slide
 from ui.qt_main import popup_backdrop
 from ui.qt_main.bottom_bar import platform_status
@@ -37,9 +39,9 @@ from utils.i18n import tr, trp  # noqa: E402
 
 # 两段弧按 mw_net.hosts() 的固定顺序排列，不以耗时或探测返回顺序换边。
 # 底盘不取壁纸像素，明暗视频帧切换时读数仍有固定对比度。
-_LIGHT = dict(top="#ffffff", bottom="#edf3fa", rim="#bccbdc", ink="#152940",
+_LIGHT = dict(top="#ffffff", bottom="#edf3fa", rim="#bccbdc",
               ok="#007d61", warn="#ad5406", fail="#cc3b51", unknown="#75879f")
-_DARK = dict(top="#29384e", bottom="#131c2b", rim="#495a71", ink="#f5f9ff",
+_DARK = dict(top="#29384e", bottom="#131c2b", rim="#495a71",
              ok="#53e6c0", warn="#ffbe62", fail="#ff798a", unknown="#9bacc4")
 _STALE_S = 2 * mw_net.INTERVAL_MS / 1000.0
 _MARGIN = 6          # 圆外留给阴影的边
@@ -464,11 +466,13 @@ class NetFloat(QtWidgets.QWidget):
         p.save()
         p.translate(r.topLeft())
         p.scale(self._d / 100., self._d / 100.)
-        accent = QtGui.QColor(self._colors[self._state])
+        # 数值与单位按延迟分级，两个外环仍表示各平台是否连通。
+        accent = QtGui.QColor(self._colors[self._state] if self._ms is None else
+                              ink({"bg": self._colors["top"]}, latency_kind(self._ms)))
         if self._ms is not None:
             number, unit = self._latency_label(self._ms)
             value = self._text_path(number, QtCore.QRectF(16, 28, 68, 26), QtGui.QFont.Bold)
-            p.fillPath(value, QtGui.QColor(self._colors["ink"]))
+            p.fillPath(value, accent)
             label = self._text_path(unit, QtCore.QRectF(44, 63, 31, 11), QtGui.QFont.DemiBold)
             # 折线只出现在单位左侧，绝不穿过读数。
             wave = QtGui.QPolygonF([QtCore.QPointF(x, y) for x, y in (
@@ -842,30 +846,42 @@ class _PlatformCard(QtWidgets.QFrame):
             QFrame#latencyCard QLabel#platform {{ color: {colors['ink']};
                 font-size: 14px; font-weight: 600; }}
             QFrame#latencyCard QFrame#mark {{ background: {color}; border-radius: 5px; }}
-            QFrame#latencyCard QLabel#reading {{ color: {color};
-                font-size: 26px; font-weight: 600; }}
+            QFrame#latencyCard QLabel#reading {{ font-size: 26px; font-weight: 600; }}
             QFrame#latencyCard QLabel#reading[missing="true"] {{
-                font-size: 15px; color: {colors['muted']}; }}
-            QFrame#latencyCard QLabel#metric {{ color: {colors['ink']}; font-weight: 600; }}
+                font-size: 15px; }}
+            QFrame#latencyCard QLabel#metric {{ font-weight: 600; }}
+            QFrame#latencyCard QLabel[grade="good"] {{ color: {ink(colors, 'good')}; }}
+            QFrame#latencyCard QLabel[grade="warn"] {{ color: {ink(colors, 'warn')}; }}
+            QFrame#latencyCard QLabel[grade="bad"] {{ color: {ink(colors, 'bad')}; }}
         """)
+
+    def _reading(self, label, value, *, offline=False):
+        # 以显示的整数为准，避免平均值四舍五入到阈值后仍显示前一级颜色。
+        current = label is self.current
+        if value is None:
+            text = tr("未连通") if offline else tr("等待探测") if current else "—"
+            grade = "bad" if offline else ""
+        else:
+            value = round(value)
+            text = str(value) if current else f"{value} ms"
+            grade = latency_kind(value)
+        missing = value is None
+        if label.property("grade") != grade or label.property("missing") != missing:
+            label.setProperty("missing", missing)
+            label.setProperty("grade", grade)
+            label.style().unpolish(label)
+            label.style().polish(label)
+        label.setText(text)
 
     def set_samples(self, samples, stale):
         name = self.host_name
         values = [row.get(name) for _, row in samples]
         valid = [v for v in values if v is not None]
         latest = values[-1] if values and not stale else None
-        missing = latest is None
-        if self.current.property("missing") != missing:
-            self.current.setProperty("missing", missing)
-            self.current.style().unpolish(self.current)
-            self.current.style().polish(self.current)
-        self.unit.setVisible(not missing)
-        if missing:
-            self.current.setText(tr("等待探测") if not values or stale else tr("未连通"))
-        else:
-            self.current.setText(str(round(latest)))
-        self.average.setText("%d ms" % round(sum(valid) / len(valid)) if valid else "—")
-        self.peak.setText("%d ms" % round(max(valid)) if valid else "—")
+        self.unit.setVisible(latest is not None)
+        self._reading(self.current, latest, offline=bool(values) and not stale and latest is None)
+        self._reading(self.average, sum(valid) / len(valid) if valid else None)
+        self._reading(self.peak, max(valid, default=None))
 
 
 def _curve(points):
@@ -1146,11 +1162,12 @@ class _Chart(QtWidgets.QWidget):
             f = self.font()
             f.setPixelSize(12)
             q.setFont(f)
+            scale_ink = QtGui.QColor(ink(c, "number"))
             for i in range(6):
                 y = plot.bottom() - plot.height() * i / 5
                 q.setPen(QtGui.QColor(c["grid"]))
                 q.drawLine(QtCore.QPointF(plot.left(), y), QtCore.QPointF(plot.right(), y))
-                q.setPen(QtGui.QColor(c["muted"]))
+                q.setPen(scale_ink)
                 q.drawText(QtCore.QRectF(3, y - 10, plot.left() - 14, 20),
                            QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter,
                            "%d ms" % round(cap * i / 5))
@@ -1165,7 +1182,7 @@ class _Chart(QtWidgets.QWidget):
                     label = trp("{0} 秒", elapsed)
                 else:
                     label = tr("现在") if i == count else trp("{0} 秒前", self.window_s - elapsed)
-                q.setPen(QtGui.QColor(c["muted"]))
+                q.setPen(scale_ink)
                 q.drawText(QtCore.QRectF(x - 42, plot.bottom() + 6, 84, 22),
                            QtCore.Qt.AlignCenter, label)
         self._bg, self._bg_key = pm, key
@@ -1338,7 +1355,7 @@ class _Chart(QtWidgets.QWidget):
             p.setPen(QtGui.QColor(c["edge"]))
             p.setBrush(QtGui.QColor(c["tip"]))
             p.drawRoundedRect(box, 10, 10)
-            p.setPen(QtGui.QColor(c["muted"]))
+            p.setPen(QtGui.QColor(ink(c, "number")))
             p.drawText(box.adjusted(12, 4, -12, -52), QtCore.Qt.AlignVCenter, title)
             for i, (name, text) in enumerate(zip(self.names, values)):
                 y = box.top() + 37 + 22 * i
@@ -1348,6 +1365,8 @@ class _Chart(QtWidgets.QWidget):
                 line = QtCore.QRectF(box.left() + 26, y - 10, width - 38, 20)
                 p.setPen(QtGui.QColor(c["ink"]))
                 p.drawText(line, QtCore.Qt.AlignVCenter, name)
+                ms = row.get(name)
+                p.setPen(QtGui.QColor(ink(c, latency_kind(ms) if ms is not None else "bad")))
                 p.drawText(line, QtCore.Qt.AlignVCenter | QtCore.Qt.AlignRight, text)
         self._tip_image, self._tip_key = (pm, width), key
         return self._tip_image
@@ -1358,7 +1377,7 @@ class _Chart(QtWidgets.QWidget):
         p.setPen(QtGui.QColor(c["edge"]))
         p.setBrush(QtGui.QColor(c["surface"]))
         p.drawRoundedRect(QtCore.QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 14, 14)
-        p.setPen(QtGui.QColor(c["muted"]))
+        p.setPen(QtGui.QColor(ink(c, "bad") if self.samples else c["muted"]))
         p.drawText(self.rect(), QtCore.Qt.AlignCenter, tr("所选时段内未连通") if self.samples
                    else tr("还没有探测数据（等几秒）"))
 
@@ -1397,7 +1416,7 @@ class NetChartDialog(QtWidgets.QDialog):
         self.title = QtWidgets.QLabel(tr("延迟趋势"))
         header.addWidget(self.title)
         header.addSpacing(6)
-        self.stats = QtWidgets.QLabel()
+        self.stats = DataLabel(theme=theme)
         header.addWidget(self.stats, 1)
         self.range_bar = SegmentedControl(
             [(tr("30 秒"), 30), (tr("1 分钟"), 60), (tr("2 分钟"), 120)],
@@ -1454,6 +1473,7 @@ class NetChartDialog(QtWidgets.QDialog):
         self.chart.set_theme(theme)
         self.scene.set_theme(theme)
         self.range_bar.set_theme(theme)
+        self.stats.set_theme(theme)
         c = self.chart.colors
         self.setStyleSheet(f"QDialog#netChart {{ background: {c['bg']}; }}")
         self.title.setStyleSheet(f"color: {c['ink']}; font-size: 18px; font-weight: 600;")

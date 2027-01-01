@@ -10,8 +10,8 @@
 
 尺寸约定(这一条最容易错):
   Tk 的 `height=30` 是**物理像素**(Tk 的控件尺寸不随 DPI 缩放,只有字体按磅值缩放),
-  所以 Qt 这边一律用 `tk(30)` = 30 ÷ 屏幕缩放 = 24 逻辑像素;字体仍用磅值(9 磅)。
-  这样同一台机器上两边的按钮高、字高、内边距逐像素一致。见 `tk()`。
+  默认按 `tk(30)` 换算为 30 ÷ 屏幕缩放的逻辑像素，字体仍用磅值(9 磅)。
+  主操作行的「查看历史」用 logical_size，与相邻翻转按钮一起按 Qt 逻辑像素布局和绘制。
 
 宽度:Tk 的 `_btn_text_width` 有个缓存 bug —— 第一颗按钮是 15 号的 ⚙,之后**所有**按钮
 都按 15 号量宽(实测 4 字按钮 153 物理像素、7 字 228)。为了和 Tk 现在的观感一致,这里
@@ -184,7 +184,7 @@ class GradientButton(QtWidgets.QPushButton):
 
     def __init__(self, text="", kind=None, theme=None, height=30, width=None,
                  font_pt=9.0, bold=True, icon_only=False, icon=None, parent=None,
-                 colors=None, click_guard_ms=300):
+                 colors=None, click_guard_ms=300, *, logical_size=False):
         super().__init__("", parent)
         # 防连点/误双击（同 Tk create_gradient_button 的 click_guard_ms，默认 300）：
         # 一次点击生效后的这段时间里，新的按下直接忽略，免得「打开日志文件夹」
@@ -198,6 +198,7 @@ class GradientButton(QtWidgets.QPushButton):
         self.setProperty("kind", self._kind)      # 外部的按钮键映射仍按这个属性读
         self.setProperty("grad", True)            # 告诉 QSS：高度由我自己的 setFixedHeight 决定
         self._theme = dict(theme or {})
+        self._logical_size = logical_size
         self._h = float(height)
         self._icon = icon                 # "sun" / "moon" / None
         self._icon_only = bool(icon_only)
@@ -216,7 +217,7 @@ class GradientButton(QtWidgets.QPushButton):
         f.setPointSizeF(self._font_pt)
         f.setBold(self._bold)
         self.setFont(f)
-        self.setFixedHeight(int(round(tk(self._h))))
+        self.setFixedHeight(round(self._h / self._layout_dpr()))
         self.setCursor(QtCore.Qt.PointingHandCursor)
         self.setFocusPolicy(QtCore.Qt.NoFocus)      # Tk 的 Canvas 按钮键盘焦点不可达
         self._apply_width()
@@ -298,18 +299,23 @@ class GradientButton(QtWidgets.QPushButton):
 
     def sizeHint(self):
         w = self._explicit_w if self._explicit_w is not None else self._width_now()
-        return QtCore.QSize(int(w), int(round(tk(self._h))))
+        return QtCore.QSize(int(w), round(self._h / self._layout_dpr()))
 
     def minimumSizeHint(self):
         return self.sizeHint()
 
     # ---- 尺寸 ----
+    def _layout_dpr(self):
+        # 只换算设计尺寸，位图缓存仍按所在屏幕的真实像素比渲染。
+        return 1.0 if self._logical_size else _dpr()
+
     def _width_now(self):
+        dpr = self._layout_dpr()
         if self._icon_only:
             # Tk 实测:⚙(有字形,15 磅)46 物理像素;纯图标按钮(主题 ☀/🌙)44
             # 有像素图标的是 44(主题按钮);只有字形(⚙)的按量宽算成 46
-            return int(round(tk(44 if self._icon is not None else 46)))
-        return measure_width(self._text)
+            return round((44 if self._icon is not None else 46) / dpr)
+        return measure_width(self._text, dpr)
 
     def _apply_width(self):
         if self._explicit_w is not None:
@@ -433,12 +439,12 @@ class GradientButton(QtWidgets.QPushButton):
         if corner_color.alpha() > 0:
             p.fillRect(self.rect(), corner_color)
         # 浮起 1.6px、按下沉 1.4px(按下时浮起量收掉一半,像真被按下去)
-        lift = (-tk(1.6) * min(1.0, t) * (1.0 - press * 0.5) + tk(1.4) * press)
-        padx, pady = tk(PADX), tk(PADY)
+        lift = (-1.6 * min(1.0, t) * (1.0 - press * 0.5) + 1.4 * press) / dpr
+        padx, pady = PADX / dpr, PADY / dpr
         r = QtCore.QRectF(padx, pady + lift,
                           self.width() - 2 * padx, self.height() - 2 * pady)
         # Tk:radius = min(8, height // 3)(整除;20 高的 📌 是 6,不是 6.67)
-        radius = tk(max(0, min(8, int(self._h) // 3)))
+        radius = max(0, min(8, int(self._h) // 3)) / dpr
         if enabled and self._terrain is not None:
             c1 = _mix("#176958", "#259977", t)
             c2 = _mix("#102945", "#124862", t)
@@ -460,7 +466,7 @@ class GradientButton(QtWidgets.QPushButton):
         kf = 0.4 + 0.6 * (sh_lv / 3.0)
         for dy, a in ((3.6, 20), (2.4, 30), (1.2, 42)):
             p.setBrush(QtGui.QColor(0, 0, 0, int(a * kf)))
-            p.drawRoundedRect(r.translated(0.0, tk(dy)), radius, radius)
+            p.drawRoundedRect(r.translated(0.0, dy / dpr), radius, radius)
         # 面:严格竖直渐变(Tk 的 band 是同一列同色;AnimButton 当年画成了斜的)
         g = QtGui.QLinearGradient(r.topLeft(), r.bottomLeft())
         g.setColorAt(0.0, QtGui.QColor(c1))
@@ -486,7 +492,7 @@ class GradientButton(QtWidgets.QPushButton):
             p.setClipping(False)
         # 内容(图标 / 文字)
         if self._icon is not None:
-            size = tk(22) if not self._icon_only else tk(22)
+            size = 22 / dpr
             icon_rect = QtCore.QRectF(r.center().x() - size / 2, r.center().y() - size / 2,
                                       size, size)
             if enabled:
@@ -496,7 +502,7 @@ class GradientButton(QtWidgets.QPushButton):
         return self._paint_text(p, r, fg, dpr)
 
     def paintEvent(self, _e):
-        dpr = _dpr()
+        dpr = self._layout_dpr()
         enabled = self.isEnabled()
         t = max(0.0, min(1.18, self._t)) if enabled else 0.0
         press = max(0.0, min(1.0, self._press)) if enabled else 0.0
@@ -547,26 +553,26 @@ class GradientButton(QtWidgets.QPushButton):
         p.setFont(self.font())
         fm = QtGui.QFontMetrics(self.font())
         if lead and not rest and self.isEnabled():
-            size = min(r.height(), tk(24))
+            size = min(r.height(), 24 / dpr)
             slot = QtCore.QRectF(0, 0, size, size)
             slot.moveCenter(r.center())
             return lead, slot, fg
         if lead and rest:
             # 图标单独画、按符号上提(9 号粗体:默认 3,➕ 不提;字号 > 10 也不提),
             # 文字跟在 6px 之后(同 Tk draw_content)
-            gap = tk(SYM_GAP)
-            sym_w = max(tk(SYM_MIN_W), float(fm.horizontalAdvance(lead)))
+            gap = SYM_GAP / dpr
+            sym_w = max(SYM_MIN_W / dpr, float(fm.horizontalAdvance(lead)))
             rest_w = fm.horizontalAdvance(rest)
             total = sym_w + gap + rest_w
             x0 = r.center().x() - total / 2.0
             p.drawText(QtCore.QRectF(x0 + sym_w + gap, r.top(), rest_w + 2, r.height()),
                        QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, rest)
             if self.isEnabled() or keep_icon:
-                size = min(r.height(), sym_w + gap, tk(26))
+                size = min(r.height(), sym_w + gap, 26 / dpr)
                 slot = QtCore.QRectF(0, 0, size, size)
                 slot.moveCenter(QtCore.QPointF(x0 + sym_w / 2, r.center().y()))
                 return lead, slot, fg
-            up = tk(_sym_dy(lead, self._font_pt))
+            up = _sym_dy(lead, self._font_pt) / dpr
             p.drawText(QtCore.QRectF(x0, r.top() - up, sym_w + 2, r.height()),
                        QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, lead)
             return

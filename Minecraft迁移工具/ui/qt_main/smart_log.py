@@ -6,6 +6,7 @@ import time
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ui.qt_frame_anim import FrameAnim
+from ui.qt_data_colors import ink
 from ui.qt_main.list_progress import ListProgress
 from utils import fx
 from utils.i18n import tr, trp
@@ -28,8 +29,11 @@ class _Run:
     page: int = -1
     shown: int = 0
     displayed: int = 0
+    summary: str = ""
 
     def caption(self):
+        if self.summary:
+            return self.summary
         recent = self.lines[-1][len(self.prefix):]
         copies = len(self.lines) - self.replacements
         if not self.replacements:
@@ -132,6 +136,11 @@ class _NumberMotion:
         painter.setPen(fmt.foreground().color())
         # 沿用正文的基线，避免 emoji 改变行高后数字在动画结束时跳动。
         block = self.cursor.block()
+        offset = self.cursor.selectionStart() - block.position()
+        for span in block.layout().formats():
+            if span.start <= offset < span.start + span.length:
+                painter.setPen(span.format.foreground().color())
+                break
         line = block.layout().lineForTextPosition(self.cursor.selectionStart() - block.position())
         baseline = rect.top() - round(line.y()) + line.y() + line.ascent()
         start = line.cursorToX(self.cursor.selectionStart() - block.position())[0]
@@ -474,6 +483,25 @@ class SmartLog(QtCore.QObject):
             self.timer.start()
         return True
 
+    @property
+    def position(self):
+        """当前原文行号，批量裁剪旧记录时仍然单调递增。"""
+        return self.discarded + self.total
+
+    def summarize_since(self, start, title):
+        """只合并本次写入的普通信息，一个参数值可能包含段落分隔符。"""
+        count = self.position - start
+        if count < 3 or len(self.rows) < count:
+            return
+        rows = self.rows[-count:]
+        if any(r is None or r.level != "INFO" or r.prefix or len(r.lines) != 1 for r in rows):
+            return
+        self.flush_fades()
+        self.tail = None
+        run = _Run("INFO", [r.lines[0] for r in rows], summary=title)
+        self.rows[-count] = run
+        self._render(len(self.rows) - count, run, count - 1)
+
     def flush(self):
         if self.timer.isActive():
             self.timer.stop()
@@ -684,28 +712,34 @@ class _ProgressLabel(QtWidgets.QLabel):
     def paintEvent(self, event):
         scale = fx.anim_scale()
         width = min(self.status_width, self.width())
+        theme = getattr(self.window(), "theme", None)
+        ink_color = QtGui.QColor(ink(theme, "number"))
         if scale <= 0 or width <= 0 or self.sweep.state() == QtCore.QAbstractAnimation.Stopped:
-            return super().paintEvent(event)
-        ink = self.palette().color(self.foregroundRole())
-        muted = QtGui.QColor(ink)
-        muted.setAlphaF(ink.alphaF() * (1 - 0.40 * min(1.0, scale)))
+            with QtGui.QPainter(self) as painter:
+                self._draw_parts(painter, width, ink_color, theme)
+            return
+        muted = QtGui.QColor(ink_color)
+        muted.setAlphaF(ink_color.alphaF() * (1 - 0.40 * min(1.0, scale)))
         radius = width * 0.42
         center = self.sweep.currentValue() * (width + 2 * radius) - radius
         gradient = QtGui.QLinearGradient(center - radius, 0, center + radius, 0)
         # 只改变正文不透明度，亮带中心保留几个完整字形的原色。
         gradient.setColorAt(0.10, muted)
-        gradient.setColorAt(0.40, ink)
-        gradient.setColorAt(0.60, ink)
+        gradient.setColorAt(0.40, ink_color)
+        gradient.setColorAt(0.60, ink_color)
         gradient.setColorAt(0.90, muted)
         # 用同一行的坐标裁剪，避免分段排版导致文件名偏移。动画帧只重绘进度区。
         with QtGui.QPainter(self) as painter:
-            painter.setClipRect(0, 0, width, self.height())
-            painter.setPen(QtGui.QPen(QtGui.QBrush(gradient), 1))
+            self._draw_parts(painter, width, QtGui.QPen(QtGui.QBrush(gradient), 1), theme)
+
+    def _draw_parts(self, painter, width, pen, theme):
+        painter.setClipRect(0, 0, width, self.height())
+        painter.setPen(pen)
+        painter.drawText(self.contentsRect(), self.alignment(), self.text())
+        if self.width() > width:
+            painter.setClipRect(width, 0, self.width() - width, self.height())
+            painter.setPen(QtGui.QColor(ink(theme, "path")))
             painter.drawText(self.contentsRect(), self.alignment(), self.text())
-            if event.rect().right() >= width:
-                painter.setClipRect(width, 0, self.width() - width, self.height())
-                painter.setPen(ink)
-                painter.drawText(self.contentsRect(), self.alignment(), self.text())
 
 
 class LogProgress(QtWidgets.QWidget):

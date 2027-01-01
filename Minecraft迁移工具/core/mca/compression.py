@@ -12,10 +12,10 @@
 """
 
 import gzip
+import io
 import zlib
 
-from . import lz4block
-from .errors import DecompressionError, UnsupportedCompressionError
+from .errors import DecompressionError, OversizedChunkError, UnsupportedCompressionError
 
 NONE = 0
 GZIP = 1
@@ -25,6 +25,7 @@ LZ4 = 4
 CUSTOM = 127
 
 EXTERNAL_FLAG = 0x80
+MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
 
 _NAMES = {NONE: "none", GZIP: "gzip", ZLIB: "zlib", UNCOMPRESSED: "uncompressed",
           LZ4: "lz4", CUSTOM: "custom"}
@@ -38,6 +39,11 @@ def name_of(comp):
     return _NAMES.get(comp, "unknown(%d)" % comp)
 
 
+def check_output_size(size):
+    if size > MAX_DECOMPRESSED_BYTES:
+        raise DecompressionError(f"区块解压后超过 {MAX_DECOMPRESSED_BYTES} 字节的安全上限")
+
+
 def decompress(comp, data):
     """压缩数据 -> 未压缩的 NBT 字节。
 
@@ -45,28 +51,39 @@ def decompress(comp, data):
     两者都是 ChunkReadError，调用方只想"这个区块读不了"时接 ChunkReadError 即可。
     """
     if comp in (NONE, UNCOMPRESSED):
+        check_output_size(len(data))
         return bytes(data)
     if comp == ZLIB:
         d = zlib.decompressobj()
         try:
-            raw = d.decompress(data)
+            raw = d.decompress(data, MAX_DECOMPRESSED_BYTES + 1)
         except zlib.error as exc:
             raise DecompressionError("zlib 解压失败：%s" % exc) from exc
+        check_output_size(len(raw))
         if not d.eof:                        # 数据在流结束前就没了
             raise DecompressionError("zlib 流被截断")
         return raw
     if comp == GZIP:
         try:
-            return gzip.decompress(data)
+            # GzipFile 兼容拼接的成员，分段读以限制总输出，并保留尾部 CRC 校验。
+            out = io.BytesIO()
+            with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as src:
+                while part := src.read(min(65536, MAX_DECOMPRESSED_BYTES + 1 - out.tell())):
+                    check_output_size(out.tell() + len(part))
+                    out.write(part)
+            return out.getvalue()
         except (OSError, EOFError, zlib.error) as exc:
             raise DecompressionError("gzip 解压失败：%s" % exc) from exc
     if comp == LZ4:
+        from . import lz4block
         return lz4block.decompress(data)
     raise UnsupportedCompressionError("不支持的压缩类型 %s" % name_of(comp))
 
 
 def compress(comp, raw):
     """未压缩的 NBT 字节 -> 压缩数据。只接受 WRITABLE 里的类型。"""
+    if len(raw) > MAX_DECOMPRESSED_BYTES:
+        raise OversizedChunkError(f"区块原始数据超过 {MAX_DECOMPRESSED_BYTES} 字节的安全上限")
     if comp == ZLIB:
         return zlib.compress(raw)
     if comp == GZIP:
@@ -74,5 +91,6 @@ def compress(comp, raw):
     if comp == UNCOMPRESSED:
         return bytes(raw)
     if comp == LZ4:
+        from . import lz4block
         return lz4block.compress(raw)
     raise UnsupportedCompressionError("不能用 %s 写区块" % name_of(comp))

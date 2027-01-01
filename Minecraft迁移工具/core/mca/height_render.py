@@ -11,6 +11,7 @@ import numpy as np
 
 from . import maprender, terrain
 from .errors import McaError
+from .pack_sources import SourceChangedError
 from .region import Region
 
 # 第 i 位表示这一列在局部高度 i 是否实心。0 的结果仅用作占位。
@@ -28,6 +29,7 @@ class _Palette:
 
     def __init__(self, palette):
         self.palette = palette
+        self.failures = 0
         self.ids = {(0, 0, False, False, False): 0}
         self.uniform = {}
 
@@ -52,7 +54,7 @@ class _Palette:
                 self.uniform[code] = np.full((16, 16, 16), code,
                                              dtype=np.uint16 if code <= 65535 else np.uint32)
             return self.uniform[code]
-        arrays = maprender._section_arrays(section, self.palette, legacy)
+        arrays = maprender._section_arrays(section, self.palette, legacy, diagnostics=self)
         return self.encode(arrays) if arrays is not None else None
 
     def encode(self, arrays):
@@ -116,8 +118,10 @@ class _Band:
 
 
 class HeightRegion:
-    def __init__(self, region, cancel):
-        palette = _Palette(terrain.load_palette())
+    def __init__(self, region, cancel, colors=None):
+        from .scan import _check_chunk_position
+
+        palette = _Palette(colors or terrain.load_palette())
         bands = {}
         self.indices = region.indices()
         self.stamp = maprender.region_stamp(region.path)
@@ -127,14 +131,18 @@ class HeightRegion:
                 return
             try:
                 nbt = region.get_chunk(index)
+                _check_chunk_position(nbt, *region.chunk_coords(index))
                 legacy = terrain.legacy_continuous(nbt)
                 for y, section in terrain._sections(nbt):
                     codes = palette.section(section, legacy)
                     if codes is not None:
                         bands.setdefault(y, []).append((index, codes))
+            except SourceChangedError:
+                raise
             except Exception:
                 # 与批量渲染一致，坏块不阻止相邻区块出图。
                 self.failures += 1
+        self.failures += palette.failures
         colors, surface, water, logged, solid = zip(*palette.ids)
         self.colors = np.asarray(colors, dtype=np.uint32)
         self.surface = np.asarray(surface, dtype=np.uint32)
@@ -159,6 +167,9 @@ class HeightRegion:
         seen = np.zeros(color.shape, dtype=bool)
         gap = np.zeros_like(seen)
         limit = height >> 4
+        if caves:
+            # 相邻区块未必同时省略某个空气节，要逐区块跟踪上一段高度。
+            previous_y = np.full(1024, limit + 1, dtype=np.int32)
         for y, band in self.bands.items():
             if cancel.is_set():
                 return None
@@ -176,6 +187,10 @@ class HeightRegion:
             filled = seen[rows].ravel()
             if caves:
                 # 由上向下找实心、空气、实心，跨 section 延续状态。
+                skipped = previous_y[rows] > y + 1
+                previous_y[rows] = y
+                if skipped.any():
+                    pending.reshape(-1, 256)[skipped] |= seen[rows[skipped]]
                 solid = band.solid & cut
                 first = np.where(filled, cut, (2 << _TOP[solid].astype(np.int32)) - 1)
                 air = (~solid & first).astype(np.uint16)
@@ -240,17 +255,19 @@ class HeightCache:
         self.used = 0
         self.regions = OrderedDict()
 
-    def get(self, path, cancel):
+    def get(self, path, cancel, colors=None, signature=None):
+        if signature is None:
+            signature = maprender.palette_signature()
         stamp = maprender.region_stamp(path)
         if stamp is None:
             raise FileNotFoundError(path)
         old = self.regions.pop(path, None)
         if old is not None:
-            if old[0] == stamp:
+            if old[0] == (stamp, signature):
                 self.regions[path] = old
                 return old[1]
             self.used -= old[1].size
-        data = HeightRegion(Region.open(path), cancel)
+        data = HeightRegion(Region.open(path), cancel, colors)
         if cancel.is_set():
             return None
         if data.stamp != stamp:
@@ -259,18 +276,33 @@ class HeightCache:
             while self.used + data.size > self.max_bytes:
                 _, (_, evicted) = self.regions.popitem(last=False)
                 self.used -= evicted.size
-            self.regions[path] = (stamp, data)
+            self.regions[path] = ((stamp, signature), data)
             self.used += data.size
         return data
 
-    def render(self, dim, coords, height, layer_only, caves, zoom, cancel, emit):
-        key = maprender.render_key(height, layer_only, caves)
+    def render(self, dim, coords, height, layer_only, caves, zoom, cancel, emit,
+               *, palette_plan=None):
+        if palette_plan is None:
+            from .pack_palette import prepare_palette
+            palette_plan = prepare_palette(dim, cancel=cancel)
+        colors = terrain.load_palette(palette_plan)
+        try:
+            return self._render(dim, coords, height, layer_only, caves, zoom, cancel, emit,
+                                palette_plan, colors)
+        finally:
+            if colors is not None:
+                colors.close()
+
+    def _render(self, dim, coords, height, layer_only, caves, zoom, cancel, emit,
+                palette_plan, colors):
+        key = maprender.render_key(height, layer_only, caves, palette_plan)
+        signature = maprender.palette_signature(palette_plan)
         for coord in coords:
             if cancel.is_set():
                 break
             path = Path(dim) / "region" / ("r.%d.%d.mca" % coord)
             try:
-                data = self.get(path, cancel)
+                data = self.get(path, cancel, colors, signature)
             except (McaError, OSError):
                 emit(dict(key=key, attempted=[coord], rendered=[], failures=1))
                 continue
@@ -288,7 +320,8 @@ class HeightCache:
                     maprender.compose_region(bufs)
                     if not data.failures:
                         maprender.write_region_cache(maprender.cache_dir(), dim, *coord,
-                                                     path, bufs, indices=data.indices, key=key)
+                                                     path, bufs, indices=data.indices, key=key,
+                                                     stamp=data.stamp)
                 if zoom == 16:
                     pixels = maprender.header_pixels(data.indices)
                 elif zoom == 1:
@@ -299,6 +332,6 @@ class HeightCache:
                     pixels = maprender.lod_pixels(bufs, zoom, caves=caves, layer_only=layer_only)
             if not cancel.is_set():
                 emit(dict(key=key, attempted=[coord], rendered=[coord] if pixels is not None else [],
-                          failures=data.failures, pixels=pixels, zoom=zoom, stamp=data.stamp,
-                          ceiling=data.ceiling))
+                          failures=data.failures, pixels=pixels, zoom=zoom,
+                          stamp=None if data.failures else data.stamp, ceiling=data.ceiling))
         return {}

@@ -443,20 +443,26 @@ def scrub_obj(值):
     return 值
 
 
-def status_text():
-    """设置页那一行状态（不含 key 本身，只说"从哪儿来的 + 末 4 位 + 指纹"）。"""
+def connection_status() -> tuple[str, str]:
+    """分开返回普通说明与高亮的脱敏信息，配置状态不代表联网测试结果。"""
     from utils import i18n
     _, token, source = active_proxy()
     if source:
-        return i18n.trf("Cloudflare 中转 · {source}（指纹 {fp}）", source=i18n.tr(source),
-                        fp=fingerprint(token))
+        return "", i18n.trf("Cloudflare 中转 · {source}（指纹 {fp}）", source=i18n.tr(source),
+                            fp=fingerprint(token))
     if not has_key():
-        return i18n.tr("未设置 —— 联网搜索仍然走 Modrinth，功能不受影响")
-    前缀 = {"用户设置": "你自己填的",
-            "环境变量": "来自环境变量",
-            "内置": "程序内置的（想用自己的配额就在上面填一个）"}.get(key_source(), "已保存")
-    return i18n.trf("{prefix}：{masked}（指纹 {fp}）",
-                    prefix=i18n.tr(前缀), masked=mask(), fp=fingerprint())
+        return i18n.tr("未设置 —— 联网搜索仍然走 Modrinth，功能不受影响"), ""
+    source = key_source()
+    value = i18n.trf("{masked}（指纹 {fp}）", masked=mask(), fp=fingerprint())
+    if source == "用户设置":
+        return i18n.tr("你自己填的："), value
+    prefix = {"环境变量": "来自环境变量",
+              "内置": "程序内置的（想用自己的配额就在上面填一个）"}.get(source, "已保存")
+    return "", i18n.trf("{prefix}：{value}", prefix=i18n.tr(prefix), value=value)
+
+
+def status_text():
+    return "".join(connection_status())
 
 
 def where_text():

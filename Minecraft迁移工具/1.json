@@ -67,6 +67,10 @@
   },
   {
    "optionDest": "datas",
+   "value": "assets/backgrounds/main.mp4;assets/backgrounds"
+  },
+  {
+   "optionDest": "datas",
    "value": "ui/CardSurface.qml;ui"
   },
   {

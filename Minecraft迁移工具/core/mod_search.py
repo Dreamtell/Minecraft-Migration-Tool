@@ -9,6 +9,7 @@
 """
 from datetime import datetime, timezone
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -246,12 +247,83 @@ def fetch_modrinth_versions(project_id, page, mc_version="", loader=""):
     return rows
 
 
+def _public_ip(address):
+    ip = ipaddress.ip_address(address)
+    return (ip.is_global and not ip.is_multicast and not ip.is_reserved
+            and not getattr(ip, "is_site_local", False))
+
+
+def _project_image_target(url):
+    """只做字符串校验。排版时不能在界面线程查询 DNS。"""
+    if (not isinstance(url, str) or len(url) > 4096 or not url.startswith("https://")
+            or re.search(r'[\x00-\x20\x7f\\<>"]', url)):
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        if (not parts.hostname or parts.username is not None or parts.port not in (None, 443)
+                or "%" in parts.netloc or parts.netloc.endswith(":")):
+            return ""
+        host = parts.hostname.encode("idna").decode("ascii").lower()
+        if ":" in host or re.fullmatch(r"[0-9.]+", host):
+            if not _public_ip(host):
+                return ""
+            if ":" in host:
+                host = f"[{host}]"
+        elif (len(host) > 253 or not re.fullmatch(
+                r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}", host)
+              or host.endswith((".localhost", ".local", ".lan", ".internal", ".arpa", ".onion",
+                                ".invalid", ".test", ".example"))
+              or host in ("imgur.com", "www.imgur.com")):
+            return ""
+        # 支持带签名的 CDN 路径及没有扩展名的图片服务。实际格式以响应和解码为准。
+        path = urllib.parse.unquote(parts.path)
+        if (".." in path.split("/") or path.lower().endswith(
+                (".svg", ".svgz", ".html", ".htm", ".jar", ".zip", ".exe", ".mp4", ".webm"))):
+            return ""
+        target = urllib.parse.quote(parts.path or "/", safe="/%:@!$&'()*+,;=-._~")
+        query = urllib.parse.quote(parts.query, safe="/%?:@!$&'()*+,;=-._~")
+        return urllib.parse.urlunsplit(("https", host, target, query, ""))
+    except ValueError:
+        return ""
+
+
 def project_image_url(url):
-    # 老项目常把演示图和社群徽标放在 Imgur。只接受图片直链，不跟随相册或跳转。
-    return isinstance(url, str) and (
-        url.startswith("https://cdn.modrinth.com/data/")
-        or re.fullmatch(r"https://i\.imgur\.com/[A-Za-z0-9]{5,8}\.(?:png|jpe?g|webp|gif)", url) is not None
-    )
+    return bool(_project_image_target(url))
+
+
+class _ImageConnection(http.client.HTTPSConnection):
+    """将直连或代理 CONNECT 固定在已检查的公网地址，TLS 仍校验原域名。"""
+
+    def connect(self):
+        host = self._tunnel_host or self.host
+        records = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        addresses = list(dict.fromkeys(info[4][0] for info in records))
+        if not addresses or not all(map(_public_ip, addresses)):
+            raise ValueError("Non-public image host")
+        deadline = time.monotonic() + self.timeout
+        for address in addresses:
+            self.timeout = deadline - time.monotonic()
+            if self.timeout <= 0:
+                raise TimeoutError("Image connection timed out")
+            if self._tunnel_host:
+                headers = self._tunnel_headers.copy()
+                headers.pop("Host", None)
+                self.set_tunnel(address, 443, headers)
+            else:
+                self.host = address
+            try:
+                http.client.HTTPConnection.connect(self)
+                break
+            except OSError:
+                self.close()
+                if address == addresses[-1]:
+                    raise
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=host)
+
+
+class _ImageHTTPS(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_ImageConnection, req, context=self._context)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -288,20 +360,31 @@ def fetch_modrinth_files(hashes, timeout=6):
 
 
 def fetch_project_image(url):
-    """远端 Markdown 不得任意触发第三方请求或读取本地文件。"""
-    if not project_image_url(url):
+    """项目图片只使用公网 HTTPS 直链，不携带任何平台凭据。"""
+    url = _project_image_target(url)
+    if not url:
         raise ValueError("Invalid image location")
     from utils import netmeter
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     limit = 6 * 1024 * 1024
     netmeter.add_request()
     netmeter.add_sent(len(url) + len(USER_AGENT))
-    with urllib.request.build_opener(_NoRedirect()).open(request, timeout=8) as response:
+    with urllib.request.build_opener(_NoRedirect(), _ImageHTTPS()).open(request, timeout=8) as response:
+        mime = response.headers.get_content_type()
+        if response.status != 200 or mime not in (
+                "image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif", "application/octet-stream"):
+            raise ValueError("Invalid image response")
+        if int(response.headers.get("Content-Length", 0)) > limit:
+            raise ValueError("Image too large")
         data = response.read(limit + 1)
     netmeter.add_recv(len(data))
     netmeter.add_event(len(url), len(data))
     if len(data) > limit:
         raise ValueError("Image too large")
+    # 不把伪装成位图的文档交给 Qt 自动探测其他格式的插件。
+    if not (data.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a"))
+            or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")):
+        raise ValueError("Unsupported image format")
     return data
 
 

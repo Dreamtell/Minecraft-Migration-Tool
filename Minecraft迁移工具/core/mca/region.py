@@ -23,22 +23,29 @@
 各开各的。
 """
 
+import io
 import os
 import re
+import shutil
 import struct
 import tempfile
 import time
 from pathlib import Path
 
+import nbtlib
+
 from . import compression as comp_mod
-from .errors import (ChunkReadError, OversizedChunkError, RegionFormatError)
-from .nbtio import data_version, parse_nbt, serialize_nbt
+from .errors import ChunkReadError, McaError, OversizedChunkError, RegionFormatError
+from .nbtio import data_version, serialize_nbt
 
 HEADER_SIZE = 8192
 SECTOR_SIZE = 4096
 CHUNKS_PER_REGION = 1024
 MAX_SECTORS = 255
 MAX_INLINE_PAYLOAD = MAX_SECTORS * SECTOR_SIZE - 5      # 1044475，与 Java 版同一个数
+MAX_EXTERNAL_PAYLOAD = 64 * 1024 * 1024
+MAX_REGION_PAYLOAD = 128 * 1024 * 1024  # 含引用的 .mcc，不计扇区留白和文件尾部空洞
+MAX_NBT_READS = 1 << 20  # 限制列表等产生的大量 Python 对象，紧凑的整块数组仅需一次读取。
 OVERSIZE_MIN_DATA_VERSION = 2203                          # 1.15 起才允许外置 .mcc
 
 _NAME_RE = re.compile(r"^r\.(-?\d+)\.(-?\d+)\.mca$")
@@ -59,6 +66,35 @@ def mcc_name(chunk_x, chunk_z):
     return "c.%d.%d.mcc" % (chunk_x, chunk_z)
 
 
+class ExternalRollbackError(McaError):
+    """区域头发布失败，且部分 .mcc 未能还原。"""
+
+    def __init__(self, original, failures):
+        self.changed_files = list(failures)
+        details = "；".join(f"{path}（{error}，原件 {backup or '原先不存在'}）"
+                           for path, (backup, error) in failures.items())
+        super().__init__(f"{original}，未能还原外置区块 {details}")
+
+
+class _ChunkStream(io.BytesIO):
+    """nbtlib 遇到数值读不满时会返回 0，可能为截断的列表补出海量对象。"""
+
+    def __init__(self, data):
+        super().__init__(data)
+        self.remaining = MAX_NBT_READS
+
+    def read(self, size):
+        if self.remaining <= 0:
+            raise ValueError(f"区块 NBT 读取次数超过 {MAX_NBT_READS} 次的安全上限")
+        self.remaining -= 1
+        if size < 0:
+            raise ValueError("区块 NBT 数组长度为负")
+        data = super().read(size)
+        if len(data) != size:
+            raise EOFError("区块 NBT 被截断")
+        return data
+
+
 class Slot:
     """一个区块在内存里的样子：压缩后的原始字节 + 元数据。
 
@@ -72,6 +108,13 @@ class Slot:
         self.data = data
         self.timestamp = timestamp
         self.external = external
+
+    def decode(self):
+        raw = comp_mod.decompress(self.compression, self.data)
+        try:
+            return nbtlib.File.parse(_ChunkStream(raw))
+        except Exception as exc:
+            raise ChunkReadError(f"区块 NBT 解析失败 {exc}") from exc
 
     def __repr__(self):
         return "Slot(%s, %d 字节, ts=%d%s)" % (
@@ -87,7 +130,7 @@ class Region:
         self.region_x = region_x
         self.region_z = region_z
         self.slots = {}          # 序号 -> Slot（只含有数据的区块）
-        self.corrupt = {}        # 序号 -> 原因（头里登记了、但读不出数据的区块）
+        self.corrupt = {}        # 序号 -> 容器异常原因。零扇区的可恢复数据也会标记。
         self._stale = []         # 读进来是外置、后来被删掉的区块序号：保存后清掉它们的 .mcc
 
     # ------------------------------------------------------------------ 读
@@ -102,31 +145,55 @@ class Region:
         region = cls(path, *coords)
         if not path.exists():
             return region
-        buf = path.read_bytes()
-        if not buf:
-            return region
-        if len(buf) < HEADER_SIZE:
-            raise RegionFormatError("区域文件头不完整（%d 字节，至少要 %d）：%s"
-                                    % (len(buf), HEADER_SIZE, path))
-        region._parse(buf)
+        with path.open("rb") as src:
+            header = src.read(HEADER_SIZE)
+            if not header:
+                return region
+            if len(header) < HEADER_SIZE:
+                raise RegionFormatError("区域文件头不完整（%d 字节，至少要 %d）：%s"
+                                        % (len(header), HEADER_SIZE, path))
+            region._parse(src, header, os.fstat(src.fileno()).st_size)
         return region
 
-    def _parse(self, buf):
-        size = len(buf)
-        entries = struct.unpack_from(">1024I", buf, 0)
-        stamps = struct.unpack_from(">1024I", buf, SECTOR_SIZE)
+    def _parse(self, src, header, size):
+        entries = struct.unpack_from(">1024I", header, 0)
+        stamps = struct.unpack_from(">1024I", header, SECTOR_SIZE)
+        spans = []
         for i, entry in enumerate(entries):
-            offset = entry >> 8
-            if offset == 0:
+            if not entry:
                 continue
+            offset, count = entry >> 8, entry & 255
             if offset < 2:
                 self.corrupt[i] = "起始扇区 %d 落在文件头里" % offset
                 continue
+            spans.append((offset, offset + max(1, count), i))
+
+        # 先查扇区交集，避免数百个索引重复加载同一份数据。冲突双方均不可写。
+        spans.sort()
+        last_end = 0
+        for offset, end, i in spans:
+            if offset < last_end:
+                self.corrupt[i] = self.corrupt[owner] = f"区块扇区重叠，起始扇区 {offset}"
+            if end > last_end:
+                last_end, owner = end, i
+
+        remaining = MAX_REGION_PAYLOAD
+        for offset, limit, i in spans:
+            if i in self.corrupt:
+                continue
+            if not (entries[i] & 255):
+                # 旧版允许抢救零扇区中仍完好的小区块。保留低层读取，编辑入口拒绝写回。
+                self.corrupt[i] = "区块占用扇区数为 0"
             start = offset * SECTOR_SIZE
             if start + 5 > size:
                 self.corrupt[i] = "起始位置 %d 超出文件末尾 %d" % (start, size)
                 continue
-            (length,) = struct.unpack_from(">I", buf, start)
+            src.seek(start)
+            prefix = src.read(5)
+            if len(prefix) != 5:
+                self.corrupt[i] = "区块头被截断"
+                continue
+            length, ctype = struct.unpack(">IB", prefix)
             end = start + 4 + length
             if length < 1:
                 self.corrupt[i] = "长度字段为 %d" % length
@@ -134,20 +201,44 @@ class Region:
             if end > size:
                 self.corrupt[i] = "数据被截断（需要到 %d，文件只有 %d）" % (end, size)
                 continue
-            ctype = buf[start + 4]
+            if end > limit * SECTOR_SIZE:
+                self.corrupt[i] = "区块长度超出分配的扇区"
+                continue
             external = bool(ctype & comp_mod.EXTERNAL_FLAG)
             base = ctype & ~comp_mod.EXTERNAL_FLAG
             if external:
-                cx, cz = self.chunk_coords(i)
-                mcc = self.path.with_name(mcc_name(cx, cz))
                 try:
-                    payload = mcc.read_bytes()
-                except OSError as exc:
-                    self.corrupt[i] = "外置文件 %s 读不了：%s" % (mcc.name, exc)
+                    payload = self._read_external(i, remaining)
+                except (OSError, ChunkReadError) as exc:
+                    self.corrupt[i] = f"外置区块读取失败 {exc}"
                     continue
             else:
-                payload = buf[start + 5:end]
+                if length - 1 > remaining:
+                    self.corrupt[i] = f"区域载荷超过 {MAX_REGION_PAYLOAD} 字节的安全上限"
+                    continue
+                payload = src.read(length - 1)
+                if len(payload) != length - 1:
+                    self.corrupt[i] = "区块数据被截断"
+                    continue
+            remaining -= len(payload)
             self.slots[i] = Slot(base, payload, stamps[i], external)
+
+    def _read_external(self, index, remaining):
+        mcc = self.path.with_name(mcc_name(*self.chunk_coords(index)))
+        if mcc.is_symlink():
+            raise ChunkReadError(f"外置区块文件不能使用链接 {mcc}")
+        with mcc.open("rb") as src:
+            size = os.fstat(src.fileno()).st_size
+            if not size:
+                raise ChunkReadError(f"外置区块文件为空 {mcc}")
+            if size > MAX_EXTERNAL_PAYLOAD:
+                raise ChunkReadError(f"外置区块超过 {MAX_EXTERNAL_PAYLOAD} 字节的安全上限 {mcc}")
+            if size > remaining:
+                raise ChunkReadError(f"区域载荷超过 {MAX_REGION_PAYLOAD} 字节的安全上限 {mcc}")
+            data = src.read(size)
+            if len(data) != size or src.read(1):
+                raise ChunkReadError(f"读取时文件大小变化 {mcc}")
+            return data
 
     # ------------------------------------------------------------ 查询
 
@@ -177,7 +268,7 @@ class Region:
         slot = self.slots.get(index)
         if slot is None:
             return None
-        return parse_nbt(comp_mod.decompress(slot.compression, slot.data))
+        return slot.decode()
 
     def get_chunk_at(self, chunk_x, chunk_z):
         return self.get_chunk(chunk_index(chunk_x, chunk_z))
@@ -232,6 +323,25 @@ class Region:
 
     # ------------------------------------------------------------ 写
 
+    def check_external_target(self, index):
+        """只允许替换本区域已引用的 .mcc，预览和落盘共用。"""
+        path = self.path.with_name(mcc_name(*self.chunk_coords(index)))
+        old = self.get_slot(index)
+        referenced = (old is not None and old.external) or index in self._stale
+        if path.is_symlink() or (not referenced and os.path.lexists(path)):
+            raise RegionFormatError(f"外置区块文件冲突 {path}")
+        if referenced and not path.is_file():
+            raise RegionFormatError(f"外置区块文件已缺失 {path}")
+        return path, referenced
+
+    def check_payload_sizes(self, changes=None):
+        """预览合并结果与实际写回使用相同限制，避免先写地形才发现实体文件超限。"""
+        slots = self.slots if not changes else self.slots | changes
+        if any(len(slot.data) > MAX_EXTERNAL_PAYLOAD for slot in slots.values()):
+            raise OversizedChunkError(f"外置区块超过 {MAX_EXTERNAL_PAYLOAD} 字节的安全上限")
+        if sum(len(slot.data) for slot in slots.values()) > MAX_REGION_PAYLOAD:
+            raise OversizedChunkError(f"区域载荷超过 {MAX_REGION_PAYLOAD} 字节的安全上限")
+
     def save(self, dest=None, *, delete_if_empty=True):
         """写回文件（缺省写回自己的路径）。返回 True = 写了文件；False = 没有任何区块。
 
@@ -249,10 +359,12 @@ class Region:
         if not self.slots:
             if delete_if_empty and dest.exists():
                 dest.unlink()
-            if same_file:
+            if same_file and delete_if_empty:
                 self._cleanup_mcc(dest, set())
+                self._stale.clear()
             return False
 
+        self.check_payload_sizes()
         header = bytearray(HEADER_SIZE)
         externals = {}                       # 序号 -> 外置数据
         fd, tmp_name = tempfile.mkstemp(prefix=dest.name + ".", suffix=".tmp", dir=str(dest.parent))
@@ -278,15 +390,18 @@ class Region:
                 out.write(header)
                 out.flush()
                 os.fsync(out.fileno())
-            # 先落外置文件，再换区域文件：区域文件是"目录"，一旦换上就必须指得到数据
-            written_mcc = set()
+            # 写入第一份外置数据前先确认整组没有同名孤立文件。
+            targets = {}
             for i, data in externals.items():
-                cx = dest_x * 32 + i % 32
-                cz = dest_z * 32 + i // 32
-                target = dest.with_name(mcc_name(cx, cz))
-                _atomic_write(target, data)
-                written_mcc.add(target.name)
-            os.replace(tmp, dest)
+                if same_file:
+                    target, replacing = self.check_external_target(i)
+                else:
+                    replacing = False
+                    target = dest.with_name(mcc_name(dest_x * 32 + i % 32, dest_z * 32 + i // 32))
+                    if os.path.lexists(target):
+                        raise RegionFormatError(f"外置区块文件冲突 {target}")
+                targets[target] = data, replacing
+            _publish(tmp, dest, targets)
         except BaseException:
             try:
                 tmp.unlink()
@@ -294,10 +409,10 @@ class Region:
                 pass
             raise
         if same_file:
-            self._cleanup_mcc(dest, written_mcc)
-        for i in self.slots:                 # 保存后外置状态以刚写出的为准
-            self.slots[i].external = i in externals
-        self._stale.clear()
+            self._cleanup_mcc(dest, {p.name for p in targets})
+            for i, slot in self.slots.items():
+                slot.external = i in externals
+            self._stale.clear()
         return True
 
     def _cleanup_mcc(self, dest, keep_names):
@@ -323,6 +438,57 @@ def _same_path(a, b):
             else Path(os.path.abspath(a)) == Path(os.path.abspath(b))
     except OSError:
         return Path(os.path.abspath(a)) == Path(os.path.abspath(b))
+
+
+def _same_payload(path, data):
+    """跳过未变化的外置文件，不为比较再驻留整份超大区块。"""
+    if path.stat().st_size != len(data):
+        return False
+    view = memoryview(data)
+    step = 256 * 1024
+    with path.open("rb") as src:
+        return all(src.read(step) == view[i:i + step] for i in range(0, len(view), step))
+
+
+def _publish(tmp, dest, targets):
+    """先发布 .mcc 再替换区域头。失败时逆序恢复此次已发布的外置文件。"""
+    backups = {}
+    written = []
+    try:
+        for path, (data, replacing) in targets.items():
+            if path.is_symlink() or (not replacing and os.path.lexists(path)):
+                raise RegionFormatError(f"外置区块文件冲突 {path}")
+            if replacing:
+                if _same_payload(path, data):
+                    continue
+                with tempfile.NamedTemporaryFile(prefix=path.name + ".", suffix=".bak",
+                                                 dir=path.parent, delete=False) as out:
+                    backups[path] = Path(out.name)
+                shutil.copy2(path, backups[path])
+            _atomic_write(path, data)
+            written.append(path)
+        os.replace(tmp, dest)
+    except BaseException as exc:
+        failures = {}
+        for path in reversed(written):
+            backup = backups.pop(path, None)
+            try:
+                if backup is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    os.replace(backup, path)
+            except OSError as error:
+                # 留下无法还原的副本，报告其确切位置。
+                failures[path] = (backup, error)
+        if failures:
+            raise ExternalRollbackError(exc, failures) from exc
+        raise
+    finally:
+        for backup in backups.values():
+            try:
+                backup.unlink()
+            except OSError:
+                pass
 
 
 def _atomic_write(target, data):

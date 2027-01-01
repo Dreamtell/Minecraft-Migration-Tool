@@ -452,9 +452,9 @@ class ModStyleTests(unittest.TestCase):
             video = "https://www.youtube.com/watch?v=AbC_123-xyZ"
             self.assertIn("YouTube", links[video])
             self.assertEqual(links["https://example.org/core"], "Core")
-            self.assertEqual(links["https://example.org/support"], "example.org")
-            self.assertEqual(body.urls, (badge,))
-            self.assertEqual(next(body.pictures())[1].anchorHref(), "https://example.org/badge")
+            self.assertEqual(body.urls, ("https://example.org/banner.png", badge))
+            self.assertEqual([fmt.anchorHref() for _, fmt in body.pictures()],
+                             ["https://example.org/support", "https://example.org/badge"])
             browser.assert_not_called()
             body._open(view.QtCore.QUrl(video))
             browser.assert_called_once_with(video)
@@ -492,11 +492,11 @@ class ModStyleTests(unittest.TestCase):
         body.markdown(tag + '\n\n<iframe src="https://example.org/embed">\n\nAfter\n\n`</iframe>`')
         self.assertEqual(body.toPlainText().splitlines()[-2:], ["After", "</iframe>"])
 
-    def test_external_banners_keep_label_and_link_without_network_images(self):
+    def test_unsupported_banners_keep_label_and_link_without_network_images(self):
         from ui.qt_project import _Body
         body = _Body()
         self.addCleanup(body.deleteLater)
-        img = "https://images.example.org/banner.png"
+        img = "https://images.example.org/banner.svg"
         link = "https://example.org/support"
         for text in (f'[![]({img})]({link})\n\n![Badge]({img})',
                      f'<p><a href="{link}"><img src="{img}"></a></p><p><img src="{img}" alt="Badge"></p>'):
@@ -511,7 +511,7 @@ class ModStyleTests(unittest.TestCase):
         from ui import qt_project as project
         body = project._Body()
         self.addCleanup(body.deleteLater)
-        body.markdown('<p><b>R</b>eplace</p><p>&nbsp;</p><h4><img src="https://example.org/a.gif"></h4>'
+        body.markdown('<p><b>R</b>eplace</p><p>&nbsp;</p><h4><img src="https://example.org/a.svg"></h4>'
                       '<h4>Client / Server</h4><h5>Forge</h5><script>hidden</script>'
                       '<style>hidden</style><p><a href="https://modrinth.com/mod/iceberg">here</a></p>')
         self.assertEqual(body.toPlainText().splitlines(),
@@ -778,10 +778,11 @@ class ModStyleTests(unittest.TestCase):
         from core import mod_search as api
         self.assertTrue(api.project_image_url("https://i.imgur.com/Example.png"))
         self.assertTrue(api.project_image_url("https://i.imgur.com/Ab123.gif"))
+        self.assertTrue(api.project_image_url("https://i.imgur.com/Example.png?width=320"))
         for url in ("file:///local.png", "https://cdn.modrinth.com.example/data/a", None,
                     "https://i.imgur.com.example/Example.png", "http://i.imgur.com/Example.png",
                     "https://i.imgur.com/Example.svg", "https://imgur.com/Example",
-                    "https://i.imgur.com/Example.png?token=1", "https://i.imgur.com/../Example.png"):
+                    "https://cdn.example.org:8080/p.png", "https://i.imgur.com/../Example.png"):
             self.assertFalse(api.project_image_url(url))
             with self.assertRaises(ValueError):
                 api.fetch_project_image(url)

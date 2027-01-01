@@ -237,7 +237,7 @@ Pop-Location
 
 ### Qt 窗口无法打开
 
-核对当前解释器、完整 Qt 组件及便携包路径。缺少组件请在仓库根运行 `python -m pip install -r requirements.txt`；发行包请完整解压，勿只拷贝 exe。
+源码版请核对当前解释器、Qt 组件及便携包路径。缺少组件时在仓库根运行 `python -m pip install -r requirements.txt`。ZIP 版请完整解压并保留 `_internal`。免安装版先核对本机可用空间和安全软件提示，安装版可从开始菜单重新启动。切换版本前先从托盘退出。
 
 ### 测试单跑通过，合并运行失败
 
@@ -263,6 +263,35 @@ try {
 
 先看主界面执行日志和用户目录下的致命错误日志 `~/.minecraft_migrate_fatal.log`。不要直接删除目标实例或历史备份。迁移引擎设计为先检查空间、再备份、最后复制，排查时应保留现场并使用回滚入口。
 
+## 更新内置模组色表
+
+普通用户打开独立存档就能使用内置颜色。以下步骤供维护者扩充发行版的色表。
+
+1. 将 [MCT Colors](../forge-color-collector/README.md) 装入 Forge 1.20.1 测试实例。
+   建议关闭个人材质包，在平原执行 `/mctcolors`，减少特定材质和群系带来的偏色。
+   等待完成提示，保留实例根目录中的 `mct-colors.json`。采集其它整合包时可保留多份结果。
+2. 在仓库根运行以下命令，先预览再合并。将示例路径换成实际文件路径。
+
+   ```powershell
+   python tools/build_mca_palette.py "D:\实例甲\mct-colors.json" "D:\实例乙\mct-colors.json" --dry-run
+   python tools/build_mca_palette.py "D:\实例甲\mct-colors.json" "D:\实例乙\mct-colors.json"
+   python tools/run_all.py mca qt_chunk -j 2
+   ```
+
+3. 检查 [mod_colors_1_20.json](../Minecraft迁移工具/core/mca/data/mod_colors_1_20.json) 的差异。
+   重启源码版即可预览。打包时 `core/mca/data` 整个目录随应用发布，导出原件、采色模组和游戏资源无需分发。
+
+合并只收录模组方块，保留未涉及的 ID。相同 ID 以最后一份采色表的默认色和整组状态为准。
+程序忽略导出文件中的无关字段，输入有误或合并结果超过 16 MiB、150,000 项时保留旧表。
+用 `--output` 可以指定另一份待更新的表。
+
+还没有客户端实测数据时，也可以直接从模组 JAR 提取贴图基色。可重复使用 `--mods`，
+可选的 `--client` 提供原版模型和贴图。该模式只补缺，跳过无法取色的方块，不执行模组代码，不加载个人资源包。
+
+```powershell
+python tools/build_mca_palette.py --mods "D:\实例甲\mods" --client "D:\实例甲\1.20.1.jar"
+```
+
 ## 打包
 
 仓库根的 `打包_命令行.bat` 使用 `py -3.12`，可能和激活的虚拟环境不同。先比较两条命令输出的解释器路径。若依赖缺失，用 `py -3.12 -m pip install -r requirements.txt` 安装到打包解释器。
@@ -272,18 +301,52 @@ python -c "import sys; print(sys.executable)"
 py -3.12 -c "import sys; print(sys.executable); import PyInstaller, PySide6; from PySide6 import QtMultimedia, QtQml, QtQuick; print(PySide6.__file__)"
 ```
 
-关闭运行中的发行版，确认旧的 `dist/app` 已解除占用后再清理并构建。命令行脚本使用 `--onedir`，发布时保留整个 `dist/app/`。凭据来源与构建限制见 [CurseForge 连接和构建](#curseforge-连接和构建)。
+关闭运行中的发行版，确认旧的 `dist/app` 已解除占用后再清理并构建。命令行脚本使用 `--onedir`。直接分发目录版时需保留整个 `dist/app/`，也可以继续封装成单个 EXE。凭据来源与构建限制见 [CurseForge 连接和构建](#curseforge-连接和构建)。
 
 ```powershell
 cmd /c .\打包_命令行.bat nopause
 ```
 
-打包后至少检查以下内容
+### 封装免安装版和安装版
+
+先用上面的命令构建干净的 `dist/app`。两种 EXE 共用这批文件，封装阶段不会重新编译 Python，也不会移除之前注入的凭据。不要用含私人 Key 的目录版制作公开包。
+
+在 64 位 Windows 上使用系统 .NET Framework 4 的 C# 编译器（`%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe`）。生成安装版还需要 NSIS 3。以下命令任选一条，在仓库根执行。
+
+```powershell
+# 仅生成免安装版
+py -3.12 tools/windows/build.py --portable-only
+
+# 同时生成两版，makensis.exe 已在 PATH 中
+py -3.12 tools/windows/build.py
+
+# 自定义输入、输出和 NSIS 路径
+py -3.12 tools/windows/build.py --onedir dist/app --out dist --makensis "C:\Program Files (x86)\NSIS\makensis.exe"
+```
+
+[封装脚本](../tools/windows/build.py)默认输出到 `dist/`，会替换同名 EXE。请将输出放在输入目录之外。脚本会检查主程序、Qt 插件、示例视频、色表和诊断规则等关键文件。
+
+| 输出 | 启动与维护 |
+| --- | --- |
+| `MCTool-v6-Portable.exe` | [启动器](../tools/windows/Portable.cs)首次启动校验内嵌 ZIP，解压到临时目录，完成后移入 `%LOCALAPPDATA%\MCTool\Portable\<包哈希前16位>`。后续检查完成标志、关键文件大小和主程序哈希。包内容改变时会另建缓存，旧版缓存仍保留。 |
+| `MCTool-v6-Setup.exe` | [NSIS 脚本](../tools/windows/installer.nsi)在组件页后提供目录选择，默认安装到 `%LOCALAPPDATA%\Programs\MCTool`，为当前用户创建开始菜单快捷方式和卸载入口。重新安装从 `InstallLocation` 读取原位置。每个账户只有一个卸载入口，换目录前需先卸载旧版。卸载清单从本次封装的文件生成，只移除清单中的程序文件、快捷方式、卸载器及空目录。 |
+
+### 发布前验证
+
+命令行和图形构建配置都应包含 `assets/backgrounds/main.mp4`。目录版和免安装缓存的实际位置是 `_internal/assets/backgrounds/main.mp4`。正常打包无需复制个人背景或配置文件。
+
+```powershell
+python tools/run_all.py qt_backdrop qt_main_settings_parity qt_popup_backdrop qt_card_surface config_schema source_hygiene
+```
+
+请用[隔离配置](#常见排障)逐项验证。
 
 - 可执行文件能启动主界面。
 - 旧版配置仍进入 Qt；没有打入旧界面和 Tcl/Tk 运行库。
 - 拖放、系统托盘和 Windows 通知按依赖情况正常工作。
-- Qt 多媒体插件能加载，视频背景失败时能回退到静态背景。
+- 新配置默认纯色，打开设置不会启动视频。点「内置示例」后主窗口播放，重启或换一个版本缓存后仍使用当前包内的视频。「清除」后重启保持纯色。
+- 「选择文件…」保留本地文件路径。选中时检查失败会保留原背景。若文件随后被移动，或运行时解码失败，背景可能变为纯色。
+- 免安装版再次运行时复用缓存。安装版在含中文和空格的路径下测试安装、原地升级和卸载。选择无关非空目录时应可返回重选。检查快捷方式和卸载入口使用所选路径，确认卸载后保留额外文件。静默安装通过 `/S /D=完整路径` 指定位置，`/D=` 放在最后，跳过页面时仍需校验目录。
 - Qt Quick 卡片、视频背景、区块预览和本地诊断规则可用。配置、密钥和日志使用预期的用户数据路径。
 
 ## 修改和交接流程

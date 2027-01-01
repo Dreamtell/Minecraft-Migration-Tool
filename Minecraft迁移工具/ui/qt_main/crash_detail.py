@@ -1,6 +1,5 @@
 """崩溃诊断的同窗详情。只浏览本轮结果，切页和查找都不接触实例目录。"""
 
-from html import escape
 from html.parser import HTMLParser
 import re
 
@@ -35,20 +34,31 @@ class _RichMarkdown(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.parts = []
         self._red = []
+        self._closed_emphasis = False
+
+    def _start_emphasis(self):
+        # Adjacent HTML emphasis tags need a delimiter between their Markdown
+        # equivalents, otherwise e.g. ``**label:** **file**`` is ambiguous.
+        if self._closed_emphasis:
+            self.parts.append(" ")
+        self._closed_emphasis = False
+        self.parts.append("**")
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         if tag in ("p", "div"):
             self.parts.append("\n\n")
+            self._closed_emphasis = False
         elif tag == "br":
             self.parts.append("\n")
+            self._closed_emphasis = False
         elif tag in ("strong", "b"):
-            self.parts.append("**")
+            self._start_emphasis()
         elif tag == "span":
             red = "color: red" in (attrs.get("style") or "").lower()
             self._red.append(red)
             if red:
-                self.parts.append("**")
+                self._start_emphasis()
         elif tag in ("ul", "ol"):
             self.parts.append("\n")
         elif tag == "li":
@@ -59,17 +69,27 @@ class _RichMarkdown(HTMLParser):
     def handle_endtag(self, tag):
         if tag in ("p", "div", "li"):
             self.parts.append("\n")
+            self._closed_emphasis = False
         elif tag in ("strong", "b"):
             self.parts.append("**")
+            self._closed_emphasis = True
         elif tag == "code":
             self.parts.append("`")
         elif tag == "span" and self._red:
             if self._red.pop():
                 self.parts.append("**")
+                self._closed_emphasis = True
         elif tag in ("ul", "ol"):
             self.parts.append("\n")
 
     def handle_data(self, data):
+        if self._closed_emphasis:
+            # CommonMark requires an emphasis closer to be followed by
+            # whitespace or punctuation. CJK letters and filenames are word
+            # characters too, so separate them from the closing ``**``.
+            if data and data[0].isalnum():
+                self.parts.append(" ")
+            self._closed_emphasis = False
         self.parts.append(data)
 
     def markdown(self, text):
@@ -91,15 +111,37 @@ _PATTERN_TOKENS = re.compile(
 )
 
 
-def _pattern_html(pattern, colors):
-    """逐段转义原式，标出转义、字符集、分组和重复次数，保留连续空格。"""
-    parts, start = [], 0
-    for match in _PATTERN_TOKENS.finditer(pattern):
-        parts.append(escape(pattern[start:match.start()]))
-        parts.append(f'<span style="color:{colors[match.lastgroup]}">{escape(match[0])}</span>')
-        start = match.end()
-    parts.append(escape(pattern[start:]))
-    return "".join(parts)
+def _markdown_runs(block):
+    """直接读取 Qt 解析出的结构，保留列表、强调、链接和可复制的原文。"""
+    fmt = block.blockFormat()
+    if fmt.stringProperty(QtGui.QTextFormat.BlockCodeLanguage) == "regex":
+        # 只在正则代码块内分色。按 UTF-16 推进，避免表情符号后的标点偏移。
+        text = block.text()
+        pos, previous = block.position(), 0
+        for match in _PATTERN_TOKENS.finditer(text):
+            pos += len(text[previous:match.start()].encode("utf-16-le")) // 2
+            length = len(match[0].encode("utf-16-le")) // 2
+            yield pos, length, match.lastgroup
+            pos += length
+            previous = match.end()
+        return
+
+    it = block.begin()
+    while not it.atEnd():
+        fragment = it.fragment()
+        it += 1
+        style = fragment.charFormat()
+        if fmt.headingLevel() or style.isAnchor():
+            role = "accent"
+        elif style.fontFixedPitch() or fmt.hasProperty(QtGui.QTextFormat.BlockCodeFence):
+            role = "file"
+        elif style.fontWeight() >= QtGui.QFont.Bold:
+            role = "warn"
+        elif style.fontItalic() or fmt.intProperty(QtGui.QTextFormat.BlockQuoteLevel):
+            role = "muted"
+        else:
+            continue
+        yield fragment.position(), fragment.length(), role
 
 
 class _LogColors(QtGui.QSyntaxHighlighter):
@@ -310,7 +352,6 @@ class CrashDetail(QtWidgets.QWidget):
         self.refs = []
         self.colors = {}
         self._analysis_markdown = ""
-        self._pattern_style = None
         root = QtWidgets.QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 14)
         root.setSpacing(14)
@@ -471,7 +512,6 @@ class CrashDetail(QtWidgets.QWidget):
         self.code.display({}, None)
         self.analysis.clear()
         self._analysis_markdown = ""
-        self._pattern_style = None
 
     def display(self, payload, index):
         items = payload.get("findings") or ()
@@ -587,36 +627,29 @@ class CrashDetail(QtWidgets.QWidget):
         if self._analysis_markdown != markdown:
             self._analysis_markdown = markdown
             self.analysis.document().setMarkdown(markdown, QtGui.QTextDocument.MarkdownDialectGitHub)
+            self._style_analysis()
         else:
             self.analysis.setTextCursor(QtGui.QTextCursor(self.analysis.document()))
-        if ref.get("pattern"):
-            self._style_pattern(ref["pattern"])
         self.analysis.verticalScrollBar().setValue(0)
         self.analysis.horizontalScrollBar().setValue(0)
 
-    def _style_pattern(self, pattern):
-        c = self.colors
-        signature = (pattern, c.get("file"), c.get("accent"), c.get("warn"))
-        if self._pattern_style == signature:
-            return
+    def _style_analysis(self):
+        # setMarkdown 不套用 HTML 样式表。先收集位置，避免改色时拆分正在遍历的片段。
         doc = self.analysis.document()
-        cursor = doc.find(pattern, max(0, doc.characterCount() - len(pattern) - 4))
-        if cursor.isNull():
-            self._pattern_style = None
-            return
-        start = cursor.selectionStart()
-        for match in _PATTERN_TOKENS.finditer(pattern):
-            a, b = match.span()
-            first = start + len(pattern[:a].encode("utf-16-le")) // 2
-            last = start + len(pattern[:b].encode("utf-16-le")) // 2
-            selected = QtGui.QTextCursor(doc)
-            selected.setPosition(first)
-            selected.setPosition(last, QtGui.QTextCursor.KeepAnchor)
+        runs = []
+        block = doc.begin()
+        while block.isValid():
+            runs.extend(_markdown_runs(block))
+            block = block.next()
+        cursor = QtGui.QTextCursor(doc)
+        cursor.beginEditBlock()
+        for pos, length, role in runs:
+            cursor.setPosition(pos)
+            cursor.setPosition(pos + length, QtGui.QTextCursor.KeepAnchor)
             style = QtGui.QTextCharFormat()
-            style.setForeground(QtGui.QColor(c.get(match.lastgroup, c["muted"])))
-            style.setFontFamily("Consolas")
-            selected.mergeCharFormat(style)
-        self._pattern_style = signature
+            style.setForeground(QtGui.QColor(self.colors[role]))
+            cursor.mergeCharFormat(style)
+        cursor.endEditBlock()
 
     def set_theme(self, theme, colors):
         dark = look.is_dark(theme)
@@ -667,17 +700,8 @@ class CrashDetail(QtWidgets.QWidget):
         for label in (self.filename, self.counter, self.status):
             label.setStyleSheet("color:%s; background:transparent" % c["muted"])
         self.code.set_colors(c)
-        self.analysis.document().setDefaultStyleSheet(f"""
-            body {{ color:{c['fg']}; }}
-            h2, h3 {{ color:{c['accent']}; margin-top:0.8em; margin-bottom:0.35em; }}
-            blockquote {{ color:{c['muted']}; background:{c['tint']}; margin:0.4em 0; padding:5px 10px; }}
-            code, pre {{ color:{c['file']}; font-family:Consolas; }}
-            a {{ color:{c['accent']}; }}
-        """)
-        if self.payload:
-            scroll = self.analysis.verticalScrollBar().value()
-            self._render_analysis(self.refs[self.source.currentIndex()] if self.refs else {})
-            self.analysis.verticalScrollBar().setValue(scroll)
+        if self._analysis_markdown:
+            self._style_analysis()
 
 
 class _SlideInput(TransitionInput):

@@ -87,8 +87,7 @@ def run(icon_path=None, *, instance=None, restart_app=None):
 
     from ui.qt_main.window import QtMainWindow
     win = QtMainWindow()
-    # 设置页切语言后要能调它（设置窗按名字找 restart_app）；
-    # 测试里直接建 QtMainWindow 不走这里，拿不到就退回"请手动重启"。
+    # 保留正式入口的进程重启回调。界面语言切换在当前进程内完成。
     win.restart_app = restart_app
 
     # 主窗口背景图:铺在 central widget 最底下。卡片(look.SectionFrame)只画边线、

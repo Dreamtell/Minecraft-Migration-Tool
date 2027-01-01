@@ -18,7 +18,8 @@ from PySide6 import QtWidgets, QtCore, QtGui  # noqa: E402
 
 from utils.i18n import tr, trp  # noqa: E402
 from ui.qt_main.smooth import SmoothList  # noqa: E402
-from ui.qt_main.toast import draw_level_icon
+from ui.qt_data_colors import DataLabel, ink
+from ui.qt_main.toast import draw_level_icon, message_formats
 from ui.qt_main import fonts, look, popup_backdrop  # noqa: E402
 from ui.qt_main.grad_button import tk  # noqa: E402
 from utils import fx
@@ -158,6 +159,7 @@ class _MessageDelegate(QtWidgets.QStyledItemDelegate):
         opt = QtGui.QTextOption()
         opt.setWrapMode(QtGui.QTextOption.WrapAtWordBoundaryOrAnywhere)
         layout = QtGui.QTextLayout(text, self.f_body)
+        layout.setFormats(message_formats(text, self.dock.theme))
         layout.setTextOption(opt)
         layout.setCacheEnabled(True)
         layout.beginLayout()
@@ -243,7 +245,7 @@ class _MessageDelegate(QtWidgets.QStyledItemDelegate):
         when = self._fm_meta.elidedText(when, QtCore.Qt.ElideLeft, int((right - x) * .58))
         time_w = self._fm_meta.horizontalAdvance(when) + 2
         painter.setFont(self.f_meta)
-        painter.setPen(QtGui.QColor(colors["muted"]))
+        painter.setPen(view.time_ink)
         painter.drawText(QtCore.QRectF(right - time_w, top, time_w, title_h),
                          QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter, when)
         avail = max(1, int(right - time_w - x - 5))
@@ -251,7 +253,7 @@ class _MessageDelegate(QtWidgets.QStyledItemDelegate):
         if row["n"] > 1:
             title += "  ×%d" % row["n"]
         painter.setFont(self.f_title_bold)
-        painter.setPen(QtGui.QColor(colors["fg"]))
+        painter.setPen(view.level_ink[level])
         painter.drawText(QtCore.QRectF(x, top, avail, title_h), QtCore.Qt.AlignVCenter,
                          self._fm_title_bold.elidedText(title, QtCore.Qt.ElideRight, avail))
 
@@ -384,7 +386,7 @@ class MessageDock(QtWidgets.QDockWidget):
         self.title_label = QtWidgets.QLabel(tr("消息中心"), header)
         self.title_label.setFont(fonts.role_font(13, True))
         h.addWidget(self.title_label)
-        self.badge_label = QtWidgets.QLabel("", header)
+        self.badge_label = DataLabel(header)
         self.badge_label.setFont(fonts.role_font(_MSG_META_PT))
         h.addWidget(self.badge_label)
         h.addStretch(1)
@@ -558,6 +560,11 @@ class MessageDock(QtWidgets.QDockWidget):
     def _apply_theme(self):
         colors = self.colors()
         fg, muted = colors["fg"], colors["muted"]
+        self.time_ink = QtGui.QColor(ink(self.theme, "number"))
+        self.level_ink = {level: QtGui.QColor(ink(self.theme, kind))
+                          for level, kind in (("info", "key"), ("ok", "good"),
+                                              ("warn", "warn"), ("error", "bad"))}
+        self.badge_label.set_theme(self.theme)
         for label in (self.title_label, self.empty_title):
             self._paint_label(label, fg)
         for label in (self.footnote_label, self.empty_hint):

@@ -17,6 +17,7 @@ import math
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ui.qt_data_colors import ink
 from ui.qt_main import backdrop
 
 # ---- 按钮配色(ui/mw_common.py 的 _BTN_*,以及顶栏两颗图标按钮的色) ----
@@ -500,6 +501,7 @@ def build_qss(theme):
             selection-color: {sel_fg};
         }}
         QTextEdit#modListEdit, QTextEdit#configListEdit, QTextEdit#extraListEdit {{
+            color: {ink(t, "path")};
             font-family: "Microsoft YaHei Light";   /* Tk: ("微软雅黑 Light", 10) */
         }}
         QTextEdit#logEdit {{

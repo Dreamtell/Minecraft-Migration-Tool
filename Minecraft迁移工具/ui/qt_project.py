@@ -11,12 +11,13 @@ from shiboken6 import isValid
 
 from core import mod_search as api
 from ui.qt_button_icons import IconButton
+from ui.qt_data_colors import DataLabel, ink
 from ui.qt_frame_anim import FrameAnim, draw_slide, translate_slide
 from ui.qt_mod_style import ModTabs, SingleLineLabel, fallback_icon, draw_icon
 from ui.qt_project_media import AnimatedImage, ImageCache, decode_image, discard_movie, play_visible
 from ui.qt_project_art import Landscape, PageEntrance, ReleaseDelegate
-from ui.qt_project_versions import (VersionFilters, VersionTable, channel_name, download_link,
-                                    loader_names, primary_file)
+from ui.qt_project_versions import (VersionFilters, VersionTable, channel_color, channel_name,
+                                    download_link, loader_names, primary_file)
 from ui.qt_big_view import _SolidListView, _mix
 from utils import fx
 from utils.i18n import tr, trp
@@ -106,11 +107,14 @@ def _image(url):
     return decode_image(api.fetch_project_image(url))
 
 
+def _gallery_urls(item):
+    return dict.fromkeys(url for url in (item.get("raw_url"), item.get("url"))
+                         if api.project_image_url(url))
+
+
 def _gallery_image(item):
     """原图过大、格式不支持或不可用时，尝试同一张图的预览。"""
-    for url in dict.fromkeys((item.get("raw_url"), item.get("url"))):
-        if not api.project_image_url(url):
-            continue
+    for url in _gallery_urls(item):
         try:
             image = _image(url)
         except (OSError, ValueError):
@@ -153,7 +157,7 @@ class _InlineImages:
                 continue
             href = cursor.charFormat().anchorHref()
             if not api.project_image_url(url):
-                # 外部横幅经常没有 alt。保留包住图片的链接，避免只剩一条空白下划线。
+                # 保留包住图片的链接，避免没有 alt 的横幅只剩一条空白下划线。
                 target = href if href.startswith(("https://", "#")) else url
                 link = cursor.charFormat()
                 link.setAnchor(True)
@@ -164,6 +168,7 @@ class _InlineImages:
                 continue
             fmt = G.QTextImageFormat()
             fmt.setName(url)
+            fmt.setProperty(G.QTextFormat.ImageAltText, label)
             if href.startswith(("https://", "#")):
                 fmt.setAnchor(True)
                 fmt.setAnchorHref(href)
@@ -430,6 +435,7 @@ class _Body(_SolidListView, W.QTextBrowser):
     """禁用本地资源和自动跳转。只显示由后台显式加载的图片。"""
 
     _RETRY_IMAGE = G.QTextFormat.UserProperty.value + 1
+    _MAX_INLINE_URLS = 64
 
     def __init__(self):
         super().__init__()
@@ -437,6 +443,7 @@ class _Body(_SolidListView, W.QTextBrowser):
         self.anchorClicked.connect(self._open)
         self.document().setDocumentMargin(14)
         self.images = {}
+        self._image_costs = {}
         self.urls = ()
         self.failed = set()
         self.movies = {}
@@ -460,6 +467,7 @@ class _Body(_SolidListView, W.QTextBrowser):
         self._sw_cancel()
         self.stop_movies()
         self.images.clear()
+        self._image_costs.clear()
         self.failed.clear()
         doc = self.document()
         images = _InlineImages()
@@ -476,8 +484,12 @@ class _Body(_SolidListView, W.QTextBrowser):
                             G.QTextDocument.MarkdownDialectGitHub | G.QTextDocument.MarkdownNoHTML)
             parser.apply_underlines(doc)
         images.insert(doc)
-        self.urls = tuple(dict.fromkeys(fmt.name() for _, fmt in self.pictures()
-                                       if api.project_image_url(fmt.name())))
+        # Qt 自行识别的 Markdown 引用式图片也计入同一篇文档的请求上限。
+        urls = tuple(dict.fromkeys(fmt.name() for _, fmt in self.pictures()
+                                   if api.project_image_url(fmt.name())))
+        self.urls = urls[:self._MAX_INLINE_URLS]
+        if len(urls) > len(self.urls):
+            self._image_links(set(urls[len(self.urls):]))
         self._typeset()
         if self.link_color:
             self.set_link_color(self.link_color)
@@ -546,11 +558,14 @@ class _Body(_SolidListView, W.QTextBrowser):
     def image_failed(self, url):
         # 无法连接图床时仍能访问原链接。保留原图片格式，重试成功后原地恢复。
         self.failed.add(url)
+        self._image_links({url})
+
+    def _image_links(self, urls):
         cursor = G.QTextCursor(self.document())
         for pos, fmt in reversed(list(self.pictures())):
-            if fmt.name() != url:
+            if fmt.name() not in urls:
                 continue
-            target = fmt.anchorHref() or url
+            target = fmt.anchorHref() or fmt.name()
             link = G.QTextCharFormat()
             link.setAnchor(True)
             link.setAnchorHref(target)
@@ -562,10 +577,17 @@ class _Body(_SolidListView, W.QTextBrowser):
             link.setProperty(self._RETRY_IMAGE + 1, pos)
             cursor.setPosition(pos)
             cursor.setPosition(pos + 1, G.QTextCursor.KeepAnchor)
-            cursor.insertText(C.QUrl(target).host() or target, link)
+            cursor.insertText(fmt.property(G.QTextFormat.ImageAltText) or C.QUrl(target).host() or target, link)
 
     def put_image(self, url, image):
         self.failed.discard(url)
+        # QTextDocument 持有已显示的资源，淘汰共享缓存不会释放它们。超预算保留原链接。
+        cost = ImageCache._cost(image)
+        if sum(self._image_costs.values()) - self._image_costs.get(url, 0) + cost > ImageCache.MAX_BYTES:
+            self.urls = tuple(other for other in self.urls if other != url)
+            self._image_links({url})
+            return
+        self._image_costs[url] = cost
         scroll = self.verticalScrollBar()
         top = scroll.value()
         if url in self.movies:
@@ -670,7 +692,7 @@ class _Body(_SolidListView, W.QTextBrowser):
         self._sync_movies()
 
 
-class _Photo(W.QLabel):
+class _Photo(DataLabel):
     image = None
     media = None
     movie = None
@@ -854,10 +876,9 @@ class _Changelog(W.QWidget):
         self.body.setObjectName("changes")
         self.body.document().setDocumentMargin(16)
         content.addWidget(self.body, 1)
-        self.placeholder = W.QLabel()
+        self.placeholder = DataLabel()
         self.placeholder.setObjectName("muted")
         self.placeholder.setAlignment(Qt.AlignCenter)
-        self.placeholder.setTextFormat(Qt.PlainText)
         content.addWidget(self.placeholder, 1)
         self.fill([])
         self.show_version({})
@@ -949,9 +970,9 @@ class ProjectPage(W.QWidget):
         platform = "CurseForge" if self.source == "curseforge" else "Modrinth"
         if hit.get("match_kind") == "exact":
             platform += "  ·  " + tr("精确匹配")
-        source = SingleLineLabel(platform)
-        source.setObjectName("muted")
-        toolbar.addWidget(source, 1)
+        self.platform = SingleLineLabel(platform)
+        self.platform.setObjectName("muted")
+        toolbar.addWidget(self.platform, 1)
         home = W.QPushButton(tr("项目主页 ↗"))
         home.setObjectName("primary")
         home.setEnabled(bool(self.project_url))
@@ -978,8 +999,7 @@ class ProjectPage(W.QWidget):
         stats = W.QHBoxLayout()
         stats.setSpacing(7)
         head.addLayout(stats, 2, 1)
-        self.stats = W.QLabel()
-        self.stats.setTextFormat(Qt.PlainText)
+        self.stats = DataLabel()
         stats.addWidget(self.stats)
         self.tags = [W.QLabel() for _ in range(2)]
         for tag in self.tags:
@@ -1007,7 +1027,6 @@ class ProjectPage(W.QWidget):
         self.log = self.changes.body
         self.tabs.addTab(self.changes, tr("更新日志"))
         self.photo = _Photo()
-        self.photo.setTextFormat(Qt.PlainText)
         self.photo.setAlignment(Qt.AlignCenter)
         self.photo.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Ignored)
         self.tabs.addTab(self.photo, tr("图库"))
@@ -1018,7 +1037,7 @@ class ProjectPage(W.QWidget):
         self.retry = W.QPushButton(tr("重试"))
         self.previous = IconButton("‹")
         self.next = IconButton("›")
-        self.counter = W.QLabel()
+        self.counter = DataLabel()
         self.open_version = W.QPushButton(tr("版本详情 ↗"))
         self.copy_link = W.QPushButton(tr("复制下载链接"))
         self.copy_link.setObjectName("primary")
@@ -1041,6 +1060,7 @@ class ProjectPage(W.QWidget):
             button.setCursor(Qt.PointingHandCursor)
             button.setAutoDefault(False)
         self.tabs.tabBar().setCursor(Qt.PointingHandCursor)
+        self._file_fields = self._file_summary() if self.source == "curseforge" else ()
         self.set_theme(theme)
         # 按文件命中时已取到项目资料。留到切页后排版，避免重复请求和阻塞点击。
         data = hit.get("project_data")
@@ -1053,7 +1073,6 @@ class ProjectPage(W.QWidget):
             for tab in range(1, self.tabs.count()):
                 self.tabs.setTabVisible(tab, False)
             self.tabs.tabBar().hide()
-            self.body.setHtml(self._file_summary())
         elif data and data.get("id") == self.pid:
             if card_cache is not None:
                 # 右键返回已读项目时，侧滑的第一张快照就应含有正文。
@@ -1067,20 +1086,31 @@ class ProjectPage(W.QWidget):
 
     def _file_summary(self):
         hit = self.hit
-        info = [
-            (tr("项目 ID"), self.pid),
-            (tr("匹配文件"), hit.get("matched_filename")),
-            (tr("文件 ID"), hit.get("matched_file_id")),
-            (tr("发布版本"), hit.get("matched_version")),
-            (tr("适用版本"), " · ".join(map(str, hit.get("matched_games") or ()))),
-        ]
+        info = [field for field in (
+            (tr("项目 ID"), self.pid, "id"),
+            (tr("匹配文件"), hit.get("matched_filename"), "path"),
+            (tr("文件 ID"), hit.get("matched_file_id"), "id"),
+            (tr("发布版本"), hit.get("matched_version"), "id"),
+            (tr("适用版本"), " · ".join(map(str, hit.get("matched_games") or ())), "id"),
+        ) if field[1]]
         rows = "".join("<tr><td><b>%s</b></td><td>%s</td></tr>" % (escape(label), escape(str(value)))
-                       for label, value in info if value)
+                       for label, value, _ in info)
         # 标题区只能展示一行，窄窗在这里换行显示平台返回的简介。
         summary = escape(str(hit.get("description") or "")).replace("\n", "<br>")
         intro = "<p>%s</p>" % summary if summary else ""
-        return "%s<h3>%s</h3><table cellpadding='6'>%s</table>" % (
-            intro, escape(tr("本地 JAR 的发布信息")), rows)
+        self.body.setHtml("%s<h3>%s</h3><table cellpadding='6'>%s</table>" % (
+            intro, escape(tr("本地 JAR 的发布信息")), rows))
+        # 表格只构建一次。换肤时按单元格改字色，保留选区、滚动位置和原始简介。
+        fields = []
+        for table in self.body.document().rootFrame().childFrames():
+            if isinstance(table, G.QTextTable):
+                for row, (_, _, kind) in enumerate(info):
+                    for column, role in enumerate(("key", kind)):
+                        cell = table.cellAt(row, column)
+                        cursor = cell.firstCursorPosition()
+                        cursor.setPosition(cell.lastCursorPosition().position(), G.QTextCursor.KeepAnchor)
+                        fields.append((cursor, role))
+        return fields
 
     def _stats(self, data):
         tags = api.categories_cn(data.get("categories") or self.hit.get("categories"))
@@ -1112,6 +1142,13 @@ class ProjectPage(W.QWidget):
         self.background = bg
         self.versions.set_theme(th)
         self.version_filters.set_theme(th)
+        for label in (self.platform, self.stats, self.counter, self.note, self.photo,
+                      self.changes.title, self.changes.meta, self.changes.placeholder):
+            label.set_theme(th)
+        for cursor, kind in self._file_fields:
+            fmt = G.QTextCharFormat()
+            fmt.setForeground(G.QColor(ink(th, kind)))
+            cursor.mergeCharFormat(fmt)
         self.changes.history.theme = th
         self.changes.history.itemDelegate().tiles.clear()
         self.changes.history.viewport().update()
@@ -1119,8 +1156,9 @@ class ProjectPage(W.QWidget):
         edge = _mix(surface, fg, .11)
         thumb = _mix(surface, fg, .32)
         hover = _mix(surface, th["card_sel_bar"], .22)
-        ok = th.get("ok_fg", active)
-        warn = th.get("warn_fg", active)
+        ok = channel_color(th, "release")
+        beta = channel_color(th, "beta")
+        warn = channel_color(th, "alpha")
         self.landscape.set_theme(_mix(surface, th["card_sel_bar"], .085), edge)
         self.tabs.tabBar().set_color(selected)
         for browser in (self.body, self.log):
@@ -1134,6 +1172,7 @@ class ProjectPage(W.QWidget):
             QLabel#railLabel {{padding:2px 10px 4px;color:{muted};font-weight:bold}}
             QLabel#releaseKind {{color:{active};background:{selected};padding:4px 10px;border-radius:9px;font-weight:bold}}
             QLabel#releaseKind[channel="release"] {{color:{ok};background:{_mix(surface, ok, .11)}}}
+            QLabel#releaseKind[channel="beta"] {{color:{beta};background:{_mix(surface, beta, .10)}}}
             QLabel#releaseKind[channel="alpha"] {{color:{warn};background:{_mix(surface, warn, .09)}}}
             QLabel#muted {{color:{muted}}}
             QLabel#tag {{color:{active};background:{selected};padding:4px 9px;border-radius:8px}}
@@ -1196,6 +1235,8 @@ class ProjectPage(W.QWidget):
         self._parked = parked
         if not parked:
             self._load_inline()
+            if self.tabs.currentIndex() == 3:
+                self._load_gallery()
 
     def _load_inline(self):
         if self._parked:
@@ -1214,13 +1255,17 @@ class ProjectPage(W.QWidget):
                     active += 1
 
     def _load_gallery(self):
-        # 连点翻图时只补当前图与相邻图，迟到的响应也能用于返回查看。
+        count = len(self.gallery)
+        if self._parked or not count:
+            return
+        # 首尾也是邻图。优先补当前图和滑动方向的下一张，单图、双图靠 pending 去重。
         index = self.photo_index
+        step = self._photo_direction or 1
         active = sum(key[0] == "photo" for key in self.pending)
-        for i in (index, index + 1, index - 1):
+        for i in (index, (index + step) % count, (index - step) % count):
             if active >= 2:
                 break
-            if 0 <= i < len(self.gallery) and i not in self.photos and ("photo", i) not in self.pending:
+            if i not in self.photos and ("photo", i) not in self.pending:
                 self._request(("photo", i), partial(_gallery_image, self.gallery[i]))
                 active += 1
 
@@ -1243,7 +1288,7 @@ class ProjectPage(W.QWidget):
                 self.version_filters.populate(data, self.version_filters.values())
                 self.subtitle.setText(data.get("description") or self.subtitle.text())
                 self.body.markdown(data.get("body") or self.subtitle.text() or tr("（该模组未提供描述）"))
-                self.gallery = [x for x in data.get("gallery") or [] if api.project_image_url(x.get("url"))]
+                self.gallery = [x for x in data.get("gallery") or [] if _gallery_urls(x)]
         elif key[0] == "body":
             url = key[1]
             if data is not None and self._card_cache is None:
@@ -1380,10 +1425,10 @@ class ProjectPage(W.QWidget):
         self.entrance.finish()
         self._page_direction = 0
         if self.tabs.currentIndex() == 3:
-            if not 0 <= self.photo_index + offset < len(self.gallery):
+            if len(self.gallery) < 2:
                 return
             self._photo_direction = offset
-            self.photo_index += offset
+            self.photo_index = (self.photo_index + offset) % len(self.gallery)
         elif self.tabs.currentIndex() == 2 and 0 <= self.version_row + offset < self.versions.rowCount():
             self.versions.selectRow(self.version_row + offset)
         else:
@@ -1438,6 +1483,7 @@ class ProjectPage(W.QWidget):
         self.copy_link.setVisible(tab == 1 and bool(download_link(self._selected())))
         failed = False
         note = tr("加载中…")
+        note_kind = None
         counter = ""
         if versions:
             filters = self.version_filters.values()
@@ -1447,8 +1493,12 @@ class ProjectPage(W.QWidget):
             rows = self.pages.get(self.page)
             failed = self.page in self.pages and rows is None
             if rows:
-                note = ((primary_file(self._selected()).get("filename") or tr("双击版本查看更新日志"))
-                        if tab == 1 else tr("当前版本的更新日志"))
+                if tab == 1:
+                    filename = primary_file(self._selected()).get("filename")
+                    note = filename or tr("双击版本查看更新日志")
+                    note_kind = "path" if filename else None
+                else:
+                    note = tr("当前版本的更新日志")
                 counter = trp("第 {0} 页", self.page + 1)
             elif rows == []:
                 note = tr("没有符合筛选条件的版本。")
@@ -1477,8 +1527,8 @@ class ProjectPage(W.QWidget):
                 index = self.photo_index
                 item = self.gallery[index]
                 counter = f"{index + 1} / {len(self.gallery)}"
-                self.previous.setEnabled(index > 0)
-                self.next.setEnabled(index + 1 < len(self.gallery))
+                self.previous.setEnabled(len(self.gallery) > 1)
+                self.next.setEnabled(len(self.gallery) > 1)
                 self._load_gallery()
                 if index in self.photos:
                     self.photos.move_to_end(index)
@@ -1491,16 +1541,18 @@ class ProjectPage(W.QWidget):
                 note = tr("项目暂未提供图库。")
         if failed:
             note = tr("加载失败，请重试或打开项目主页。")
+            note_kind = "bad"
         elif (tab == 0 and self.body.failed) or (tab == 2 and self.log.failed):
             failed = True
             note = tr("部分图片未能加载。")
+            note_kind = "warn"
         if tab == 3:
             self.photo.setText("" if self.photo.image is not None else note)
         if tab == 1 and not self.versions.rowCount():
             self.versions.empty.setText(note)
         if tab == 2 and not self._selected():
             self.changes.placeholder.setText(note)
-        self.note.setText("" if versions and not self._selected() else note)
+        self.note.setText("" if versions and not self._selected() else note, data_kind=note_kind)
         self.retry.setVisible(failed)
         self.counter.setText(counter)
         titles = {2: (tr("上一个版本"), tr("下一个版本")), 3: (tr("上一张"), tr("下一张"))}

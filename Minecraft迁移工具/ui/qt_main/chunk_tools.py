@@ -5,8 +5,10 @@ from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets as W
 
+from ui.qt_data_colors import DataLabel, ink
 from utils.i18n import tr, trp
 from .chunk_motion import PulseLabel, ToolDialog
+from .dialog_style import theme_for
 from .smooth import SmoothTableWidget
 
 # Default upper bounds in the native units stored by Minecraft.
@@ -23,6 +25,7 @@ _PALETTES = (("蓝 → 红", "#238afa", "#ff3838"), ("绿 → 黄", "#009879", "
 
 def _form(parent, title, accept):
     dialog = ToolDialog(parent)
+    dialog._theme = getattr(parent, "_theme", None) or theme_for(parent)
     dialog.setWindowTitle(tr(title))
     dialog.setMinimumWidth(420)
     layout = W.QFormLayout(dialog)
@@ -39,17 +42,23 @@ def _form(parent, title, accept):
     return dialog, layout, buttons.button(W.QDialogButtonBox.Ok)
 
 
-def _label(text):
-    label = W.QLabel(text)
-    label.setTextFormat(QtCore.Qt.PlainText)
+def _label(dialog, text, kind=None):
+    label = DataLabel(text, dialog, data_kind=kind)
     label.setWordWrap(True)
     return label
+
+
+def _color_editor(dialog, editor, kind):
+    color = ink(dialog._theme, kind)
+    sheet = f"QLineEdit:enabled, QComboBox:enabled, QSpinBox:enabled {{color:{color};}}"
+    if editor.styleSheet() != sheet:
+        editor.setStyleSheet(sheet)
 
 
 def _edit_dialog(parent, point, fields):
     dialog, form, ok = _form(parent, "编辑区块", "预览修改")
     dialog.resize(720, 520)
-    form.insertRow(0, _label(trp("区块 {0} · 双击值进行修改，坐标和标识受保护。", point)))
+    form.insertRow(0, _label(dialog, trp("区块 {0} · 双击值进行修改，坐标和标识受保护。", point)))
     search = W.QLineEdit()
     search.setPlaceholderText(tr("搜索 NBT 路径"))
     form.insertRow(1, search)
@@ -59,9 +68,14 @@ def _edit_dialog(parent, point, fields):
     table.setColumnWidth(0, 300)
     table.setColumnWidth(1, 80)
     table.verticalHeader().hide()
+    # NBT 标量最多五万行。按列和已知类型分色，只生成四支画刷。
+    colors = {k: QtGui.QBrush(QtGui.QColor(ink(dialog._theme, k)))
+              for k in ("path", "key", "id", "number")}
     for row, (path, kind, value) in enumerate(fields):
+        roles = ("path", "key", "id" if kind == "String" else "number")
         for col, text in enumerate((" / ".join(map(str, path)), kind, value)):
             item = W.QTableWidgetItem(text)
+            item.setForeground(colors[roles[col]])
             if col != 2:
                 item.setFlags(item.flags() & ~QtCore.Qt.ItemIsEditable)
             table.setItem(row, col, item)
@@ -168,10 +182,11 @@ class ChunkTools:
         from .chunk_page import validate_expression
         dialog, form, ok = _form(self, "筛选区块", "筛选")
         entry = W.QLineEdit(self.expr_edit.text())
+        _color_editor(dialog, entry, "key")
         entry.setPlaceholderText("InhabitedTime > 30m")
         form.insertRow(0, entry)
-        form.insertRow(1, _label(self.expr_hint.toolTip()))
-        error = _label("")
+        form.insertRow(1, _label(dialog, self.expr_hint.toolTip()))
+        error = _label(dialog, "", "bad")
         form.insertRow(2, error)
 
         def check():
@@ -195,6 +210,7 @@ class ChunkTools:
         dialog, form, ok = _form(self, "更改字段", "预览修改")
         field = W.QComboBox()
         field.addItems(list(FIELDS))
+        _color_editor(dialog, field, "key")
         value = W.QLineEdit()
         scope = W.QComboBox()
         scope.addItem(trp("当前选区（{0} 个区块）", self._selection_count), False)
@@ -202,11 +218,12 @@ class ChunkTools:
         form.insertRow(0, tr("范围"), scope)
         form.insertRow(1, tr("字段"), field)
         form.insertRow(2, tr("新值"), value)
-        hint = _label("")
+        hint = _label(dialog, "")
         form.insertRow(3, hint)
 
         def update_hint():
             value.clear()
+            _color_editor(dialog, value, "id" if field.currentText() == "Status" else "number")
             if field.currentText() == "Status":
                 hint.setText(tr("请使用与存档版本一致的状态名，例如 minecraft:full。"))
             elif field.currentText() in ("InhabitedTime", "LastUpdate"):
@@ -214,7 +231,7 @@ class ChunkTools:
             else:
                 hint.setText(tr("输入 0 或 1。"))
 
-        form.insertRow(4, _label(tr("缺少该字段的区块将跳过。写入前会备份并确认。")))
+        form.insertRow(4, _label(dialog, tr("缺少该字段的区块将跳过。写入前会备份并确认。")))
 
         def validate():
             ok.setEnabled(bool(value.text().strip()) and (self._has_selection() or scope.currentData()))
@@ -323,11 +340,12 @@ class ChunkTools:
         opacity.setRange(1, 100)
         opacity.setSuffix("%")
         opacity.setValue(self._opacity)
+        _color_editor(dialog, opacity, "number")
         for i, (name, widget) in enumerate((("叠加类型", metric), ("颜色", palette),
                                             ("最小值", low), ("最大值", high),
                                             ("不透明度", opacity))):
             form.insertRow(i, tr(name), widget)
-        hint = _label(tr("范围只影响着色，求和使用原始值。"))
+        hint = _label(dialog, tr("范围只影响着色，求和使用原始值。"))
         form.insertRow(5, hint)
 
         def validate():
@@ -335,6 +353,8 @@ class ChunkTools:
                 valid = 0 <= int(low.text()) < int(high.text()) <= 2**63 - 1
             except ValueError:
                 valid = False
+            for editor in (low, high):
+                _color_editor(dialog, editor, "number" if valid else "bad")
             ok.setEnabled(not metric.currentData() or valid)
 
         def changed():

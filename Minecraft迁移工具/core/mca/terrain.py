@@ -6,7 +6,7 @@
     `mapping/java_1_20/colors_23w12a.json` 和 `mapping/color_properties.json`，
     放在 core/mca/data/ 下随程序分发。表里是每个方块的平均贴图色；草方块、
     树叶、水这类方块存的是灰度色 + 一个染色标记，真正上色时再乘生物群系的
-    颜色（这里统一用平原，避免为了取生物群系再解一遍 biome 调色板）。
+    颜色（没有群系信息时用平原）。地图可用客户端采色和本地模型覆盖内置颜色。
 
 取色方式
     和 MCA Selector 的 ChunkRenderer 一样，不看 Heightmaps（这个整合包的存档里
@@ -24,6 +24,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .color_table import bundled
 from .versions import palette_name
 
 # Java 版 BlockColor 的属性位
@@ -49,13 +50,14 @@ _PROPERTIES_NAME = "color_properties_1_20.json"
 _SAMPLES = ((8, 8), (4, 4), (12, 4), (4, 12), (12, 12))
 
 _palette = None                    # 进程内只读一次
-_color_cache = {}                  # (name, properties_tuple) -> RGB
 
 
 class TerrainPalette:
-    """1.20 方块颜色表。线程内只读，扫描 worker 里可以放心共用。"""
+    """内置表可共享，扩展取色器和结果缓存在当前渲染任务内使用。"""
 
-    def __init__(self, data, properties=None):
+    def __init__(self, data, properties=None, extra=None):
+        self._extra = extra
+        self._color_cache = {}
         self._states = data.get("states") or {}
         self._colors = data.get("colors") or {}
         self._tints = data.get("tints") or {}
@@ -89,18 +91,32 @@ class TerrainPalette:
         props_tuple = tuple(sorted((str(k), str(v)) for k, v in (properties or {}).items()))
         biome = str(biome or "") or DEFAULT_BIOME
         cache_key = (name, props_tuple, biome)
-        cached = _color_cache.get(cache_key)
+        cached = self._color_cache.get(cache_key)
         if cached is not None:
             return cached
 
-        entry = self._colors.get(name)
-        color, flags = self._resolve_entry(entry, props_tuple)
+        resolved = self._extra.resolve(name, props_tuple) if self._extra else None
+        if resolved is not None:
+            color, flags = resolved
+        else:
+            color, flags = self._resolve_entry(self._colors.get(name), props_tuple)
+        if color is None and not name.startswith("minecraft:"):
+            color, flags = bundled().resolve(name, props_tuple) or (None, 0)
+        if color is None and self._extra:
+            similar = self._extra.estimate(name)
+            color, flags = self._resolve_entry(self._colors.get(similar), props_tuple)
         if color is None:
             color, flags = MISSING_COLOR, 0
         if flags & TINTED:
             color = _apply_tint(color, self._tint_color(flags, biome))
-        _color_cache[cache_key] = color
+        if len(self._color_cache) >= 32768:
+            self._color_cache.clear()
+        self._color_cache[cache_key] = color
         return color
+
+    def close(self):
+        if self._extra:
+            self._extra.close()
 
     def is_waterlogged(self, name, properties=None):
         """同 Java BlockStates.isWaterlogged：properties.waterlogged == true。"""
@@ -156,9 +172,19 @@ def _apply_tint(color, tint):
     return (red << 16) | (green << 8) | blue
 
 
-def load_palette():
+def load_palette(plan=None):
     """读取随程序分发的颜色表；文件缺失/损坏时返回 None（界面回退纯色）。"""
     global _palette
+    if plan is not None:
+        from .pack_palette import PackColors
+        base = load_palette()
+        if base is None:
+            return None
+        from copy import copy
+        palette = copy(base)
+        palette._extra = PackColors(plan)
+        palette._color_cache = {}
+        return palette
     if _palette is not None:
         return _palette
     try:

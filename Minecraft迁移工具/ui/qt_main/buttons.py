@@ -25,14 +25,15 @@ from ui.qt_main.smooth import SmoothTree  # noqa: E402
 from utils.i18n import tr  # noqa: E402
 
 # Qt 主界面里实际有的按钮。组名/key 与 Tk 版一致;顺序 = Qt 版默认顺序
+# 只保存源文案，创建或刷新列表时按当前语言翻译。
 GROUPS = (
-    ("path",        tr("路径区（来源）")),
-    ("path_target", tr("路径区（目标）")),
-    ("mods",   tr("模组清单区")),
-    ("config", tr("Config 清单区")),
-    ("extra",  tr("其它文件区")),
-    ("action", tr("底部动作按钮")),
-    ("log",    tr("执行日志区")),
+    ("path",        "路径区（来源）"),
+    ("path_target", "路径区（目标）"),
+    ("mods",   "模组清单区"),
+    ("config", "Config 清单区"),
+    ("extra",  "其它文件区"),
+    ("action", "底部动作按钮"),
+    ("log",    "执行日志区"),
 )
 DEFAULT_ORDER = {
     "path":        ["browse_source", "copy_target"],
@@ -48,32 +49,32 @@ DEFAULT_ORDER = {
     "log":    ["log_big", "fail_locate", "log_open", "log_clear"],
 }
 LABELS = {
-    "browse_source": tr("📂 浏览…（来源路径）"),
-    "copy_target": tr("← 填充路径"),
-    "browse_target": tr("📂 浏览…（目标路径）"),
-    "add_mods": tr("➕ 添加模组"),
-    "changelog": tr("📥 从变更日志导入"),
-    "scan_diff": tr("🔍 扫描模组差异"),
-    "mod_magnify": tr("📂 放大查看（模组清单）"),
-    "clear_mods": tr("🗑️ 清空清单（模组）"),
-    "add_cfg_dir": tr("📁 浏览添加文件夹"),
-    "add_cfg_file": tr("📄 浏览添加文件"),
-    "cfg_magnify": tr("📂 放大查看（config 清单）"),
-    "clear_cfg": tr("🗑️ 清空 config 清单"),
-    "add_extra_options": tr("＋ options.txt"),
-    "add_extra_preset": tr("＋ 常用目录 ▾"),
-    "add_extra_dir": tr("📁 浏览添加文件夹（其它文件）"),
-    "add_extra_file": tr("📄 浏览添加文件（其它文件）"),
-    "clear_extra": tr("🗑️ 清空其它文件清单"),
-    "check_mods": tr("🔎 检查模组是否存在"),
-    "check_cfg": tr("🔎 检查 config 是否存在"),
-    "check_extra": tr("🔎 检查其它文件是否存在"),
-    "history": tr("📦 迁移历史"),
-    "start": tr("🚀 开始迁移"),
-    "log_big": tr("📂 放大查看（日志）"),
-    "log_open": tr("📂 打开日志文件夹"),
-    "fail_locate": tr("📍 定位错误"),
-    "log_clear": tr("🗑️ 清空日志"),
+    "browse_source": "📂 浏览…（来源路径）",
+    "copy_target": "← 填充路径",
+    "browse_target": "📂 浏览…（目标路径）",
+    "add_mods": "➕ 添加模组",
+    "changelog": "📥 从变更日志导入",
+    "scan_diff": "🔍 扫描模组差异",
+    "mod_magnify": "📂 放大查看（模组清单）",
+    "clear_mods": "🗑️ 清空清单（模组）",
+    "add_cfg_dir": "📁 浏览添加文件夹",
+    "add_cfg_file": "📄 浏览添加文件",
+    "cfg_magnify": "📂 放大查看（config 清单）",
+    "clear_cfg": "🗑️ 清空 config 清单",
+    "add_extra_options": "＋ options.txt",
+    "add_extra_preset": "＋ 常用目录 ▾",
+    "add_extra_dir": "📁 浏览添加文件夹（其它文件）",
+    "add_extra_file": "📄 浏览添加文件（其它文件）",
+    "clear_extra": "🗑️ 清空其它文件清单",
+    "check_mods": "🔎 检查模组是否存在",
+    "check_cfg": "🔎 检查 config 是否存在",
+    "check_extra": "🔎 检查其它文件是否存在",
+    "history": "📦 迁移历史",
+    "start": "🚀 开始迁移",
+    "log_big": "📂 放大查看（日志）",
+    "log_open": "📂 打开日志文件夹",
+    "fail_locate": "📍 定位错误",
+    "log_clear": "🗑️ 清空日志",
 }
 # 隐藏了会让主流程走不下去的按钮:不许隐藏(Tk 版同样不让藏「开始迁移」)
 LOCKED = {"start"}
@@ -151,12 +152,12 @@ class ButtonPrefsDialog(QtWidgets.QDialog):
     def _fill(self):
         self.tree.clear()
         for gid, gname in GROUPS:
-            top = QtWidgets.QTreeWidgetItem([gname])
+            top = QtWidgets.QTreeWidgetItem([tr(gname)])
             top.setFlags(QtCore.Qt.ItemIsEnabled)
             top.setData(0, QtCore.Qt.UserRole, ("group", gid))
             self.tree.addTopLevelItem(top)
             for key in order_for(gid, self._order):
-                it = QtWidgets.QTreeWidgetItem([LABELS.get(key, key)])
+                it = QtWidgets.QTreeWidgetItem([tr(LABELS.get(key, key))])
                 it.setData(0, QtCore.Qt.UserRole, ("btn", key))
                 flags = QtCore.Qt.ItemIsEnabled | QtCore.Qt.ItemIsSelectable
                 if key not in LOCKED:

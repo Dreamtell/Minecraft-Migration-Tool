@@ -3,20 +3,24 @@
 
 结构与 Tk 的职责一致，Qt 侧按可读性重做。
   · 底色跟随主题。主窗口有图片/视频背景时保持透明
-  · 左侧是模组平台连接状态胶囊、主题色延迟折线（92×18）和 📌 按钮
+  · 左侧是平台连接状态、延迟曲线和读数（92×18）、桌面浮标开关
   · 中间是声明「本工具完全免费,仅供个人学习交流使用。严禁倒卖或用于商业目的。」8 号字，优先整条居中，窄窗避开两侧按钮
   · 右侧是 🔔 消息中心入口，有未读时带条数
   · 整条高 30
 
 折线数据与 Tk 共用 `ui/mw_net.rtt_history()`。显示窗口为 120 秒，Y 轴上限缓慢回落，
-曲线和连通状态使用同一份历史快照。
+曲线和数字按本轮可用的最大延迟分级，左侧状态单独反映连通性。
 """
+import math
 import time
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ui.data_tokens import latency_kind
 from ui.qt_main import backdrop
 from ui.qt_button_icons import IconToolButton
+from ui.qt_frame_anim import FrameAnim
+from utils import fx
 from utils.i18n import tr
 
 HEIGHT = 30
@@ -50,17 +54,18 @@ class SparkLine(QtWidgets.QWidget):
         self.setFixedSize(SPARK_W, SPARK_H)
         self.setCursor(QtCore.Qt.PointingHandCursor)
         self._y_max = None
-        self._bg = QtGui.QColor("#ffffff")
-        self._ok_color = QtGui.QColor(GREEN)
-        self._bad_color = QtGui.QColor(RED)
+        self.set_colors({}, False)
 
-    def set_bg(self, color):
-        self._bg = QtGui.QColor(color)
-        self.update()
-
-    def set_state_colors(self, ok, bad):
-        self._ok_color = QtGui.QColor(ok)
-        self._bad_color = QtGui.QColor(bad)
+    def set_colors(self, theme, dark):
+        self._unit = QtGui.QColor("#b3c2d7" if dark else "#53677e")
+        self._ok = QtGui.QColor(theme.get("ok_fg", GREEN))
+        self._warn = QtGui.QColor(theme.get("warn_fg", "#ef9b38"))
+        self._fail = QtGui.QColor(theme.get("fail_fg", RED))
+        if dark:
+            # 浅色主题叠在壁纸上时，胶囊也会切到深色。
+            for color in (self._ok, self._warn, self._fail):
+                if color.lightness() < 135:
+                    color.setHsl(color.hslHue(), color.hslSaturation(), 173)
         self.update()
 
     def mouseDoubleClickEvent(self, e):
@@ -76,81 +81,174 @@ class SparkLine(QtWidgets.QWidget):
         except Exception:
             return []
 
+    def _draw_reading(self, p, value, color):
+        """显示最近一轮已连通平台的最大延迟。给三位数预留宽度，避免曲线左右跳。"""
+        digits = str(round(value)) if value is not None else "—"
+        font = self.font()
+        font.setPixelSize(12)
+        font.setWeight(QtGui.QFont.DemiBold)
+        p.setFont(font)
+        metrics = p.fontMetrics()
+        width = max(metrics.horizontalAdvance("888"), metrics.horizontalAdvance(digits))
+        unit = QtGui.QFont(font)
+        unit.setPixelSize(10)
+        unit.setWeight(QtGui.QFont.Medium)
+        x = self.width() - QtGui.QFontMetrics(unit).horizontalAdvance("ms")
+        baseline = (self.height() + metrics.ascent() - metrics.descent()) // 2
+        p.setPen(color if value is not None else self._unit)
+        p.drawText(x - 2 - metrics.horizontalAdvance(digits), baseline, digits)
+        p.setFont(unit)
+        p.setPen(self._unit)
+        p.drawText(x, baseline, "ms")
+        return x - 2 - width - 6
+
     def paintEvent(self, e):
-        p = QtGui.QPainter(self)
-        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
-        # 有背景图时不铺实心底色：底栏自己画半透明圆角底，折线直接叠上去，
-        # 否则会压出一块实心色块。无图时照旧铺 bottom_bg。
-        if not backdrop.is_active_for(self.window()):
-            p.fillRect(self.rect(), self._bg)
         now = time.time()
-        # 网络探测与 GUI 不在同一线程。只取一次快照，避免画图和连通状态
-        # 分别读取到两份不一致的数据，尤其是最后一条刚被替换/清空时。
-        history = self._history()
+        # 网络探测与 GUI 不在同一线程。曲线和读数只取一次历史快照。
         raw = []
-        for item in history:
+        for item in self._history():
             try:
                 ts, value = float(item[0]), float(item[1])
-            except (IndexError, TypeError, ValueError):
+                online, total = int(item[2]), int(item[3])
+            except (IndexError, TypeError, ValueError, OverflowError):
                 continue
-            if now - ts <= WINDOW_S:
-                raw.append((ts, max(0.0, value)))
-        w, h = self.width(), self.height()
+            if now - WINDOW_S <= ts <= now and math.isfinite(value):
+                raw.append((ts, max(0.0, value), online, total))
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        value = raw[-1][1] if raw and raw[-1][2] > 0 else None
+        # 部分连通时按仍可用的平台计时。全断时历史值为 0，画红线并保留中性的占位符。
+        tones = {"good": self._ok, "warn": self._warn, "bad": self._fail}
+        col = tones.get(latency_kind(value), self._fail)
+        w, h = self._draw_reading(p, value, col), self.height()
         if len(raw) < 2:
-            p.setPen(QtGui.QPen(QtGui.QColor(self._bg).darker(145), 1.0))
-            p.drawLine(2, h - 2, w - 2, h - 2)
-            p.setPen(QtCore.Qt.NoPen)
-            p.setBrush(QtGui.QColor("#888888"))
-            p.drawEllipse(QtCore.QPointF(w / 2.0, h - 2.5), 1.4, 1.4)
+            guide = QtGui.QColor(self._unit)
+            guide.setAlpha(140)
+            p.setPen(QtGui.QPen(guide, 1, QtCore.Qt.DashLine, QtCore.Qt.RoundCap))
+            p.drawLine(QtCore.QLineF(3, 9.5, w - 3, 9.5))
+        if not raw:
+            self._y_max = None
             p.end()
             return
-        vmax = max(1, max(v for _, v in raw))
+        vmax = max(item[1] for item in raw)
         target = max(50.0, vmax * 1.15)
         if self._y_max is None or target > self._y_max:
             top = target
         else:
             top = self._y_max * 0.9 + target * 0.1       # 上限只升不骤降,曲线不会忽大忽小
         self._y_max = top
-        edge = 2.5
+        edge = 3.5
         aw, ah = max(1.0, w - 2 * edge), max(1.0, h - 2 * edge)
-        span = max(0.0, now - raw[0][0])
-        base = min(span, WINDOW_S)
-        pts = []
-        for ts, v in raw:
-            pos = (base - (now - ts)) / WINDOW_S
-            x = edge + aw * min(1.0, max(0.0, pos))
-            y = h - edge - ah * min(1.0, v / top)
-            pts.append(QtCore.QPointF(x, y))
-        try:
-            ok = bool(history and int(history[-1][2]) > 0)
-        except (IndexError, TypeError, ValueError):
-            ok = False
-        col = self._ok_color if ok else self._bad_color
-        # 低矮柔和的面积高光增加曲线辨识度，同时保留底图可见度。
-        area = QtGui.QPainterPath(pts[0])
-        for pt in pts[1:]:
-            area.lineTo(pt)
-        area.lineTo(pts[-1].x(), h - 1.0)
-        area.lineTo(pts[0].x(), h - 1.0)
+        # 起点居左，用现有样本的时间跨度铺开，启动后无需等满两分钟。
+        start = raw[0][0]
+        span = max(1.0, raw[-1][0] - start)
+        line = QtGui.QPainterPath()
+        for i, (ts, v, _, _) in enumerate(raw):
+            x = edge + aw * min(1.0, max(0.0, (ts - start) / span))
+            y = h - edge - ah * v / top
+            if not i:
+                line.moveTo(x, y)
+            else:
+                prev = line.currentPosition()
+                dx = (x - prev.x()) * 0.36
+                line.cubicTo(prev.x() + dx, prev.y(), x - dx, y, x, y)
+        tip = line.currentPosition()
+        area = QtGui.QPainterPath(line)
+        area.lineTo(tip.x(), h - 1.0)
+        area.lineTo(edge, h - 1.0)
         area.closeSubpath()
         fill_top = QtGui.QColor(col)
-        fill_top.setAlpha(38)
+        fill_top.setAlpha(76)
         fill_bottom = QtGui.QColor(col)
         fill_bottom.setAlpha(0)
         gradient = QtGui.QLinearGradient(0, 0, 0, h)
         gradient.setColorAt(0.0, fill_top)
         gradient.setColorAt(1.0, fill_bottom)
+        p.fillPath(area, gradient)
+        p.strokePath(line, QtGui.QPen(col, 1.5, QtCore.Qt.SolidLine,
+                                      QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
         p.setPen(QtCore.Qt.NoPen)
-        p.setBrush(gradient)
-        p.drawPath(area)
-        pen = QtGui.QPen(col, 1.4)
-        pen.setJoinStyle(QtCore.Qt.RoundJoin)
-        pen.setCapStyle(QtCore.Qt.RoundCap)
-        p.setPen(pen)
-        p.drawPolyline(QtGui.QPolygonF(pts))
-        p.setPen(QtCore.Qt.NoPen)
+        fill_top.setAlpha(48)
+        p.setBrush(fill_top)
+        p.drawEllipse(tip, 3.5, 3.5)
         p.setBrush(col)
-        p.drawEllipse(pts[-1], 1.9, 1.9)
+        p.drawEllipse(tip, 2.0, 2.0)
+        p.end()
+
+
+class _FloatPin(QtWidgets.QAbstractButton):
+    """桌面浮标开关。斜置空心图钉在启用后转正，背景转为蓝色。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setFixedSize(32, 20)
+        self.setCheckable(True)
+        self.setFocusPolicy(QtCore.Qt.TabFocus)
+        self.setCursor(QtCore.Qt.PointingHandCursor)
+        self.dark = False
+        self._phase = QtCore.QPointF()
+        self._motion = FrameAnim(self)
+        self._motion.setEasingCurve(QtCore.QEasingCurve.OutCubic)
+        self._motion.valueChanged.connect(self._set_phase)
+        self.toggled.connect(self._transition)
+
+    def nextCheckState(self):
+        # 由主窗在浮标实际创建或关闭后 setChecked，失败时保持原样。
+        pass
+
+    def _set_phase(self, phase):
+        self._phase = phase
+        self.update()
+
+    def _transition(self):
+        target = QtCore.QPointF(float(self.isChecked()), float(self.underMouse()))
+        self._motion.stop()
+        if not self.isVisible() or not fx.anim_scale() or self._phase == target:
+            self._set_phase(target)
+            return
+        self._motion.setDuration(fx.ms(190 if self._phase.x() != target.x() else 140))
+        self._motion.setStartValue(self._phase)
+        self._motion.setEndValue(target)
+        self._motion.start()
+
+    def enterEvent(self, e):
+        super().enterEvent(e)
+        self._transition()
+
+    def leaveEvent(self, e):
+        super().leaveEvent(e)
+        self._transition()
+
+    def paintEvent(self, e):
+        on, hover = self._phase.x(), self._phase.y()
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        blue = QtGui.QColor("#92c7ff" if self.dark else "#195da8")
+        fill = QtGui.QColor("#2875d9" if self.dark else "#1863c4")
+        fill.setAlphaF(on + (1 - on) * hover * 0.16)
+        p.setPen(QtGui.QPen(blue, 1.4) if self.hasFocus() else QtCore.Qt.NoPen)
+        p.setBrush(fill)
+        p.drawRoundedRect(QtCore.QRectF(self.rect()).adjusted(1, 1, -1, -1), 9, 9)
+        p.translate(self.width() / 2, self.height() / 2)
+        p.rotate((1 - on) * (36 - 12 * hover))
+        zoom = 0.88 if self.isDown() else 1.0 + 0.06 * hover
+        p.scale(zoom, zoom)
+        ink = BottomBar._mix(blue, "#ffffff", on)
+        p.setPen(QtGui.QPen(ink, 1.5, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+        head = QtGui.QPainterPath()
+        head.moveTo(-3.5, -6)
+        head.lineTo(3.5, -6)
+        head.lineTo(2.6, -5)
+        head.lineTo(2.6, -1)
+        head.lineTo(5, 1.5)
+        head.lineTo(-5, 1.5)
+        head.lineTo(-2.6, -1)
+        head.lineTo(-2.6, -5)
+        head.closeSubpath()
+        ink.setAlphaF(on)
+        p.setBrush(ink)
+        p.drawPath(head)
+        p.drawLine(QtCore.QLineF(0, 1.5, 0, 6.5))
         p.end()
 
 
@@ -191,19 +289,16 @@ class BottomBar(QtWidgets.QFrame):
         self.net_label.setTextInteractionFlags(QtCore.Qt.NoTextInteraction)
         badge_lay.addWidget(self.net_label, 0, QtCore.Qt.AlignVCenter)
         lay.addWidget(self.net_badge)
-        lay.addSpacing(6)
+        lay.addSpacing(13)
 
-        self.spark = SparkLine()
+        self.spark = SparkLine(self)
         lay.addWidget(self.spark)
-        lay.addSpacing(8)
+        lay.addSpacing(12)
 
-        # 📌:Tk 里是 30×20 的灰蓝胶囊渐变按钮(#90a4ae→#607d8b,8 号字)
-        self.pin_btn = QtWidgets.QPushButton("📌")
-        self.pin_btn.setFixedSize(30, 20)
-        self.pin_btn.setCursor(QtCore.Qt.PointingHandCursor)
-        self.pin_btn.setToolTip("")
+        self.pin_btn = _FloatPin(self)
         lay.addWidget(self.pin_btn)
         lay.addStretch(1)
+        self._rail_bounds = QtCore.QRect()
 
         self.bell = IconToolButton()
         self.bell.setAutoRaise(True)
@@ -234,9 +329,6 @@ class BottomBar(QtWidgets.QFrame):
         # 不再设 QSS 不透明背景，这样动态切换背景图时不用改样式表就能立刻生效。
         self.setStyleSheet("BottomBar{background:transparent;}")
         self.decl.setStyleSheet("color:%s;background:transparent;" % muted)
-        self.spark.set_bg(bg)
-        self.spark.set_state_colors(self._theme.get("ok_fg", GREEN.name()),
-                                    self._theme.get("fail_fg", RED.name()))
         self._style_network_badge()
         self.update()
 
@@ -272,6 +364,15 @@ class BottomBar(QtWidgets.QFrame):
             active = backdrop.is_active_for(self.window())
         active = bool(active)
         self._styled_backdrop_active = active
+        dark = active or QtGui.QColor(self._bg_hex).lightness() < 128
+        self.spark.set_colors(self._theme, dark)
+        self.pin_btn.dark = dark
+        self.pin_btn.update()
+        if active:
+            self._rail = QtGui.QColor(20, 27, 38, 218)
+        else:
+            self._rail = self._mix(self._bg_hex, "#94bfff" if dark else "#639fea", 0.09)
+        self._rule = QtGui.QColor(159, 194, 238, 82) if dark else QtGui.QColor(51, 105, 173, 61)
         if active:
             # 视频/图片背景亮度会变化，使用稳定的暗色磨砂底，文字保持白色。
             if accent.lightness() < 150:
@@ -291,24 +392,39 @@ class BottomBar(QtWidgets.QFrame):
             "border-radius:10px;}" % (fill, border))
         self.net_badge.setToolTip(self.net_label.toolTip())
 
+    def _rail_rect(self):
+        bounds = self.spark.geometry().united(self.pin_btn.geometry())
+        return QtCore.QRectF(bounds).adjusted(-6.5, -2.5, 2.5, 2.5)
+
     def paintEvent(self, e):
         active = backdrop.is_active_for(self.window())
         if active != self._styled_backdrop_active:
             self._style_network_badge(active)
-        if active:
-            return
         p = QtGui.QPainter(self)
-        try:
+        if not active:
             p.fillRect(self.rect(), QtGui.QColor(self._bg_hex))
-        finally:
-            p.end()
+        # 同一个圆角底承托曲线、数字和图钉，胶囊之外继续透出壁纸。
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        p.setPen(QtGui.QPen(self._rule, 1))
+        p.setBrush(self._rail)
+        p.drawRoundedRect(self._rail_rect(), 12.5, 12.5)
+        x = self.pin_btn.x() - 5.5
+        p.drawLine(QtCore.QLineF(x, 9, x, self.height() - 9))
+        p.end()
 
     def showEvent(self, e):
         super().showEvent(e)
         # 底栏可能在构造后才挂进主窗口。等父窗确定后再选图片/视频背景配色。
         self._style_network_badge()
 
-    def _place_declaration(self):
+    def _sync_layout(self):
+        # 状态文字变宽或变窄时，Qt 只刷新移动的子控件。父控件绘制的圆角和描边
+        # 超出它们的区域，需要同时清掉旧位置、补齐新位置，留一像素给抗锯齿。
+        bounds = self._rail_rect().toAlignedRect().adjusted(-1, -1, 1, 1)
+        if bounds != self._rail_bounds:
+            self.update(self._rail_bounds.united(bounds))
+            self._rail_bounds = bounds
+
         # 连接状态、语言和未读数都会改变两侧占宽，不能只在窗口缩放时计算。
         left = self.pin_btn.geometry().right() + 9
         right = self.bell.x() - 8
@@ -319,10 +435,10 @@ class BottomBar(QtWidgets.QFrame):
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        self._place_declaration()
+        self._sync_layout()
 
     def event(self, e):
         result = super().event(e)
         if e.type() == QtCore.QEvent.LayoutRequest and hasattr(self, "decl"):
-            self._place_declaration()
+            self._sync_layout()
         return result

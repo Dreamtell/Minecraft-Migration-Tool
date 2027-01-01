@@ -37,6 +37,84 @@ class SmartLogTests(base._WinBase):
                 self.fail(f"Missing {link} link")
         QTest.mouseClick(self.box.viewport(), QtCore.Qt.LeftButton, pos=point)
 
+    def test_summary_and_expansion_preserve_parameter_paragraphs_and_originals(self):
+        self.w.log("上一条")
+        model = self.w._smart_log
+        start = model.position
+        for text in ("源: D:/mods", "目标: E:/mods", "存档: A\u2029B", "模组 4 项"):
+            self.w.log(text)
+        lines = self.box.toPlainText()
+        self.assertIn("A\nB", lines)
+        model.summarize_since(start, "实际迁移 · 模组 4 项")
+        self.assertEqual(self.box.toPlainText(), "上一条\n实际迁移 · 模组 4 项\n")
+        self.assertEqual([s for s, _ in model.originals(0, model.total)], lines.splitlines())
+        self.click(1)
+        self.assertIn("存档: A\nB", self.box.toPlainText())
+        self.click(1)
+        self.w._open_big_log_view()
+        self.assertEqual(self.w._log_big_text.toPlainText(), lines)
+
+    def test_summary_never_hides_warnings_and_errors(self):
+        model = self.w._smart_log
+        start = model.position
+        self.w.log("源: D:/mods")
+        self.w.log("警告 a.jar\u2029跳过 b.jar", "WARN")
+        self.w.log("失败 c.jar", "ERROR")
+        model.summarize_since(start, "不可见")
+        self.w._open_big_log_view()
+        for box in (self.box, self.w._log_big_text):
+            self.assertNotIn("不可见", box.toPlainText())
+            self.assertEqual([box.document().findBlockByNumber(i).userState()
+                              for i in range(4)], [1, 2, 2, 3])
+
+    def test_settings_bookkeeping_stays_on_disk(self):
+        self.w._record_log("配置已保存", "OK")
+        self.w._session_log.flush()
+        self.assertIn("配置已保存", self.w._session_log.path.read_text(encoding="utf-8"))
+        self.assertEqual(self.w._smart_log.total, 0)
+        self.assertEqual(self.box.toPlainText(), "")
+
+    def start_with_precheck(self, value):
+        self.w._migration_running = False
+        self.w.source_path = self.w.target_path = str(base.CFG.parent)
+        self.w.world_name = "test-world"
+        self.w.mod_text.setPlainText("a.jar")
+        self.w.config["start_countdown"] = 0
+        with mock.patch("core.precheck.run_precheck", side_effect=[value]), \
+                mock.patch.object(self.w, "_begin_prepare") as prepare:
+            self.w._start_migration()
+            prepare.assert_called_once()
+
+    def test_precheck_exception_does_not_report_success(self):
+        self.start_with_precheck(ValueError("test-error"))
+        self.assertIn("test-error", self.box.toPlainText())
+        self.assertNotIn("自检通过", self.box.toPlainText())
+
+    def test_precheck_tips_fold_when_no_warning(self):
+        items = [{"level": "info", "text": f"test-info-{i}"} for i in range(3)]
+        self.start_with_precheck({"items": items})
+        self.assertIn("自检通过", self.box.toPlainText())
+        self.assertNotIn("test-info", self.box.toPlainText())
+        self.click(0)
+        self.assertIn("test-info-2", self.box.toPlainText())
+
+    def test_resize_follows_tail_without_moving_a_reader(self):
+        for i in range(60):
+            self.w.log(f"记录 {i}")
+        base.pump(30)
+        bar = self.box.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 20)
+        for height in (1230, 950):
+            self.w.resize(1100, height)
+            base.pump(40)
+            self.assertEqual(bar.value(), bar.maximum())
+            self.assertTrue(self.w.log_jump.isHidden())
+        bar.setValue(10)
+        self.w.resize(1100, 1230)
+        base.pump(40)
+        self.assertEqual(bar.value(), 10)
+        self.assertFalse(self.w.log_jump.isHidden())
+
     def test_threshold_live_update_and_navigation(self):
         self.w.log("warning", "WARNING")
         self.copies(0, 2)

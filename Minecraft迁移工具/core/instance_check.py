@@ -86,10 +86,16 @@ def status_for(path_str, which):
     详细结论全进悬停说明(和 Tk 版一样,路径框本来就被浏览按钮挤)。
     which 是「源」或「目标」。
     """
+    result = is_valid_instance(path_str) if path_str else None
+    return format_status(path_str, which, result)
+
+
+def format_status(path_str, which, result):
+    """按当前语言展示 is_valid_instance 的结果，不访问目录。空路径传 None。"""
     if not path_str:
         return "muted", tr("（未选择）"), trp("尚未选择「{0}」整合包路径", which)
 
-    valid, reason, d = is_valid_instance(path_str)
+    valid, reason, d = result
     tip = [f"📁 {path_str}", ""]
     if not valid:
         tip.append(tr("❌ 不是有效的整合包实例"))

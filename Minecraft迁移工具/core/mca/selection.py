@@ -334,27 +334,11 @@ class Selection:
 
     def subtracted(self, other):
         """返回 self - other（按有效集合算）。"""
-        result = Selection()
-        keys = set(self.regions) | set(other.regions)
-        if not self.inverted and not other.inverted:
-            for region in keys:
-                result._set_raw(region, self._raw(region) & ~other._raw(region))
-            return result
-        if not self.inverted and other.inverted:
-            # 自己的位 ∧ 对方的有效集 = 自己的位 ∧ ~(对方的洞)
-            for region in keys:
-                result._set_raw(region, self._raw(region) & ~other._raw(region))
-            return result
-        result.inverted = True
-        for region in keys:
-            holes_self = self._raw(region) if self.inverted else 0
-            if self.inverted and other.inverted:
-                # ~H_self - ~H_other = H_other - H_self
-                holes = other._raw(region) & ~holes_self
-            else:
-                # ~H_self - B_other = ~(H_self ∪ B_other)
-                holes = holes_self | other._raw(region)
-            result._set_raw(region, holes)
+        # 未记录的区域只有在左侧全选、右侧全不选时才会保留。
+        result = Selection(inverted=self.inverted and not other.inverted)
+        for region in self.regions.keys() | other.regions.keys():
+            bits = self.per_region_bits(region) & ~other.per_region_bits(region)
+            result._set_raw(region, _ALL ^ bits if result.inverted else bits)
         return result
 
     def merge(self, other):

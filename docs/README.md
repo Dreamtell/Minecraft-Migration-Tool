@@ -2,9 +2,11 @@
 
 当前版本 **v6.0.0** 使用 PySide6 / Qt。使用问题先查用户指南，开发与排障先查开发者指南，接手改动时再看交接记录。
 
+- **下载安装与外观**　[选择 Windows 版本](../README.zh-CN.md#-下载与安装) · [启用内置视频或换成自己的背景](../README.zh-CN.md#使用内置视频背景)
 - **第一次迁移**　[选择实例、填写清单和模拟运行](../README.zh-CN.md#基本流程) · [选择差异项](../README.zh-CN.md#如何读懂模组差异) · [还原清单或回滚磁盘文件](../README.zh-CN.md#还原清单与回滚文件)
 - **本地开发**　[安装依赖](DEVELOPMENT.md#安装依赖) · [启动分流](DEVELOPMENT.md#启动分流) · [独立动效实验台](DEVELOPMENT.md#独立动效实验台) · [配置写入](DEVELOPMENT.md#本地文件与配置写入)
-- **验证与发布**　[按范围运行测试](DEVELOPMENT.md#按范围运行) · [常见排障](DEVELOPMENT.md#常见排障) · [打包](DEVELOPMENT.md#打包) · [v6.0.0 更新说明](../Minecraft迁移工具/RELEASE_NOTES.md)
+- **验证与发布**　[按范围运行测试](DEVELOPMENT.md#按范围运行) · [常见排障](DEVELOPMENT.md#常见排障) · [构建目录版](DEVELOPMENT.md#打包) · [封装免安装版和安装版](DEVELOPMENT.md#封装免安装版和安装版)
+- **v6.0.0 发布**　[GitHub Release 正文与 Windows 文件校验值](RELEASE_v6.0.0_body.md) · [详细更新记录与历史版本](../Minecraft迁移工具/RELEASE_NOTES.md)
 
 ## 先看哪一份
 

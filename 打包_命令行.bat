@@ -108,6 +108,7 @@ py -3.12 -m PyInstaller --clean --noconfirm --onedir --windowed ^
   --version-file "%PROJ%\version_info.txt" ^
   --add-data "%PROJ%\1.ico;." ^
   --add-data "%PROJ%\assets\sfx;assets\sfx" ^
+  --add-data "%PROJ%\assets\backgrounds\main.mp4;assets\backgrounds" ^
   --add-data "%PROJ%\ui\CardSurface.qml;ui" ^
   --add-data "%PROJ%\core\mca\data;core\mca\data" ^
   --add-data "%PROJ%\core\crash_analyser\rules\*.json;core\crash_analyser\rules" ^
@@ -151,6 +152,12 @@ for %%F in (CardSurface.qml QtQuick.pyd Qt6Quick.dll QtQml.pyd qtquick2plugin.dl
     if not defined NOPAUSE pause
     exit /b 1
   )
+)
+
+if not exist "%ROOT%dist\app\_internal\assets\backgrounds\main.mp4" (
+  echo [Qt] Missing bundled background video: main.mp4
+  if not defined NOPAUSE pause
+  exit /b 1
 )
 
 for %%F in (catalog.json messages_zh.json messages_en.json) do (

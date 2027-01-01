@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -482,7 +483,23 @@ def config_key() -> str:
     return "main_bg_image"
 
 
+# 免安装版按版本更换缓存目录，配置只保存选择，播放时再定位本次运行的资源。
+BUILTIN_VIDEO = "builtin:main.mp4"
+
+
+def resolve_path(selection) -> str:
+    if selection == BUILTIN_VIDEO:
+        root = getattr(sys, "_MEIPASS", None)
+        base = Path(root) if root else Path(__file__).resolve().parents[2]
+        return str(base / "assets" / "backgrounds" / "main.mp4")
+    return str(selection or "")
+
+
 def current_path() -> str:
+    return resolve_path(current_selection())
+
+
+def current_selection() -> str:
     try:
         return str(load_raw_config().get(config_key()) or "")
     except Exception:
@@ -2013,19 +2030,19 @@ def _refresh_active():
 
 def apply_to_all(path):
     """改图:写进配置 + 已装上的背景图立刻换图(不用重启)。"""
-    path = str(path or "")
+    selection = str(path or "")
+    path = resolve_path(selection)
     _prune()
     try:
-        save_raw_config({config_key(): path})
+        save_raw_config({config_key(): selection})
     except Exception:
         pass
     for win, bd, _f in _INSTALLED:
         try:
             cfg = getattr(win, "config", None)
             if isinstance(cfg, dict):
-                # 主窗口的 self.config 是启动快照,任何一次 save_config 都会把它整份写回,
-                # 所以这里必须同步更新,否则下一次保存会把新路径改回旧值。
-                cfg[config_key()] = path
+                # 再次打开设置时用原选择，避免把示例误显示为自选文件。
+                cfg[config_key()] = selection
         except Exception:
             pass
         bd.set_path(path)

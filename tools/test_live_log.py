@@ -27,13 +27,18 @@ from utils import secrets
 from utils.session_log import SessionLog
 
 
+class _LogHost(SimpleNamespace):
+    # 复用主窗口的脱敏与落盘逻辑，仅替代依赖图形界面的控件。
+    _record_log = QtMainWindow._record_log
+
+
 class SessionLogTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=_temp.name)
         self.store = SessionLog(self.temp.name)
         # 折叠显示也不能跳过脱敏和逐行持久化，无需为此创建图形窗口。
-        self.host = SimpleNamespace(_session_log=self.store, _refresh_log_status=lambda: None,
-                                    _smart_log=SimpleNamespace(append=lambda *_: True), _log_following=True)
+        self.host = _LogHost(_session_log=self.store, _refresh_log_status=lambda: None,
+                             _smart_log=SimpleNamespace(append=lambda *_: True), _log_following=True)
 
     def tearDown(self):
         self.store.close()

@@ -176,6 +176,7 @@ class PopupBackdrop(QtCore.QObject):
         self.key = self.pixmap = None
         self.menu = isinstance(widget, QtWidgets.QMenu)
         self.tip = isinstance(widget, QtWidgets.QLabel) and widget.windowType() == QtCore.Qt.ToolTip
+        self._tip_margins = None
         widget._popup_bg = self
         widget.installEventFilter(self)
         source.changed.connect(self.refresh)
@@ -252,10 +253,21 @@ class PopupBackdrop(QtCore.QObject):
             self.source._stop()
         elif kind == QtCore.QEvent.Hide:
             self.key = self.pixmap = None
+            self._tip_margins = None
             if self.menu or self.tip:
                 self._overlay_style(widget, False)
         elif kind == QtCore.QEvent.Show and (self.menu or self.tip):
+            if self.tip:
+                # 在透明底色触发重新应用样式前，保存 Qt 已算好外阴影和内边距的留白。
+                self._tip_margins = widget.contentsMargins()
             self.refresh()
+        elif kind == QtCore.QEvent.StyleChange and self._tip_margins is not None:
+            # Windows 11 样式会重置留白，导致文字跑到圆角框外。Qt 复用
+            # QTipLabel 切换来源时还会替换局部样式表，且不会再发 Show。
+            if widget.contentsMargins() != self._tip_margins:
+                widget.setContentsMargins(self._tip_margins)
+            if not widget.styleSheet().endswith(_TIP_RULE) and self.has_image():
+                self._overlay_style(widget, True)
         elif kind == QtCore.QEvent.Paint and not self.manual:
             pm = self.render()
             if pm is not None:

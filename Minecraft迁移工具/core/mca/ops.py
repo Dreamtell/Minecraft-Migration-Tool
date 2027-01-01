@@ -11,7 +11,7 @@
   * dry_run=True 时只统计、不落盘，可以用它先给用户看计划
   * 指定备份目录时，删除和导入在第一次写入前备份整批 .mca 和引用的 .mcc
   * 导入按区块决定是否跳过，地形、实体和兴趣点全部准备好后才允许写入
-  * 不带偏移时原样搬运压缩数据，带偏移时解压、重定位、按原压缩类型重压
+  * 导入和导出先检查压缩流、NBT 和坐标。无偏移时保留原压缩数据，有偏移时重定位并重压
 """
 
 import struct
@@ -24,8 +24,9 @@ from . import compression as comp_mod
 from .backup import backup_regions
 from .chunkdata import KINDS, DimensionRegions
 from .errors import ChunkReadError, McaError, OversizedChunkError, RegionFormatError
-from .nbtio import data_version, parse_nbt, serialize_nbt
-from .region import MAX_INLINE_PAYLOAD, OVERSIZE_MIN_DATA_VERSION, Slot, chunk_index
+from .nbtio import data_version, serialize_nbt
+from .region import (MAX_INLINE_PAYLOAD, OVERSIZE_MIN_DATA_VERSION, ExternalRollbackError,
+                     Slot, chunk_index)
 from .relocate import (relocate_entities_chunk, relocate_poi_chunk, relocate_region_chunk,
                        section_range)
 from .selection import Selection, chunk_to_region
@@ -60,12 +61,23 @@ def _check_simple(selection):
         raise ValueError("反选状态下没有有限的区块集合；请先取消反选再执行")
 
 
+def _checked_region(dim, kind, coords):
+    """维度根可由用户选择，子目录和区域文件不能再指向别处。"""
+    path = dim.root / kind / ("r.%d.%d.mca" % coords)
+    try:
+        if path.is_symlink() or path.resolve() != dim.root.resolve() / kind / path.name:
+            raise RegionFormatError(f"区域路径不能使用链接或目录联接 {path}")
+    except RuntimeError as exc:
+        raise RegionFormatError(f"区域路径存在循环链接 {path}") from exc
+    return dim.region(kind, *coords)
+
+
 def _target_files(target, coords, kinds, report):
     """不能重写含坏槽的目标文件，Region.save 只会保留可读槽。"""
     try:
         files = {}
         for kind in kinds:
-            region = target.region(kind, *coords)
+            region = _checked_region(target, kind, coords)
             if region.corrupt:
                 index, reason = next(iter(region.corrupt.items()))
                 raise RegionFormatError("区块 %s 损坏，跳过整组区域文件：%s"
@@ -121,7 +133,7 @@ def _apply_changes(target, changes, report, backup_root, *, deleting=False):
         plan = list(_stage_changes(changes, spool))
         if spool is not None:
             spool.seek(0)
-        originals = (target.region(kind, *coords)
+        originals = (_checked_region(target, kind, coords)
                      for coords, group in plan for kind in group)
         report.backups = backup_regions(originals, backup_root)
         return _write_changes(target, plan, report, deleting, spool)
@@ -136,7 +148,7 @@ def _write_changes(target, changes, report, deleting, spool=None):
                 kind = "暂存区块"
                 group = {name: _read_slots(spool, count) for name, count in group.items()}
             for kind, slots in group.items():
-                region = target.region(kind, *coords)
+                region = _checked_region(target, kind, coords)
                 if not report.dry_run:
                     for index, slot in slots.items():
                         if slot is None:
@@ -151,6 +163,8 @@ def _write_changes(target, changes, report, deleting, spool=None):
         except (McaError, OSError) as exc:
             # 不让保存失败的内存镜像混进下一次调用。已保存的文件保留在报告里。
             target.close()
+            if isinstance(exc, ExternalRollbackError):
+                report.files.extend(exc.changed_files)
             report.errors.append((coords[0] * 32, coords[1] * 32,
                                   "%s 写入失败，已停止后续写入：%s" % (kind, exc)))
             break
@@ -168,12 +182,21 @@ def _deletions(regions, selection, report):
         files = _target_files(regions, coords, KINDS, report)
         if files is None:
             continue
-        selected = selection.chunks_in_region(*coords)
         group = {}
-        for kind, region in files.items():
-            slots = dict.fromkeys(i for i in region.slots if i in selected)
-            if slots:
-                group[kind] = slots
+        for index in selection.chunks_in_region(*coords):
+            point = files["region"].chunk_coords(index)
+            try:
+                # 框选不一定经过扫描。删除前先检查地形和独立实体，错位时保留整块。
+                for kind in ("region", "entities"):
+                    slot = files[kind].get_slot(index)
+                    if slot is not None:
+                        _checked_nbt(kind, slot, point, allow_missing=True)
+            except (McaError, OSError, RuntimeError) as exc:
+                report.errors.append((*point, f"{kind}: {exc}"))
+                continue
+            for kind, region in files.items():
+                if region.has_chunk(index):
+                    group.setdefault(kind, {})[index] = None
         if group:
             yield coords, group
 
@@ -243,6 +266,7 @@ def _imports(source, target, selection, offset, overwrite, kinds, report):
         if files is None:
             continue
         group = {}
+        checked = set()  # 每个来源文件只解析一次路径，不额外保留区域数据。
         for index in dest.chunks_in_region(*coords):
             tx, tz = files["region"].chunk_coords(index)
             cx, cz = tx - dx, tz - dz
@@ -252,7 +276,12 @@ def _imports(source, target, selection, offset, overwrite, kinds, report):
             bounds = None
             try:
                 for kind in kinds:
-                    region = source.region(kind, *src_coords)
+                    key = (kind, src_coords)
+                    if key not in checked:
+                        region = _checked_region(source, kind, src_coords)
+                        checked.add(key)
+                    else:
+                        region = source.region(kind, *src_coords)
                     if src_index in region.corrupt:
                         raise ChunkReadError(region.corrupt[src_index])
                     slot = region.get_slot(src_index)
@@ -263,7 +292,11 @@ def _imports(source, target, selection, offset, overwrite, kinds, report):
                             report.skipped += 1
                             break
                     if slot is not None:
-                        prepared[kind], bounds = _prepare_slot(kind, slot, offset, bounds)
+                        item, bounds = _prepare_slot(kind, slot, offset, bounds,
+                                                     source_coords=(cx, cz))
+                        if len(item.data) > MAX_INLINE_PAYLOAD:
+                            files[kind].check_external_target(index)
+                        prepared[kind] = item
             except (McaError, OSError, ValueError, TypeError, KeyError, AttributeError,
                     IndexError, OverflowError, struct.error, RuntimeError) as exc:
                 report.errors.append((cx, cz, "%s: %s" % (kind, exc)))
@@ -272,14 +305,42 @@ def _imports(source, target, selection, offset, overwrite, kinds, report):
             for kind, slot in prepared.items():
                 group.setdefault(kind, {})[index] = slot
         if group:
+            try:
+                for kind, slots in group.items():
+                    files[kind].check_payload_sizes(slots)
+            except OversizedChunkError as exc:
+                report.errors.append((coords[0] * 32, coords[1] * 32, f"{kind}: {exc}"))
+                continue
             yield coords, group
 
 
-def _prepare_slot(kind, slot, offset, bounds):
+def _checked_nbt(kind, slot, source_coords, *, allow_missing=False):
+    nbt = slot.decode()
+    if source_coords is not None and kind != "poi":
+        level = nbt.get("Level", nbt)
+        if not isinstance(level, dict):
+            raise ChunkReadError("区块 Level 格式错误")
+        if allow_missing and (("xPos" not in level and "zPos" not in level)
+                              if kind == "region" else "Position" not in level):
+            return nbt
+        pos = ((level.get("xPos"), level.get("zPos")) if kind == "region"
+               else level.get("Position", ()))
+        try:
+            matches = len(pos) == 2 and tuple(map(integer_index, pos)) == source_coords
+        except TypeError:
+            matches = False
+        if not matches:
+            raise ChunkReadError(f"区块坐标与文件位置 {source_coords} 不符")
+    return nbt
+
+
+def _prepare_slot(kind, slot, offset, bounds, *, source_coords=None):
     """地形先于实体和 POI 处理，同一坐标共用地形给出的高度范围。"""
+    nbt = _checked_nbt(kind, slot, source_coords)
     if not any(offset):
+        if len(slot.data) > MAX_INLINE_PAYLOAD and data_version(nbt) < OVERSIZE_MIN_DATA_VERSION:
+            raise OversizedChunkError("当前版本不支持外置 .mcc")
         return slot, bounds
-    nbt = parse_nbt(comp_mod.decompress(slot.compression, slot.data))
     if kind == "region":
         if offset[1]:
             bounds = section_range(nbt)

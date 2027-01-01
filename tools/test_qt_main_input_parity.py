@@ -737,6 +737,83 @@ class ScanFlowTests(_WinBase):
         self.w.source_edit.setText(str(self.src))
         self.w.target_edit.setText(str(self.tgt))
 
+    def _open_result(self):
+        self.w.config["card_matching"] = False
+        self.w._show_diff_result([("B.jar", "新增", "B.jar", 1.0, "", "?", "?", "?", "")])
+        view = self.w._diff_view
+        self.assertIsNotNone(view)
+        return view
+
+    def tearDown(self):
+        view = self.w._diff_view
+        if view is not None:
+            if view._alive:
+                view.close()
+            QtCore.QCoreApplication.sendPostedEvents(view, QtCore.QEvent.DeferredDelete)
+        super().tearDown()
+
+    def test_diff_view_has_main_icon_without_global_application_icon(self):
+        self.addCleanup(APP.setWindowIcon, APP.windowIcon())
+        APP.setWindowIcon(QtGui.QIcon())
+        view = self._open_result()
+        for size in (16, 32, 48):
+            expected = self.w.windowIcon().pixmap(size).toImage()
+            self.assertFalse(expected.isNull())
+            self.assertEqual(view.windowIcon().pixmap(size).toImage(), expected)
+
+    def test_scan_button_focuses_existing_result_without_rescanning(self):
+        view = self._open_result()
+        view.search.setText("B.jar")
+        view.store.toggle(0)
+        with mock.patch.object(self.w, "_mark_missing_before_scan") as check, \
+                mock.patch("threading.Thread") as thread, \
+                mock.patch.object(view, "raise_") as lift, \
+                mock.patch.object(view, "activateWindow") as activate:
+            self.w._scan_button().click()
+            check.assert_not_called()
+            thread.assert_not_called()
+            lift.assert_called_once()
+            activate.assert_called_once()
+        self.assertFalse(self.w._scanning)
+        self.assertIs(self.w._diff_view, view)
+        self.assertEqual(view.search.text(), "B.jar")
+        self.assertEqual(view.store.checked_data(), [])
+        self.assertIn("diff", self.w._edit_locks)
+
+    def test_scan_button_restores_minimized_result_and_keeps_maximized_state(self):
+        view = self._open_result()
+        view.showMaximized()
+        view.showMinimized()
+        self.assertTrue(view.isMinimized())
+        with mock.patch("threading.Thread") as thread:
+            self.w._scan_button().click()
+        thread.assert_not_called()
+        self.assertFalse(view.isMinimized())
+        self.assertTrue(view.isMaximized())
+
+    def test_scan_after_close_before_deferred_delete_starts_new_scan(self):
+        view = self._open_result()
+        view.close()
+        with mock.patch("threading.Thread") as thread:
+            self.w._scan_button().click()
+        thread.assert_called_once()
+        self.w._scan_ended()
+
+    def _check_instance_change(self, edit):
+        view = self._open_result()
+        edit.setText(str(make_pack(self.root / "other")))
+        with mock.patch("threading.Thread") as thread:
+            self.w._scan_button().click()
+        thread.assert_called_once()
+        self.assertFalse(view._alive)
+        self.w._scan_ended()
+
+    def test_changed_source_starts_new_scan(self):
+        self._check_instance_change(self.w.source_edit)
+
+    def test_changed_target_starts_new_scan(self):
+        self._check_instance_change(self.w.target_edit)
+
     def run_scan(self, opened=None):
         """真跑一次后台扫描,等它结束;差异窗口换成记录器,免得在测试里真弹窗。"""
         if opened is None:

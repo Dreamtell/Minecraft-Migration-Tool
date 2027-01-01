@@ -1,0 +1,25 @@
+modLoader="javafml"
+loaderVersion="[47,48)"
+license="MIT"
+
+[[mods]]
+modId="mctcolors"
+version="1.0.0"
+displayName="MCT Colors"
+displayTest="IGNORE_ALL_VERSION"
+authors="Dreamtell"
+description="Run /mctcolors in a world to export block colors for Minecraft Migration Tool."
+
+[[dependencies.mctcolors]]
+modId="forge"
+mandatory=true
+versionRange="[47,48)"
+ordering="NONE"
+side="CLIENT"
+
+[[dependencies.mctcolors]]
+modId="minecraft"
+mandatory=true
+versionRange="[1.20.1,1.20.2)"
+ordering="NONE"
+side="CLIENT"

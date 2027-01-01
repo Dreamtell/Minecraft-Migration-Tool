@@ -26,6 +26,8 @@ have tuned for months.
 ### 🧩 Mod diff scanning
 
 - **Scan diff** compares mod IDs, versions and loader information from the two `mods/` folders. The direction is always source to target. If the target has a newer version, copying the source would be a **Downgrade**.
+- Clicking **Scan diff** again for the same pair of instances brings the existing window back with its search, selections and scroll position intact. If you changed files in `mods/`, close the diff window and scan again.
+- Bulk selection only affects filtered results. **Apply selected** also includes checked items hidden by the filter.
 - **New** items start selected. Check **Updated** and **Downgrade** entries before applying. You can select **Target-only** items for review, but they have no source file to copy.
 - **Apply selected** replaces the current Mods list. Save a copy first if you need it. Target-only entries are excluded. If no eligible entries remain, the current list stays intact. Applying a selection leaves game files untouched.
 
@@ -35,14 +37,15 @@ have tuned for months.
 - In **Big view** or **Scan diff**, double-click a mod to see its local metadata. Right-click to see the matched project when available, or the local details otherwise.
 
 ### 🌐 Language
-Choose Chinese or English in **Settings → Appearance → Language**. Restart the app for the change to take full effect.
+Choose Chinese or English in **Settings → Appearance → Language**. The main window, settings and tray menu update immediately. Reopen other windows to see the new language.
 
 ### 🎨 UI
 - Settings are grouped by task. Use the sidebar or, in smaller windows, the tabs at the top.
   Press `Ctrl+F` to find a setting or a toolbar button by name. Press `Esc` to clear the search
   and return to your original position. Most settings save automatically. Connection credentials
   have their own Save buttons.
-- Choose a light or dark theme and frame a custom image or video background. Supported dialogs use a blurred still frame.
+- New profiles start with a plain background. To try the bundled video, go to **Settings → Appearance → Background and framing → Sample**. The video plays muted and loops. Supported dialogs use a blurred still frame.
+- **Choose file…** selects your own image or video. Keep that file in place. **Clear** restores the plain background. Your choice is saved immediately.
 - Customisable toolbar: hide the buttons you never use and reorder the rest.
 - Closing the window can keep a running task in the system tray.
 - Each Windows account can run one main window. Starting another copy from source or from the
@@ -51,7 +54,13 @@ Choose Chinese or English in **Settings → Appearance → Language**. Restart t
 
 ### Chunk manager
 
+The world editor is based on [MCA Selector 2.9](https://github.com/Querz/mcaselector) by **Querz**.
+We ported parts of its chunk processing code and reused its terrain color tables.
+See the [original MIT license](Minecraft迁移工具/core/mca/data/LICENSE-MCA-Selector.txt).
+
 Open **Chunk manager** from the main window to load a world, choose a dimension and inspect terrain.
+Standalone saves use [built-in mod block colors](docs/MCA_MODULE.md#地图配色) automatically. You can preview a world without installing a collector mod or importing a palette.
+
 Close the game or server and keep a full copy of the world outside the save folder. Before importing or deleting chunks, check the selection, enable backups and note the destination and dimension in the log. Chunk edits have a separate [manual restore procedure](docs/MCA_MODULE.md#7-备份与手动恢复) (in Chinese). The rollback button in **History** applies to migrations.
 
 ### Crash diagnostics in Qt
@@ -78,6 +87,9 @@ Under **Settings → Mod platforms → Mod cards**, the first two features below
 | Match mod files online in the background | On by default when viewing mod cards | SHA-512 digests in batches to [Modrinth](https://modrinth.com). For unmatched files, one fingerprint at a time to [CurseForge](https://www.curseforge.com) if configured |
 | Get mod categories online | Off by default. Reopen **Big view** after changing it | On a cache miss, a mod ID or name goes to Modrinth. If no exact slug or title matches, local tags remain |
 | Online search | When you open the search panel or submit a query | Checks the local JAR with each configured service, then may search by name, mod ID or keywords. Changing the original query switches to text search |
+| Modrinth project images | Loaded automatically when you open a description, changelog or gallery | Image hosts see the request IP address, User-Agent and image URL. Requests contain no platform keys or local file information. |
+
+The gallery wraps in both directions. Select **Previous** on the first image to see the last one, or **Next** on the last image to return to the first. Project pages display PNG, JPEG, GIF and WebP images from direct, public HTTPS links. If an inline image fails to load or exceeds the size limit, its link stays available.
 
 ### How the CurseForge API is used — metadata only
 
@@ -120,7 +132,15 @@ Release builds may include a default proxy. Only the Worker needs the upstream k
 ## 📦 Download & install
 
 ### Option 1 — prebuilt executable (recommended)
-Choose a Windows package from [Releases](https://github.com/Dreamtell/Minecraft-Migration-Tool/releases). Extract the entire folder, then run `app.exe`. Keep its companion files together. No Python installation is required.
+Choose one of the Windows x64 packages available for your version on [Releases](https://github.com/Dreamtell/Minecraft-Migration-Tool/releases). Each includes Python and the sample video.
+
+| Package | How to use it |
+| --- | --- |
+| `MCTool-v6-Portable.exe` | Carry just the EXE. The first launch prepares a local copy under `%LOCALAPPDATA%\MCTool\Portable\`. Later launches reuse it. A new build gets a separate cache. |
+| `MCTool-v6-Setup.exe` | Choose a writable folder after selecting components. Upgrades reuse your current installation folder. To move the app, uninstall it in Windows Settings first, then install it in the new location. |
+| ZIP | Extract the entire archive and run `app.exe`. Keep the `_internal` folder beside it. |
+
+All three use the same settings for the current Windows account. Exit the running copy from the system tray before switching builds. On another computer, select **Sample** again to enable the built-in background.
 
 ### Option 2 — run from source
 
@@ -210,6 +230,8 @@ The release script uses `py -3.12`. Install the dependencies for that interprete
 The first two commands run PyInstaller in `--onedir` mode, with and without a final pause.
 This avoids unpacking the archive again when the splash process starts. The third command
 only prepares the local build module.
+
+Once `dist/app` is ready, run `py -3.12 tools/windows/build.py --portable-only` for the portable EXE. To build both EXEs, put NSIS 3's `makensis.exe` on PATH and run `py -3.12 tools/windows/build.py`. The [Windows build guide](docs/DEVELOPMENT.md#封装免安装版和安装版) covers prerequisites and verification.
 
 - The script checks the installed PySide6 first, then tries a portable `_qt` directory.
 - The alternative `打包.bat` opens auto-py-to-exe. It shares the credential checks and cleanup.

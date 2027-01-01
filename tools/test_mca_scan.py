@@ -3,8 +3,10 @@
 
 run: python tools/test_mca_scan.py
 """
+import struct
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -18,6 +20,7 @@ from core.mca import compression as C           # noqa: E402
 from core.mca import maprender                  # noqa: E402
 from core.mca import scan as scan_mod           # noqa: E402
 from core.mca.region import Region              # noqa: E402
+from core.mca.height_render import HeightCache  # noqa: E402
 
 
 def modern_chunk(x, z, block="minecraft:stone"):
@@ -183,13 +186,144 @@ class RenderModeScanTests(unittest.TestCase):
         self.assertEqual(data["count"], 2)
         self.assertEqual(data["regions"], 3)          # 0 字节文件仍算一个区域文件
 
+    def test_short_headers_and_unreachable_slots_are_reported(self):
+        folder = self.world / "region"
+        (folder / "r.1.0.mca").write_bytes(b"truncated")
+        (folder / "r.2.0.mca").write_bytes(struct.pack(">I", 0x201) + bytes(4092))
+        with (folder / "r.0.0.mca").open("r+b") as stream:
+            stream.seek(4)
+            stream.write(struct.pack(">I", 0x6301))
+        occupancy = {}
+        for data in (scan_mod.count_chunks(self.world, occupancy=occupancy),
+                     scan_mod.scan_dimension(self.world, workers=1),
+                     scan_mod.scan_dimension(self.world, "xPos >= 0", workers=2)):
+            self.assertTrue(data["ok"])
+            self.assertEqual((data["count"], data["scanned_regions"]), (1, 1))
+            self.assertEqual(data["broken_total"], 2)
+            self.assertEqual(data["unreadable_total"], 1)
+            self.assertEqual(data["unreadable"][0][:2], [1, 0])
+        self.assertEqual(occupancy[0, 0], b"\x80" + bytes(127))
+        self.assertFalse(occupancy[2, 0])
+
+    def test_misplaced_chunks_do_not_enter_selection_or_map_cache(self):
+        path = self.world / "region" / "r.0.0.mca"
+        legacy = nbtlib.File({"Level": tag.Compound({"xPos": tag.Int(-2),
+                                                    "zPos": tag.Int(0)})})
+        write_region(path, {1: modern_chunk(0, 0), 2: legacy})
+        for expression in ("", "xPos = 0"):
+            data = scan_mod.scan_dimension(self.world, expression, workers=1,
+                                           render=True, cache_dir=self.cache)
+            self.assertTrue(data["ok"], data["error"])
+            self.assertEqual(data["count"], 1)
+            self.assertEqual(data["unreadable_total"], 2)
+            self.assertEqual([row[:2] for row in data["unreadable"]], [[1, 0], [2, 0]])
+            self.assertFalse(data["rendered"])
+        report = scan_mod.render_regions(self.world, [(0, 0)], cache_dir=self.cache)
+        self.assertEqual(report["failures"], 2)
+        self.assertIsNone(self.cache_file(report["key"]))
+        self.assertEqual(HeightCache().get(path, threading.Event()).failures, 2)
+
+    def test_corrupt_palette_does_not_cache_partial_tiles(self):
+        path = self.world / "region" / "r.0.0.mca"
+        damaged = modern_chunk(1, 0)
+        states = damaged["sections"][0]["block_states"]
+        states["palette"].append(tag.Compound({"Name": tag.String("minecraft:air")}))
+        for words in ([1], [2] * 256):
+            states["data"] = tag.LongArray(words)
+            write_region(path, {1: damaged})
+            tiles = []
+            report = scan_mod.render_regions(self.world, [(0, 0)], cache_dir=self.cache,
+                                              on_tile=tiles.append)
+            self.assertEqual(report["failed_regions"], [[0, 0]])
+            self.assertTrue(tiles[0]["pixels"][0, 0])
+            self.assertIsNone(tiles[0]["stamp"])
+            self.assertIsNone(self.cache_file(report["key"]))
+            cache = HeightCache()
+            self.assertGreater(cache.get(path, threading.Event()).failures, 0)
+            self.assertFalse(cache.regions)
+
+    def test_filter_rejects_entities_from_wrong_slot(self):
+        path = self.world / "entities" / "r.0.0.mca"
+        write_region(path, {0: nbtlib.File({"Position": tag.IntArray([1, 0])})})
+        data = scan_mod.scan_dimension(self.world, "xPos = 0", workers=1)
+        self.assertEqual(data["count"], 0)
+        self.assertEqual(data["unreadable_total"], 1)
+        self.assertIn("实体区块坐标", data["unreadable"][0][2])
+
+    def test_caves_span_omitted_air_sections_in_individual_chunks(self):
+        path = self.world / "region" / "r.0.0.mca"
+        chunks = {}
+        for x in range(3):
+            chunks[x] = modern_chunk(x, 0)
+            sections = chunks[x]["sections"]
+            for y in (1, 2):
+                if y == 1 and x == 0:
+                    continue
+                block = "minecraft:air" if y == 1 and x == 1 else "minecraft:stone"
+                section = modern_chunk(x, 0, block)["sections"][0]
+                section["Y"] = tag.Byte(y)
+                sections.append(section)
+        write_region(path, chunks)
+        ref = maprender.new_buffers()
+        for x, chunk in chunks.items():
+            maprender.render_chunk(chunk, x, 0, ref, caves=True)
+        self.assertEqual(ref.touched.sum(), 512)
+        self.assertTrue((ref.terrain_h[:16, :32] == 15).all())
+        stop = threading.Event()
+        actual = HeightCache().get(path, stop).render(319, False, True, stop)
+        np.testing.assert_array_equal(actual.terrain_h, ref.terrain_h)
+        np.testing.assert_array_equal(actual.color, ref.color)
+
+    def test_external_chunk_refreshes_disk_and_height_cache(self):
+        path = self.world / "region" / "r.0.0.mca"
+        region = Region.open(path)
+        external = path.with_name("c.0.0.mcc")
+        external.write_bytes(region.get_slot(0).data)
+        with path.open("r+b") as stream:
+            stream.seek(8192)
+            stream.write(struct.pack(">IB", 1, C.EXTERNAL_FLAG | C.ZLIB))
+        cache = HeightCache()
+        stop = threading.Event()
+        before = cache.get(path, stop)
+        result = scan_mod.render_regions(self.world, [(0, 0)], cache_dir=self.cache)
+        tile = self.cache_file(result["key"])
+        region.set_chunk(0, modern_chunk(0, 0, "minecraft:gold_block"), compression=C.ZLIB)
+        external.write_bytes(region.get_slot(0).data)
+        after = cache.get(path, stop)
+        self.assertNotEqual(before.stamp, after.stamp)
+        self.assertNotEqual(before.render(15, False, False, stop).color[8, 8],
+                            after.render(15, False, False, stop).color[8, 8])
+        result = scan_mod.render_regions(self.world, [(0, 0)], cache_dir=self.cache)
+        self.assertNotEqual(tile[8, 8], self.cache_file(result["key"])[8, 8])
+        external.unlink()
+        result = scan_mod.render_regions(self.world, [(0, 0)], cache_dir=self.cache)
+        self.assertEqual(result["failures"], 1)
+        self.assertFalse(result["rendered"])
+
+    def test_clear_dimension_cache_leaves_other_world_and_palette(self):
+        other = make_grid(self.tmp / "other", 1)
+        for world in (self.world, other):
+            for height in (319, 8):
+                scan_mod.render_regions(world, [(0, 0)], cache_dir=self.cache,
+                                         render_height=height)
+        palette = self.cache / "colors.sqlite"
+        palette.write_bytes(b"untouched")
+        self.assertEqual(maprender.clear_dimension_cache(self.world, self.cache), 10)
+        self.assertIsNone(self.cache_file(maprender.render_key()))
+        self.assertIsNotNone(maprender.load_region_tile(self.cache, other, 0, 0, 1))
+        self.assertEqual(palette.read_bytes(), b"untouched")
+
     def test_render_regions_parallel_matches_serial(self):
         world = make_grid(self.tmp / "grid", 3)
         coords = [(rx, rz) for rz in range(3) for rx in range(3)]
         serial = scan_mod.render_regions(world, coords,
                                           cache_dir=self.tmp / "c1", workers=1)
-        parallel = scan_mod.render_regions(world, coords,
-                                            cache_dir=self.tmp / "c2", workers=3)
+        tiles = []
+        parallel = scan_mod.render_regions(world, coords, cache_dir=self.tmp / "c2",
+                                            workers=3, on_tile=tiles.append)
+        self.assertCountEqual([t["rendered"][0] for t in tiles], coords)
+        self.assertTrue(all(t["pixels"].shape == (512, 512) and t["pixels"][0, 0]
+                            for t in tiles))
         self.assertTrue(serial["ok"], serial.get("error"))
         self.assertTrue(parallel["ok"], parallel.get("error"))
         self.assertEqual(sorted(serial["rendered"]), sorted(parallel["rendered"]))
@@ -218,6 +352,91 @@ class RenderModeScanTests(unittest.TestCase):
         self.assertTrue(data["ok"], data.get("error"))
         self.assertEqual(data["count"], scanned["count"])
         self.assertEqual(data["count"], 10)
+
+    def test_requested_zoom_is_rebuilt_when_missing_or_corrupt(self):
+        path = self.world / "region" / "r.0.0.mca"
+        result = scan_mod.render_regions(self.world, [(0, 0)], cache_dir=self.cache)
+        for zoom in (1, 4, 8):
+            target = maprender.tile_path(self.cache, self.world, 0, 0, zoom,
+                                         result["key"], maprender.region_stamp(path))
+            if zoom == 4:
+                target.unlink()
+            else:
+                target.write_bytes(target.read_bytes()[:-2])
+            tiles = []
+            repaired = scan_mod.render_regions(self.world, [(0, 0)], cache_dir=self.cache,
+                                                zoom=zoom, on_tile=tiles.append)
+            self.assertEqual(repaired["rendered"], [[0, 0]])
+            self.assertEqual(len(tiles), 1)
+            self.assertEqual(tiles[0]["pixels"].shape, (512 // zoom,) * 2)
+            cached = maprender.load_region_tile(self.cache, self.world, 0, 0, zoom,
+                                                result["key"], path)
+            np.testing.assert_array_equal(tiles[0]["pixels"], cached)
+
+    def test_interrupted_cache_replace_preserves_good_tile_and_returns_pixels(self):
+        from unittest import mock
+        scan_mod.render_regions(self.world, [(0, 0)], cache_dir=self.cache)
+        path = self.world / "region" / "r.0.0.mca"
+        stamp = maprender.region_stamp(path)
+        target = maprender.tile_path(self.cache, self.world, 0, 0, 1, maprender.render_key(), stamp)
+        before = target.read_bytes()
+        maprender.tile_path(self.cache, self.world, 0, 0, 2, maprender.render_key(), stamp).unlink()
+        tiles = []
+        with mock.patch.object(maprender.os, "replace", side_effect=PermissionError):
+            report = scan_mod.render_regions(self.world, [(0, 0)], cache_dir=self.cache,
+                                              zoom=2, on_tile=tiles.append)
+        self.assertEqual(report["failures"], 1)
+        self.assertEqual(report["rendered"], [[0, 0]])
+        self.assertTrue(tiles[0]["pixels"][0, 0])
+        self.assertEqual(target.read_bytes(), before)
+        self.assertTrue(tiles[0]["stamp"])
+
+    def test_invalid_palette_name_does_not_hide_lower_section(self):
+        chunk = modern_chunk(0, 0)
+        unknown = modern_chunk(0, 0, "")["sections"][0]
+        unknown["Y"] = tag.Byte(1)
+        chunk["sections"].append(unknown)
+        write_region(self.world / "region" / "r.0.0.mca", {0: chunk})
+        tiles = []
+        scan_mod.render_regions(self.world, [(0, 0)], cache_dir=self.cache, on_tile=tiles.append)
+        self.assertEqual(tiles[0]["ceiling"], 15)
+        self.assertTrue(tiles[0]["pixels"][:16, :16].all())
+
+    def test_partial_region_is_displayed_but_not_cached_or_reused(self):
+        from unittest import mock
+        write_region(self.world / "region" / "r.0.0.mca",
+                     {0: modern_chunk(0, 0), 1: modern_chunk(1, 0)})
+        write_region(self.world / "region" / "r.1.0.mca",
+                     {0: modern_chunk(32, 0, "minecraft:air")})
+        render = maprender.render_chunk
+
+        def break_second(nbt, x, *args, **kwargs):
+            if x == 1:
+                raise ValueError("broken chunk")
+            return render(nbt, x, *args, **kwargs)
+
+        tiles = []
+        with mock.patch.object(maprender, "render_chunk", side_effect=break_second):
+            report = scan_mod.render_regions(self.world, [(0, 0), (1, 0)], cache_dir=self.cache,
+                                              workers=1, on_tile=tiles.append)
+        self.assertEqual(report["failed_regions"], [[0, 0]])
+        self.assertTrue(tiles[0]["pixels"][0, 0])
+        self.assertFalse(tiles[0]["stamp"])
+        self.assertIsNone(self.cache_file(report["key"]))
+
+    def test_parallel_cancel_stops_callbacks(self):
+        import threading
+        world = make_grid(self.tmp / "cancel", 3)
+        stop = threading.Event()
+        tiles = []
+
+        def first(tile):
+            tiles.append(tile)
+            stop.set()
+
+        scan_mod.render_regions(world, [(x, z) for x in range(3) for z in range(3)],
+                                workers=2, cache_dir=self.cache, cancel=stop, on_tile=first)
+        self.assertEqual(len(tiles), 1)
 
     def test_fresh_tile_skips_parsing_chunks(self):
         from unittest import mock

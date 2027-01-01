@@ -1,7 +1,7 @@
 """中文默认原样显示；Qt 启动时调用 install_qt() 启用英文控件翻译。
 
 动态文本用 trf / trp 填充占位符。配置和诊断子进程可直接导入此模块，
-只有 install_qt() 才会加载 PySide6。改语言后由主界面重启生效。
+只有 install_qt() 才会加载 PySide6。切换后重新调用它，再刷新已创建的控件。
 """
 import os
 
@@ -25,6 +25,17 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "Install the dependencies with this Python interpreter: python -m pip install -r requirements.txt",
     "请查看配置目录中的 .minecraft_migrate_clicks.log 了解详情。":
         "See .minecraft_migrate_clicks.log in the configuration directory for details.",
+    # 主窗口：工具、目录和迁移结果
+    "🩺 崩溃诊断": "🩺 Crash diagnostics",
+    "分析这个实例的崩溃日志": "Analyze crash logs for this instance",
+    "⛏ 区块管理": "⛏ Chunk manager",
+    "按过滤表达式删除 / 导出 / 导入存档区块": "Delete, export or import world chunks using a filter expression",
+    "浏览…（选择旧版整合包目录）": "Browse… (select the old modpack folder)",
+    "浏览…（选择新版整合包目录）": "Browse… (select the new modpack folder)",
+    "无法打开崩溃诊断：{0}": "Could not open crash diagnostics: {0}",
+    "无法打开区块管理：{0}": "Could not open the chunk manager: {0}",
+    "⚠️ 常用目录卡片打不开({0})，已退回系统菜单": "⚠️ Could not open frequent folders ({0}). Using the system menu.",
+    "{0} 个": "{0}",
     # 设置：导航、分区和操作说明
     "外观与显示": "Appearance",
     "主题、背景、语言": "Theme, language, GPU",
@@ -80,6 +91,13 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "可选": "Optional",
     "连接顺序：自定义中转、个人 Key、内置中转。": "Priority: custom proxy, personal key, then built-in proxy.",
     "密钥和中转配置单独保存在 {0}。": "The key and proxy settings are stored separately in {0}.",
+    "📝 打开密钥文件": "📝 Open credentials file",
+    "用系统默认应用打开。文件可能包含明文密钥，请勿分享。":
+        "Open with the default app. This file may contain plain-text credentials. Do not share it.",
+    "尚无密钥文件，请先保存个人 Key 或自定义中转。":
+        "No credentials file yet. Save a personal key or custom proxy first.",
+    "无法打开密钥文件，请检查文件权限和 JSON 的默认打开方式。":
+        "Could not open the credentials file. Check file permissions and the default app for JSON files.",
     "显示桌面浮标": "Show the desktop badge",
     "单击查看延迟曲线，拖动调整位置。": "Click for the latency graph. Drag to reposition.",
     "贴边收起": "Collapse at the screen edge",
@@ -269,6 +287,10 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "Supports PNG, JPG, GIF, and WebP images and MP4, WebM, and MOV videos. Pop-ups use the same framing with a blurred image or a single blurred frame from a video or animation.",
     "选择图片…": "Choose image…",
     "选择文件…": "Choose file…",
+    "内置示例": "Sample",
+    "示例视频": "Sample video",
+    "使用随程序提供的示例视频作为背景": "Use the included sample video as your background",
+    "内置示例视频无法读取，请检查程序文件。": "Cannot read the sample video. Check the application files.",
     "支持 PNG / JPG / GIF / WebP 与 MP4 / WebM / MOV 等动态视频":
         "Supports PNG / JPG / GIF / WebP images and MP4 / WebM / MOV animated videos",
     "未设置（用纯色底）": "Not set (plain colour)",
@@ -350,7 +372,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "📂 放大查看": "📂 Big view",
     "➕ 添加模组": "➕ Add mods",
     "🔍 扫描模组差异": "🔍 Scan mod diff",
-    "🗑️ 清空清单": "🗑️ Clear list",
+    "🗑️ 清空清单": "🗑️ Clear",
     "🗑️ 清空 config 清单": "🗑️ Clear config list",
     "🗑️ 清空其它文件清单": "🗑️ Clear \"Other files\"",
     "🗑️ 清空日志": "🗑️ Clear log",
@@ -363,8 +385,8 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "📂 浏览...": "📂 Browse…",
     "📄 浏览添加文件": "📄 Add file…",
     "📁 浏览添加文件夹": "📁 Add folder…",
-    "＋ 常用目录 ▾": "＋ Common folders ▾",
-    "＋ 常用目录": "＋ Common folders",
+    "＋ 常用目录 ▾": "＋ Folder presets ▾",
+    "＋ 常用目录": "＋ Folder presets",
     "🗂 卡片视图": "🗂 Card view",
     "📋 列表视图": "📋 List view",
     "📋 表格视图": "📋 Table view",
@@ -428,10 +450,14 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     # 窄窗口时换成这条（见 mw_pages 里日志工具栏的 <Configure>）：英文完整句 41 字符
     # 约 280px，加上 4 个按钮会超出窗口，left/right 两组就会互相压掉（用户报过）
     "💡 双击日志行可定位": "💡 Double-click to locate",
+    "双击警告或错误可定位清单项": "Double-click a warning or error to locate the item",
+    "双击定位问题项": "Double-click to locate",
+    "准备就绪，等待开始迁移": "Ready to migrate",
+    "迁移进度和结果会显示在这里": "Migration progress and results will appear here",
     # 主界面按钮的**短文案**：按钮上写短句，被省掉的限定语交给 tooltip
     # （`🔎 检查存在` 在模组 / config / 其它文件三处都出现，各自 tooltip 说明检查的是源目录）
     "🔍 扫描差异": "🔍 Scan diff",
-    "🔎 检查存在": "🔎 Check existence",
+    "🔎 检查存在": "🔎 Check",
     "📁 添加文件夹": "📁 Add folder",
     "📄 添加文件": "📄 Add file",
     # 设置里的「打开配置文件」
@@ -541,7 +567,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "✅ 有效的 Minecraft 整合包实例": "✅ Valid Minecraft modpack instance",
     "· 有 saves/ 存档目录": "· has a saves/ folder",
     "· 无 saves/ 存档目录": "· no saves/ folder",
-    "· 模组 {0} 个": "· {0} mods",
+    "· 模组 {0} 个": "· Mods: {0}",
     "· 版本：{0}": "· Versions: {0}",
     "· 加载器：": "· Loader: ",
     "· 启动器：": "· Launcher: ",
@@ -599,7 +625,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "加完能看见、能改、能删。":
         "Migration only carries what the \"Other files\" list names (plus the mods / config / "
         "saves lists).\nThe list is the single source of truth: anything not on it is left alone. "
-        "Add common folders from the \"Other files\" tab with \"＋ Common folders\" — once added "
+        "Add common folders from the \"Other files\" tab with \"＋ Folder presets\" — once added "
         "they are visible, editable and removable.",
     "每行一个路径，「相对整合包根目录」（文件或文件夹；文件夹会递归复制）。\n"
     "不会自动带任何东西 —— 想要的自己加。\n"
@@ -621,8 +647,9 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "（找不到：{names}{more}）": "(missing: {names}{more})",
     " 等": " and more",
     "，这次都会带上 ✅": " — all of them will be carried ✅",
-    "{prefix}：{masked}（指纹 {fp}）": "{prefix}: {masked} (fingerprint {fp})",
-    "你自己填的": "set by you",
+    "{prefix}：{value}": "{prefix}: {value}",
+    "{masked}（指纹 {fp}）": "{masked} (fingerprint {fp})",
+    "你自己填的：": "set by you: ",
     "来自环境变量": "from an environment variable",
     "程序内置的（想用自己的配额就在上面填一个）":
         "the built-in one (paste your own above to use your own quota)",
@@ -1463,7 +1490,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "迁移只带「其它文件」清单里列出的东西（还有模组 / config / 存档这三个清单）。"
     "清单是唯一依据：不在这里的一律不动。常用目录在「其它文件」页用「＋ 常用目录」加。":
         "Only items listed under Mods, Config, Saves and Other files are migrated. "
-        "Use + Common folders on the Other files page to add directories.",
+        "Use + Folder presets on the Other files page to add directories.",
     "没有匹配的设置": "No matching settings",
     "主题与语言": "Theme and language",
     "背景与取景": "Background and framing",
@@ -1668,7 +1695,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "☐ 隐藏": "☐ Hidden",
     "📂 浏览…（来源路径）": "📂 Browse… (source path)",
     "📂 浏览…（目标路径）": "📂 Browse… (target path)",
-    "📥 从变更日志导入": "📥 Import from changelog",
+    "📥 从变更日志导入": "📥 Import changelog",
     "📂 放大查看（模组清单）": "📂 Big view (mods)",
     "🗑️ 清空清单（模组）": "🗑️ Clear list (mods)",
     "🔎 检查模组是否存在": "🔎 Check mods exist",
@@ -2423,6 +2450,8 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "Other files",
     "🌐 界面语言已切换为「{0}」，立即生效":
         "🌐 UI language switched to \"{0}\" — applied immediately",
+    "语言已切换，但设置未能保存。下次启动可能恢复原语言。":
+        "Language changed, but the setting could not be saved. The previous language may return on restart.",
     "⚠️ 只认 .jar 文件（收到 {0} 个其它文件）":
         "⚠️ Only .jar files are accepted ({0} other files dropped)",
     "⚠️ 这几个模组已经在清单里了（{0} 个）":
@@ -3023,6 +3052,9 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "⚠ 目标目录不存在:{0}": "⚠ Target folder does not exist: {0}",
     "⚠ 打不开目标文件夹:{0}": "⚠ Could not open the target folder: {0}",
     # Qt 区块管理
+    "基于 MCA Selector · 原作者 Querz": "Based on MCA Selector by Querz",
+    "在 GitHub 上查看 MCA Selector 原项目（MIT 许可）":
+        "View the original MCA Selector project on GitHub (MIT license)",
     "定位首块": "Find first",
     "将地图移到选区中的第一个区块。": "Center the map on the first selected chunk.",
     "首个区块超出地图定位范围。": "The first chunk is outside the map range.",
@@ -3041,10 +3073,12 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "Skip the surface and draw the blocks below the first air pocket.",
     "地表": "Surface",
     "恢复普通模式和 Y=319，保留视角与选区": "Reset to normal mode at Y=319 and keep the view and selection",
+    "正在绘制地形 · 蓝灰色为已生成区块": "Drawing terrain · Blue-gray shows generated chunks",
     "正在渲染 Y={0} · 淡色为上次地图": "Rendering Y={0} · Faded tiles show the previous map",
     "Y={0} 部分区域加载失败 · 请重新预览": "Y={0} · Some regions failed to load. Preview again.",
     "当前视野无可见方块": "No visible blocks in this view",
     "Y={0} 无可见方块 · 淡色为上次地图 · 点「地表」恢复": "Y={0} · Empty view. Faded map is previous terrain. Click Surface.",
+    "未知错误": "Unknown error",
     "地图局部渲染失败 {0} 次": "Failed to render {0} map tiles.",
     "地图局部渲染失败：{0}": "Map rendering failed. {0}",
     "撤销": "Undo",
@@ -3056,6 +3090,33 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "回到原点": "Origin",
     "工具": "Tools",
     "选区": "Selection",
+    "反转": "Invert selection",
+    "反转选定的区域": "Invert within selected regions",
+    "复制区块": "Copy chunks",
+    "粘贴区块": "Paste chunks",
+    "导出选定的区块": "Export selected chunks",
+    "删除选定的区块": "Delete selected chunks",
+    "从 .csv 导入选区": "Import selection from CSV",
+    "将选定的区块导出为 .csv": "Export selection to CSV",
+    "导出为图片": "Export as image",
+    "清除缓存": "Clear cache",
+    "正在清除当前维度的地图缓存…": "Clearing the map cache for this dimension…",
+    "已清除当前地图缓存，正在重新加载可见区域。": "Map cache cleared. Reloading visible regions.",
+    "筛选条件已改变，地图仍保留原选区。请重新预览。": "The filter changed. Preview again to replace the current selection.",
+    "当前筛选条件未应用，本次只处理地图上的选区。": "The filter has not been applied. Only the selection shown on the map will be used.",
+    "本次只处理地图上的选区。": "Only the selection shown on the map will be used.",
+    "预览中有 {0} 个错误，未写入任何文件。请检查日志后重新预览。":
+        "Preview encountered {0} errors. No files were written. Check the log and preview again.",
+    "当前版本尚未接入区块剪贴板": "The chunk clipboard is not available in this version.",
+    "当前版本尚未接入图片导出": "Image export is not available in this version.",
+    "条件组不能为空": "A filter group cannot be empty.",
+    "只能修改 NBT 数值或字符串": "Only NBT numbers and strings can be edited.",
+    "文件或操作参数已变化，请重新预览。": "Files or options changed. Preview again before writing.",
+    "正在写入存档，请等写入完成后再退出。": "Please wait for the world to finish saving before exiting.",
+    "请重新扫描来源以更新导入选区。": "Scan the source again to update the import selection.",
+    "来源维度路径：{0}": "Source dimension path: {0}",
+    "目标维度路径：{0}": "Target dimension path: {0}",
+    "来源筛选：{0}": "Source filter: {0}",
     "查看": "View",
     "导入区块": "Import chunks",
     "筛选区块": "Filter chunks",
@@ -3135,7 +3196,26 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "等待预览": "No map",
     "左键加选 · 右键取消 · Shift 涂刷 · 中键平移 · 滚轮缩放":
         "Left to add · Right to remove · Shift to paint · Middle to pan · Scroll to zoom",
-    "白色 = 颜色表里没有的模组方块（与 MCA Selector 一致）": "White marks blocks missing from the color table.",
+    "缺少贴图时按同类方块估色。仍无法识别的方块显示为白色。可在「地图配色」导入采色表。":
+        "Missing textures use colors from similar blocks. Unknown blocks appear white. Import a palette under Map colors.",
+    "地图配色": "Map colors",
+    "正在读取方块颜色…": "Reading block colors…",
+    "预览后显示颜色来源": "Preview to see the color source",
+    "导入采色表…": "Import palette…",
+    "关联整合包…": "Link modpack…",
+    "刷新方块颜色": "Refresh block colors",
+    "模组或资源包已变化，请刷新方块颜色或重新预览。": "Mods or resource packs changed. Refresh block colors or preview again.",
+    "恢复自动识别": "Restore automatic detection",
+    "选择客户端导出的采色表": "Select a palette exported by the client",
+    "方块采色表 (*.json)": "Block palette (*.json)",
+    "选择含 mods 或 resourcepacks 的实例目录": "Choose an instance folder with mods or resourcepacks",
+    "采色表无效或无法读取，已保留原配色。": "Invalid or unreadable palette. Current colors kept.",
+    "所选目录没有模组、资源包或采色表，已保留原配色。": "No mods, resource packs or palette found. Current colors kept.",
+    "客户端采色 · {0} 种方块": "Client palette · Blocks ({0})",
+    "已读取采色表 {0}": "Loaded palette {0}",
+    "本地贴图 · {0} 个资源来源": "Local texture sources ({0})",
+    "内置颜色与同类方块估色": "Built-in and estimated colors",
+    "已跳过无法读取的采色表 {0}": "Skipped unreadable palette {0}",
     "当前选区": "Selection",
     "还没有选区": "No chunks selected",
     "把该维度所有已登记区块都选上（忽略表达式）": "Select every recorded chunk in this dimension, ignoring the filter.",
@@ -3197,7 +3277,7 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
         "No region/, entities/ or poi/ folder found. Choose a world or dimension.",
     "这个目录就是当前维度，不能作为导入来源；请选择另一个存档或导出的维度目录":
         "The current dimension cannot be its own source. Choose another world or an exported dimension.",
-    "地形已加载 · 共 {0} 个区块（未选中）": "Terrain loaded · {0} chunks, none selected",
+    "共 {0} 个区块（未选中）": "{0} chunks, none selected",
     "加载地图：{0} 个区块 · 不可读 {1} 个 · 坏区域 {2} 个": "Loaded {0} chunks · {1} unreadable · {2} damaged regions",
     "命中 {0} 个区块 · 不可读 {1} 个 · 坏区域 {2} 个": "{0} chunks matched · {1} unreadable · {2} damaged regions",
     "已全选": "Selected all",
@@ -3477,7 +3557,7 @@ def _包Qt控件():
 
 
 def set_language_qt(值):
-    """仅修改内存中的语言，安装翻译由启动流程负责。"""
+    """仅修改内存中的语言。Qt 入口和运行时切换都需随后调用 install_qt。"""
     global _语言
     值 = str(值 or "").strip().lower()
     _语言 = 值 if 值 in (ZH, EN) else ZH
@@ -3488,6 +3568,8 @@ def install_qt():
     """按当前语言激活翻译，重复调用不重复包装。"""
     global _激活, _已装Qt
     if language() == ZH:
+        if _激活 or _已装Qt:
+            uninstall()
         return False
     _激活 = True
     if _已装Qt:
@@ -3497,7 +3579,7 @@ def install_qt():
 
 
 def uninstall():
-    """还原（验证脚本要来回切语言时用）。"""
+    """切回中文，恢复 Qt 原始方法，避免重复包装。"""
     global _已装Qt, _激活
     for 对象, 名字, 原 in reversed(_原件):
         try:

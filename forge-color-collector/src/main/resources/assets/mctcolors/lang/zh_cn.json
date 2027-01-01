@@ -1,0 +1,8 @@
+{
+  "mctcolors.start": "正在采集 %s 个方块的颜色，完成前请留在当前世界。",
+  "mctcolors.busy": "已有颜色表正在导出。",
+  "mctcolors.progress": "已采集 %s / %s 个方块",
+  "mctcolors.cancelled": "世界或资源已更换，采色已取消。请重新执行 /mctcolors。",
+  "mctcolors.done": "已将 %s 个方块的颜色导出到实例目录的 mct-colors.json，跳过 %s 个方块。",
+  "mctcolors.failed": "导出失败，原有颜色表已保留。请查看 latest.log。"
+}

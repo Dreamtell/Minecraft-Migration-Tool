@@ -414,12 +414,12 @@ class HistoryDialogViewTests(_WinBase):
                 return c
         self.fail("概览里找不到文字 %r;实际有:%r" % (text, [t for t, _ in self.span_colors(d)]))
 
-    def test_overview_numbers_use_the_data_color_and_skipped_uses_the_warning_color(self):
+    def test_overview_success_skipped_and_duration_have_distinct_colors(self):
         history_store.save_record(rec())
         d = self.dialog()
         t = d._theme()
-        self.assertEqual(self.color_of(d, "374"), t["data_num_fg"].lower())      # 成功数 → 数据色
-        self.assertEqual(self.color_of(d, "2406"), t["data_num_fg"].lower())
+        self.assertEqual(self.color_of(d, "374"), t["ok_fg"].lower())      # 成功数 → 成功色
+        self.assertEqual(self.color_of(d, "2406"), t["ok_fg"].lower())
         self.assertEqual(self.color_of(d, "3"), t["log_warning_fg"].lower())     # 跳过 3 → 警示色
         self.assertEqual(self.color_of(d, "1.5 秒"), t["data_num_fg"].lower())   # 耗时 → 数据色
 

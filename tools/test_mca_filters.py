@@ -332,6 +332,23 @@ class TextFieldTests(unittest.TestCase):
         d = chunk_data(flattened_chunk(), entities_chunk(dv=2586, modern=False))
         self.assertTrue(matches("Entities contains minecraft:zombie", d))
 
+    def test_inline_entities_and_unqualified_status(self):
+        region = flattened_chunk(status="full")
+        region["Level"]["Entities"] = entities_chunk()["Entities"]
+        d = chunk_data(region)
+        self.assertTrue(matches("Entities contains zombie AND #Entities = 1", d))
+        self.assertFalse(matches("#Entities = 0", d))
+        self.assertTrue(matches("#ProtoEntities = 0", d))
+        self.assertTrue(matches("Status = minecraft:full", d))
+        self.assertFalse(matches("Status != full", d))
+        self.assertFalse(matches("Status = example:full", d))
+
+        # 独立实体区块存在时不重复计入地形文件中的旧数据。
+        d = chunk_data(region, entities_chunk(ids=("minecraft:cow",)))
+        self.assertTrue(matches("Entities contains cow AND #Entities = 1", d))
+        self.assertFalse(matches("Entities contains zombie", d))
+        self.assertTrue(matches("#Entities = 0", chunk_data(region, entities_chunk(ids=()))))
+
     def test_entities_without_file(self):
         d = chunk_data(modern_chunk())
         self.assertFalse(matches("Entities contains minecraft:zombie", d))
@@ -366,6 +383,11 @@ class ParserTests(unittest.TestCase):
     def test_errors(self):
         cases = {
             "": "空",
+            "()": "空",
+            "!( )": "空",
+            "(())": "空",
+            "xPos = 99 OR ()": "空",
+            "xPos = 1 AND ( )": "空",
             "Nope = 1": "没有这个过滤字段",
             "DataVersion": "没有这个比较符",
             "DataVersion contains 1": "不支持比较符",
