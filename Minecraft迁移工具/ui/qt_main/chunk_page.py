@@ -15,7 +15,8 @@
 安全闸门
     删除 / 导出 / 导入一律先 `dry_run=True` 出计划，弹确认框（显示区块数、跳过数、
     坏块数、备份目录、覆盖策略），确认后才 `dry_run=False` 真执行。
-    反选 Selection 一律拒绝；备份目录不允许落在维度目录内。
+    反选删除只处理当前维度已有的地形区块。导入、导出仍要求有限选区。
+    备份目录不允许落在维度目录内。
 """
 import logging
 import math
@@ -289,6 +290,35 @@ def scan_selection(dim_dir, expression="", *, progress=None, terrain=False, work
                           render_caves=render_caves, palette_plan=palette_plan)
 
 
+def _delete_selection(dim_dir, value):
+    """反选只列出本维度有地形的坐标，供计划校验和删除共用。"""
+    sel = _as_selection(value, allow_inverted=True)
+    if not sel.inverted:
+        return sel
+
+    from core.mca.scan import count_chunks
+    from core.mca.selection import ChunkSet, Selection
+
+    # 只读位置表。不能用地图缓存或筛选结果代替本次磁盘上的全部地形。
+    occupancy = {}
+    scan = count_chunks(dim_dir, occupancy=occupancy)
+    if not scan["ok"]:
+        raise ValueError(scan["error"])
+    if scan["broken_total"] or scan["unreadable_total"]:
+        raise ValueError(tr("反选扫描发现损坏的区域或区块，未执行删除。请检查存档后重试。"))
+    finite = Selection()
+    for coords, packed in occupancy.items():
+        if not packed:
+            continue
+        # 扫描位图每字节从高位开始，ChunkSet 从低位开始。
+        flags = np.unpackbits(np.frombuffer(packed, dtype=np.uint8))
+        present = int.from_bytes(np.packbits(flags, bitorder="little").tobytes(), "little")
+        selected = present & sel.per_region_bits(coords)
+        if selected:
+            finite.regions[coords] = ChunkSet(selected)
+    return finite
+
+
 def do_delete(dim_dir, selection, *, backup_root=None, dry_run=True, detect_corrupt=True,
               progress=None) -> dict:
     """删除选区区块。dry_run=True 只出计划，不落盘。
@@ -297,9 +327,9 @@ def do_delete(dim_dir, selection, *, backup_root=None, dry_run=True, detect_corr
     核心层会跳过需要改写损坏文件的区域，并在 errors 中报告。
     """
     started = time.time()
-    sel = _as_selection(selection)
     dim = _check_dir(dim_dir, "维度目录")
     _check_backup_root(dim, backup_root)
+    sel = _delete_selection(dim, selection)
 
     from core.mca import DimensionRegions, McaError, delete_chunks
 
@@ -405,7 +435,7 @@ def do_import(source_dir, target_dir, selection, *, offset=(0, 0, 0), overwrite=
 # ======================================================================
 # 纯函数内部工具
 # ======================================================================
-def _as_selection(value):
+def _as_selection(value, *, allow_inverted=False):
     from core.mca import Selection
     if isinstance(value, dict):
         try:
@@ -416,7 +446,7 @@ def _as_selection(value):
         raise ValueError("还没有选区")
     else:
         sel = value
-    if getattr(sel, "inverted", False):
+    if getattr(sel, "inverted", False) and not allow_inverted:
         raise ValueError("反选状态下没有有限的区块集合；请先取消反选再执行")
     return sel
 
@@ -762,15 +792,19 @@ class _PlannedOperation(_ChunkWorkerBase):
 
     expected = None
 
+    def _plan_selection(self):
+        return _as_selection(self.selection)
+
     def _work(self):
         from core.mca.plan import operation_snapshot
-        selection = _as_selection(self.selection)
+        selection = self._plan_selection()
         before = operation_snapshot(selection, **self._inputs())
         if not self.dry_run and self.expected != before:
             raise ValueError(tr("文件或操作参数已变化，请重新预览。"))
-        result = self._execute()
+        # 校验后只执行这份有限选区，避免反选再次展开时把新增区块也删掉。
+        result = self._execute(selection)
         if self.dry_run:
-            if before != operation_snapshot(selection, **self._inputs()):
+            if before != operation_snapshot(self._plan_selection(), **self._inputs()):
                 raise ValueError(tr("文件或操作参数已变化，请重新预览。"))
             result["snapshot"] = before
         return result
@@ -788,11 +822,15 @@ class ChunkDeleteWorker(_PlannedOperation):
         self.dry_run = bool(dry_run)
         self.detect_corrupt = bool(detect_corrupt)
 
+    def _plan_selection(self):
+        # 反选记录的是排除项。先按现有地形展开，快照才能覆盖实际受影响的文件。
+        return _delete_selection(self.dim_dir, self.selection)
+
     def _inputs(self):
         return dict(source=self.dim_dir, options=("delete", self.backup_root))
 
-    def _execute(self):
-        return do_delete(self.dim_dir, self.selection,
+    def _execute(self, selection):
+        return do_delete(self.dim_dir, selection,
                          backup_root=self.backup_root,
                          dry_run=self.dry_run,
                          detect_corrupt=self.detect_corrupt,
@@ -816,8 +854,8 @@ class ChunkExportWorker(_PlannedOperation):
         return dict(source=self.dim_dir, target=self.out_dir,
                     options=("export", self.copy_entities, self.copy_poi))
 
-    def _execute(self):
-        return do_export(self.dim_dir, self.selection, self.out_dir,
+    def _execute(self, selection):
+        return do_export(self.dim_dir, selection, self.out_dir,
                          copy_entities=self.copy_entities,
                          copy_poi=self.copy_poi,
                          dry_run=self.dry_run,
@@ -846,8 +884,8 @@ class ChunkImportWorker(_PlannedOperation):
                     options=("import", self.overwrite, self.copy_entities,
                              self.copy_poi, self.backup_root))
 
-    def _execute(self):
-        return do_import(self.source_dir, self.target_dir, self.selection,
+    def _execute(self, selection):
+        return do_import(self.source_dir, self.target_dir, selection,
                          offset=self.offset,
                          overwrite=self.overwrite,
                          copy_entities=self.copy_entities,
@@ -3344,6 +3382,10 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         return (bool(self._selection_dump) and self._selection_count > 0
                 and not self._selection_inverted)
 
+    def _has_delete_selection(self) -> bool:
+        return (self._has_target_map() and bool(self._selection_dump)
+                and (self._selection_inverted or self._selection_count > 0))
+
     def _has_target_map(self):
         return (bool(self._scan_dim) and self._selection_obj is not None
                 and self.preview_map.dimension() == self._scan_dim
@@ -3574,7 +3616,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         self.progress_bar.setVisible(busy)
         self.cancel_btn.setVisible(self._busy and self._busy_action in (
             "preview", "terrain", "palette", "select_all", "import_scan", "edit_preview", "sum"))
-        self.delete_btn.setEnabled(editable and has_sel)
+        self.delete_btn.setEnabled(not busy and self._has_delete_selection())
         self.backup_check.setEnabled(not busy)
         self.backup_edit.setEnabled(not busy and self.backup_check.isChecked())
         self.backup_browse_btn.setEnabled(not busy and self.backup_check.isChecked())
@@ -4027,6 +4069,8 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             self._backup_plan_text(),
             tr("⚠ 部分区域文件删空后会直接消失。"),
         ]
+        if self._selection_inverted:
+            lines.insert(2, tr("反选将删除当前维度内已生成的选中区块，范围包括屏幕外的区块。"))
         if plan.get("errors"):
             lines.append(trp("删除计划中有 {0} 个错误，受影响的区域将跳过，详情见日志。",
                              len(plan["errors"])))
@@ -4163,7 +4207,9 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
             ok = self._ask_plan(tr("确认导入"), self._import_plan_text(data))
         if not ok or self._closing or not self.isVisible():
             self._set_busy(False)
-            self._log(trp("已取消{0}", self._action_name(kind)))
+            text = trp("已取消{0}", self._action_name(kind))
+            self._set_status(text)
+            self._log(text)
             return
         worker = self._build_real_worker(kind)
         if worker is None or not data.get("snapshot"):
@@ -4176,7 +4222,7 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
     def _build_real_worker(self, kind):
         dim = self.current_dim_dir()
         if kind == "delete":
-            if not dim or not self._has_selection():
+            if not dim or not self._has_delete_selection():
                 return None
             backup = self._checked_backup_root()
             if backup[0] is False:
@@ -4365,14 +4411,11 @@ class ChunkWindow(QtWidgets.QDialog, ChunkTools):
         if not dim:
             self._set_status(tr("请先选择维度"))
             return
-        if self._selection_inverted:
-            self._set_status(tr("反选状态下不能删除，请先清空并重新预览"))
-            return
-        if not self._has_selection():
-            self._set_status(tr("还没有选区"))
-            return
         if self._scan_dim and not _same_path(self._scan_dim, dim):
             self._set_status(tr("当前选区不属于这个维度，请重新预览"))
+            return
+        if not self._has_delete_selection():
+            self._set_status(tr("还没有选区"))
             return
         checked = self._checked_backup_root()
         if checked[0] is False:

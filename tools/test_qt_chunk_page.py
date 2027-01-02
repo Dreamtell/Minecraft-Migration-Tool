@@ -329,9 +329,51 @@ class DeleteTests(TmpBase):
             page.do_delete(self.world, selection, backup_root=self.world / "bk",
                            dry_run=False)
 
-    def test_inverted_selection_is_refused(self):
-        with self.assertRaises(ValueError):
-            page.do_delete(self.world, Selection(inverted=True), dry_run=True)
+    def test_inverted_delete_only_counts_existing_terrain(self):
+        all_chunks = Selection.from_chunks([(0, 0), (1, 0), (2, 0)])
+        write_region(self.world / "entities" / "r.1.0.mca",
+                     {0: (entities_chunk(32, 0), C.ZLIB, 15)})
+        before = {p: p.read_bytes() for p in self.world.rglob("*.mca")}
+        for inverse, expected in ((Selection(inverted=True), 3),
+                                  (all_chunks.inverted_selection(), 0)):
+            plan = page.do_delete(self.world, inverse, dry_run=True)
+            self.assertTrue(plan["ok"], plan)
+            self.assertEqual(plan["deleted"], expected)
+            self.assertTrue(inverse.inverted)
+        self.assertEqual({p: p.read_bytes() for p in self.world.rglob("*.mca")}, before)
+
+    def test_inverse_plan_watches_regions_outside_exclusions(self):
+        path = self.world / "region" / "r.-1.-1.mca"
+        write_region(path, {1023: (modern_chunk(-1, -1), C.ZLIB, 40)})
+        inverse = Selection.from_chunks([(1, 0)]).inverted_selection().dump()
+        plan = page.ChunkDeleteWorker(self.world, inverse)._work()
+        self.assertEqual(plan["deleted"], 3)
+        # 保持区块坐标不变，只改一个没有排除项的区域里的内容。
+        write_region(path, {1023: (modern_chunk(-1, -1, ("minecraft:dirt",)), C.ZLIB, 41)})
+        before = {p: p.read_bytes() for p in self.world.rglob("*.mca")}
+        real = page.ChunkDeleteWorker(self.world, inverse, dry_run=False)
+        real.expected = plan["snapshot"]
+        with self.assertRaisesRegex(ValueError, "重新预览"):
+            real._work()
+        self.assertEqual({p: p.read_bytes() for p in self.world.rglob("*.mca")}, before)
+
+    def test_inverse_plan_cannot_expand_after_confirmation(self):
+        inverse = Selection(inverted=True).dump()
+        plan = page.ChunkDeleteWorker(self.world, inverse)._work()
+        self.assertEqual(plan["deleted"], 3)
+        write_region(self.world / "region" / "r.1.0.mca",
+                     {0: (modern_chunk(32, 0), C.ZLIB, 17)})
+        before = {p: p.read_bytes() for p in self.world.rglob("*.mca")}
+        real = page.ChunkDeleteWorker(self.world, inverse, dry_run=False)
+        real.expected = plan["snapshot"]
+        with self.assertRaisesRegex(ValueError, "重新预览"):
+            real._work()
+        self.assertEqual({p: p.read_bytes() for p in self.world.rglob("*.mca")}, before)
+
+    def test_inverse_delete_rejects_incomplete_scan(self):
+        (self.world / "region" / "r.1.0.mca").write_bytes(b"broken")
+        with self.assertRaisesRegex(ValueError, "损坏"):
+            page.ChunkDeleteWorker(self.world, Selection(inverted=True).dump())._work()
 
 
 # ----------------------------------------------------------------- 导出
@@ -1371,6 +1413,41 @@ class WindowTests(TmpBase):
         # 自动重扫：表达式为空 → 只加载地形，不选中任何区块
         self.assertIn("还没有选区", self.win.selection_label.text())
         self.assertIsNone(self.win.selection_dump())
+
+    def test_inverse_delete_menu_cancel_then_confirm(self):
+        w = self.win
+        w.set_world_dir(self.world)
+        w.start_scan()
+        self.assertTrue(pump_until(lambda: not w.is_busy() and w._thread is None))
+        self.assertTrue(w.select_rect(1, 0, 1, 0))
+        w._menu_actions["selection_invert"].trigger()
+        self.assertTrue(w.selection_dump()["inverted"])
+        w.export_edit.setText(str(self.tmp / "export"))
+        self.assertFalse(w.export_btn.isEnabled())
+        self.assertTrue(w.delete_btn.isEnabled())
+        self.assertTrue(w._menu_actions["selection_delete"].isEnabled())
+        backup = self.tmp / "backup"
+        w.backup_check.setChecked(True)
+        w.backup_edit.setText(str(backup))
+        before = {p: p.read_bytes() for p in self.world.rglob("*.mca")}
+        with mock.patch.object(w, "_ask_plan", return_value=False) as ask:
+            w._menu_actions["selection_delete"].trigger()
+            self.assertTrue(pump_until(lambda: not w.is_busy() and w._thread is None))
+        ask.assert_called_once()
+        self.assertIn("反选", ask.call_args.args[1])
+        self.assertIn("删除 2 个区块", ask.call_args.args[1])
+        self.assertIn("已取消删除", w.status_label.text())
+        self.assertEqual({p: p.read_bytes() for p in self.world.rglob("*.mca")}, before)
+        self.assertFalse(backup.exists())
+        self.assertTrue(w.selection_dump()["inverted"])
+        with mock.patch.object(w, "_ask_plan", return_value=True) as ask:
+            w.delete_btn.click()
+            self.assertTrue(pump_until(lambda: not w.is_busy() and w._thread is None, 30))
+        ask.assert_called_once()
+        for path, original in before.items():
+            self.assertEqual(Region.open(path).indices(), [1], w.status_label.text())
+            self.assertEqual((backup / path.relative_to(self.world)).read_bytes(), original)
+        self.assertIsNone(w.selection_dump())
 
     def test_export_flow_confirms_then_writes(self):
         out = self.tmp / "exported"

@@ -3349,6 +3349,11 @@ _原件 = []              # [(对象, 属性名, 原函数)]，卸载时还原
     "目标已有区块：{0}": "Existing target chunks: {0}",
     "计划跳过 {0} 个已存在的目标区块。": "Existing target chunks to skip: {0}.",
     "将删除 {0} 个区块，涉及 {1} 个区域文件。": "Chunks to delete: {0}. Affected region files: {1}.",
+    "已取消{0}": "{0} cancelled",
+    "反选将删除当前维度内已生成的选中区块，范围包括屏幕外的区块。":
+        "The inverted selection will delete selected generated chunks throughout this dimension, including those outside the current view.",
+    "反选扫描发现损坏的区域或区块，未执行删除。请检查存档后重试。":
+        "The inverted selection scan found damaged regions or chunks. Nothing was deleted. Check the world and try again.",
     "维度：{0}": "Dimension: {0}",
     "⚠ 部分区域文件删空后会直接消失。": "⚠ Empty region files will be removed.",
     "检测到 session.lock，游戏可能正在运行，请先退出游戏。":
